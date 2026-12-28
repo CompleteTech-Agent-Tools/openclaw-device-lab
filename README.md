@@ -1,4 +1,33 @@
+<!-- showcase:banner:start -->
+<p align="center">
+  <img src="docs/images/banner.png" alt="openclaw-device-lab by CompleteTech LLC" width="100%">
+</p>
+<!-- showcase:banner:end -->
+
+<!-- showcase:nav:start -->
+**CompleteTech Agent Tools** · [All repositories](https://github.com/CompleteTech-Agent-Tools) · [Contributing](https://github.com/CompleteTech-LLC/.github/blob/main/CONTRIBUTING.md) · [Security](https://github.com/CompleteTech-LLC/.github/blob/main/SECURITY.md)
+<!-- showcase:nav:end -->
+
+<div align="center">
+
 # OpenClaw Device Lab
+
+<!-- showcase:badges:start -->
+![Language Python](https://img.shields.io/badge/language-Python-1E3A8A)
+![Type Workspace](https://img.shields.io/badge/type-Workspace-005ADD)
+![License MIT](https://img.shields.io/badge/license-MIT-64748B)
+<!-- showcase:badges:end -->
+
+<!-- showcase:tagline:start -->
+<!-- showcase:tagline:generated sha256=fea0eb8642addc5213991ab3bb3becfe4101ccd73907a7fb9997271bee3738ec -->
+**Test and tune bounded local inference in disposable Linux workers, using an OpenClaw skill with replayable logs.**
+<!-- showcase:tagline:end -->
+
+</div>
+
+---
+
+## About
 
 CompleteTech LLC · Innovation at Every Integration
 
@@ -7,7 +36,7 @@ local inference experiments. It includes a generated CPU workload and supports
 operator-provisioned models through pinned manifests. The skill runs in
 unprivileged Linux workers and keeps recommendations local.
 
-## Install the skill
+## Install
 
 Download the source ZIP or tar archive from GitHub and extract it. You can
 also use a local Git checkout. Start in the directory containing this README.
@@ -27,7 +56,9 @@ inventory and a plan do not establish accelerator readiness or performance.
 The separate [host controls guide](openclaw/skills/device-lab/HOST.md) describes
 the additional enrollment and authorization for machine-wide trials.
 
-## Plan and measure a CPU baseline
+## Quick Start
+
+### Plan and measure a CPU baseline
 
 You can try the CLI directly from the extracted source on Linux with Python
 3.11 or later. Run as an unprivileged user. The example uses the generated
@@ -68,7 +99,9 @@ For a real model, use the pinned manifest workflow in the model guide. Its
 worker uses a clean environment, so provision a trusted isolated interpreter
 and native libraries that remain discoverable without ambient library paths.
 
-## Offline synthetic components
+## Usage
+
+### Offline synthetic components
 
 The following components are separate from the installed skill workflow.
 
@@ -79,7 +112,7 @@ The following components are separate from the installed skill workflow.
 - [Grading](grading/README.md) checks answers, mock actions and final states
   against synthetic tasks and records the results in that journal.
 
-## Try the grading demo
+### Try the grading demo
 
 Run all commands **from the repository root** of a private, writable copy,
 one at a time. The synthetic demo and offline suites use Python
@@ -96,7 +129,9 @@ The direct run follows prescribed tool choices. The fresh run uses requests
 in natural language and fails some checks by design. All timings are
 simulated and have no benchmark value.
 
-## Reproduce the tests
+## Development
+
+### Reproduce the tests
 
 From the repository root, run the skill tests with Python. The tests use
 synthetic workloads and mocked integrations. If your development environment
@@ -126,3 +161,29 @@ hooks, supply credentials or sign anything.
 Measurement uses `measurement/tests/.scratch/`. Grading and the demo use
 `grading/.fixture-*/`. Each suite and the demo remove their own fixtures.
 Check for leftovers, then remove the empty `LAB_SCRATCH` directory you created.
+
+## License
+
+<!-- showcase:license -->
+<!-- showcase:license:sha256=1e1da3e1b8f3b1434745e8bb2b65c4b9646d9e9805dee9275d59268bfda85bc4 -->
+<!-- showcase:license:body:start -->
+Code and documentation are licensed under the MIT License; see `LICENSE`.
+<!-- showcase:license:body:end -->
+
+<!-- showcase:credit:start -->
+<!-- generated-by: github-showcase-skill v=1.0.0 std=ct-std-v1 -->
+<p align="center"><sub>README styled with <a href="https://github.com/CompleteTech-Skills/github-showcase-skill">github-showcase-skill</a> by CompleteTech LLC · <a href="https://github.com/CompleteTech-Skills/github-showcase-skill#quick-start">Get the skill</a></sub></p>
+<!-- showcase:credit:end -->
+
+<!-- showcase:footer:start -->
+<p align="center">
+  <a href="https://www.complete.tech">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/CompleteTech-Skills/github-showcase-skill/main/assets/brand/logo-dark.png">
+      <img src="https://raw.githubusercontent.com/CompleteTech-Skills/github-showcase-skill/main/assets/brand/logo.png" alt="CompleteTech LLC" width="200">
+    </picture>
+  </a>
+  <br>
+  Built by <a href="https://www.complete.tech">CompleteTech LLC</a> · Innovation at Every Integration
+</p>
+<!-- showcase:footer:end -->
