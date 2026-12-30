@@ -166,6 +166,71 @@ class PairTests(unittest.TestCase):
                 self.assertEqual(r['support'], dict(status=status, backend=None, reasons=reasons))
         self.held(fixture(accel_probe='wrong'), 'candidate_observed_profile_mismatch')
 
+    def test_mixed_support_failures_are_insufficient_in_requested_then_cpu_order(self):
+        # Both requested and fallback profiles can fail for different reasons.
+        # Missing either probe commitment is incomplete evidence; it must win
+        # over an incompatible answer from the other profile.
+        cases = [
+            ('accelerator incompatible, CPU profile absent', 'wrong', 'absent',
+             'insufficient_evidence', ['requested_incompatible_probe', 'cpu_profile_missing']),
+            ('accelerator absent, CPU incompatible', 'absent', 'wrong',
+             'insufficient_evidence', ['requested_profile_missing', 'cpu_incompatible_probe']),
+            ('accelerator incompatible, CPU capture absent', 'wrong', 'missing',
+             'insufficient_evidence', ['requested_incompatible_probe', 'cpu_probe_missing']),
+            ('accelerator capture absent, CPU incompatible', 'missing', 'wrong',
+             'insufficient_evidence', ['requested_probe_missing', 'cpu_incompatible_probe']),
+        ]
+        for label, accelerator_probe, cpu_probe, status, reasons in cases:
+            with self.subTest(case=label):
+                p = fixture(accel_probe=accelerator_probe, cpu_probe=cpu_probe)
+                p = self.rebind(p, candidate_setting=None)
+                result = self.held(p, 'no_qualified_candidate_profile')
+                self.assertEqual(result['support'], {
+                    'status': status, 'backend': None, 'reasons': reasons})
+
+        # An absent answer is distinct from an absent capture: each remaining
+        # field stays populated and therefore identifies the same incomplete
+        # probe state without making the profile itself disappear.
+        for missing_field in ('probe_capture_sha256', 'probe_answer_sha256'):
+            with self.subTest(cpu_missing_field=missing_field):
+                p = fixture(accel_probe='wrong')
+                cpu = next(row for row in p['capability']['profiles']
+                           if (row['backend'], row['batch']) == ('cpu', 2))
+                cpu[missing_field] = None
+                self.assertIsNotNone(cpu['probe_answer_sha256' if missing_field == 'probe_capture_sha256'
+                                       else 'probe_capture_sha256'])
+                p = self.rebind(p, candidate_setting=('cpu', 2))
+                result = self.held(p, 'no_qualified_candidate_profile')
+                self.assertEqual(result['support'], {
+                    'status': 'insufficient_evidence', 'backend': None,
+                    'reasons': ['requested_incompatible_probe', 'cpu_probe_missing']})
+
+        # Unknown backends are unsupported even when a matching profile is
+        # supplied; a missing CPU probe still makes the combined result
+        # insufficient evidence and preserves the reason order.
+        p = fixture(requested='novel', accelerator='novel', accel_probe='match', cpu_probe='missing')
+        p = self.rebind(p, candidate_setting=('cpu', 2))
+        result = self.held(p, 'no_qualified_candidate_profile')
+        self.assertEqual(result['support'], {
+            'status': 'insufficient_evidence', 'backend': None,
+            'reasons': ['requested_unknown_backend', 'cpu_probe_missing']})
+
+    def test_cpu_failure_has_no_fallback_reason_and_same_batch_fallback_succeeds(self):
+        p = fixture(requested='cpu', accelerator=None, cpu_probe='missing')
+        p = self.rebind(p, candidate_setting=('cpu', 2))
+        result = self.held(p, 'no_qualified_candidate_profile')
+        self.assertEqual(result['support'], {
+            'status': 'insufficient_evidence', 'backend': None,
+            'reasons': ['requested_probe_missing']})
+
+        p = fixture(requested='cuda', accelerator=None, observed='cpu')
+        p = self.rebind(p, candidate_setting=('cpu', 2))
+        result = verify(p)
+        self.assertEqual(result['support'], {
+            'status': 'cpu_fallback', 'backend': 'cpu',
+            'reasons': ['requested_profile_missing', 'cpu_probe_match']})
+        self.assertEqual(result['decision'], 'prefer_candidate')
+
     def test_probe_answer_and_capture_are_independently_required(self):
         for missing in ('probe_answer_sha256', 'probe_capture_sha256'):
             with self.subTest(missing=missing):
@@ -278,6 +343,92 @@ class PairTests(unittest.TestCase):
                 self.assertEqual((v['decision'], v['reasons']), ('reject_candidate', ['candidate_quality_failed']))
                 self.assertEqual((m['verified_positive'], m['negative_failures']), (int(i == 1), int(i == 1)))
                 self.assertEqual(m['vu_per_min_ratio'], [60, 1] if i == 1 else [0, 1])
+
+    def test_mixed_workload_accounting_uses_correct_units_and_full_occupied_time(self):
+        p = fixture(occupied_limit=20 * SECOND)
+        expected = [h('shared expected answer'), h('negative expected answer'),
+                    h('shared expected answer'), h('second negative expected answer'),
+                    h('third positive expected answer')]
+        positives = [True, False, True, False, True]
+        cases = [dict(input_sha256=h(f'mixed input {i}'), expected_sha256=answer,
+                      positive=positive)
+                 for i, (answer, positive) in enumerate(zip(expected, positives))]
+        self.assertNotEqual(cases[0]['input_sha256'], cases[2]['input_sha256'])
+        self.assertEqual(cases[0]['expected_sha256'], cases[2]['expected_sha256'])
+        p['contract']['cases'] = cases
+        p['contract']['max_latency_ns'] = 2 * SECOND
+        for profile in p['capability']['profiles']:
+            profile['probe_answer_sha256'] = expected[0]
+        for run in (p['baseline'], p['candidate']['run']):
+            run['result']['samples'] = [dict(input_sha256=case['input_sha256'],
+                                             answer_sha256=case['expected_sha256'],
+                                             latency_ns=SECOND // 10)
+                                        for case in cases]
+        p['baseline']['result'].update(occupied_ns=10 * SECOND, time_error_ns=SECOND)
+        p['candidate']['run']['result'].update(occupied_ns=5 * SECOND,
+                                               time_error_ns=SECOND // 2)
+        baseline_samples = p['baseline']['result']['samples']
+        baseline_samples[2]['answer_sha256'] = None
+        baseline_samples[3]['answer_sha256'] = h('wrong baseline negative answer')
+        samples = p['candidate']['run']['result']['samples']
+        # First positive remains valid; both negatives and later positives have
+        # a hand-picked mix of failures. Only the first positive earns a unit.
+        samples[1]['answer_sha256'] = h('wrong negative answer')
+        samples[2]['answer_sha256'] = None
+        samples[4]['answer_sha256'] = h('wrong positive answer')
+        self.rebind(p, candidate_setting=('cuda', 2))
+
+        result = verify(p)
+        candidate = result['metrics']['candidate']
+        self.assertEqual((result['decision'], result['reasons']),
+                         ('hold', ['baseline_quality_failed']))
+        baseline = result['metrics']['baseline']
+        self.assertEqual((baseline['verified_positive'], baseline['negative_failures']), (2, 1))
+        self.assertEqual(baseline['vu_per_min_ratio'], [12, 1])
+        self.assertEqual((candidate['samples'], candidate['verified_positive'],
+                          candidate['negative_failures']), (5, 1, 1))
+        self.assertEqual(candidate['vu_per_min_ratio'], [12, 1])
+        self.assertEqual(candidate['rate_lower'], [120, 11])
+        self.assertEqual(candidate['rate_upper'], [40, 3])
+        # The denominator includes time in failed controls and the unsampled
+        # gaps; no per-sample latency sum substitutes for occupied time.
+        self.assertEqual(candidate['occupied_ns'], 5 * SECOND)
+        self.assertEqual(Fraction(*candidate['vu_per_min_ratio']),
+                         Fraction(60 * SECOND, 5 * SECOND))
+
+        # Correct negatives contribute no useful units. With every answer
+        # correct, the same manifest's three positives earn exactly three.
+        all_correct = deepcopy(p)
+        for run in (all_correct['baseline'], all_correct['candidate']['run']):
+            run['result']['samples'] = [
+                dict(input_sha256=case['input_sha256'], answer_sha256=case['expected_sha256'],
+                     latency_ns=SECOND // 10) for case in cases]
+        self.rebind(all_correct, candidate_setting=('cuda', 2))
+        complete = verify(all_correct)
+        complete_candidate = complete['metrics']['candidate']
+        self.assertEqual((complete['decision'], complete['reasons']),
+                         ('prefer_candidate', ['bounded_correct_work_gain']))
+        self.assertEqual((complete_candidate['verified_positive'],
+                          complete_candidate['negative_failures']), (3, 0))
+        self.assertEqual(complete_candidate['vu_per_min_ratio'], [36, 1])
+
+        # An arm with no correct positives earns zero despite its occupied time.
+        zero = deepcopy(p)
+        for sample, case in zip(zero['candidate']['run']['result']['samples'], cases):
+            sample['answer_sha256'] = h('wrong zero-positive answer')
+        self.rebind(zero, candidate_setting=('cuda', 2))
+        zero_result = verify(zero)
+        zero_metrics = zero_result['metrics']['candidate']
+        self.assertEqual((zero_metrics['verified_positive'], zero_metrics['negative_failures']), (0, 2))
+        self.assertEqual(zero_metrics['vu_per_min_ratio'], [0, 1])
+
+        # A failed baseline control makes the comparison inadmissible even if
+        # its measured work rate would otherwise be available.
+        impaired = deepcopy(all_correct)
+        impaired['baseline']['result']['samples'][1]['answer_sha256'] = h('wrong baseline control')
+        self.rebind(impaired, candidate_setting=('cuda', 2))
+        held = verify(impaired)
+        self.assertEqual((held['decision'], held['reasons']), ('hold', ['baseline_quality_failed']))
 
     def test_inadmissible_incumbent_is_not_a_winnable_reference(self):
         p = fixture(); p['baseline']['result']['samples'][0]['answer_sha256'] = h('wrong')

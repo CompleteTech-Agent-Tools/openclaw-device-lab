@@ -245,6 +245,125 @@ class FixtureTests(unittest.TestCase):
                 self._run_with_lifecycle_identity_fault(kind, field, reopen=True,
                                                         budget_failure=True)
 
+    def _run_with_resource_fault(self, change, *, budget_failure=False):
+        """Keep a malformed but P15-valid synthetic resource reading in history."""
+        from unittest.mock import patch
+
+        append = self.journal.append
+        injected = False
+
+        def append_fault(event):
+            nonlocal injected
+            if event['kind'] == 'after' and not injected and '_grade_uncertainty' not in change:
+                event = dict(event)
+                data = dict(event['data'])
+                result = dict(data['result'])
+                resources = dict(result['resources'])
+                resources.update(change)
+                result['resources'] = resources
+                data['result'] = result
+                event['data'] = data
+                injected = True
+            elif event['kind'] == 'grade' and '_grade_uncertainty' in change and not injected:
+                event = dict(event)
+                data = dict(event['data'])
+                data['uncertainty'] = change['_grade_uncertainty']
+                event['data'] = data
+                injected = True
+            return append(event)
+
+        with patch.object(self.journal, 'append', side_effect=append_fault):
+            first = Fixture(self.journal, run=12)
+            if budget_failure:
+                with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+                    self._record_duration(first, 0, 84_000_000_000)
+            else:
+                tick = 0
+                while (packet := first.prompt()) is not None:
+                    data = scripted(packet, tick)
+                    first.record(**data)
+                    tick = data['span'].end_ns
+        self.assertTrue(injected)
+        self._reopen()
+        current = self._complete(3)
+        with self.assertRaises(IntegrityError):
+            current.report()
+
+    def test_export_rejects_non_null_historical_simulated_resources_after_reopen(self):
+        for field in ('engine_ns', 'operator_ns', 'peak_bytes', 'temperature_mc', 'tokens'):
+            with self.subTest(field=field):
+                self.setUp()
+                self._run_with_resource_fault({field: 0})
+        # P15 requires an energy value and domain to be present together. Zero
+        # is still a reading and must not be accepted as the fixture's null.
+        self.setUp()
+        self._run_with_resource_fault({'energy_uj': 0, 'energy_domain': 'synthetic'})
+
+    def test_export_rejects_non_null_historical_resources_on_budget_failure(self):
+        self._run_with_resource_fault({'peak_bytes': 0}, budget_failure=True)
+
+    def test_export_rejects_historical_fixture_uncertainty_after_reopen(self):
+        self._run_with_resource_fault({'_grade_uncertainty': {
+            'samples': 1, 'method': 'synthetic', 'relative_ppm': 0}})
+
+    def _run_with_clock_fault(self, kind, mode, *, historical=False, occurrence=1,
+                              budget_failure=False):
+        from unittest.mock import patch
+
+        append = self.journal.append
+        seen = 0
+
+        def append_fault(event):
+            nonlocal seen
+            if event['kind'] == kind:
+                seen += 1
+                if seen == occurrence:
+                    event = dict(event)
+                    if mode == 'tick':
+                        event['monotonic_ns'] += 1
+                    else:
+                        event['clock_id'] = 'alternate.simulated'
+                    return append(event)
+            return append(event)
+
+        with patch.object(self.journal, 'append', side_effect=append_fault):
+            first = Fixture(self.journal, run=12)
+            if budget_failure:
+                with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+                    self._record_duration(first, 0, 84_000_000_000)
+            else:
+                tick = 0
+                while (packet := first.prompt()) is not None:
+                    data = scripted(packet, tick)
+                    first.record(**data)
+                    tick = data['span'].end_ns
+        self.assertGreaterEqual(seen, occurrence)
+        if historical:
+            self._reopen()
+            current = self._complete(3)
+            with self.assertRaises(IntegrityError):
+                current.report()
+        else:
+            with self.assertRaises(IntegrityError):
+                first.report()
+
+    def test_report_reconciles_every_simulated_event_clock(self):
+        for kind, mode, occurrence in (
+                ('action', 'tick', 1), ('next_decision', 'tick', 1),
+                ('authority', 'domain', 1),
+                # The second decision is in fresh, whose proper start is the
+                # nonzero end tick of the completed direct lane.
+                ('action', 'tick', 2)):
+            for historical in (False, True):
+                with self.subTest(kind=kind, mode=mode, occurrence=occurrence,
+                                  historical=historical):
+                    self.setUp()
+                    self._run_with_clock_fault(kind, mode, historical=historical,
+                                               occurrence=occurrence)
+
+    def test_report_checks_clock_on_historical_failed_lane_without_grade(self):
+        self._run_with_clock_fault('action', 'domain', historical=True, budget_failure=True)
+
     def test_confirmation_burns_before_first_prompt_even_if_abandoned(self):
         Fixture(self.journal, 'confirmation', run=8)
         pinned = self.journal.verify()
@@ -691,6 +810,60 @@ class FixtureTests(unittest.TestCase):
             self._record_duration(host, 0, 80_000_000_000)
         self._assert_budget_stop(host, 80_000_000_000, 1)
 
+    def test_confirmation_reservation_survives_partial_and_fresh_budget_failures(self):
+        from measurement import Journal
+
+        suite_base = self.base
+        scenarios = ('partial-direct', 'fresh-after-graded-direct')
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                root = suite_base / scenario
+                root.mkdir()
+                self.base = root
+                journal = Journal.create(root, 'fixture')
+                self.journal = journal
+                host = Fixture(journal, 'confirmation', run=17)
+                if scenario == 'partial-direct':
+                    with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+                        self._record_duration(host, 0, 80_000_000_000)
+                    failed_duration, count = 80_000_000_000, 1
+                else:
+                    tick = 0
+                    for _ in range(16):
+                        tick = self._record_duration(host, tick, 1_000_000_000)
+                    self.assertEqual(len(self.events('grade')), 1)
+                    for _ in range(15):
+                        tick = self._record_duration(host, tick, 5_000_000_000)
+                    with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+                        self._record_duration(host, tick, 5_000_000_001)
+                    failed_duration, count = 80_000_000_001, 16
+
+                self._assert_budget_stop(host, failed_duration, count)
+                # The completed direct lane is the sole grade in the fresh-lane
+                # scenario; the stopped lane has no grade or further packet.
+                self.assertEqual(len(self.events('grade')), 0 if scenario == 'partial-direct' else 1)
+                restoration = self.events('restoration')[-1]['event']['data']
+                self.assertEqual(restoration['status'], 'match')
+                self.assertEqual(self.events('next_decision')[-1]['event']['data']['choice'], 'hold')
+                tip = journal.verify()
+                records = journal.records()
+                reopened = Journal(root, 'fixture')
+                reopened.verify(expected_tip=tip)
+                self.journal = reopened
+                with self.assertRaises(PermissionError):
+                    Fixture(reopened, 'confirmation', run=18)
+                self.assertEqual(reopened.verify(), tip)
+                self.assertEqual(reopened.records(), records)
+
+                # A separate development pair remains reportable without
+                # inheriting the failed confirmation into comparison history.
+                self._complete(1)
+                report = json.loads(self._complete(2).report())
+                self.assertEqual(report['family'], 'development')
+                self.assertEqual([report[lane]['cases'] for lane in LANES], [16, 16])
+                self.assertNotIn('comparison_history', report)
+        self.base = suite_base
+
     def test_report_rejects_projection_drift_for_this_pair(self):
         from unittest.mock import patch
         exercise(self.journal, faults=False)
@@ -706,6 +879,8 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(len(history), 4)
         for index, field, value in ((2, 'verified_positive', 13), (3, 'negative_failures', True),
                                     (2, 'occupied_ns', 1), (3, 'vu_per_min_ratio', [0, 1]),
+                                    (2, 'peak_bytes', 0), (3, 'peak_bytes', 4096),
+                                    (2, 'samples', 1), (3, 'relative_ppm', 0),
                                     (2, 'grade', 'fail'), (3, 'ordinal', 2), (2, 'stage', 'graded'),
                                     (3, 'revoked', True), (3, 'eligible', True)):
             changed = history.copy()
@@ -1070,6 +1245,54 @@ class FixtureTests(unittest.TestCase):
             self.assertEqual(len(rows), 3 + 2 * n)
             self.assertEqual(sum(r['occupied_ns'] for r in rows), sum(rollup[k]['occupied_ns'] for k in LANES))
             self.assertEqual([r['verified_positive'] for r in rows if r['outcome'] == 'failed'], [None, None])
+
+    def _historical_aggregate_fault(self, fault):
+        """Write a hash-valid bad historical aggregate, then export a later pair."""
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+
+        original_put = self.journal.put_raw
+        direct_proof = None
+        private_marker = b'historical-private-proof-marker'
+
+        def put_raw(blob):
+            nonlocal direct_proof
+            value = json.loads(blob)
+            if value.get('synthetic') == 'aggregate':
+                if value['lane'].endswith('.direct_tool'):
+                    if fault == 'altered-totals':
+                        value['result'] = dict(value['result'])
+                        value['result']['occupied_ns'] += 1
+                        value['result']['private_marker'] = private_marker.decode()
+                        blob = canonical(value)
+                    direct_proof = original_put(blob)
+                elif fault == 'foreign-lane-proof':
+                    return direct_proof
+            return original_put(blob)
+
+        with patch.object(self.journal, 'put_raw', side_effect=put_raw):
+            self._complete(10)
+        self._reopen()
+        later = self._complete(2)
+        before = self.journal.verify()
+        records = self.journal.records()
+        output = StringIO()
+        with redirect_stdout(output), self.assertRaises(IntegrityError):
+            later.report()
+        self.assertEqual(output.getvalue(), '')
+        self.assertEqual(self.journal.verify(), before)
+        self.assertEqual(self.journal.records(), records)
+        if fault == 'altered-totals':
+            # The bad historical object is private evidence, never report material.
+            private = [p.read_bytes() for p in (self.base / 'fixture' / 'raw').iterdir()]
+            self.assertTrue(any(private_marker in raw for raw in private))
+
+    def test_historical_aggregate_rejects_another_lanes_valid_proof(self):
+        self._historical_aggregate_fault('foreign-lane-proof')
+
+    def test_historical_aggregate_rejects_valid_hash_with_altered_totals(self):
+        self._historical_aggregate_fault('altered-totals')
 
     def test_partial_lane_at_cap_disclosed_without_credit_or_split_leakage(self):
         host = Fixture(self.journal)

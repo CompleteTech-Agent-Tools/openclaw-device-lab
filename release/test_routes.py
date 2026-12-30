@@ -99,6 +99,42 @@ class Checker(unittest.TestCase):
         with self.assertRaisesRegex(Hold, reason or '.'):
             self.check(stage)
 
+    def complete_survey(self, previous=None, attempt='attempt', omit_reconciled=False):
+        """Build a complete, timestamp-ordered synthetic action receipt set."""
+        self.select('action', 'survey', previous=previous,
+                    attempt=h(attempt))
+        self.tasks('ballot')
+        self.add('evidence/eligible', issued='2001-01-01T00:00:00Z')
+        self.check()
+        self.add('task/' + self.roles['certificate'], issued='2001-01-02T00:00:00Z')
+        self.add('decision/certificate', issued='2001-01-03T00:00:00Z')
+        self.check('certify')
+        self.add('task/' + self.roles['readiness'], issued='2001-01-04T00:00:00Z')
+        self.add('decision/readiness', issued='2001-01-05T00:00:00Z')
+        self.check('ready')
+        if previous is not None and not omit_reconciled:
+            self.add('previous/reconciled', issued='2001-01-06T00:00:00Z')
+        self.add('action/explicit-grant', issued='2001-01-07T00:00:00Z')
+        self.add('action/attempt', issued='2001-01-08T00:00:00Z')
+        self.add('task/' + self.roles['execution'], issued='2001-01-10T00:00:00Z')
+        self.add('decision/execution', issued='2001-01-11T00:00:00Z')
+        self.add('post/survey/filed', issued='2001-01-09T00:00:00Z')
+
+    def rebind_survey(self, old_data, stale=None, omit_reconciled=False):
+        """Re-pin all receipts to this selection, optionally retaining one old proof."""
+        self.data = {}
+        self.catalog['receipts'] = {}
+        for key, proof in old_data.items():
+            if key == 'previous/reconciled' and omit_reconciled:
+                continue
+            if key == stale:
+                self.data[key] = proof
+                self.catalog['receipts'][key] = sha(encode(proof))
+            else:
+                self.add(key, issued=proof['issued'], expires=proof['expires'],
+                         verdict=proof['verdict'], evidence=proof['evidence'],
+                         review=proof['review'])
+
     def portable(self):
         self.tasks('root', 'middle', 'portable')
         for k in ('branch', 'package', 'installation'):
@@ -248,6 +284,55 @@ class Checker(unittest.TestCase):
         self.add('decision/execution', issued='2001-03-12T00:00:00Z')
         self.check('post')
 
+    def test_retry_selection_rebinds_every_receipt(self):
+        # A first attempt has no previous identifier and can finish normally.
+        self.complete_survey()
+        self.check('post')
+        first = copy.deepcopy(self.data)
+
+        # Changing only the previous identifier creates a retry selection.
+        self.complete_survey(previous=h('previous'), attempt='attempt')
+        self.rebind_survey(first)
+        self.add('previous/reconciled', issued='2001-01-06T00:00:00Z')
+        self.check('post')
+        retry = copy.deepcopy(self.data)
+
+        # Changing only the current identifier keeps the previous attempt.
+        self.select('action', 'survey', previous=h('previous'), attempt=h('attempt-next'))
+        self.rebind_survey(retry)
+        self.check('post')
+
+        # A retry without reconciliation remains usable through readiness.
+        self.select('action', 'survey', previous=h('previous'), attempt=h('attempt-next'))
+        self.rebind_survey(retry, omit_reconciled=True)
+        self.check('ready')
+        self.held('execute', reason='missing or unverified')
+
+        # Gate rejects a retry whose current and previous identifiers coincide.
+        self.select('action', 'survey', previous=h('same-attempt'), attempt=h('same-attempt'))
+        with self.assertRaises(Hold):
+            self.check('ready')
+
+    def test_stale_retry_receipts_are_rejected_at_their_own_stage(self):
+        self.complete_survey(previous=h('previous-old'), attempt='attempt-old')
+        old = copy.deepcopy(self.data)
+
+        for key, boundary, prior in (
+                ('previous/reconciled', 'execute', 'ready'),
+                ('action/explicit-grant', 'execute', 'ready'),
+                ('action/attempt', 'post', 'execute'),
+                ('post/survey/filed', 'post', 'execute')):
+            with self.subTest(key=key):
+                # Keep the previous identifier and change only the current one.
+                self.select('action', 'survey', previous=h('previous-old'),
+                            attempt=h('attempt-new'))
+                stale = old[key]
+                self.rebind_survey(old, stale=key)
+                self.assertEqual(self.catalog['receipts'][key], sha(encode(stale)))
+                self.assertNotEqual(stale['binding'], self.catalog['selection'])
+                self.check(prior)
+                self.held(boundary, reason='wrong branch')
+
     def test_receipt_time_boundaries(self):
         self.select('action', 'survey')
         self.tasks('ballot')
@@ -307,6 +392,91 @@ class Checker(unittest.TestCase):
         self.held(reason='expired')
         self.add(key, evidence=h('check/' + self.roles['operation'] + '/' + h('unit') + '/fenced-lease'))
         self.held(reason='transfer')
+
+    def test_authority_reuse_tracks_receipt_role_not_key_text(self):
+        shared = h('shared-but-not-authority-by-itself')
+
+        def proofs_with(keys):
+            self.select('scope', 'portable-only')
+            for key in keys:
+                self.add(key, evidence=shared)
+            return Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+
+        # These labels contain authority words but their receipt roles do not.
+        # Renaming them must not affect the same pinned evidence decision.
+        for labels in (('task/release', 'evidence/grant-audit'),
+                       ('task/ordinary', 'evidence/receipt-audit')):
+            with self.subTest(labels=labels):
+                p = proofs_with((*labels, 'action/explicit-grant'))
+                p.need(labels[0], 'ACCEPT')
+                p.need(labels[1])
+                p.need('action/explicit-grant', authority=True)
+
+        # Genuine authority reuse is blocked across device receipts and across
+        # grant/lease checks, regardless of which role is visited first.
+        device_keys = ('check/cold/' + h('unit') + '/fresh-grant',
+                       'check/hot/' + h('other-unit') + '/fenced-lease')
+        grant_lease_keys = ('check/cold/' + h('unit') + '/fresh-grant',
+                            'check/cold/' + h('unit') + '/fenced-lease')
+        for keys in (device_keys, grant_lease_keys):
+            for order in (keys, tuple(reversed(keys))):
+                with self.subTest(order=order):
+                    p = proofs_with(order)
+                    p.need(order[0], authority=True)
+                    with self.assertRaisesRegex(Hold, 'authority cannot transfer'):
+                        p.need(order[1], authority=True)
+
+        # Rechecking one pinned authority receipt under the same key is allowed.
+        key = 'check/cold/' + h('unit') + '/fenced-lease'
+        p = proofs_with((key,))
+        p.need(key, authority=True)
+        p.need(key, authority=True)
+
+    def test_gate_ignores_authority_words_in_task_and_scope_evidence_labels(self):
+        shared = h('shared-scope-and-task-evidence')
+        outcomes = []
+        for task, tag in (('release', 'lease-audit'), ('ordinary', 'receipt-audit')):
+            with self.subTest(task=task, tag=tag):
+                self.raw, self.bindings = fixture()
+                self.raw['dispatch'].append(dict(id=task, requires=[]))
+                self.raw['scopedGates']['portable-only']['tasks'] = [task]
+                self.raw['scopedGates']['portable-only']['evidence'] = [tag]
+                self.select('scope', 'portable-only')
+                self.add('task/' + task, 'evidence/' + tag, evidence=shared)
+                outcomes.append(self.check())
+        self.assertEqual([len(used) for used in outcomes], [2, 2])
+
+    def test_gate_marks_per_device_simple_authority_checks(self):
+        task = self.roles['operation']
+        devices = [h('unit'), h('other-unit')]
+        for ordered_devices in (devices, list(reversed(devices))):
+            with self.subTest(devices=ordered_devices):
+                self.select('task', task, classes=['restart'], devices=ordered_devices,
+                            release=h('active'))
+                self.tasks(task)
+                shared = h('reused-device-authority')
+                for device in ordered_devices:
+                    self.checks(task + '/' + device, SIMPLE['operation'])
+                    key = 'check/' + task + '/' + device + '/fresh-grant'
+                    self.add(key, evidence=shared)
+                self.held(reason='authority cannot transfer')
+
+    def test_gate_checks_marks_grant_and_lease_authority_in_both_orders(self):
+        task, device = self.roles['operation'], h('unit')
+        for tags in (('fresh-grant fenced-lease').split(),
+                     ('fenced-lease fresh-grant').split()):
+            with self.subTest(tags=tags):
+                self.live(task)
+                shared = h('shared-grant-lease-authority')
+                keys = ['check/' + task + '/' + device + '/' + tag for tag in tags]
+                for key in keys:
+                    self.add(key, evidence=shared)
+                proofs = Proofs(self.s, self.catalog, self.data,
+                                utc('2002-01-01T00:00:00Z'))
+                gate = Gate(Routes(self.raw, self.bindings), self.s, proofs)
+                with self.assertRaisesRegex(Hold, 'authority cannot transfer'):
+                    gate.checks('check/' + task + '/' + device, ' '.join(tags),
+                                authority={'fresh-grant', 'fenced-lease'})
 
     def test_retained_claim_without_verified_winner_and_reboot(self):
         self.live(self.roles['retention'], source='sample', variant='reboot')
@@ -779,3 +949,68 @@ class Checker(unittest.TestCase):
             tampered = copy.deepcopy(self.data)
             tampered[root]['evidence'] = marker
             refused(run(receipts=tampered))
+
+    def test_plugin_task_cycle_is_conditional_and_unwinds(self):
+        # Static dispatch stays acyclic: only the plugin condition adds the
+        # edge from package to extra, whose ordinary parent returns to package.
+        package = self.roles['package']
+        next(row for row in self.raw['dispatch'] if row['id'] == 'extra')[
+            'requires'] = ['root', package]
+        self.select('task', package, variant='plugin')
+        self.tasks('root', 'extra', package)
+        self.checks(package, 'package-scope plugin-specific')
+
+        proofs = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        gate = Gate(Routes(self.raw, self.bindings), self.s, proofs)
+        with self.assertRaisesRegex(Hold, 'missing or cyclic task'):
+            gate.check('pre')
+        self.assertEqual(gate.active, set())
+        self.assertEqual(gate.done, {'root': utc(WHEN)})
+        self.assertEqual(set(proofs.used), {'task/root'})
+
+        # A fresh base selection does not traverse the plugin-only edge.
+        self.select('task', package, variant='base')
+        self.tasks('root', package)
+        self.checks(package, 'package-scope')
+        proofs = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        gate = Gate(Routes(self.raw, self.bindings), self.s, proofs)
+        gate.check('pre')
+        self.assertEqual(set(proofs.used), {'check/' + package + '/package-scope',
+                                            'task/' + package})
+
+    def test_promotion_source_cycle_through_equivalent_request_unwinds(self):
+        promotion = self.roles['promotion']
+        # The selected source aliases to package. Its plugin condition adds
+        # extra, whose ordinary parent returns to promotion.
+        self.raw['equivalentRequests'] = {'source-alias': self.roles['package']}
+        self.raw['conditions'][promotion]['sourceAny'].extend(['source-alias', 'other'])
+        self.raw['dispatch'].append(dict(id='source-alias', requires=[]))
+        next(row for row in self.raw['dispatch'] if row['id'] == 'extra')[
+            'requires'] = [promotion]
+        next(row for row in self.raw['dispatch'] if row['id'] == promotion)[
+            'requires'] = ['root']
+        self.select('task', promotion, classes=['restart'], devices=[h('unit')],
+                    release=h('active'), source='source-alias', variant='plugin')
+        self.tasks('root', 'source-alias', 'extra', promotion)
+        tags = 'actual-matching-source fresh-confirmation scientific-decision verified-promotion'
+        self.device(promotion, tags)
+
+        proofs = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        gate = Gate(Routes(self.raw, self.bindings), self.s, proofs)
+        with self.assertRaisesRegex(Hold, 'missing or cyclic task'):
+            gate.check('pre')
+        self.assertEqual(gate.active, set())
+        self.assertEqual(gate.done, {'root': utc(WHEN)})
+        self.assertEqual(set(proofs.used), {'task/root'})
+
+        # A fresh selection choosing an independent source leaves that edge
+        # inactive and consumes exactly its task, promotion checks and task.
+        self.select('task', promotion, classes=['restart'], devices=[h('unit')],
+                    release=h('active'), source='other', variant='base')
+        self.tasks('root', 'other', promotion)
+        self.device(promotion, tags)
+        used = self.check()
+        expected = {'task/root', 'task/other', 'task/' + promotion} | {
+            'check/' + promotion + '/' + h('unit') + '/' + tag for tag in tags.split()
+        }
+        self.assertEqual(set(used), expected)
