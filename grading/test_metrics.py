@@ -345,6 +345,62 @@ class MetricTests(unittest.TestCase):
                         with self.subTest(lane=f'history {name}', path=path), self.assertRaises(ValueError):
                             encode_report(altered)
 
+    def test_report_count_fields_reject_noncanonical_values(self):
+        from copy import deepcopy
+        from .metrics import encode_report
+        from .oracles import LANES
+
+        sample_lane = summarize([sample()])
+        reports = [comparison('development', sample_lane, sample_lane), self._budget_report()]
+        malformed = ('1', [1], {'private_sentinel': 'must never serialize'}, None, -1)
+        lane_paths = [
+            (name,) for name in (
+                'cases', 'correct', 'positive', 'negative', 'verified_positive',
+                'negative_failures', 'expired', 'expired_before_call', 'occupied_ns',
+                'correct_refusals', 'unnecessary_refusals', 'false_actions',
+                'false_action_cases', 'state_mismatches', 'missing_readbacks',
+                'calls', 'tool_calls',
+            )
+        ]
+        lane_paths.extend(('phases', name) for name in PHASES)
+        lane_paths.extend(('variant_accuracy', name, field)
+                          for name in ('base', 'perturbed') for field in ('cases', 'correct'))
+        lane_paths.extend(('family_accuracy', 'mock', field) for field in ('cases', 'correct'))
+        lane_paths.extend((latency, field) for latency in ('visible_ttft', 'occupied_latency')
+                          for field in ('samples', 'p50_ns', 'p95_ns'))
+        history_paths = (
+            ('attempts',), ('budget_failures',), ('failed_occupied_ns',),
+            ('occupied_ns',), ('verified_positive',),
+        )
+
+        for base in reports:
+            for lane_name in LANES:
+                for path in lane_paths:
+                    values = (tuple(value for value in malformed if value is not None)
+                              if path[-1] in ('p50_ns', 'p95_ns') else malformed)
+                    for bad in values:
+                        altered = deepcopy(base)
+                        obj = altered[lane_name]
+                        for part in path[:-1]:
+                            obj = obj[part]
+                        obj[path[-1]] = deepcopy(bad)
+                        with self.subTest(lane=lane_name, path=path, bad=bad), \
+                                self.assertRaises(ValueError):
+                            encode_report(altered)
+
+            if 'comparison_history' in base:
+                for lane_name in LANES:
+                    for path in history_paths:
+                        for bad in malformed:
+                            altered = deepcopy(base)
+                            obj = altered['comparison_history'][lane_name]
+                            for part in path[:-1]:
+                                obj = obj[part]
+                            obj[path[-1]] = deepcopy(bad)
+                            with self.subTest(lane=f'history {lane_name}', path=path, bad=bad), \
+                                    self.assertRaises(ValueError):
+                                encode_report(altered)
+
     def test_confirmation_and_partial_null_lane_metrics_remain_valid(self):
         import json
         from measurement import canonical
