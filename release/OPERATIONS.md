@@ -115,7 +115,8 @@ New decision events use the explicit `bound-decision-v1` format to store the
 checked verdict with its bound root plan, so replay keeps the same ancestry
 after later verdicts. This changes event encoding. Journals containing these
 events require a ledger that supports this format; an older ledger cannot
-replay the journal. External head and single-writer discipline are unchanged.
+replay the journal. Rolling back to a ledger without support for this format
+will fail journal replay. External head and single-writer discipline are unchanged.
 For **every** acceptance the operator independently checks the
 reviewer's actual model family against the author's, including provider aliases;
 different strings do not establish independence. No physical/device authority
