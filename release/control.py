@@ -305,18 +305,39 @@ class Repo:
                 'signed commits must be enabled')
 
 
+class _PrivateArgumentParser(argparse.ArgumentParser):
+    """Keep argparse diagnostics from printing private path or pin values."""
+    def error(self, message):
+        self.exit(2, f'{self.prog}: invalid arguments\n')
+
+
+class _UniqueStore(argparse.Action):
+    """Store one explicit scalar option, independently of its environment default."""
+    def __call__(self, parser, namespace, values, option_string=None):
+        seen = getattr(namespace, '_explicit_options', None)
+        if seen is None:
+            seen = set()
+            setattr(namespace, '_explicit_options', seen)
+        if self.dest in seen:
+            parser.error('repeated option')
+        seen.add(self.dest)
+        setattr(namespace, self.dest, values)
+
+
 def main(root=None):
-    p = argparse.ArgumentParser(description=__doc__)
-    sub = p.add_subparsers(dest='op', required=True)
-    sub.add_parser('message').add_argument('file')
+    p = _PrivateArgumentParser(description=__doc__, allow_abbrev=False)
+    sub = p.add_subparsers(dest='op', required=True, parser_class=_PrivateArgumentParser)
+    message_cmd = sub.add_parser('message', allow_abbrev=False)
+    message_cmd.add_argument('file', action=_UniqueStore)
     for op in ('manifest', 'verify', 'stage', 'index'):
-        cmd = sub.add_parser(op)
+        cmd = sub.add_parser(op, allow_abbrev=False)
         if op == 'index':
-            cmd.add_argument('--message-file')
+            cmd.add_argument('--message-file', action=_UniqueStore)
         for key in ('intent', 'intent_pin', 'manifest', 'manifest_pin', 'parent_proof', 'parent_proof_pin'):
             if op == 'manifest' and key == 'manifest_pin':
                 continue
-            cmd.add_argument('--' + key.replace('_', '-'), default=os.getenv('LAB_' + key.upper()))
+            cmd.add_argument('--' + key.replace('_', '-'), default=os.getenv('LAB_' + key.upper()),
+                             action=_UniqueStore)
     a = p.parse_args()
     if a.op == 'message':
         message(raw_file(a.file))
