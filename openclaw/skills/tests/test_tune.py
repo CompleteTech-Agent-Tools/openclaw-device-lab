@@ -1,5 +1,6 @@
 """Run the installed OpenClaw skill from a clean, unrelated directory."""
 import json
+import io
 import importlib.util
 from hashlib import sha256
 from pathlib import Path
@@ -299,7 +300,7 @@ except Exception as exc:
                   engine='dense', context=64, batch=32, features=1024,
                   classes=4, quantized=True, packed_bytes=None, entries=0, hits=0,
                   detail_context=None, detail_memory=None, detail_batch=None,
-                  detail_engine=None):
+                  detail_engine=None, case_digest=None, trial=1, seed=17, lane='incumbent'):
             packed_bytes = packed_bytes if packed_bytes is not None else {
                 'i16': 8192, 'int8': 4096, 'int4': 2048,
             }[precision]
@@ -313,9 +314,13 @@ except Exception as exc:
                            batch=batch if detail_batch is None else detail_batch,
                            context=context if detail_context is None else detail_context,
                            engine=engine if detail_engine is None else detail_engine)
+            if case_digest is None:
+                case_digest = ('0' * 64 if phase == 'baseline' else
+                               '1' * 64 if phase == 'dev' else '2' * 64)
             return {'kind': 'after', 'status': 'ok', 'split': phase,
-                    'config': config,
-                    'result': {'total': total, 'effective': dict(config),
+                    'trial': trial, 'seed': seed, 'lane': lane, 'config': config,
+                    'result': {'total': total, 'case_digest': case_digest,
+                               'effective': dict(config),
                                'details': details}}
 
         # All three phases are successful evidence, and private case counts
@@ -358,6 +363,55 @@ except Exception as exc:
             tune.validate_linear_evidence([event('baseline', total=255)],
                                           'generated-classifier/1')
 
+        # Private linear evidence can repeat the same development cohort across
+        # the three seeds and after a candidate promotion. Confirmation groups
+        # remain separate, and the baseline cohort never becomes development.
+        repeated = [
+            event('baseline', case_digest='0' * 64, trial=0, seed=17),
+            event('dev', case_digest='1' * 64, trial=1, seed=17, lane='incumbent'),
+            event('dev', case_digest='1' * 64, trial=1, seed=17, lane='candidate'),
+            event('dev', case_digest='1' * 64, trial=1, seed=29, lane='candidate'),
+            event('dev', case_digest='1' * 64, trial=1, seed=29, lane='incumbent'),
+            event('dev', case_digest='1' * 64, trial=1, seed=43, lane='incumbent'),
+            event('dev', case_digest='1' * 64, trial=1, seed=43, lane='candidate'),
+            event('confirm-1', case_digest='2' * 64, trial=1, seed=101, lane='candidate'),
+            event('confirm-1', case_digest='2' * 64, trial=1, seed=101, lane='incumbent'),
+            event('dev', case_digest='1' * 64, trial=2, seed=17, lane='incumbent'),
+            event('dev', case_digest='1' * 64, trial=2, seed=17, lane='candidate'),
+            event('confirm-2', case_digest='3' * 64, trial=2, seed=101, lane='candidate'),
+            event('confirm-2', case_digest='3' * 64, trial=2, seed=101, lane='incumbent'),
+        ]
+        tune.validate_linear_evidence(repeated, 'device-lab/linear/1')
+
+        contradictory = [
+            # Both arms of a later pair drift together, so pairwise checking
+            # alone would accept this stream.
+            [*repeated[:3], event('dev', case_digest='4' * 64, trial=1,
+                                  seed=29, lane='candidate'),
+             event('dev', case_digest='4' * 64, trial=1, seed=29, lane='incumbent')],
+            # Same digest with a different total is still a different workload.
+            [event('dev', total=19, case_digest='1' * 64, seed=17),
+             event('dev', total=20, case_digest='1' * 64, seed=29)],
+            # A promoted incumbent must retain the same dev workload in later
+            # trials even though both arms of that later pair agree.
+            [event('dev', case_digest='1' * 64, trial=1, seed=17),
+             event('dev', case_digest='1' * 64, trial=1, seed=17, lane='candidate'),
+             event('dev', case_digest='4' * 64, trial=2, seed=17),
+             event('dev', case_digest='4' * 64, trial=2, seed=17, lane='candidate')],
+            # The baseline split must not be reused as development.
+            [event('baseline', case_digest='0' * 64, trial=0),
+             event('dev', case_digest='0' * 64, trial=1, seed=17),
+             event('dev', case_digest='0' * 64, trial=1, seed=17, lane='candidate')],
+            # Confirmation cohorts are fresh and mutually distinct.
+            [event('dev', case_digest='1' * 64),
+             event('confirm-1', case_digest='2' * 64, seed=101),
+             event('confirm-2', case_digest='2' * 64, trial=2, seed=101)],
+        ]
+        for events in contradictory:
+            with self.subTest(events=events):
+                with self.assertRaises(tune.Invalid):
+                    tune.validate_linear_evidence(events, 'device-lab/linear/1')
+
         # Rebuild every digest after changing all successful generated arms in
         # the same way. The stream is chain-consistent, but arm evidence is not.
         raw = self.invoke('baseline')
@@ -379,6 +433,102 @@ except Exception as exc:
             tip = sha256(canonical(body)).hexdigest()
             output.append(canonical({**body, 'sha256': tip}) + b'\n')
         self.invoke('verify', '--tip', tip, data=b''.join(output), code=2)
+
+    def test_private_linear_replay_rejects_rechained_cohort_drift(self):
+        spec = importlib.util.spec_from_file_location('installed_tune_linear_chain_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+        sys.path.insert(0, str(self.script.parent))
+        try:
+            import search
+        finally:
+            sys.path.pop(0)
+
+        base = dict(engine='dense', precision='i16', context=64, memory='stream', batch=32)
+        space = {**{key: [value] for key, value in base.items()},
+                 'engine': ['dense', 'sparse', 'cuda-64']}
+
+        def evidence(config, split, seed, trial, scenario):
+            cohort = '0' * 64 if split == 'baseline' else (
+                ('4' * 64 if ((scenario == 'pair_drift' and trial == 1 and seed == 29) or
+                              (scenario == 'promotion_drift' and trial == 2 and split == 'dev'))
+                 else (('2' if split == 'confirm-1' else '3') * 64
+                      if split.startswith('confirm-') else '1' * 64)))
+            total = 20 if scenario == 'total_drift' and split == 'dev' and seed == 29 else 19
+            details = dict(features=1024, classes=4, quantization_verified=True,
+                           packed_bytes=8192, engine=config['engine'],
+                           context=config['context'], memory=config['memory'], batch=config['batch'],
+                           cache_entries=0, cache_hits=0)
+            return dict(elapsed_ns=1_000_000 if config['engine'] == 'dense' else 500_000,
+                        correct=total, total=total, peak_bytes=1024,
+                        effective=dict(config), case_digest=cohort, restored=True,
+                        details=details)
+
+        # Use the generated events to bind each synthetic result to its real
+        # trial number. The fake clock and runner are deterministic.
+        def make_stream(scenario):
+            active_trial = [0]
+            clock_value = [0]
+            def clock():
+                clock_value[0] += 1
+                return clock_value[0]
+            def runner(config, split, seed, _timeout):
+                if split == 'baseline':
+                    active_trial[0] = 0
+                # Search runs each pair sequentially. The first arm has a new
+                # trial number when its seed resets to the first dev seed.
+                elif split == 'dev' and seed == 17 and active_trial[0] > 0:
+                    # This assignment is updated by the event callback below.
+                    pass
+                return evidence(config, split, seed, active_trial[0], scenario)
+            def on_event(event):
+                if event['kind'] == 'before':
+                    active_trial[0] = event['trial']
+            report = search.search(base, space, runner, max_trials=2, seconds=60,
+                                   plateau=2, min_gain_pct=5, max_peak_bytes=1_000_000,
+                                   strategy='coverage', clock=clock, on_event=on_event)
+            header = {
+                'schema': 'device-lab/tuning/3', 'build': 'a' * 64,
+                'workload': 'device-lab/linear/1', 'host': 'test-host',
+                'manifest_sha256': 'b' * 64, 'binding': 'c' * 64,
+                'missing_confirmations': [], 'runtimes': {}, 'hardware': {},
+                'capability_sha256': 'd' * 64, 'route': {}, 'controls': 'e' * 64,
+                'masks_sha256': 'f' * 64, 'python': [3, 13, 0],
+                'utc': '2026-12-30T00:00:00+00:00', 'plan': report['plan'],
+            }
+            tip = '0' * 64
+            rows = []
+            def add(kind, data):
+                nonlocal tip
+                body = {'seq': len(rows), 'prior': tip, 'kind': kind, 'data': data}
+                tip = tune.digest(body)
+                rows.append(tune.canonical({**body, 'sha256': tip}) + b'\n')
+            add('plan', header)
+            for event in report['events']:
+                add('event', event)
+            outcome = {key: value for key, value in report.items() if key != 'events'}
+            add('outcome', outcome)
+            return b''.join(rows), tip
+
+        for scenario in ('pair_drift', 'total_drift', 'promotion_drift'):
+            with self.subTest(scenario=scenario):
+                raw, tip = make_stream(scenario)
+                events = []
+                patches = (
+                    patch.object(tune, 'validate_campaign_header'),
+                    patch.object(tune.admission, 'validate_route'),
+                    patch.object(tune, 'validate_workload'),
+                    patch.object(tune.hardware, 'validate_inventory'),
+                    patch.object(tune.hardware, 'identity', return_value='d' * 64),
+                    patch.object(tune.host_trials, 'verify'),
+                    patch.object(tune, 'build_digest', return_value='a' * 64),
+                    patch.object(tune, 'emit', side_effect=events.append),
+                )
+                with (patches[0], patches[1], patches[2], patches[3], patches[4],
+                      patches[5], patches[6], patches[7]):
+                    with self.assertRaises(tune.Invalid):
+                        tune.replay(io.BytesIO(raw), tip)
+                self.assertEqual(events, [])
 
     def test_prior_schema_completed_streams_are_safe_holds(self):
         source = list(map(json.loads, self.invoke('baseline').splitlines()))
