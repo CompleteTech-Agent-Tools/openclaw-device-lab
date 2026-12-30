@@ -31,6 +31,7 @@
 !/grading/test_fixture.py
 !/grading/test_metrics.py
 !/grading/test_oracles.py
+!/grading/test_demo.py
 !/measurement/
 /measurement/*
 !/measurement/README.md
