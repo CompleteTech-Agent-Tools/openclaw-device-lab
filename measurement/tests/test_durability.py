@@ -5,6 +5,10 @@ import errno
 from hashlib import sha256
 import json
 import os
+import select
+import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import patch
 
 from measurement import (IntegrityError, Interrupted, Invalid, Journal, SCHEMA_DIGEST,
@@ -66,6 +70,16 @@ os.fsync = track
 key = j.put_raw(sys.stdin.buffer.read())
 assert synced == [True]
 sys.stdout.write(key)
+'''
+
+_HOLD_LOCK = '''
+import sys
+from measurement import Journal
+j = Journal(sys.argv[2], 'fixture')
+with j._locked():
+    print('READY', flush=True)
+    if sys.stdin.buffer.read(1) != b'x':
+        raise SystemExit('release signal missing')
 '''
 
 _REBUILD_REVIEWED = '''
@@ -570,6 +584,54 @@ class DurabilityTests(Synthetic):
         self.assertEqual(f.j.records(), ())
         f.begin()
         self.assertEqual(f.j.verify(), f.last)
+
+    def test_busy_lock_rejects_all_storage_operations_without_side_effects(self):
+        f, action = self.crash('prepared')
+        j = Journal(f.base, 'fixture')
+        before = files(f.path)
+        holder = subprocess.Popen(
+            [sys.executable, '-I', '-B', '-c',
+             'import sys; sys.path.insert(0, sys.argv[1])\n' + _HOLD_LOCK,
+             str(Path(__file__).resolve().parents[2]), str(f.base)],
+            cwd=Path(__file__).resolve().parents[2],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            ready, _, _ = select.select([holder.stdout], [], [], 5)
+            self.assertTrue(ready, 'lock holder did not signal readiness')
+            self.assertEqual(holder.stdout.readline(), b'READY\n')
+
+            for operation in (
+                    lambda: j.put_raw(b'busy-lock-must-not-create-this-object'),
+                    j.verify, j.project, j.records, j.recover):
+                with self.assertRaises(BlockingIOError):
+                    operation()
+            self.assertEqual(files(f.path), before)
+
+            # A distinct synthetic realm has an independent directory lock.
+            other = Journal.create(f.base, 'live')
+            self.assertEqual(other.records(), ())
+            self.assertEqual(other.verify(), other.recover())
+        finally:
+            if holder.poll() is None:
+                holder.stdin.write(b'x')
+                holder.stdin.flush()
+            try:
+                holder.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                holder.kill()
+                holder.wait(timeout=5)
+            holder.stdin.close()
+            holder.stdout.close()
+            holder.stderr.close()
+
+        self.assertEqual(holder.returncode, 0)
+        recovered = j.recover()
+        self.assertEqual(j.verify(expected_tip=recovered), recovered)
+        records = j.records()
+        self.assertEqual(len(records), 6)
+        self.assertEqual(records[-1]['event'], action)
+        self.assertEqual(j.recover(), recovered)
+        self.assertEqual(j.records(), records)
 
     def crash(self, stage):
         f = self.new()
