@@ -4,20 +4,23 @@ import importlib.util
 from pathlib import Path
 import unittest
 
-from measurement.inference import _grade as repository_grade
+from measurement import digest
+from measurement.inference import _grade as repository_grade, verify
 from measurement.tests.support import h
+from measurement.tests.test_inference import fixture as inference_fixture
 
 
-def portable_grade():
+def portable_core():
     path = (Path(__file__).resolve().parents[2] / 'openclaw' / 'skills' / 'device-lab'
             / 'scripts' / 'core.py')
     spec = importlib.util.spec_from_file_location('device_lab_portable_core_for_test', path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module._grade
+    return module
 
 
-portable_grade_impl = portable_grade()
+portable_core_impl = portable_core()
+portable_grade_impl = portable_core_impl._grade
 
 
 def grading_input(*, max_latency=100, max_occupied=1_000, max_peak=1_000,
@@ -39,6 +42,69 @@ def grading_input(*, max_latency=100, max_occupied=1_000, max_peak=1_000,
     return contract, result
 
 
+def qualified_pair(*, baseline_occupied=2_000_000_000, candidate_occupied=1_000_000_000,
+                   baseline_error=0, candidate_error=0, baseline_latency=500_000_000,
+                   candidate_latency=250_000_000, baseline_answers=None, candidate_answers=None,
+                   max_latency=1_000_000_000, max_occupied=4_000_000_000):
+    """A fully rebound dry-run inference packet with independently editable arms."""
+    packet = inference_fixture(occupied_limit=max_occupied)
+    contract = packet['contract']
+    contract['max_latency_ns'] = max_latency
+    contract['max_occupied_ns'] = max_occupied
+    expected = [case['expected_sha256'] for case in contract['cases']]
+
+    def update(run, answers, occupied, error, latency):
+        answers = expected if answers is None else answers
+        run['result'].update(occupied_ns=occupied, time_error_ns=error)
+        run['result']['samples'] = [
+            dict(input_sha256=case['input_sha256'], answer_sha256=answer,
+                 latency_ns=latency)
+            for case, answer in zip(contract['cases'], answers)]
+
+    update(packet['baseline'], baseline_answers, baseline_occupied, baseline_error, baseline_latency)
+    update(packet['candidate']['run'], candidate_answers, candidate_occupied,
+           candidate_error, candidate_latency)
+    capability = packet['capability']
+    capability['contract_sha256'] = digest(contract)
+    capability_sha = digest(capability)
+    for run in (packet['baseline'], packet['candidate']['run']):
+        run['contract_sha256'] = digest(contract)
+        run['capability_sha256'] = capability_sha
+    packet['candidate']['baseline_sha256'] = digest(packet['baseline'])
+    return packet
+
+
+def independent_pair_choice(packet):
+    """Calculate a pair choice from synthetic fields using integer cross-products."""
+    contract = packet['contract']
+    graded = []
+    for run in (packet['baseline'], packet['candidate']['run']):
+        result = run['result']
+        cases, samples = contract['cases'], result['samples']
+        issues = []
+        if any(sample['answer_sha256'] != case['expected_sha256']
+               for case, sample in zip(cases, samples)):
+            issues.append('quality_failed')
+        if max(sample['latency_ns'] for sample in samples) + result['time_error_ns'] > contract['max_latency_ns']:
+            issues.append('latency_limit')
+        if result['occupied_ns'] + result['time_error_ns'] > contract['max_occupied_ns']:
+            issues.append('resource_limit')
+        positive = sum(case['positive'] and sample['answer_sha256'] == case['expected_sha256']
+                       for case, sample in zip(cases, samples))
+        graded.append((issues, positive, result['occupied_ns'], result['time_error_ns']))
+    old, new = graded
+    if old[0]:
+        return 'hold', old[0][0]
+    if new[0]:
+        return 'reject_candidate', new[0][0]
+    if new[1] * old[2] <= old[1] * new[2]:
+        return 'keep_incumbent', 'no_useful_rate_gain'
+    # Compare candidate's lower and incumbent's upper rates without floats.
+    if new[1] * (old[2] - old[3]) <= old[1] * (new[2] + new[3]):
+        return 'keep_incumbent', 'gain_within_uncertainty'
+    return 'prefer_candidate', 'bounded_correct_work_gain'
+
+
 class PortableGradingTests(unittest.TestCase):
     def compare(self, contract, result, expected):
         before = deepcopy((contract, result))
@@ -47,6 +113,30 @@ class PortableGradingTests(unittest.TestCase):
         self.assertEqual(repository, portable)
         self.assertEqual(repository, expected)
         self.assertEqual((contract, result), before)
+
+    def compare_pair(self, packet, expected_choice):
+        before = deepcopy(packet)
+        contract = packet['contract']
+        grades = []
+        for run in (packet['baseline'], packet['candidate']['run']):
+            metrics, issues = portable_grade_impl(contract, run['result'])
+            self.assertIsNotNone(metrics)
+            grades.append({**metrics, 'issues': issues})
+        portable = portable_core_impl.decision(*grades)
+        verdict = verify(packet)
+        choice_map = {'keep_scan': 'keep_incumbent', 'exploratory_keep': 'prefer_candidate'}
+        portable_choice = choice_map.get(portable['choice'], portable['choice'])
+        self.assertEqual(portable_choice, verdict['decision'])
+        self.assertEqual((portable_choice, portable['reason']), expected_choice)
+        self.assertEqual(independent_pair_choice(packet), expected_choice)
+        self.assertEqual(packet, before)
+        self.assertEqual(verdict['device_authority'], 'none')
+        self.assertEqual(verdict['action'], 'none')
+        self.assertEqual(verdict['restoration'], 'not_verified')
+        self.assertEqual(verdict['confirmation'], 'not_verified')
+        if verdict['metrics'] is not None:
+            self.assertEqual(verdict['benchmark_admissibility'], 'fixture_only')
+        return verdict
 
     def test_mixed_cases_and_all_simultaneous_limits(self):
         contract, result = grading_input(max_latency=44, max_occupied=154, max_peak=99)
@@ -90,6 +180,53 @@ class PortableGradingTests(unittest.TestCase):
                    'rate_lower': [30_000_000_000, 2_251_799_813_685_283],
                    'rate_upper': [20_000_000_000, 1_501_199_875_790_183]}
         self.compare(contract, result, (metrics, []))
+
+    def test_pair_both_arms_failing_holds_on_incumbent_issue(self):
+        bad = [h('bad positive'), h('negative one answer')]
+        packet = qualified_pair(baseline_answers=bad, candidate_answers=bad)
+        verdict = self.compare_pair(packet, ('hold', 'quality_failed'))
+        self.assertEqual(verdict['reasons'], ['baseline_quality_failed'])
+
+    def test_pair_fast_incorrect_negative_control_rejects_candidate(self):
+        bad_negative = [h('positive answer'), h('wrong negative answer')]
+        packet = qualified_pair(candidate_answers=bad_negative, candidate_occupied=500_000_000)
+        verdict = self.compare_pair(packet, ('reject_candidate', 'quality_failed'))
+        self.assertEqual(verdict['reasons'], ['candidate_quality_failed'])
+
+    def test_pair_nominal_tie_keeps_incumbent(self):
+        packet = qualified_pair(candidate_occupied=2_000_000_000,
+                                candidate_latency=500_000_000)
+        verdict = self.compare_pair(packet, ('keep_incumbent', 'no_useful_rate_gain'))
+        self.assertEqual(verdict['benchmark_admissibility'], 'fixture_only')
+
+    def test_pair_gain_erased_by_uncertainty_keeps_incumbent(self):
+        packet = qualified_pair(baseline_error=100_000_000,
+                                candidate_occupied=1_500_000_000,
+                                candidate_error=400_000_000)
+        verdict = self.compare_pair(packet, ('keep_incumbent', 'gain_within_uncertainty'))
+        self.assertEqual(verdict['metrics']['candidate']['rate_lower'],
+                         verdict['metrics']['baseline']['rate_upper'])
+
+    def test_pair_touching_latency_and_resource_bounds_is_eligible(self):
+        packet = qualified_pair(baseline_occupied=2_000_000_000,
+                                candidate_occupied=1_000_000_000,
+                                baseline_latency=500_000_000,
+                                candidate_latency=500_000_000,
+                                max_latency=500_000_000, max_occupied=2_000_000_000)
+        verdict = self.compare_pair(packet, ('prefer_candidate', 'bounded_correct_work_gain'))
+        self.assertEqual(verdict['metrics']['baseline']['max_latency_ns'],
+                         packet['contract']['max_latency_ns'])
+        self.assertEqual(verdict['metrics']['baseline']['occupied_ns'],
+                         packet['contract']['max_occupied_ns'])
+
+    def test_pair_one_tick_win_at_large_durations_is_preserved(self):
+        baseline = 2**53 + 123
+        packet = qualified_pair(baseline_occupied=baseline, candidate_occupied=baseline - 1,
+                                baseline_latency=1, candidate_latency=1,
+                                max_latency=1, max_occupied=baseline)
+        verdict = self.compare_pair(packet, ('prefer_candidate', 'bounded_correct_work_gain'))
+        self.assertEqual(verdict['metrics']['baseline']['occupied_ns'] -
+                         verdict['metrics']['candidate']['occupied_ns'], 1)
 
 
 if __name__ == '__main__':
