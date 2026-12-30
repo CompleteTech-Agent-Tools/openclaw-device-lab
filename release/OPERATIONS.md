@@ -40,7 +40,8 @@ If an old decision's `appliesTo` depended on reclassification, replay now
 holds before any index or gate result. Preserve the journal and checkpoints
 and reconcile with the independent register. Do not edit events or reimport.
 
-Newly appended decisions use the `bound-decision-v1` envelope. Replay checks
+Newly appended decision events change journal encoding by using the
+`bound-decision-v1` envelope. Replay checks
 the stored `boundPlan` and the verdict's `appliesTo` against the root plan.
 The checkpoint calculation includes the new event bytes. Existing events and
 the imported projection stay unchanged. Once a journal contains this format,
