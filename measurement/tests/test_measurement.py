@@ -522,6 +522,122 @@ class ProjectionTests(Synthetic):
             projections.append(f.j.project(f.review()))
         self.assertEqual(*projections)
 
+    def test_shared_grant_revocation_after_each_transition(self):
+        def cross_revoke(f):
+            # Append an independent second attempt into this journal, with its
+            # own cause chain and IDs, while leaving the first Flow untouched.
+            mid, previous = 'm-cross-revoker', None
+            for number, kind, data in (
+                    (1, 'before', context()),
+                    (2, 'decision', decision('measure_once')),
+                    (3, 'authority', {'status': 'granted', 'proof': h('grant')}),
+                    (4, 'revoke', {'reason': 'withdrawn', 'proof': h('revoked')}),
+                    (5, 'after', empty('no_run')),
+                    (6, 'next_decision', decision('stop'))):
+                event = f.event(kind, data, event_id=f'x{number}', measurement_id=mid,
+                                cause=previous, monotonic_ns=number * 1_000_000_000)
+                previous = f.j.append(event)
+            return previous
+
+        def append_target(f, previous, events):
+            for number, (kind, data) in enumerate(events, 201):
+                event = f.event(kind, data, event_id=f't{number}', measurement_id='m1',
+                                cause=previous, monotonic_ns=number * 1_000_000_000)
+                previous = f.j.append(event)
+            return previous
+
+        # Each case crosses the named boundary before a different attempt
+        # revokes its shared grant. The next use of authority must be refused.
+        cases = ('lease', 'snapshot', 'action', 'grade', 'confirmation')
+        for point in cases:
+            with self.subTest(point=point):
+                f = self.new('live')
+                f.begin()
+                f.request()
+                if point in ('lease', 'snapshot', 'action', 'grade', 'confirmation'):
+                    f.lease()
+                if point in ('snapshot', 'action', 'grade', 'confirmation'):
+                    f.arm_snapshot()
+                if point in ('action', 'grade', 'confirmation'):
+                    f.action()
+                if point in ('grade', 'confirmation'):
+                    f.send('after', f.result())
+                    f.restore()
+                if point in ('grade', 'confirmation'):
+                    f.send('grade', grade())
+                if point == 'confirmation':
+                    f.confirm()
+
+                cross_revoke(f)
+                revoked_tip = f.j.verify()
+
+                prohibited = {
+                    'lease': lambda: f.arm_snapshot(),
+                    'snapshot': lambda: f.action(),
+                    'action': lambda: f.confirm(),
+                    'grade': lambda: f.confirm(),
+                    'confirmation': lambda: f.close('retain'),
+                }[point]
+                with self.assertRaises(Invalid):
+                    prohibited()
+                self.assertEqual(f.j.verify(), revoked_tip)
+
+                # The original can still record the interruption/result and
+                # the required restoration before a safe disposition.
+                if point == 'lease':
+                    f.send('after', empty('interrupted'))
+                    f.send('restoration', {'status': 'unchanged', 'readback': None,
+                                           'proof': h('restore')})
+                    f.close('stop')
+                elif point == 'snapshot':
+                    f.send('after', empty('interrupted'))
+                    f.restore('match')
+                    f.close('stop')
+                elif point == 'action':
+                    f.send('after', f.result())
+                    f.restore()
+                    f.send('grade', grade())
+                    f.close('hold')
+                elif point == 'grade':
+                    f.close('hold')
+                else:
+                    f.close('hold')
+                self.assertNotEqual(f.j.verify(), revoked_tip)
+                persisted = Journal(f.base, 'live')
+                self.assertEqual(persisted.verify(), f.j.verify())
+                projection = json.loads(persisted.project(f.review()))
+                self.assertEqual(projection['confirmed_frontier'], [])
+                self.assertTrue(all(row['revoked'] for row in projection['history']))
+
+        # A separate grant cannot bypass an unreconciled shared lease. Once
+        # the original reports unchanged restoration and stops, it can be used.
+        f = self.new('live')
+        f.begin()
+        f.request()
+        f.lease()
+        target_tip = f.last
+        cross_revoke(f)
+        # A distinct proof is not revoked, but the outstanding lease still
+        # blocks another lease until this attempt records reconciliation.
+        f.begin()
+        f.send('decision', decision('measure_once'))
+        other = f.j.put_raw(b'synthetic:separate-grant')
+        f.send('authority', {'status': 'granted', 'proof': other})
+        with self.assertRaises(Invalid):
+            f.lease()
+        append_target(f, target_tip, (
+            ('after', empty('interrupted')),
+            ('restoration', {'status': 'unchanged', 'readback': None, 'proof': h('restore')}),
+            ('next_decision', decision('stop')),
+        ))
+        f.begin()
+        f.send('decision', decision('measure_once'))
+        f.send('authority', {'status': 'granted', 'proof': other})
+        f.lease()
+        f.arm_snapshot()
+        f.action()
+        self.assertTrue(f.row()['action_recorded'])
+
     def test_superseding_grade_invalidates_confirmation_and_decision(self):
         f = self.new('live')
         f.complete()
