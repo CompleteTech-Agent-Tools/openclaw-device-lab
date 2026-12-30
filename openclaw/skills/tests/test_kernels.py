@@ -49,6 +49,141 @@ class KernelTests(unittest.TestCase):
                                           ([[1], [-1], [0]], [[3], [-4]], [[3, -3, 0], [-4, 4, 0]])]:
             self.assertEqual(kernels.score(weights, inputs, 'cuda-64', backend=Fake())[0], expected)
 
+    def test_dimension_and_matrix_element_limits_before_backend_lookup(self):
+        class CountingFake(Fake):
+            def __init__(self):
+                super().__init__()
+                self.memory_queries = 0
+
+            def memory_info(self):
+                self.memory_queries += 1
+                return super().memory_info()
+
+        # Small patched ceilings exercise the production comparisons without
+        # allocating the full 4096 by 4096 permitted dimensions.
+        with patch.object(kernels, 'MAX_DIM', 4), \
+                patch.object(kernels, 'MAX_ELEMENTS', 32), \
+                patch.object(kernels, 'MAX_MULTIPLIES', 128), \
+                patch.object(kernels, '_CuPyBackend', side_effect=AssertionError('backend lookup')):
+            accepted = [
+                # Exact row, class and feature dimension limits, all rectangular.
+                ([[1, 1, 1, 1]] * 4, [[1, 1, 1, 1]] * 4),
+                ([[1, 1, 1]] * 4, [[1, 1, 1]] * 4),
+            ]
+            for weights, inputs in accepted:
+                backend = CountingFake()
+                result, details = kernels.score(weights, inputs, 'cuda-64', backend=backend)
+                self.assertEqual((len(result), len(result[0])), (len(inputs), len(weights)))
+                self.assertEqual((len(backend.calls), details['dispatches']), (1, 1))
+
+            rejected = [
+                # One beyond input rows, weight classes and either feature width.
+                ([[1]], [[1]] * 5),
+                ([[1]] * 5, [[1]]),
+                ([[1] * 5], [[1] * 5]),
+                ([[1] * 5], [[1] * 5]),
+            ]
+            for weights, inputs in rejected:
+                backend = CountingFake()
+                with self.subTest(weight_shape=(len(weights), len(weights[0])),
+                                  input_shape=(len(inputs), len(inputs[0]))):
+                    with self.assertRaises(kernels.KernelError):
+                        kernels.score(weights, inputs, 'cuda-64', backend=backend)
+                    self.assertEqual((backend.memory_queries, backend.calls), (0, []))
+
+        # Exact input and weight matrix footprints are admitted at MAX_ELEMENTS;
+        # adding one row or class makes just that matrix footprint too large.
+        with patch.object(kernels, 'MAX_DIM', 4), \
+                patch.object(kernels, 'MAX_ELEMENTS', 12), \
+                patch.object(kernels, 'MAX_MULTIPLIES', 64), \
+                patch.object(kernels, '_CuPyBackend', side_effect=AssertionError('backend lookup')):
+            for weights, inputs in [([[1] * 4], [[1] * 4] * 3),
+                                    ([[1] * 4] * 3, [[1] * 4])]:
+                backend = CountingFake()
+                result, details = kernels.score(weights, inputs, 'cuda-64', backend=backend)
+                self.assertEqual((len(result), len(result[0])), (len(inputs), len(weights)))
+                self.assertEqual(details['workspace_bytes'], 4 * (3 * 4 + 1 * 4 + 3 * 1))
+                self.assertEqual((len(backend.calls), details['dispatches']), (1, 1))
+
+            for weights, inputs in [([[1] * 4], [[1] * 4] * 4),
+                                    ([[1] * 4] * 4, [[1] * 4])]:
+                backend = CountingFake()
+                with self.assertRaisesRegex(kernels.KernelError, '^shape_limit$'):
+                    kernels.score(weights, inputs, 'cuda-64', backend=backend)
+                self.assertEqual((backend.memory_queries, backend.calls), (0, []))
+
+    def test_output_element_limit_exact_fit_and_next_shape(self):
+        class CountingFake(Fake):
+            def __init__(self):
+                super().__init__()
+                self.memory_queries = 0
+
+            def memory_info(self):
+                self.memory_queries += 1
+                return super().memory_info()
+
+        # Rows x classes is the output footprint; dimensions and both matrix
+        # footprints stay below the patched cap in these cases.
+        with patch.object(kernels, 'MAX_DIM', 8), \
+                patch.object(kernels, 'MAX_ELEMENTS', 8), \
+                patch.object(kernels, 'MAX_MULTIPLIES', 64), \
+                patch.object(kernels, '_CuPyBackend', side_effect=AssertionError('backend lookup')):
+            weights = [[1], [2]]
+            exact_inputs = [[1], [2], [3], [4]]
+            backend = CountingFake()
+            result, details = kernels.score(weights, exact_inputs, 'cuda-128', backend=backend)
+            self.assertEqual(result, [[1, 2], [2, 4], [3, 6], [4, 8]])
+            self.assertEqual(details['workspace_bytes'], 4 * (4 + 2 + 8))
+            self.assertEqual((len(backend.calls), details['block_size'], details['dispatches']), (1, 128, 1))
+
+            backend = CountingFake()
+            with self.assertRaisesRegex(kernels.KernelError, '^shape_limit$'):
+                kernels.score(weights, exact_inputs + [[5]], 'cuda-64', backend=backend)
+            self.assertEqual((backend.memory_queries, backend.calls), (0, []))
+
+    def test_multiply_limit_exact_fit_next_shape_and_transpose_footprint(self):
+        class CountingFake(Fake):
+            def __init__(self):
+                super().__init__()
+                self.memory_queries = 0
+
+            def memory_info(self):
+                self.memory_queries += 1
+                return super().memory_info()
+
+        with patch.object(kernels, 'MAX_DIM', 8), \
+                patch.object(kernels, 'MAX_ELEMENTS', 32), \
+                patch.object(kernels, 'MAX_MULTIPLIES', 12), \
+                patch.object(kernels, '_CuPyBackend', side_effect=AssertionError('backend lookup')):
+            # 2 rows x 2 classes x 3 features is an exact multiply fit.
+            weights = [[1, 2, 3], [2, 1, 0]]
+            inputs = [[1, 1, 1], [2, 0, 1]]
+            expected_workspace = 4 * (2 * 3 + 2 * 3 + 2 * 2)
+            for variant, block in [('cuda-64', 64), ('cuda-128', 128)]:
+                backend = CountingFake()
+                result, details = kernels.score(weights, inputs, variant, backend=backend)
+                self.assertEqual(result, [[6, 3], [5, 4]])
+                self.assertEqual(details['workspace_bytes'], expected_workspace)
+                self.assertEqual((len(backend.calls), backend.calls[0][2:],
+                                  details['block_size'], details['dispatches']),
+                                 (1, (block, expected_workspace), block, 1))
+
+            # Increasing rows by one exceeds only the multiply ceiling.
+            backend = CountingFake()
+            with self.assertRaisesRegex(kernels.KernelError, '^shape_limit$'):
+                kernels.score(weights, inputs + [[1, 1, 1]], 'cuda-64', backend=backend)
+            self.assertEqual((backend.memory_queries, backend.calls), (0, []))
+
+            # Swapping to a 3-row rectangular input shape changes the output
+            # footprint and workspace; retain the same feature width.
+            with patch.object(kernels, 'MAX_MULTIPLIES', 18):
+                backend = CountingFake()
+                result, details = kernels.score(weights, inputs + [[0, 1, 0]], 'cuda-64', backend=backend)
+                self.assertEqual((len(result), len(result[0])), (3, 2))
+                self.assertEqual(result, [[6, 3], [5, 4], [2, 1]])
+                self.assertEqual(details['workspace_bytes'], 4 * (3 * 3 + 2 * 3 + 3 * 2))
+                self.assertEqual((len(backend.calls), details['dispatches']), (1, 1))
+
     def test_intermediate_int64_bound_allows_near_limit_and_rejects_cancellation(self):
         # Exact products: 2**62, -(2**62 - 2**31), -(2**31 - 1).
         # Their absolute sum is 2**63 - 1 and their signed sum is 1.
