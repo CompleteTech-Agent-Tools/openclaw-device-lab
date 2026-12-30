@@ -113,6 +113,91 @@ class ProfileRead(unittest.TestCase):
             name.assert_not_called()
 
 
+class ProfileVersions(unittest.TestCase):
+    def test_generated_and_private_linear_profiles_do_not_look_up_packages(self):
+        with patch.object(profiles, 'version', side_effect=AssertionError('unexpected lookup')) as lookup:
+            self.assertEqual(profiles.versions(None), {})
+            self.assertEqual(profiles.versions(supplied_model()), {})
+        lookup.assert_not_called()
+
+    def test_gguf_only_looks_up_its_distribution(self):
+        profile = supplied_gguf('/not/read/model.gguf')
+        with patch.object(profiles, 'version', return_value='7.8.9') as lookup:
+            self.assertEqual(profiles.versions(profile), {'llama-cpp-python': '7.8.9'})
+        lookup.assert_called_once_with('llama-cpp-python')
+
+    def test_onnx_looks_up_declared_engines_in_order_and_maps_cuda_distribution(self):
+        profile = {
+            'schema': 'device-lab/onnx-classifier/1',
+            'space': {'engine': ['openvino', 'onnxruntime-cuda', 'onnxruntime']},
+        }
+        returned = {
+            'numpy': '1.26.4', 'onnx': '1.16.1', 'openvino': '2024.2',
+            'onnxruntime-gpu': '1.18.0', 'onnxruntime': '1.18.1',
+        }
+        calls = []
+
+        def distribution(package):
+            calls.append(package)
+            return returned[package]
+
+        with patch.object(profiles, 'version', side_effect=distribution):
+            self.assertEqual(profiles.versions(profile), returned)
+        self.assertEqual(calls, ['numpy', 'onnx', 'openvino', 'onnxruntime-gpu', 'onnxruntime'])
+
+    def test_missing_distribution_is_explicit_null_and_available_versions_are_exact(self):
+        profile = {
+            'schema': 'device-lab/onnx-classifier/1',
+            'space': {'engine': ['onnxruntime', 'openvino']},
+        }
+
+        def distribution(package):
+            if package == 'onnx':
+                raise profiles.PackageNotFoundError(package)
+            return {'numpy': ' 1.2+local ', 'onnxruntime': '9.0rc1', 'openvino': '4!3.1'}[package]
+
+        with patch.object(profiles, 'version', side_effect=distribution):
+            self.assertEqual(profiles.versions(profile), {
+                'numpy': ' 1.2+local ', 'onnx': None,
+                'onnxruntime': '9.0rc1', 'openvino': '4!3.1',
+            })
+
+    def test_repeated_snapshots_are_fresh_without_mutating_profile_or_first_result(self):
+        profile = {
+            'schema': 'device-lab/onnx-classifier/1',
+            'space': {'engine': ['openvino']},
+        }
+        original = json.loads(json.dumps(profile))
+        available = {'numpy': '1.0', 'onnx': '2.0'}
+
+        def distribution(package):
+            if package not in available:
+                raise profiles.PackageNotFoundError(package)
+            return available[package]
+
+        with patch.object(profiles, 'version', side_effect=distribution):
+            first = profiles.versions(profile)
+            available.update({'numpy': '1.1', 'openvino': '3.0'})
+            second = profiles.versions(profile)
+        self.assertEqual(first, {'numpy': '1.0', 'onnx': '2.0', 'openvino': None})
+        self.assertEqual(second, {'numpy': '1.1', 'onnx': '2.0', 'openvino': '3.0'})
+        self.assertEqual(profile, original)
+
+    def test_version_snapshots_do_not_import_runtimes_or_read_model_bytes(self):
+        profile = supplied_gguf('/not/read/model.gguf')
+        real_import = __import__
+
+        def guarded_import(name, *args, **kwargs):
+            if name.split('.')[0] in {'llama_cpp', 'onnxruntime', 'openvino', 'numpy', 'onnx'}:
+                raise AssertionError(f'unexpected runtime import: {name}')
+            return real_import(name, *args, **kwargs)
+
+        with patch.object(profiles, 'version', return_value='1'), \
+                patch('builtins.__import__', side_effect=guarded_import), \
+                patch('builtins.open', side_effect=AssertionError('unexpected file read')):
+            self.assertEqual(profiles.versions(profile), {'llama-cpp-python': '1'})
+
+
 class InstalledProfiles(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
