@@ -101,6 +101,29 @@ class InstalledTuning(unittest.TestCase):
             with self.subTest(mutation=mutate):
                 evidence, tip = rechained(mutate)
                 self.invoke('verify', '--tip', tip, data=evidence, code=2)
+
+        sentinel = 'private-control-sentinel-7f31'
+        controls = [
+            # The static control space may be restricted: a known option that
+            # was not offered cannot become the base value during replay.
+            lambda p: p['base'].__setitem__('affinity', None),
+            # bool is an int subclass in Python, but is not an emitted choice.
+            lambda p: p['base'].__setitem__('nice_delta', True),
+            # Validate all offered options, including axes the baseline never
+            # visited. These strings must never surface in a replay summary.
+            lambda p: p['space']['scheduler'].append(sentinel),
+            lambda p: p['base'].__setitem__('address_mib', sentinel),
+        ]
+        for mutate_plan in controls:
+            def mutate_both_plans(lines):
+                mutate_plan(lines[0]['data']['plan'])
+                mutate_plan(lines[-1]['data']['plan'])
+
+            with self.subTest(control_mutation=mutate_plan):
+                evidence, tip = rechained(mutate_both_plans)
+                output = self.invoke('verify', '--tip', tip, data=evidence, code=2)
+                self.assertEqual(output, b'')
+                self.assertNotIn(sentinel.encode(), output)
         # Even if the build digest matches, a plan without a cohort policy
         # may only be replayed for history. Unknown policies fail closed.
         def without_policy(lines):
@@ -196,11 +219,11 @@ except Exception as exc:
             space = {
                 'engine': ['onnxruntime'], 'model': models, 'context': contexts,
                 'padding': ['context'], 'memory': ['default'],
-                'affinity': [None], 'scheduler': ['other'],
+                'affinity': ['inherit'], 'scheduler': ['inherit'],
                 'nice_delta': [0], 'address_mib': [0],
             }
             base = {key: values[0] for key, values in space.items()}
-            base.update(affinity=None, scheduler='other', nice_delta=0, address_mib=0)
+            base.update(affinity='inherit', scheduler='inherit', nice_delta=0, address_mib=0)
             selection = {'mode': 'cpu', 'provisional': False,
                          'selected_baseline_backend': 'cpu',
                          'permitted_backends': ['cpu'], 'reasons': {},

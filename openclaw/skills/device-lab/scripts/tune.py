@@ -109,6 +109,24 @@ def validate_workload(header):
     controls = {'affinity', 'scheduler', 'nice_delta', 'address_mib'}
     require(set(base) - host_trials.AXES == keys[workload] | controls,
             'workload_plan_mismatch')
+    # Replay must not derive these choices from the verifier's own process
+    # state. Validate the complete recorded axis against the static choices
+    # that control_space can emit, while allowing an admitted/restricted
+    # campaign to retain any subset of those choices.
+    control_choices = {
+        'affinity': ('inherit', 'single'),
+        'scheduler': ('inherit', 'batch'),
+        'nice_delta': (0, 5),
+        'address_mib': (0, 1024),
+    }
+    for name, choices in control_choices.items():
+        allowed = control_choices[name]
+        require(any(type(base[name]) is type(choice) and base[name] == choice
+                    for choice in allowed), 'workload_plan_mismatch')
+        require(type(space[name]) is list and
+                all(any(type(value) is type(choice) and value == choice
+                        for choice in allowed) for value in space[name]),
+                'workload_plan_mismatch')
     # A strict backend pin can discard the CPU baseline and other options.
     # Check the original list as well as the engines left after admission.
     initial = header['route']['initial_engine']
