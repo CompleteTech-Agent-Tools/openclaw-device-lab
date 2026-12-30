@@ -37,6 +37,10 @@ def complete(rec):
 
 
 def kind(rec, records):
+    # Imported legacy reservations may omit kind. Cache the validated
+    # reservation-time inference on replay so a later verdict cannot change it.
+    if '_reserved_kind' in rec:
+        return rec['_reserved_kind']
     if 'kind' in rec:
         return rec['kind']
     if rec['actor'] == 'reviewer':
@@ -140,7 +144,9 @@ class Journal:
             reservation(value, self.records)
             require(value['privateReference'] not in self.refs, 'duplicate private reference')
             self.refs.add(value['privateReference'])
-            self.records[number(ref)] = dict(value)
+            record = dict(value)
+            record['_reserved_kind'] = kind(record, self.records)
+            self.records[number(ref)] = record
         elif op == 'seal':
             require(self.imported is None and ref == len(self.records) and value == {})
             self.imported = self.projection()
@@ -165,7 +171,8 @@ class Journal:
 
     def projection(self):
         require(self.meta and self.records and self.meta['current'] == number(len(self.records)))
-        rows = [dict(r) for r in self.records.values()]
+        rows = [{k: v for k, v in r.items() if k != '_reserved_kind'}
+                for r in self.records.values()]
         for rec in rows:
             if 'native' not in rec:
                 rec['status'] = 'reserved'

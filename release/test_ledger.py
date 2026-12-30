@@ -427,6 +427,114 @@ os._exit(73)'''
         with self.assertRaises(Hold), journal(self.root / 'legacy-events', create=True) as log:
             log.migrate(data, pin)
 
+    def test_legacy_reservation_kind_is_stable_after_later_decision(self):
+        def legacy_row(tag, allocation, timestamp, *, parent=None, actor='writer', model='synthetic',
+                       plan='Z90', reviewer=False):
+            row = request(tag) | {'id': number(allocation), 'parentOC': parent, 'actor': actor,
+                                  'model': model, 'plan': plan, 'utc': timestamp}
+            del row['kind']
+            row.update(outcome(tag, reviewer=reviewer))
+            row['native']['start'] = row['native']['end'] = timestamp
+            return row
+
+        first = legacy_row('stable-root', 1, '2001-01-01T00:00:01Z')
+        review = legacy_row('stable-review', 2, '2001-01-01T00:00:03Z', parent=number(1),
+                            actor='reviewer', model='other', plan='Z91', reviewer=True)
+        legacy_writer = legacy_row('stable-writer', 3, '2001-01-01T00:00:05Z', parent=number(2),
+                                   plan='Z92')
+        descendant_review = legacy_row('stable-descendant-review', 4, '2001-01-01T00:00:07Z',
+                                       parent=number(3), actor='reviewer', model='other',
+                                       plan='Z93', reviewer=True)
+        data = dict(source='synthetic', prerequisites={}, current=number(4),
+                    records=[first, review, legacy_writer, descendant_review])
+        projection = self.root / 'stable-projection'
+        pin = save(projection, data)
+        projection_bytes = projection.read_bytes()
+        db = self.root / 'stable-events'
+
+        with journal(db, create=True) as log:
+            log.migrate(data, pin)
+            imported_head = log.head
+            self.assertEqual(log.index()['entries'][2]['kind'], 'turn')
+        with journal(db, head=imported_head) as log:
+            log.compare(data, pin)
+            self.assertEqual(projection.read_bytes(), projection_bytes)
+
+        review_decision = dict(target=number(1), digest=h('stable-root:response'), review=number(2),
+                               reviewDigest=h('stable-review:response'), verdict='CHANGES REQUIRED',
+                               appliesTo='Z90', operatorChecks='synthetic',
+                               time='2001-01-01T00:00:08Z')
+        with journal(db, head=imported_head, write=True) as log:
+            log.append('decision', dict(id=number(2), value=review_decision))
+            decided_head = log.head
+
+        # A later review of the legacy writer still binds to its own plan. If the
+        # earlier verdict retroactively made it a correction, replay would reject.
+        writer_decision = dict(target=number(3), digest=h('stable-writer:response'),
+                               review=number(4), reviewDigest=h('stable-descendant-review:response'),
+                               verdict='ACCEPT', appliesTo='Z92',
+                               operatorChecks='synthetic descendant review',
+                               time='2001-01-01T00:00:09Z')
+        with journal(db, head=decided_head, write=True) as log:
+            log.append('decision', dict(id=number(4), value=writer_decision))
+            reviewed_head = log.head
+
+        with journal(db, head=reviewed_head) as log:
+            self.assertEqual(log.index()['entries'][2]['kind'], 'turn')
+            self.assertEqual(log.records[number(4)]['verdict'], writer_decision)
+            log.compare(data, pin)
+
+        # A correction timestamp before the decision is rejected without moving
+        # the checkpoint or consuming an allocation.
+        early = request('stable-early-correction', 'correction', number(2)) | {
+            'utc': '2001-01-01T00:00:07Z', 'plan': 'Z95'}
+        with self.assertRaises(Hold), journal(db, head=reviewed_head, write=True) as log:
+            log.append('reserve', early)
+        with journal(db, head=reviewed_head) as log:
+            self.assertEqual(log.head, reviewed_head)
+            self.assertEqual(log.index()['entries'][2]['kind'], 'turn')
+            log.compare(data, pin)
+
+        # A correction reserved after the decision remains a correction, and a
+        # correction's own later review still traces back to the original plan.
+        corrected = request('stable-correction', 'correction', number(2)) | {
+            'utc': '2001-01-01T00:00:10Z', 'plan': 'Z94'}
+        with journal(db, head=reviewed_head, write=True) as log:
+            correction_id = log.append('reserve', corrected)
+            self.assertEqual(correction_id, number(5))
+            correction_head = log.head
+        with journal(db, head=correction_head) as log:
+            self.assertEqual(log.index()['entries'][-1]['kind'], 'correction')
+            log.compare(data, pin)
+
+        corrected_outcome = outcome('stable-correction')
+        corrected_outcome['native']['start'] = corrected_outcome['native']['end'] = \
+            '2001-01-01T00:00:10Z'
+        with journal(db, head=correction_head, write=True) as log:
+            log.append('outcome', dict(id=correction_id, value=corrected_outcome))
+            outcome_head = log.head
+        correction_review = request('stable-correction-review', 'review', correction_id) | {
+            'utc': '2001-01-01T00:00:11Z', 'plan': 'Z96', 'actor': 'reviewer', 'model': 'other'}
+        with journal(db, head=outcome_head, write=True) as log:
+            review_id = log.append('reserve', correction_review)
+            correction_review_outcome = outcome('stable-correction-review', reviewer=True)
+            correction_review_outcome['native']['start'] = correction_review_outcome['native']['end'] = \
+                '2001-01-01T00:00:11Z'
+            log.append('outcome', dict(id=review_id, value=correction_review_outcome))
+            review_head = log.head
+        correction_decision = dict(
+            target=correction_id, digest=corrected_outcome['native']['response_sha256'],
+            review=review_id, reviewDigest=h('stable-correction-review:response'),
+            verdict='ACCEPT', appliesTo='Z90', operatorChecks='synthetic correction review',
+            time='2001-01-01T00:00:12Z')
+        with journal(db, head=review_head, write=True) as log:
+            log.append('decision', dict(id=review_id, value=correction_decision))
+            ancestry_head = log.head
+        with journal(db, head=ancestry_head) as log:
+            self.assertEqual(log.records[review_id]['verdict'], correction_decision)
+            self.assertEqual(log.index()['entries'][4]['kind'], 'correction')
+            log.compare(data, pin)
+
     def test_duplicate_or_switched_outcome_and_invalid_parent(self):
         for tag in ('first', 'switched'):
             body = outcome(tag)
