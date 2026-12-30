@@ -181,6 +181,120 @@ class ServerRecordTests(unittest.TestCase):
         self.assertEqual(result['steady_state'], before['steady_state'])
         self.assertEqual(sample, before)
 
+    def test_relaxing_limits_cannot_clear_unknowns_or_contradictory_placement(self):
+        maximum = 2**64 - 1
+        for fixture_id in ('synthetic-control', 'synthetic-candidate'):
+            with self.subTest(fixture_id=fixture_id):
+                sample, cap = record(), limits()
+                sample['fixture_id'] = fixture_id
+                sample['cold_start']['duration_ms'] = cap['max_cold_start_ms'] + 1
+                sample['cold_start']['server_ram_bytes'] = cap['max_cold_server_ram_bytes'] + 1
+                sample['cold_start']['accelerator_memory_bytes'] = None
+                sample['cold_start']['throttling'] = True
+                sample['steady_state']['available_headroom_bytes'] = cap['min_steady_headroom_bytes'] - 1
+                sample['steady_state']['storage_read_bytes'] = None
+                sample['steady_state']['throttling'] = True
+                sample['placement']['observed'] = 'cpu'
+
+                summaries = []
+
+                def observe(expected):
+                    previous = deepcopy(summaries)
+                    result = compare(sample, cap)
+                    self.assertEqual(result['hold_reasons'], expected)
+                    summaries.append(deepcopy(result))
+                    self.assertEqual(summaries[:-1], previous)
+                    return result
+
+                observe([
+                    'insufficient_cold_start_duration_ms',
+                    'insufficient_cold_start_server_ram_bytes',
+                    'missing_cold_start_accelerator_memory_bytes',
+                    'cold_start_throttled',
+                    'insufficient_steady_state_available_headroom_bytes',
+                    'missing_steady_state_storage_read_bytes',
+                    'steady_state_throttled',
+                    'contradictory_placement',
+                    'required_placement_mismatch',
+                ])
+
+                cap['max_cold_server_ram_bytes'] = maximum
+                observe([
+                    'insufficient_cold_start_duration_ms',
+                    'missing_cold_start_accelerator_memory_bytes',
+                    'cold_start_throttled',
+                    'insufficient_steady_state_available_headroom_bytes',
+                    'missing_steady_state_storage_read_bytes',
+                    'steady_state_throttled',
+                    'contradictory_placement',
+                    'required_placement_mismatch',
+                ])
+
+                cap['min_steady_headroom_bytes'] = 0
+                observe([
+                    'insufficient_cold_start_duration_ms',
+                    'missing_cold_start_accelerator_memory_bytes',
+                    'cold_start_throttled',
+                    'missing_steady_state_storage_read_bytes',
+                    'steady_state_throttled',
+                    'contradictory_placement',
+                    'required_placement_mismatch',
+                ])
+
+                cap['max_cold_start_ms'] = maximum
+                observe([
+                    'missing_cold_start_accelerator_memory_bytes',
+                    'cold_start_throttled',
+                    'missing_steady_state_storage_read_bytes',
+                    'steady_state_throttled',
+                    'contradictory_placement',
+                    'required_placement_mismatch',
+                ])
+
+                cap['allow_throttling'] = True
+                observe([
+                    'missing_cold_start_accelerator_memory_bytes',
+                    'missing_steady_state_storage_read_bytes',
+                    'contradictory_placement',
+                    'required_placement_mismatch',
+                ])
+
+                cap['required_placement'] = None
+                observe([
+                    'missing_cold_start_accelerator_memory_bytes',
+                    'missing_steady_state_storage_read_bytes',
+                    'contradictory_placement',
+                ])
+
+                sample['cold_start']['accelerator_memory_bytes'] = 6_000_000_000
+                observe([
+                    'missing_steady_state_storage_read_bytes',
+                    'contradictory_placement',
+                ])
+
+                sample['steady_state']['storage_read_bytes'] = 0
+                observe(['contradictory_placement'])
+
+                sample['placement']['observed'] = 'accelerator'
+                ready = observe([])
+                self.assertEqual(ready['status'], 'ready')
+                self.assertTrue(all(summary['status'] == 'hold' for summary in summaries[:-1]))
+                self.assertEqual(summaries[0]['cold_start']['accelerator_memory_bytes'], None)
+                self.assertEqual(summaries[0]['steady_state']['storage_read_bytes'], None)
+                self.assertEqual(summaries[0]['placement']['observed'], 'cpu')
+                self.assertEqual(summaries[0]['hold_reasons'][-2:], [
+                    'contradictory_placement', 'required_placement_mismatch'])
+                self.assertEqual(summaries[1]['hold_reasons'], [
+                    'insufficient_cold_start_duration_ms',
+                    'missing_cold_start_accelerator_memory_bytes',
+                    'cold_start_throttled',
+                    'insufficient_steady_state_available_headroom_bytes',
+                    'missing_steady_state_storage_read_bytes',
+                    'steady_state_throttled',
+                    'contradictory_placement',
+                    'required_placement_mismatch',
+                ])
+
     def test_contradictory_placement_is_held_and_not_inferred(self):
         sample = record()
         sample['placement'] = {'configured': 'none', 'observed': 'accelerator'}
