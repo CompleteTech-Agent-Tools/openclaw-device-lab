@@ -1,4 +1,5 @@
 """Index operations run only against disposable new repositories."""
+import copy
 import io
 import os
 import shlex
@@ -9,13 +10,98 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
 import control
+import evidence
 from common import Hold, decode, encode, now, save, sha
 from control import BRANCH, HOOKS, Repo, checked_paths, message, scan
+
+
+class HistoricalIdentity(unittest.TestCase):
+    def fixture(self):
+        current = dict(
+            id=101, full_name='synthetic-example/empty', verifiedByNameAndId=True,
+            private=True, visibility='private', permissions={'admin': True},
+            default_branch='main', archived=False, disabled=False, fork=False,
+            size=0, branches=0, tags=0, remoteRefCount=0, keys=0, hooks=0,
+            rulesets=0, forks=0, **{'actions/workflows': 0,
+                                    'actions/runs?status=queued': 0,
+                                    'actions/runs?status=in_progress': 0},
+            matchingRefs='Git Repository is empty.',
+            clone_url='https://github.com/synthetic-example/empty.git',
+            intendedFetch='https://github.com/synthetic-example/empty.git',
+            intendedPush='https://github.com/synthetic-example/empty.git')
+        ready = dict(oc=7, scope='bootstrap', emptyLocal=True,
+                     destination=copy.deepcopy(current), original=202,
+                     observed='2000-01-01T00:00:00Z', remoteRefs=[])
+        intent = dict(recheck=copy.deepcopy(ready), oc=7, scope='bootstrap',
+                      owner=303, recorded='2000-01-01T00:02:00Z')
+        dest = dict(
+            current=copy.deepcopy(current), start='2000-01-01T00:00:00Z',
+            end='2000-01-01T00:00:00Z',
+            preserved=dict(id=202, full_name='synthetic-example/empty-2', private=True,
+                           verifiedByNameAndId=True),
+            local=dict(ownerMatches=True, existingEntries=0,
+                       gitdir='/synthetic/absent/gitdir', remoteResolution='No local origin'))
+        dest['orgID'] = 303
+        turn = {'id': 7}
+        dest['organization'] = 'synthetic-example'
+        return dest, ready, intent, turn
+
+    def audit(self, fixture):
+        with patch.object(evidence, 'now', return_value=datetime(2000, 1, 1, 0, 3, tzinfo=UTC)):
+            evidence.identity(*fixture, accepted=datetime(2000, 1, 1, 0, 0, tzinfo=UTC))
+
+    def test_accepts_exact_120_seconds(self):
+        self.audit(self.fixture())
+
+    def test_rejects_mismatched_recheck_types_and_values(self):
+        edits = (
+            lambda f: f[1]['remoteRefs'].append('refs/heads/main'),
+            lambda f: f[1]['destination'].__setitem__('private', 1),
+            lambda f: f[1]['destination'].__setitem__('size', 0.0),
+            lambda f: f[1]['destination'].__setitem__('id', 101.0),
+            lambda f: f[1].__setitem__('oc', True),
+            lambda f: f[1].__setitem__('scope', 'different'),
+        )
+        for edit in edits:
+            with self.subTest(edit=edit):
+                fixture = self.fixture()
+                edit(fixture)
+                with self.assertRaises(Hold):
+                    self.audit(fixture)
+
+    def test_rejects_equal_valued_non_integer_ids_and_count(self):
+        edits = (
+            lambda f: f[0].__setitem__('orgID', 303.0),
+            lambda f: f[1].__setitem__('oc', 7.0),
+            lambda f: f[2].__setitem__('owner', True),
+            lambda f: f[0]['current'].__setitem__('id', 101.0),
+            lambda f: f[0]['preserved'].__setitem__('id', 202.0),
+            lambda f: f[1].__setitem__('original', 202.0),
+            lambda f: f[0]['local'].__setitem__('existingEntries', False),
+            lambda f: f[0]['local'].__setitem__('existingEntries', 0.0),
+        )
+        for edit in edits:
+            with self.subTest(edit=edit):
+                fixture = self.fixture()
+                edit(fixture)
+                with self.assertRaises(Hold):
+                    self.audit(fixture)
+
+    def test_rejects_stale_or_reversed_observation_times(self):
+        for ready_time, intent_time in (
+                ('2000-01-01T00:00:00Z', '2000-01-01T00:02:01Z'),
+                ('2000-01-01T00:02:00Z', '2000-01-01T00:01:00Z')):
+            fixture = self.fixture()
+            fixture[1]['observed'] = ready_time
+            fixture[2]['recorded'] = intent_time
+            with self.subTest(ready=ready_time, intent=intent_time):
+                with self.assertRaises(Hold):
+                    self.audit(fixture)
 
 
 class Staging(unittest.TestCase):
