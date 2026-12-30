@@ -1,6 +1,9 @@
 """Synthetic server resource fixtures; no service or host measurements."""
 
 from copy import deepcopy
+import json
+from pathlib import Path
+import re
 import unittest
 
 from measurement.schema import Invalid
@@ -51,6 +54,49 @@ def limits():
 
 
 class ServerRecordTests(unittest.TestCase):
+    def test_documented_server_record_example_matches_comparator(self):
+        readme = Path(__file__).resolve().parents[1] / 'README.md'
+        text = readme.read_text(encoding='utf-8')
+        section = re.search(
+            r'^## Complete synthetic server record and limits\s*\n(.*?)(?=^## |\Z)',
+            text, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(section, 'documented example section is missing')
+        example = re.search(r'^```json\s*\n(.*?)^```\s*$', section.group(1),
+                            re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(example, 'documented JSON example is missing')
+
+        def unique_object(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError(f'duplicate JSON key: {key}')
+                result[key] = value
+            return result
+
+        with self.assertRaisesRegex(ValueError, 'duplicate JSON key: record'):
+            json.loads('{"record":{},"record":{}}', object_pairs_hook=unique_object)
+
+        document = json.loads(example.group(1), object_pairs_hook=unique_object)
+        self.assertEqual(set(document), {'record', 'limits'})
+        result = compare(document['record'], document['limits'])
+        self.assertEqual(result['status'], 'hold')
+        self.assertEqual(result['hold_reasons'], [
+            'missing_cold_start_storage_write_bytes',
+            'contradictory_placement',
+            'required_placement_mismatch',
+        ])
+        self.assertEqual(result['steady_state']['storage_read_bytes'], 0)
+        self.assertIsNone(result['cold_start']['storage_write_bytes'])
+        self.assertNotEqual(result['cold_start']['server_ram_bytes'],
+                            result['steady_state']['server_ram_bytes'])
+
+        ready_record = deepcopy(document['record'])
+        ready_record['cold_start']['storage_write_bytes'] = 0
+        ready_record['placement']['observed'] = 'accelerator'
+        ready = compare(ready_record, document['limits'])
+        self.assertEqual(ready['status'], 'ready')
+        self.assertEqual(ready['hold_reasons'], [])
+
     def test_omission_holds_without_fabricating_zeroes(self):
         result = compare(None, limits())
         self.assertEqual(result['status'], 'hold')
