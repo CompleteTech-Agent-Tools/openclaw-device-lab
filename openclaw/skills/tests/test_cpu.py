@@ -234,6 +234,48 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(state['action'], 'none')
         self.assertEqual(state['restoration']['status'], 'not_activated')
 
+    def test_utc_marks_and_monotonic_counter_types(self):
+        task = wire.prepare()
+        valid = copy.deepcopy(self.record)
+        # Calendar validity is checked, but UTC ordering does not replace the
+        # separately measured monotonic duration.
+        valid['before']['utc'] = '2024-03-01T00:00:00.000000Z'
+        valid['after']['utc'] = '2024-02-29T23:59:59.000000Z'
+        self.assertEqual(wire.validate_baseline(valid, task), valid['grading'])
+        self.assertLess(valid['after']['utc'], valid['before']['utc'])
+        self.assertEqual(valid['after']['monotonic_ns'] - valid['before']['monotonic_ns'],
+                         valid['after']['result']['occupied_ns'])
+
+        invalid = (
+            (('before', 'utc'), '2024-02-30T12:00:00.000000Z'),
+            (('after', 'utc'), '2023-02-29T12:00:00.000000Z'),
+            (('before', 'utc'), '2024-02-29T12:00:00.000000'),
+            (('after', 'utc'), '2024-02-29T12:00:00.00000Z'),
+            (('before', 'utc'), None),
+            (('after', 'utc'), 20240229),
+            (('before', 'monotonic_ns'), True),
+            (('after', 'monotonic_ns'), -1),
+            (('after', 'monotonic_ns'), 2**64),
+            (('before', 'bound_at_ns'), True),
+            (('before', 'bound_at_ns'), 2**64),
+        )
+        for (mark, field), value in invalid:
+            with self.subTest(mark=mark, field=field, value=value):
+                changed = copy.deepcopy(self.record)
+                changed[mark][field] = value
+                raw = wire.seal(changed)
+                state = bench.initial_state()
+                with patch.object(nn.Index, '__init__', side_effect=AssertionError('candidate built')) as build, \
+                     patch.object(nn.Index, 'predict', side_effect=AssertionError('candidate predicted')) as predict:
+                    with self.assertRaises(core.Invalid):
+                        bench.experiment('index', BytesIO(raw), state)
+                build.assert_not_called()
+                predict.assert_not_called()
+                self.assertEqual(state['action'], 'none')
+                self.assertEqual(state['restoration']['status'], 'not_activated')
+                self.assertEqual(changed['authority'], 'none')
+                self.assertEqual(changed['confirmation'], 'not_verified')
+
     def test_only_exact_canonical_line_is_accepted(self):
         self.assertEqual(wire.seal(wire.open_wire(self.raw)), self.raw)
         for raw in (self.raw[:-1], self.raw + b' ', self.raw * 2, self.raw.replace(b'local_scan', b'local_mock'),
