@@ -111,6 +111,88 @@ class PrivateExportTests(unittest.TestCase):
             'text': 'café 雪',
         })
 
+    def test_private_paths_reject_git_layouts_but_accept_nearby_storage(self):
+        worktree = self.root / 'worktree'
+        (worktree / '.git').mkdir(parents=True)
+        nested = worktree / 'nested'
+        nested.mkdir()
+
+        bare = self.root / 'bare'
+        (bare / 'objects').mkdir(parents=True)
+        (bare / 'HEAD').write_text('ref: refs/heads/main\n', encoding='ascii')
+        bare_nested = bare / 'nested'
+        bare_nested.mkdir()
+
+        git_named = self.root / '.git'
+        git_named.mkdir()
+        git_nested = git_named / 'nested'
+        git_nested.mkdir()
+
+        real = self.root / 'real-private'
+        real.mkdir()
+        alias = self.root / 'private-alias'
+        alias.symlink_to(real, target_is_directory=True)
+
+        denied_parents = (nested, bare_nested, git_nested, alias)
+        valid_temp = tempfile.TemporaryDirectory(dir=os.environ['LAB_SCRATCH'], prefix='valid-')
+        self.addCleanup(valid_temp.cleanup)
+        valid_root = Path(valid_temp.name)
+        good_parents = tuple(valid_root / f'good-{index}' for index in range(len(denied_parents)))
+        for parent in good_parents:
+            parent.mkdir(mode=0o700)
+
+        payload = {'purpose': 'private fixture'}
+        raw = common.encode(payload) + b'\n'
+        for index, (denied_parent, good_parent) in enumerate(zip(denied_parents, good_parents)):
+            with self.subTest(layout=denied_parent):
+                denied_read = denied_parent / 'existing.json'
+                denied_read.write_bytes(raw)
+                before = denied_read.read_bytes()
+                with self.assertRaises(common.Hold):
+                    common.load(denied_read, common.sha(raw))
+                self.assertEqual(denied_read.read_bytes(), before)
+
+                denied_save = denied_parent / 'new.json'
+                with self.assertRaises(common.Hold):
+                    common.save(denied_save, payload)
+                self.assertFalse(denied_save.exists())
+
+                valid_path = good_parent / f'fresh-{index}.json'
+                pin = common.save(valid_path, payload)
+                self.assertEqual(valid_path.read_bytes(), raw)
+                self.assertEqual(common.load(valid_path, pin), payload)
+
+    def test_cli_private_path_refusal_does_not_disclose_synthetic_name(self):
+        repo = self.root / 'synthetic-private-repository'
+        (repo / '.git').mkdir(parents=True)
+        destination = repo / 'nested' / 'private-secret-name.json'
+        destination.parent.mkdir()
+        output = io.StringIO()
+        errors = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            with self.assertRaises(SystemExit) as raised:
+                common.cli(lambda: common.save(destination, {'value': 1}))
+        message = str(raised.exception.code)
+        self.assertTrue(message.startswith('HOLD: '), message)
+        self.assertNotIn('synthetic-private-repository', message)
+        self.assertNotIn('private-secret-name', message)
+        self.assertFalse(destination.exists())
+        self.assertEqual(output.getvalue(), '')
+        self.assertEqual(errors.getvalue(), '')
+
+    def test_read_permission_stays_distinct_from_write_permission(self):
+        parent = self.root / 'readable-shared-directory'
+        parent.mkdir(mode=0o755)
+        parent.chmod(0o755)
+        path = parent / 'existing.json'
+        raw = common.encode({'read': 'allowed'}) + b'\n'
+        path.write_bytes(raw)
+        self.assertEqual(common.load(path, common.sha(raw)), {'read': 'allowed'})
+        denied = parent / 'new.json'
+        with self.assertRaisesRegex(common.Hold, 'owner-only directory required'):
+            common.save(denied, {'write': 'denied'})
+        self.assertFalse(denied.exists())
+
     def test_cli_holds_on_malformed_private_data_without_disclosure(self):
         cases = (
             ('duplicate', b'{"secret-value":"hidden","x":1,"x":2}'),
