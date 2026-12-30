@@ -461,6 +461,79 @@ class CLITests(unittest.TestCase):
             self.assertEqual((x['result'], x['grading'], x['action'], x['authority']), (None, None, 'none', 'none'))
 
 
+class InstalledSourceCommitmentTests(unittest.TestCase):
+    """The installed four-file source commitment is checked before candidate work."""
+    SOURCE_NAMES = ('bench.py', 'protocol.py', 'retrieval.py', 'core.py')
+
+    @staticmethod
+    def independently_reproduce_build(scripts):
+        parts = {name: sha256((scripts / name).read_bytes()).hexdigest()
+                 for name in InstalledSourceCommitmentTests.SOURCE_NAMES}
+        return core.digest(parts)
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory(dir=Path.cwd(), prefix='source-commitment-')
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.install = self.root / 'first place' / 'device-lab'
+        shutil.copytree(SKILL, self.install)
+        self.cwd = self.root / 'run cwd'; self.cwd.mkdir()
+        self.script = self.install / 'scripts' / 'bench.py'
+        baseline = invoke(self.script, self.cwd, 'baseline')
+        self.assertEqual((baseline.returncode, baseline.stderr, baseline.stdout.count(b'\n')), (0, b'', 1))
+        self.raw = baseline.stdout
+        self.record = wire.open_wire(self.raw)
+        self.original = {name: (self.install / 'scripts' / name).read_bytes() for name in self.SOURCE_NAMES}
+        self.assertEqual(self.record['context']['build_sha256'],
+                         self.independently_reproduce_build(self.install / 'scripts'))
+
+    def test_each_installed_source_file_is_committed_and_restoration_recovers(self):
+        for name in self.SOURCE_NAMES:
+            with self.subTest(source=name):
+                path = self.install / 'scripts' / name
+                original = self.original[name]
+                # Add only a harmless comment line; executable behavior is unchanged.
+                path.write_bytes(original + b'\n# harmless commitment probe\n')
+                self.assertNotEqual(self.independently_reproduce_build(self.install / 'scripts'),
+                                    self.record['context']['build_sha256'])
+                denied = invoke(self.script, self.cwd, 'compare', '--candidate', 'cached', data=self.raw)
+                self.assertNotEqual(denied.returncode, 0)
+                self.assertEqual(denied.stdout, b'')
+                error = json.loads(denied.stderr)
+                self.assertEqual((error['schema'], error['outcome'], error['reason']),
+                                 ('device-lab/error/1', 'denied', 'baseline_context_mismatch'))
+                self.assertEqual((error['result'], error['grading'], error['decision'],
+                                  error['action'], error['authority']),
+                                 (None, None, 'stop', 'none', 'none'))
+                self.assertEqual(error['restoration']['status'], 'not_activated')
+                self.assertEqual(error['cleanup'], 'released_no_persistence')
+                self.assertEqual(error['persistence'], 'none')
+                self.assertEqual(error['confirmation'], 'not_verified')
+                self.assertEqual(error['confirmed_frontier'], [])
+                path.write_bytes(original)
+                self.assertEqual(self.independently_reproduce_build(self.install / 'scripts'),
+                                 self.record['context']['build_sha256'])
+                for plan in ('cached', 'index'):
+                    accepted = invoke(self.script, self.cwd, 'compare', '--candidate', plan, data=self.raw)
+                    self.assertEqual((accepted.returncode, accepted.stderr, accepted.stdout.count(b'\n')),
+                                     (0, b'', 1))
+                    result = wire.open_wire(accepted.stdout)
+                    self.assertEqual(result['before']['binding']['treatment'], plan)
+                    self.assertEqual(result['context']['build_sha256'], self.record['context']['build_sha256'])
+
+    def test_source_commitment_ignores_location_and_unrelated_documentation(self):
+        moved = self.root / 'elsewhere 例' / 'device-lab'
+        moved.parent.mkdir()
+        shutil.copytree(self.install, moved)
+        (moved / 'README.md').write_bytes(b'unrelated documentation edit\n')
+        scripts = moved / 'scripts'
+        self.assertEqual(self.independently_reproduce_build(scripts), self.record['context']['build_sha256'])
+        out = invoke(scripts / 'bench.py', self.cwd, 'compare', '--candidate', 'cached', data=self.raw)
+        self.assertEqual((out.returncode, out.stderr), (0, b''))
+        self.assertEqual(wire.open_wire(out.stdout)['context']['build_sha256'],
+                         self.record['context']['build_sha256'])
+
+
 class MainWatchdogTests(unittest.TestCase):
     """Exercise main's watchdog and error envelope without process alarms."""
     def run_main(self, args, stdin, stdout, *, prediction=False, prediction_exception=None):

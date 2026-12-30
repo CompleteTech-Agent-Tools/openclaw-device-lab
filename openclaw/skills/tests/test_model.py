@@ -13,6 +13,55 @@ spec.loader.exec_module(model)
 
 
 class ModelTests(unittest.TestCase):
+    def test_packing_known_signed_weights_and_row_boundary_nibbles(self):
+        weights = [[0] * model.FEATURES for _ in range(model.CLASSES)]
+        known = {0: -1, 1: 2, 1023: -3, 1024: 5, 1025: 7,
+                 1026: -8, 4095: -1}
+        for index, value in known.items():
+            weights[index // model.FEATURES][index % model.FEATURES] = value
+
+        expected_i16 = bytearray(model.CLASSES * model.FEATURES * 2)
+        for index, pair in {0: (0xff, 0xff), 1: (0x02, 0x00),
+                            1023: (0xfd, 0xff), 1024: (0x05, 0x00),
+                            1025: (0x07, 0x00), 1026: (0xf8, 0xff),
+                            4095: (0xff, 0xff)}.items():
+            expected_i16[index * 2:index * 2 + 2] = bytes(pair)
+        expected_i8 = bytearray(model.CLASSES * model.FEATURES)
+        for index, value in {0: 0xff, 1: 0x02, 1023: 0xfd, 1024: 0x05,
+                             1025: 0x07, 1026: 0xf8, 4095: 0xff}.items():
+            expected_i8[index] = value
+        expected_i4 = bytearray(model.CLASSES * model.FEATURES // 2)
+        for index, value in {0: 0x2f, 511: 0xd0, 512: 0x75, 513: 0x08,
+                             2047: 0xf0}.items():
+            expected_i4[index] = value
+
+        for precision, expected in (('i16', bytes(expected_i16)),
+                                    ('int8', bytes(expected_i8)),
+                                    ('int4', bytes(expected_i4))):
+            with self.subTest(precision=precision):
+                packed = model._pack(weights, precision)
+                self.assertEqual(packed, expected)
+                self.assertEqual(model._unpack(expected, precision), weights)
+
+    def test_unpack_rejects_short_and_extended_buffers_for_each_precision(self):
+        for precision, size in (('i16', 2 * model.CLASSES * model.FEATURES),
+                                ('int8', model.CLASSES * model.FEATURES),
+                                ('int4', model.CLASSES * model.FEATURES // 2)):
+            for data in (bytes(size - 1), bytes(size + 1)):
+                with self.subTest(precision=precision, size=len(data)):
+                    with self.assertRaises(ValueError):
+                        model._unpack(data, precision)
+
+    def test_truncated_pack_stops_cpu_measurement_before_scoring(self):
+        base, _ = model.plan()
+        pack = model._pack
+        with patch.object(model, '_pack', side_effect=lambda weights, precision:
+                          pack(weights, precision)[:-1]), \
+                patch.object(model, '_features') as features:
+            with self.assertRaises(ValueError):
+                model.measure(base, 'dev', 17)
+        features.assert_not_called()
+
     def test_engines_and_quantization_agree(self):
         base, axes = model.plan()
         self.assertEqual(axes['engine'], ['dense', 'sparse'])

@@ -84,6 +84,59 @@ def _assert_published_inventory(expected, actual, required_paths):
 
 
 class DocumentationLinkTests(unittest.TestCase):
+    def test_worked_service_closeout_documents_safe_decisions(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Worked service closeout"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0])
+
+        intended = example["intended"]
+        self.assertEqual(set(intended), {"identity", "started_at"})
+        self.assertTrue(intended["identity"].startswith("<synthetic-"))
+        self.assertTrue(intended["started_at"].startswith("<synthetic-"))
+
+        cases = example["cases"]
+        expected_cases = {
+            "normal_completion", "busy_interruption", "apparent_replacement"
+        }
+        self.assertEqual(set(cases), expected_cases)
+        for field in ("identity", "started_at"):
+            self.assertEqual(cases["normal_completion"]["idle_evidence"][field], intended[field])
+            self.assertEqual(cases["normal_completion"]["stopped_evidence"][field], intended[field])
+            self.assertEqual(cases["busy_interruption"]["idle_evidence"][field], intended[field])
+
+        replacement = cases["apparent_replacement"]
+        self.assertEqual(replacement["idle_evidence"]["identity"], intended["identity"])
+        self.assertEqual(replacement["idle_evidence"]["started_at"], intended["started_at"])
+        observed_instance = replacement["observed_instance"]
+        self.assertEqual(observed_instance["identity"], intended["identity"])
+        self.assertNotEqual(observed_instance["started_at"], intended["started_at"])
+        self.assertTrue(observed_instance["started_at"].startswith("<synthetic-"))
+
+        outcomes = example["outcomes"]
+        self.assertEqual(set(outcomes), expected_cases)
+        self.assertIn("idle", outcomes["normal_completion"])
+        self.assertIn("stopped", outcomes["normal_completion"])
+        self.assertIn("hold", outcomes["busy_interruption"])
+        self.assertIn("reconciles", outcomes["busy_interruption"])
+        self.assertIn("do not act", outcomes["apparent_replacement"])
+
+        categories = example["cleanup_categories"]
+        self.assertEqual(set(categories), {
+            "disposable_run_files", "pinned_artifacts", "pre_existing_operator_data"
+        })
+        self.assertTrue(categories["disposable_run_files"])
+        self.assertTrue(categories["pinned_artifacts"])
+        self.assertTrue(categories["pre_existing_operator_data"])
+        normalized_section = " ".join(section.split())
+        self.assertIn("remove only disposable run files", normalized_section)
+        self.assertIn("Keep pinned", normalized_section)
+        self.assertIn("Preserve pre-existing operator data", normalized_section)
+        self.assertIn("preserve the unresolved evidence privately", normalized_section)
+
     def test_worked_offline_service_comparison_is_self_consistent(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
         heading = "### Worked offline service comparison"
