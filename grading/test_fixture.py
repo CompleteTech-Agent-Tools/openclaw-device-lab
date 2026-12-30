@@ -893,6 +893,54 @@ class FixtureTests(unittest.TestCase):
             self.assertEqual(sum(r['occupied_ns'] for r in rows), sum(rollup[k]['occupied_ns'] for k in LANES))
             self.assertEqual([r['verified_positive'] for r in rows if r['outcome'] == 'failed'], [None, None])
 
+    def _historical_aggregate_fault(self, fault):
+        """Write a hash-valid bad historical aggregate, then export a later pair."""
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+
+        original_put = self.journal.put_raw
+        direct_proof = None
+        private_marker = b'historical-private-proof-marker'
+
+        def put_raw(blob):
+            nonlocal direct_proof
+            value = json.loads(blob)
+            if value.get('synthetic') == 'aggregate':
+                if value['lane'].endswith('.direct_tool'):
+                    if fault == 'altered-totals':
+                        value['result'] = dict(value['result'])
+                        value['result']['occupied_ns'] += 1
+                        value['result']['private_marker'] = private_marker.decode()
+                        blob = canonical(value)
+                    direct_proof = original_put(blob)
+                elif fault == 'foreign-lane-proof':
+                    return direct_proof
+            return original_put(blob)
+
+        with patch.object(self.journal, 'put_raw', side_effect=put_raw):
+            self._complete(10)
+        self._reopen()
+        later = self._complete(2)
+        before = self.journal.verify()
+        records = self.journal.records()
+        output = StringIO()
+        with redirect_stdout(output), self.assertRaises(IntegrityError):
+            later.report()
+        self.assertEqual(output.getvalue(), '')
+        self.assertEqual(self.journal.verify(), before)
+        self.assertEqual(self.journal.records(), records)
+        if fault == 'altered-totals':
+            # The bad historical object is private evidence, never report material.
+            private = [p.read_bytes() for p in (self.base / 'fixture' / 'raw').iterdir()]
+            self.assertTrue(any(private_marker in raw for raw in private))
+
+    def test_historical_aggregate_rejects_another_lanes_valid_proof(self):
+        self._historical_aggregate_fault('foreign-lane-proof')
+
+    def test_historical_aggregate_rejects_valid_hash_with_altered_totals(self):
+        self._historical_aggregate_fault('altered-totals')
+
     def test_partial_lane_at_cap_disclosed_without_credit_or_split_leakage(self):
         host = Fixture(self.journal)
         tick = self._record_duration(host, 0, 1_000_000_000)  # timely but no grade
