@@ -56,6 +56,7 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertEqual(matching["bind_scope"], intended["bind_scope"])
         self.assertEqual(matching["text_slots"], intended["text_slots"])
         self.assertFalse(matching["drafting"])
+        self.assertEqual(matching["available_service_memory_gib"], 6.0)
         self.assertFalse(matching["busy"])
         self.assertFalse(restarted["busy"])
         self.assertEqual(observations["unknown_capability"]["reject_overlong_input"], "unknown")
@@ -64,6 +65,9 @@ class DocumentationLinkTests(unittest.TestCase):
         outcomes = example["outcomes"]
         self.assertEqual(set(outcomes), expected_cases)
         self.assertIn("allow", outcomes["matching"].lower())
+        self.assertIn("available_service_memory_gib", outcomes["matching"])
+        self.assertIn("at least 6.0", outcomes["matching"])
+        self.assertIn("lower the context", outcomes["matching"])
         self.assertIn("stop", outcomes["restarted"].lower())
         self.assertIn("start", outcomes["restarted"].lower())
         self.assertIn("stop", outcomes["unknown_capability"].lower())

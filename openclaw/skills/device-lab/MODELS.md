@@ -374,6 +374,7 @@ options, client protocol, revision, or live command.
       "model": "<synthetic-model-a>",
       "identity": "<synthetic-service-a>",
       "started_at": "<synthetic-time-a>",
+      "available_service_memory_gib": 6.0,
       "busy": false
     },
     "restarted": {
@@ -420,7 +421,7 @@ options, client protocol, revision, or live command.
     }
   },
   "outcomes": {
-    "matching": "allow after all fields match and idle is verified",
+    "matching": "allow only after all fields match, idle is verified, and available_service_memory_gib is at least 6.0; otherwise stop or lower the context",
     "restarted": "stop: started_at differs; recheck the new instance",
     "unknown_capability": "stop: reject_overlong_input is unknown",
     "busy": "stop: service is busy; wait and recheck"
@@ -429,8 +430,11 @@ options, client protocol, revision, or live command.
 ```
 
 The matching observation carries the intended version, model, service
-identity, start time, controls, and affordable context, so it passes this
-worksheet's pre-prompt gate when idle is independently confirmed. The
+identity, start time, controls, and affordable context, and records 6.0 GiB
+available to the service. It passes this worksheet's pre-prompt gate only
+when idle is independently confirmed and the recorded available memory is
+at least 6.0 GiB. If less memory is available, stop or lower the context and
+recheck affordability before proceeding. The
 restarted observation has otherwise identical fields but a new start time;
 stop because it is a different service instance and compare its evidence
 again. Unknown is not verified true, so stop at the missing overlong-input
