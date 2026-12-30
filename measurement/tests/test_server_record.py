@@ -85,17 +85,55 @@ class ServerRecordTests(unittest.TestCase):
         self.assertTrue(any('accelerator_memory' in reason for reason in result['hold_reasons']))
         self.assertTrue(any('headroom' in reason for reason in result['hold_reasons']))
 
-    def test_limit_boundary_passes_and_excess_or_shortfall_has_reason(self):
+    def test_every_numeric_limit_boundary_breach_and_missing_reading(self):
+        checks = (
+            ('cold_start', 'duration_ms', 'max_cold_start_ms', 'max'),
+            ('cold_start', 'server_ram_bytes', 'max_cold_server_ram_bytes', 'max'),
+            ('cold_start', 'accelerator_memory_bytes', 'max_cold_accelerator_memory_bytes', 'max'),
+            ('cold_start', 'available_headroom_bytes', 'min_cold_headroom_bytes', 'min'),
+            ('cold_start', 'storage_read_bytes', 'max_cold_storage_read_bytes', 'max'),
+            ('cold_start', 'storage_write_bytes', 'max_cold_storage_write_bytes', 'max'),
+            ('steady_state', 'server_ram_bytes', 'max_steady_server_ram_bytes', 'max'),
+            ('steady_state', 'accelerator_memory_bytes', 'max_steady_accelerator_memory_bytes', 'max'),
+            ('steady_state', 'available_headroom_bytes', 'min_steady_headroom_bytes', 'min'),
+            ('steady_state', 'storage_read_bytes', 'max_steady_storage_read_bytes', 'max'),
+            ('steady_state', 'storage_write_bytes', 'max_steady_storage_write_bytes', 'max'),
+        )
+        for phase, field, limit_name, relation in checks:
+            with self.subTest(phase=phase, field=field, case='equality'):
+                sample, cap = record(), limits()
+                cap[limit_name] = 137
+                sample[phase][field] = 137
+                result = compare(sample, cap)
+                self.assertEqual(result['hold_reasons'], [])
+                self.assertEqual(result[phase][field], 137)
+            with self.subTest(phase=phase, field=field, case='breach'):
+                sample, cap = record(), limits()
+                cap[limit_name] = 137
+                sample[phase][field] = 138 if relation == 'max' else 136
+                result = compare(sample, cap)
+                self.assertEqual(result['hold_reasons'], [f'insufficient_{phase}_{field}'])
+                self.assertEqual(result[phase][field], sample[phase][field])
+            with self.subTest(phase=phase, field=field, case='missing'):
+                sample, cap = record(), limits()
+                sample[phase][field] = None
+                result = compare(sample, cap)
+                self.assertEqual(result['hold_reasons'], [f'missing_{phase}_{field}'])
+                self.assertIsNone(result[phase][field])
+
+    def test_simultaneous_cold_and_steady_failures_preserve_observations(self):
         sample, cap = record(), limits()
-        sample['cold_start']['duration_ms'] = cap['max_cold_start_ms']
-        sample['steady_state']['server_ram_bytes'] = cap['max_steady_server_ram_bytes']
-        self.assertEqual(compare(sample, cap)['status'], 'ready')
-        sample['cold_start']['duration_ms'] += 1
+        sample['cold_start']['duration_ms'] = cap['max_cold_start_ms'] + 1
         sample['steady_state']['available_headroom_bytes'] = cap['min_steady_headroom_bytes'] - 1
+        before = deepcopy(sample)
         result = compare(sample, cap)
-        self.assertEqual(result['status'], 'hold')
-        self.assertTrue(any('cold_start' in reason for reason in result['hold_reasons']))
-        self.assertTrue(any('headroom' in reason for reason in result['hold_reasons']))
+        self.assertEqual(result['hold_reasons'], [
+            'insufficient_cold_start_duration_ms',
+            'insufficient_steady_state_available_headroom_bytes',
+        ])
+        self.assertEqual(result['cold_start']['duration_ms'], before['cold_start']['duration_ms'])
+        self.assertEqual(result['steady_state'], before['steady_state'])
+        self.assertEqual(sample, before)
 
     def test_contradictory_placement_is_held_and_not_inferred(self):
         sample = record()
@@ -103,14 +141,54 @@ class ServerRecordTests(unittest.TestCase):
         result = compare(sample, limits())
         self.assertEqual(result['status'], 'hold')
         self.assertEqual(result['placement'], sample['placement'])
-        self.assertTrue(any('placement' in reason for reason in result['hold_reasons']))
+        self.assertEqual(result['hold_reasons'], ['contradictory_placement'])
 
-    def test_throttling_follows_supplied_limit(self):
+    def test_all_placement_combinations_with_and_without_required_placement(self):
+        expected = {'none': 'cpu', 'partial': 'mixed', 'full': 'accelerator'}
+        for configured, natural in expected.items():
+            for observed in (None, 'cpu', 'accelerator', 'mixed'):
+                for required in (None, 'cpu', 'accelerator', 'mixed'):
+                    with self.subTest(configured=configured, observed=observed, required=required):
+                        sample, cap = record(), limits()
+                        sample['placement'] = {'configured': configured, 'observed': observed}
+                        cap['required_placement'] = required
+                        reasons = []
+                        if observed is None:
+                            reasons.append('missing_observed_placement')
+                        elif observed != natural:
+                            reasons.append('contradictory_placement')
+                        if required is not None and observed is not None and observed != required:
+                            reasons.append('required_placement_mismatch')
+                        result = compare(sample, cap)
+                        self.assertEqual(result['hold_reasons'], reasons)
+                        self.assertEqual(result['placement'], sample['placement'])
+
+    def test_cold_and_steady_throttling_follow_supplied_limit(self):
         sample, cap = record(), limits()
         sample['cold_start']['throttling'] = True
-        self.assertIn('cold_start_throttled', compare(sample, cap)['hold_reasons'])
+        sample['steady_state']['throttling'] = True
+        self.assertEqual(compare(sample, cap)['hold_reasons'],
+                         ['cold_start_throttled', 'steady_state_throttled'])
         cap['allow_throttling'] = True
-        self.assertEqual(compare(sample, cap)['status'], 'ready')
+        self.assertEqual(compare(sample, cap)['hold_reasons'], [])
+
+    def test_unsigned_counter_maximum_is_valid_and_overflow_is_rejected(self):
+        maximum = 2**64 - 1
+        sample, cap = record(), limits()
+        sample['cold_start']['duration_ms'] = maximum
+        cap['max_cold_start_ms'] = maximum
+        sample['steady_state']['storage_write_bytes'] = maximum
+        cap['max_steady_storage_write_bytes'] = maximum
+        self.assertEqual(compare(sample, cap)['hold_reasons'], [])
+
+        too_large = record()
+        too_large['cold_start']['duration_ms'] = maximum + 1
+        with self.assertRaises(Invalid):
+            compare(too_large, limits())
+        too_large_limit = limits()
+        too_large_limit['max_steady_storage_write_bytes'] = maximum + 1
+        with self.assertRaises(Invalid):
+            compare(record(), too_large_limit)
 
     def test_invalid_types_fields_and_identifiers_fail_closed(self):
         mutations = []

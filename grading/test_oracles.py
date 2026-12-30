@@ -1,13 +1,15 @@
 """Private regression tests on public-safe inputs; no untrusted execution."""
 
+from base64 import b64encode
 from functools import cache
 import json
+import struct
 import unittest
 
 from measurement import canonical
 
 from .demo import scripted
-from .oracles import (LANES, MAX_ACTION, MAX_PROMPT, MAX_REPLY, cases, check)
+from .oracles import (LANES, MAX_ACTION, MAX_PROMPT, MAX_REPLY, Case, cases, check)
 
 
 @cache
@@ -96,6 +98,57 @@ class OracleTests(unittest.TestCase):
             self.assertTrue(solution)
             self.assertTrue(evaluate(case, canonical({'answer': solution})).correct)
             self.assertFalse(evaluate(case, canonical({'answer': solution[1:]})).correct)
+
+    def test_audio_thresholds_extremes_and_exact_indices(self):
+        # Expected indices are calculated from this literal sample sequence,
+        # independently of the production audio oracle.
+        samples = (-32768, -1001, -1000, -999, 0, 999, 1000, 1001, 32767)
+        case = Case('audio', 'hand-built', True, canonical({
+            'sample_hz': 8000,
+            'pcm16le': b64encode(struct.pack('<9h', *samples)).decode('ascii'),
+        }))
+        expected = [0, 1, 2, 6, 7, 8]
+        correct = canonical({'answer': expected})
+        self.assertTrue(evaluate(case, correct, (), (0, 0, 0)).correct)
+        for wrong in ([], expected[::-1], [0, 1, 2, 2, 6, 7, 8],
+                      [False, 1, 2, 6, 7, 8], [0, 1, 2, 5, 6, 7, 8]):
+            with self.subTest(answer=wrong):
+                self.assertFalse(evaluate(case, canonical({'answer': wrong})).correct)
+        self.assertFalse(evaluate(case, correct, (b'{"unexpected":true}',), (0, 0, 0)).correct)
+
+    def test_audio_empty_result(self):
+        samples = (-999, 0, 999, -100, 100)
+        case = Case('audio', 'hand-built-empty', True, canonical({
+            'sample_hz': 8000,
+            'pcm16le': b64encode(struct.pack('<5h', *samples)).decode('ascii'),
+        }))
+        self.assertTrue(evaluate(case, b'{"answer":[]}').correct)
+        self.assertFalse(evaluate(case, b'{"answer":[0,4]}').correct)
+
+    def test_raster_thresholds_across_rows_and_exact_coordinates(self):
+        # Width 4 makes the threshold samples at offsets 3 and 4 straddle rows.
+        pixels = bytes((0, 199, 200, 201, 200, 199, 201, 0, 199, 200, 0, 201))
+        case = Case('raster', 'hand-built', True, canonical({
+            'width': 4, 'height': 3, 'gray8': b64encode(pixels).decode('ascii'),
+        }))
+        expected = [[0, 2], [0, 3], [1, 0], [1, 2], [2, 1], [2, 3]]
+        correct = canonical({'answer': expected})
+        self.assertTrue(evaluate(case, correct, (), (0, 0, 0)).correct)
+        for wrong in ([], expected[::-1], expected + [[2, 3]],
+                      [[False, 2], *expected[1:]],
+                      [[2, 0], *expected[1:]],
+                      [[0, 2], [0, 3], [1, 0], [1, 2], [2, 3], [2, 1]]):
+            with self.subTest(answer=wrong):
+                self.assertFalse(evaluate(case, canonical({'answer': wrong})).correct)
+        self.assertFalse(evaluate(case, correct, (b'{"unexpected":true}',), (0, 0, 0)).correct)
+
+    def test_raster_empty_result(self):
+        pixels = bytes((0, 199, 1, 198, 199, 0))
+        case = Case('raster', 'hand-built-empty', True, canonical({
+            'width': 3, 'height': 2, 'gray8': b64encode(pixels).decode('ascii'),
+        }))
+        self.assertTrue(evaluate(case, b'{"answer":[]}').correct)
+        self.assertFalse(evaluate(case, b'{"answer":[[0,1]]}').correct)
 
     def test_faster_wrong_transition_fails(self):
         case = select('mock')
