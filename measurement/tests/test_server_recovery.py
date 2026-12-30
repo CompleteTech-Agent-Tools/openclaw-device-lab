@@ -41,11 +41,21 @@ def limits():
 class Clock:
     def __init__(self, ticks=(10, 20, 30, 40, 50, 60, 70, 80)):
         self.ticks = iter(ticks)
-        self.last = None
 
     def now(self):
-        self.last = next(self.ticks)
-        return self.last
+        return next(self.ticks)
+
+
+def observation_matches(observation, expected):
+    """Compare every required synthetic field without Python numeric coercion."""
+    if not isinstance(observation, dict):
+        return False
+    return all(
+        key in observation
+        and type(observation[key]) is type(value)
+        and observation[key] == value
+        for key, value in expected.items()
+    )
 
 
 class ScriptedService:
@@ -54,25 +64,37 @@ class ScriptedService:
                 'context': 'ctx-a', 'start_generation': 1, 'loaded': True, 'idle': True}
     MISSING = object()
 
-    def __init__(self, *, state=MISSING, memory=8_000_000_000, deadline=100,
+    def __init__(self, *, state=MISSING, preflight_observation=MISSING,
+                 completion_observation=MISSING, operator_observation=MISSING,
+                 memory=8_000_000_000, deadline=100,
                  ticks=(10, 20, 30, 40, 50, 60, 70, 80)):
         self.state = dict(self.EXPECTED) if state is self.MISSING else state
+        self.observations = {
+            'preflight': preflight_observation,
+            'completion': completion_observation,
+            'operator': operator_observation,
+        }
         self.memory = memory
         self.deadline = deadline
         self.clock = Clock(ticks)
         self.requests = 0
         self.history = []
 
-    def observe(self):
+    def observe(self, point):
+        observation = self.observations[point]
+        if observation is not self.MISSING:
+            if observation is None:
+                return None
+            return dict(observation)
         if self.state is None:
             return None
         return dict(self.state)
 
     def preflight(self):
-        obs = self.observe()
+        obs = self.observe('preflight')
         if obs is None:
             return 'missing_status'
-        if any(obs.get(k) != v for k, v in self.EXPECTED.items()):
+        if not observation_matches(obs, self.EXPECTED):
             return 'state_mismatch'
         record = compare(server_record(memory=self.memory), limits())
         if record['status'] != 'ready':
@@ -87,50 +109,74 @@ class ScriptedService:
             return {'status': 'hold', 'reason': reason}
         self.requests += 1
         self.history.append('dispatch')
-        if restart_during:
+        if restart_during and self.state is not None:
             self.state['start_generation'] += 1
         if interrupt:
-            self.state['idle'] = False
+            if self.state is not None:
+                self.state['idle'] = False
             return {'status': 'held_interrupted'}
         if self.clock.now() >= self.deadline:
             return {'status': 'held_completion_deadline'}
-        # Completion is accepted only when every expected observation still agrees.
-        after = self.observe()
-        if after is None or any(after.get(k) != v for k, v in self.EXPECTED.items()):
+        after = self.observe('completion')
+        if not observation_matches(after, self.EXPECTED):
             return {'status': 'held_completion_state'}
-        self.state['idle'] = True
         return {'status': 'complete'}
 
-    def operator_observe_idle(self):
-        # A separate observation can establish present idleness; it does not
-        # rewrite the earlier attempt's held disposition.
-        return self.state is not None and self.state.get('idle') is True
+    def operator_recheck(self):
+        observation = self.observe('operator')
+        return observation_matches(observation, self.EXPECTED)
 
 
 class ServerRecoveryTests(unittest.TestCase):
     def failed_preflight(self, service, expected):
         self.assertEqual(service.request()['reason'], expected)
         self.assertEqual(service.requests, 0)
+        self.assertEqual(service.history, [])
 
     def test_idle_control_dispatches_once_and_completes(self):
         service = ScriptedService()
         self.assertEqual(service.request(), {'status': 'complete'})
         self.assertEqual(service.requests, 1)
+        self.assertEqual(service.history, ['dispatch'])
 
-    def test_busy_unloaded_wrong_model_and_missing_status_do_not_dispatch(self):
-        for field, value in (('identity', 'other-service'), ('version', 'v2'),
-                             ('model', 'model-b'), ('context', 'ctx-b'),
-                             ('start_generation', 2), ('loaded', False), ('idle', False)):
-            state = dict(ScriptedService.EXPECTED)
-            state[field] = value
-            with self.subTest(field=field):
-                self.failed_preflight(ScriptedService(state=state), 'state_mismatch')
-        self.failed_preflight(ScriptedService(state=None), 'missing_status')
+    def test_invalid_preflight_observations_do_not_dispatch(self):
+        mutations = (
+            ('identity', 'other-service'), ('version', 'v2'), ('model', 'model-b'),
+            ('context', 'ctx-b'), ('start_generation', 2), ('loaded', False),
+            ('idle', False), ('start_generation', True), ('loaded', 1), ('idle', 1),
+        )
+        for field, value in mutations:
+            observation = dict(ScriptedService.EXPECTED)
+            observation[field] = value
+            with self.subTest(field=field, value=value):
+                self.failed_preflight(
+                    ScriptedService(preflight_observation=observation), 'state_mismatch')
+        missing = dict(ScriptedService.EXPECTED)
+        del missing['model']
+        self.failed_preflight(
+            ScriptedService(preflight_observation=missing), 'state_mismatch')
+        self.failed_preflight(ScriptedService(preflight_observation=None), 'missing_status')
 
-    def test_restart_before_request_and_deadline_do_not_dispatch(self):
-        state = dict(ScriptedService.EXPECTED, start_generation=2)
-        self.failed_preflight(ScriptedService(state=state), 'state_mismatch')
-        self.failed_preflight(ScriptedService(deadline=10), 'deadline')
+    def test_state_field_must_match_at_completion_after_one_dispatch(self):
+        for field, value in (('model', 'model-b'), ('start_generation', 2),
+                             ('loaded', False), ('idle', False),
+                             ('start_generation', True), ('loaded', 1)):
+            observation = dict(ScriptedService.EXPECTED)
+            observation[field] = value
+            with self.subTest(field=field, value=value):
+                service = ScriptedService(completion_observation=observation)
+                self.assertEqual(service.request(), {'status': 'held_completion_state'})
+                self.assertEqual(service.requests, 1)
+                self.assertEqual(service.history, ['dispatch'])
+        missing = dict(ScriptedService.EXPECTED)
+        del missing['context']
+        service = ScriptedService(completion_observation=missing)
+        self.assertEqual(service.request()['status'], 'held_completion_state')
+        self.assertEqual(service.requests, 1)
+        self.assertEqual(service.history, ['dispatch'])
+        service = ScriptedService(completion_observation=None)
+        self.assertEqual(service.request()['status'], 'held_completion_state')
+        self.assertEqual(service.requests, 1)
 
     def test_restart_during_request_holds_without_retry_or_promotion(self):
         service = ScriptedService()
@@ -138,20 +184,32 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertEqual(result['status'], 'held_completion_state')
         self.assertEqual(service.requests, 1)
         self.assertEqual(service.history, ['dispatch'])
-        self.assertNotEqual(result['status'], 'complete')
         self.assertNotIn('promote', service.history)
 
-    def test_interruption_stays_held_even_after_operator_sees_idle(self):
-        service = ScriptedService()
+    def test_operator_idle_replacement_cannot_establish_original_recovery(self):
+        replacement = dict(ScriptedService.EXPECTED, identity='replacement-service')
+        service = ScriptedService(operator_observation=replacement)
         result = service.request(interrupt=True)
         self.assertEqual(result['status'], 'held_interrupted')
+        self.assertFalse(service.operator_recheck())
         self.assertEqual(service.requests, 1)
-        service.state['idle'] = True  # independent later operator observation
-        self.assertTrue(service.operator_observe_idle())
+        self.assertEqual(service.history, ['dispatch'])
+        self.assertEqual(result['status'], 'held_interrupted')
+
+    def test_matching_idle_operator_observation_leaves_interruption_held(self):
+        service = ScriptedService(
+            operator_observation=dict(ScriptedService.EXPECTED))
+        result = service.request(interrupt=True)
+        self.assertEqual(result['status'], 'held_interrupted')
+        self.assertTrue(service.operator_recheck())
         self.assertEqual(result['status'], 'held_interrupted')
         self.assertEqual(service.requests, 1)
         self.assertEqual(service.history, ['dispatch'])
-        self.assertNotIn('promote', service.history)
+
+    def test_restart_before_request_and_deadline_do_not_dispatch(self):
+        state = dict(ScriptedService.EXPECTED, start_generation=2)
+        self.failed_preflight(ScriptedService(state=state), 'state_mismatch')
+        self.failed_preflight(ScriptedService(deadline=10), 'deadline')
 
     def test_deadline_expiry_at_completion_holds_single_attempt(self):
         service = ScriptedService(deadline=15, ticks=(10, 20))
