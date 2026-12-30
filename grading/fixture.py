@@ -258,6 +258,7 @@ class Fixture:
         intent = events['before']
         before = intent['event']
         mid, lane = before['measurement_id'], before['data']['lane']
+        action = events['action']['event']['data']
         after = events['after']
         data = after['event']['data']
         failed = data['outcome'] == 'failed'
@@ -270,9 +271,16 @@ class Fixture:
         occupied = result['resources']['occupied_ns']
         reason = 'lane_budget' if failed else None
         last = events['restoration' if failed else 'grade']['digest']
+        prompts = before['data']['inputs']['prompts']
+        expected_binding = _hash(canonical({
+            'synthetic': 'scripted', 'lane': mid, 'inputs': prompts,
+        }))
         if (data['outcome'] not in ('failed', 'completed') or data['origin'] != 'dry_run'
                 or data['reason'] != reason or result['readback'] != data['basis']
                 or canonical(result['observed']) != canonical(_TREATMENT)
+                or action.get('job_id') != mid or action.get('binding') != expected_binding
+                or canonical(action.get('resolved')) != canonical(_TREATMENT)
+                or canonical(before['data']['requested']) != canonical(_TREATMENT)
                 or before['monotonic_ns'] != start or after['event']['monotonic_ns'] != start + occupied
                 or before['clock_id'] != mid.rpartition('.')[0] + '.simulated'
                 or events['next_decision']['event']['data'] != {
