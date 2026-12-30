@@ -84,6 +84,59 @@ def _assert_published_inventory(expected, actual, required_paths):
 
 
 class DocumentationLinkTests(unittest.TestCase):
+    def test_service_modality_and_concurrency_gate(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Worked offline service comparison"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0], object_pairs_hook=_unique_object)
+
+        capabilities = example["build_capabilities"]
+        self.assertEqual(set(capabilities), {"supported_inputs", "max_concurrent_slots", "evidence"})
+        self.assertIs(type(capabilities["supported_inputs"]), list)
+        self.assertTrue(all(type(item) is str for item in capabilities["supported_inputs"]))
+        self.assertIs(type(capabilities["max_concurrent_slots"]), int)
+        self.assertIs(type(capabilities["evidence"]), str)
+
+        intended = example["intended"]
+        self.assertEqual(intended["enabled_inputs"], ["text"])
+        self.assertIs(type(intended["enabled_inputs"]), list)
+        self.assertTrue(all(type(item) is str for item in intended["enabled_inputs"]))
+        self.assertIs(type(intended["total_slots"]), int)
+        self.assertEqual(intended["total_slots"], 1)
+
+        observations = example["observations"]
+        self.assertTrue({"matching", "extra_enabled_input", "unknown_total_concurrency"}.issubset(observations))
+        for name, observation in observations.items():
+            with self.subTest(observation=name):
+                self.assertIs(type(observation["enabled_inputs"]), list)
+                self.assertTrue(all(type(item) is str for item in observation["enabled_inputs"]))
+                self.assertTrue(
+                    type(observation["total_slots"]) is int
+                    or (name == "unknown_total_concurrency" and type(observation["total_slots"]) is str)
+                )
+
+        matching = observations["matching"]
+        self.assertEqual(matching["enabled_inputs"], ["text"])
+        self.assertIs(type(matching["total_slots"]), int)
+        self.assertEqual(matching["total_slots"], 1)
+        for name in ("extra_enabled_input", "unknown_total_concurrency"):
+            self.assertIn("text", observations[name]["enabled_inputs"])
+            self.assertEqual(observations[name]["text_slots"], 1)
+        extra = observations["extra_enabled_input"]
+        self.assertGreater(len(extra["enabled_inputs"]), 1)
+        unknown = observations["unknown_total_concurrency"]
+        self.assertEqual(unknown["total_slots"], "unknown")
+
+        outcomes = example["outcomes"]
+        self.assertIn("allow", outcomes["matching"].lower())
+        for name in ("extra_enabled_input", "unknown_total_concurrency"):
+            with self.subTest(outcome=name):
+                self.assertIn("stop", outcomes[name].lower())
+                self.assertNotIn("allow", outcomes[name].lower())
+
     def test_worked_offline_service_comparison_is_self_consistent(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
         heading = "### Worked offline service comparison"
@@ -91,7 +144,7 @@ class DocumentationLinkTests(unittest.TestCase):
         section = models.split(heading, 1)[1].split("\n### ", 1)[0]
         blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
         self.assertEqual(len(blocks), 1)
-        example = json.loads(blocks[0])
+        example = json.loads(blocks[0], object_pairs_hook=_unique_object)
 
         intended = example["intended"]
         self.assertTrue(intended["offline"])
@@ -104,7 +157,10 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertIn("6.0 GiB available", section)
 
         observations = example["observations"]
-        expected_cases = {"matching", "restarted", "unknown_capability", "busy"}
+        expected_cases = {
+            "matching", "restarted", "unknown_capability", "busy",
+            "extra_enabled_input", "unknown_total_concurrency",
+        }
         self.assertEqual(set(observations), expected_cases)
         matching = observations["matching"]
         restarted = observations["restarted"]
@@ -130,6 +186,9 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertFalse(restarted["busy"])
         self.assertEqual(observations["unknown_capability"]["reject_overlong_input"], "unknown")
         self.assertTrue(observations["busy"]["busy"])
+        self.assertIn("image", observations["extra_enabled_input"]["enabled_inputs"])
+        self.assertEqual(observations["extra_enabled_input"]["text_slots"], 1)
+        self.assertEqual(observations["unknown_total_concurrency"]["total_slots"], "unknown")
 
         outcomes = example["outcomes"]
         self.assertEqual(set(outcomes), expected_cases)
@@ -143,6 +202,9 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertIn("unknown", outcomes["unknown_capability"].lower())
         self.assertIn("stop", outcomes["busy"].lower())
         self.assertIn("busy", outcomes["busy"].lower())
+        for case in ("extra_enabled_input", "unknown_total_concurrency"):
+            self.assertIn("stop", outcomes[case].lower())
+            self.assertNotIn("allow", outcomes[case].lower())
         self.assertIn("shutdown", section.lower())
         self.assertIn("cleanup", section.lower())
 
