@@ -239,6 +239,8 @@ def run_worker(*args):
             [plan],
             [('probe_begin', {'phase': 'probe'})],
             *[[plan, ('event', {'kind': kind})] for kind in ('before', 'after', 'decision')],
+            *[[plan, ('event', {'kind': kind})]
+              for kind in ('deadline_hold', 'drift_hold', 'recovery_hold')],
         ]
         for records in cases:
             with self.subTest(records=records):
