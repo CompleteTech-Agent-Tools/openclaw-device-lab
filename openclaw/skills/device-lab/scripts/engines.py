@@ -267,7 +267,13 @@ def _open(engine, raw, memory):
                     scratch.cleanup()
                     raise
             inputs = session.get_inputs()
-            _need({i.name for i in inputs} in ({'input_ids', 'attention_mask'}, {'input_ids', 'attention_mask', 'token_type_ids'}) and all(i.type == 'tensor(int64)' and len(i.shape) == 2 for i in inputs), 'unsupported_model')
+            input_names = [i.name for i in inputs]
+            _need(len(input_names) in (2, 3) and all(type(name) is str for name in input_names) and
+                  len(set(input_names)) == len(input_names) and
+                  set(input_names) in ({'input_ids', 'attention_mask'},
+                                       {'input_ids', 'attention_mask', 'token_type_ids'}) and
+                  all(i.type == 'tensor(int64)' and len(i.shape) == 2 for i in inputs),
+                  'unsupported_model')
             _need(len(session.get_outputs()) == 1, 'unsupported_model')
             if cuda:
                 return _CudaPredictor(session, inputs, np, scratch)
@@ -291,8 +297,14 @@ def _open(engine, raw, memory):
         _need((type(threads) is int and threads == 1) or
               (type(threads) is str and threads == '1'), 'profile_mismatch')
         inputs = list(compiled.inputs)
-        names = {p.get_any_name() for p in inputs}
-        _need(names in ({'input_ids', 'attention_mask'}, {'input_ids', 'attention_mask', 'token_type_ids'}) and all(str(p.element_type) in ('<Type: \'int64_t\'>', 'i64') and len(p.partial_shape) == 2 for p in inputs), 'unsupported_model')
+        input_names = [p.get_any_name() for p in inputs]
+        _need(len(input_names) in (2, 3) and all(type(name) is str for name in input_names) and
+              len(set(input_names)) == len(input_names) and
+              set(input_names) in ({'input_ids', 'attention_mask'},
+                                   {'input_ids', 'attention_mask', 'token_type_ids'}) and
+              all(str(p.element_type) in ('<Type: \'int64_t\'>', 'i64') and
+                  len(p.partial_shape) == 2 for p in inputs),
+              'unsupported_model')
         _need(len(compiled.outputs) == 1, 'unsupported_model')
         def predict(ids, mask):
             feed = {'input_ids': np.asarray([ids], dtype=np.int64), 'attention_mask': np.asarray([mask], dtype=np.int64)}
