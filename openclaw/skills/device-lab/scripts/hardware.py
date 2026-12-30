@@ -202,11 +202,13 @@ def _cpu_cgroup(src):
     return [value.numerator, value.denominator] if value is not None else None
 
 
-def _cpu_features(src, affinity):
+def _cpu_features(src, affinity, cpuinfo=None):
     # Intersect only fully identified allowed CPUs. Unknown or absent fields never
     # imply instruction support, including on heterogeneous systems.
     allowed = {'sse4_2', 'avx2', 'avx512f', 'neon', 'asimd'}
-    sections = src.read('/proc/cpuinfo').split('\n\n')
+    if cpuinfo is None:
+        cpuinfo = src.read('/proc/cpuinfo')
+    sections = cpuinfo.split('\n\n')
     rows = {}
     for section in sections:
         fields = {}
@@ -228,6 +230,18 @@ def _cpu_features(src, affinity):
     if not affinity or not set(affinity) <= rows.keys():
         raise ValueError('incomplete cpu info')
     return sorted(set.intersection(*(rows[n] for n in affinity)))
+
+
+def _affinity_snapshot(src):
+    """Return an independently validated snapshot of the allowed CPU IDs."""
+    affinity = src.affinity()
+    if (not isinstance(affinity, (list, tuple, set)) or not affinity or
+            any(type(n) is not int or n < 0 for n in affinity)):
+        raise ValueError('invalid affinity')
+    snapshot = frozenset(affinity)
+    if len(snapshot) != len(affinity):
+        raise ValueError('invalid affinity')
+    return snapshot
 
 
 def _gpu(src, root, drm=False):
@@ -293,16 +307,30 @@ def probe(source=None):
         return result
     result['platform']['supported'] = True
     try:
-        affinity = src.affinity()
-        if not isinstance(affinity, (list, tuple, set)) or not affinity or any(type(n) is not int or n < 0 for n in affinity) or len(set(affinity)) != len(affinity):
-            raise ValueError('invalid affinity')
-        result['cpu']['affinity_count'] = len(affinity)
-        try:
-            result['cpu']['features'] = _cpu_features(src, affinity)
-        except (OSError, ValueError, KeyError, UnicodeError):
-            pass
-    except (OSError, ValueError, AttributeError):
+        affinity_before = _affinity_snapshot(src)
+    except (OSError, ValueError, AttributeError, TypeError):
         pass
+    else:
+        result['cpu']['affinity_count'] = len(affinity_before)
+        try:
+            cpuinfo = src.read('/proc/cpuinfo')
+        except (OSError, ValueError, KeyError, UnicodeError, AttributeError):
+            cpuinfo = None
+        try:
+            affinity_after = _affinity_snapshot(src)
+        except (OSError, ValueError, AttributeError, TypeError):
+            result['cpu']['affinity_count'] = None
+            result['cpu']['features'] = None
+        else:
+            if affinity_before != affinity_after:
+                result['cpu']['affinity_count'] = None
+                result['cpu']['features'] = None
+            elif cpuinfo is not None:
+                try:
+                    result['cpu']['features'] = _cpu_features(
+                        src, sorted(affinity_before), cpuinfo)
+                except (OSError, ValueError, KeyError, UnicodeError):
+                    pass
     try:
         limit = src.address_limit()
         if limit is None or (type(limit) is int and limit >= 0):

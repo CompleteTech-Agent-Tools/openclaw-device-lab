@@ -451,6 +451,99 @@ class HardwareTests(unittest.TestCase):
         f.files['/proc/cpuinfo'] = '\n\n'.join('processor: %d\nFeatures: neon asimd' % n for n in range(4))
         self.assertEqual(hardware.probe(f)['cpu']['features'], ['asimd', 'neon'])
 
+    def test_cpu_feature_snapshot_rejects_changed_or_unavailable_affinity(self):
+        class AffinitySource(Fake):
+            def __init__(self, before, after, cpuinfo, arch='x86_64', fail_second=False):
+                super().__init__()
+                self.current = list(before)
+                self.after = after
+                self.calls = 0
+                self.arch = arch
+                self.fail_second = fail_second
+                self.files['/proc/cpuinfo'] = cpuinfo
+
+            def architecture(self): return self.arch
+
+            def affinity(self):
+                self.calls += 1
+                if self.calls == 1:
+                    return self.current
+                if self.fail_second:
+                    raise OSError('affinity unavailable')
+                if self.after == 'invalid':
+                    return [0, True]
+                if isinstance(self.after, list):
+                    # The same object is returned again after being mutated by
+                    # the cpuinfo read. A saved reference would miss the change.
+                    self.current[:] = self.after
+                    return self.current
+                return self.after
+
+            def read(self, path):
+                value = super().read(path)
+                if path == '/proc/cpuinfo' and isinstance(self.after, list):
+                    self.current[:] = self.after
+                return value
+
+        x86 = ('processor: 0\nflags: avx2 sse4_2\n\n'
+               'processor: 1\nflags: avx2 sse4_2\n\n'
+               'processor: 2\nflags: sse4_2\n\n'
+               'processor: 3\nflags: sse4_2')
+        arm = ('processor: 0\nFeatures: neon asimd\n\n'
+               'processor: 1\nFeatures: neon asimd\n\n'
+               'processor: 2\nFeatures: asimd\n\n'
+               'processor: 3\nFeatures: asimd')
+
+        for arch, cpuinfo, stale in (
+                ('x86_64', x86, ['avx2', 'sse4_2']),
+                ('aarch64', arm, ['asimd', 'neon'])):
+            with self.subTest(arch=arch, case='same count substitution'):
+                source = AffinitySource([0, 1], [2, 3], cpuinfo, arch)
+                inventory = hardware.probe(source)
+                self.assertIsNone(inventory['cpu']['affinity_count'])
+                self.assertIsNone(inventory['cpu']['features'])
+                self.assertIsNone(hardware.validate_inventory(inventory))
+                self.assertEqual(inventory['memory']['total_bytes'], 8388608)
+                self.assertEqual(inventory['cpu']['logical_count'], 8)
+
+                stable_unknown = AffinitySource([0, 1], [0, 1], cpuinfo, arch)
+                stable_unknown.files['/proc/cpuinfo'] = PermissionError()
+                unknown = hardware.probe(stable_unknown)
+                self.assertIsNone(unknown['cpu']['features'])
+                self.assertEqual(unknown['cpu']['affinity_count'], 2)
+                self.assertNotEqual(hardware.identity(inventory), hardware.identity(
+                    hardware.probe(AffinitySource([0, 1], [0, 1], cpuinfo, arch))))
+                self.assertEqual(stale, hardware.probe(
+                    AffinitySource([0, 1], [0, 1], cpuinfo, arch))['cpu']['features'])
+
+        # A shared mutable list must be copied on the first observation, before
+        # cpuinfo can change it in place.
+        mutated = AffinitySource([0, 1], [2, 3], x86)
+        original_list = mutated.current
+        mutated.affinity = lambda: original_list
+        inventory = hardware.probe(mutated)
+        self.assertIsNone(inventory['cpu']['affinity_count'])
+        self.assertIsNone(inventory['cpu']['features'])
+        self.assertIsNone(hardware.validate_inventory(inventory))
+
+        for label, after, fail_second in (
+                ('unavailable', [0, 1], True), ('invalid', 'invalid', False)):
+            with self.subTest(case=label):
+                source = AffinitySource([0, 1], after, x86, fail_second=fail_second)
+                inventory = hardware.probe(source)
+                self.assertIsNone(inventory['cpu']['affinity_count'])
+                self.assertIsNone(inventory['cpu']['features'])
+                self.assertIsNone(hardware.validate_inventory(inventory))
+                self.assertEqual(inventory['memory']['available_bytes'], 4194304)
+
+        # Membership is compared as a set: a harmless order change remains a
+        # stable observation and keeps its feature intersection.
+        reordered = AffinitySource([0, 1], [1, 0], x86)
+        inventory = hardware.probe(reordered)
+        self.assertEqual(inventory['cpu']['affinity_count'], 2)
+        self.assertEqual(inventory['cpu']['features'], ['avx2', 'sse4_2'])
+        self.assertIsNone(hardware.validate_inventory(inventory))
+
     def test_cpu_features_require_unambiguous_complete_allowed_records(self):
         f = Fake()
         f.affinity = lambda: [2, 7]
