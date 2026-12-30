@@ -857,3 +857,64 @@ class ProjectionTests(Synthetic):
         reduced = replace(review, confirmations=frozenset(f.confirmations - {dominant_confirmation}))
         self.assertEqual(__import__('json').loads(reopened.project(reduced))['confirmed_frontier'], [1, 3])
         self.assertEqual((f.path / 'events.jsonl').read_bytes(), before)
+
+    def test_withdrawing_dominant_point_reprojects_one_cohort(self):
+        f = self.new('live')
+        f.j.put_raw(b'synthetic:leader-only-binding')
+
+        def complete(positive, occupied_ns, peak_bytes, *, binding=h('binding'), before=None):
+            f.begin(**(before or {}))
+            f.request()
+            f.lease()
+            f.arm_snapshot()
+            f.action(binding=binding)
+            f.send('after', f.result(occupied_ns=occupied_ns, peak_bytes=peak_bytes))
+            f.restore()
+            f.send('grade', grade(verified_positive=positive))
+            f.confirm()
+            f.close('retain')
+            return f.hashes['confirmation']
+
+        leader_confirmation = complete(10, 4_000_000_000, 100,
+                                       binding=h('leader-only-binding'))  # 150 units/minute
+        first_confirmation = complete(8, 4_000_000_000, 200)  # 120; more memory
+        second_confirmation = complete(6, 4_000_000_000, 150)  # 90; less memory
+        complete(5, 4_000_000_000, 250)  # dominated by either alternative
+        complete(1, 4_000_000_000, 500,
+                 before={'device_group': 'independent-group'})
+
+        review = f.review()
+        self.assertEqual(f.view(review)['confirmed_frontier'], [1, 5])
+        tip = f.j.verify()
+        original_bytes = (f.path / 'events.jsonl').read_bytes()
+        records = f.j.records()
+
+        # Missing approval is distinct from a revoked commitment in history.
+        without_leader_approval = replace(
+            review, confirmations=frozenset(review.confirmations - {leader_confirmation}))
+        approval_view = json.loads(f.j.project(without_leader_approval))
+        self.assertEqual(approval_view['confirmed_frontier'], [2, 3, 5])
+        self.assertEqual(approval_view['history'][0]['eligible'], False)
+        self.assertEqual(approval_view['history'][0]['revoked'], False)
+
+        leader_binding = h('leader-only-binding')
+        revoked_leader = replace(review, revoked=frozenset([leader_binding]))
+        revoked_view = json.loads(f.j.project(revoked_leader))
+        self.assertEqual(revoked_view['confirmed_frontier'], [2, 3, 5])
+        self.assertEqual(revoked_view['history'][0]['eligible'], False)
+        self.assertEqual(revoked_view['history'][0]['revoked'], True)
+
+        without_first_alternative = replace(
+            review, confirmations=frozenset(
+                review.confirmations - {leader_confirmation, first_confirmation}))
+        self.assertEqual(json.loads(f.j.project(without_first_alternative))['confirmed_frontier'], [3, 5])
+        self.assertIn(second_confirmation, review.confirmations)
+
+        reopened = Journal(f.base, 'live')
+        self.assertEqual(reopened.verify(), tip)
+        self.assertEqual(json.loads(reopened.project(without_leader_approval))['confirmed_frontier'],
+                         [2, 3, 5])
+        self.assertEqual((f.path / 'events.jsonl').read_bytes(), original_bytes)
+        self.assertEqual(reopened.records(), records)
+        self.assertEqual(json.loads(reopened.project(review))['confirmed_frontier'], [1, 5])
+        self.assertEqual((f.path / 'events.jsonl').read_bytes(), original_bytes)
