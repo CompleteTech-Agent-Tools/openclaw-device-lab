@@ -488,6 +488,67 @@ class HardwareTests(unittest.TestCase):
         f.files['/sys/bus/pci/devices/two/vendor'] = PermissionError()
         self.assertEqual(hardware.probe(f)['gpu']['pci'], {'status': 'unknown', 'counts': None})
 
+    def test_gpu_duplicate_entries_are_ambiguous_per_bus(self):
+        def pci_device(f, name, vendor, cls='0x030000'):
+            root = '/sys/bus/pci/devices/' + name
+            f.files[root + '/class'] = cls
+            f.files[root + '/vendor'] = vendor
+
+        def drm_card(f, name, vendor):
+            f.files['/sys/class/drm/' + name + '/device/vendor'] = vendor
+
+        # A nonadjacent repeated PCI display name makes PCI unknown. The
+        # independently observed DRM card remains available.
+        f = Fake()
+        f.dirs['/sys/bus/pci/devices'] = ['gpu0', 'audio0', 'gpu1', 'gpu0']
+        pci_device(f, 'gpu0', '0x10de')
+        pci_device(f, 'gpu1', '0x10de')
+        pci_device(f, 'audio0', '0x8086', '0x040300')
+        f.dirs['/sys/class/drm'] = ['card0', 'card0-DP-1']
+        drm_card(f, 'card0', '0x8086')
+        result = hardware.probe(f)
+        self.assertIsNone(hardware.validate_inventory(result))
+        self.assertEqual(result['gpu']['pci'], {'status': 'unknown', 'counts': None})
+        self.assertEqual(result['gpu']['drm']['counts']['intel'], 1)
+        self.assertEqual(result['gpu']['backend_status'], 'not_checked')
+
+        # DRM connector names are ignored for duplicate detection. Two distinct
+        # same vendor PCI functions each count once, while PCI and DRM remain
+        # separate, overlapping observations of available hardware.
+        f = Fake()
+        f.dirs['/sys/bus/pci/devices'] = ['gpu0', 'network0', 'gpu1']
+        pci_device(f, 'gpu0', '0x8086')
+        pci_device(f, 'network0', '0x10de', '0x020000')
+        pci_device(f, 'gpu1', '0x8086')
+        f.dirs['/sys/class/drm'] = ['card0', 'card0-HDMI-A-1', 'card1']
+        drm_card(f, 'card0', '0x8086')
+        drm_card(f, 'card1', '0x8086')
+        result = hardware.probe(f)
+        self.assertIsNone(hardware.validate_inventory(result))
+        self.assertEqual(result['gpu']['pci']['counts']['intel'], 2)
+        self.assertEqual(result['gpu']['drm']['counts']['intel'], 2)
+        self.assertEqual(result['gpu']['backend_status'], 'not_checked')
+
+        # Permuting listings does not change the stable capability identity.
+        reordered = Fake()
+        reordered.dirs['/sys/bus/pci/devices'] = ['gpu1', 'gpu0', 'network0']
+        pci_device(reordered, 'gpu0', '0x8086')
+        pci_device(reordered, 'network0', '0x10de', '0x020000')
+        pci_device(reordered, 'gpu1', '0x8086')
+        reordered.dirs['/sys/class/drm'] = ['card1', 'card0-HDMI-A-1', 'card0']
+        drm_card(reordered, 'card0', '0x8086')
+        drm_card(reordered, 'card1', '0x8086')
+        reordered_result = hardware.probe(reordered)
+        self.assertIsNone(hardware.validate_inventory(reordered_result))
+        self.assertEqual(hardware.identity(result), hardware.identity(reordered_result))
+
+        # A repeated DRM card name is ambiguous only for DRM; PCI stays intact.
+        f.dirs['/sys/class/drm'] = ['card0', 'card1', 'card0']
+        self.assertEqual(hardware.probe(f)['gpu']['pci']['counts']['intel'], 2)
+        duplicate_drm = hardware.probe(f)
+        self.assertIsNone(hardware.validate_inventory(duplicate_drm))
+        self.assertEqual(duplicate_drm['gpu']['drm'], {'status': 'unknown', 'counts': None})
+
     def test_synthetic_linux_cpu_and_visible_limits(self):
         f = Fake()
         f.files['/proc/cpuinfo'] = '\n\n'.join(
