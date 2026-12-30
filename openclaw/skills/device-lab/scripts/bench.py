@@ -193,6 +193,17 @@ def deadline(*_):
     raise TimeoutError('invocation_deadline')
 
 
+def write_record(stream, line):
+    """Write one complete sealed line, failing if the stream stops progressing."""
+    offset = 0
+    while offset < len(line):
+        count = stream.write(line[offset:])
+        if type(count) is not int or count <= 0 or count > len(line) - offset:
+            raise OSError('record_write_failed')
+        offset += count
+    stream.flush()
+
+
 def main(args):
     state = initial_state()
     if args in (['--help'], ['-h'], ['baseline', '--help'], ['compare', '--help']):

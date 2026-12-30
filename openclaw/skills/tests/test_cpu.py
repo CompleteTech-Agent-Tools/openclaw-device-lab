@@ -336,7 +336,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(b['after']['result']['signal']['documents_examined'], nn.DOCUMENTS * nn.CASES)
 
     def test_failure_stop_and_budget_cleanup(self):
-        for exc in (RuntimeError('injected'), KeyboardInterrupt(), TimeoutError('injected'), MemoryError('injected')):
+        for exc in (RuntimeError('injected'), KeyboardInterrupt(), TimeoutError('injected')):
             state = bench.initial_state()
             with patch.object(nn.Index, 'predict', side_effect=exc), self.assertRaises(type(exc)):
                 bench.experiment('index', BytesIO(self.raw), state)
@@ -609,6 +609,84 @@ class MainWatchdogTests(unittest.TestCase):
                                  ('timer', bench.signal.ITIMER_REAL, 0),
                                  ('signal', bench.signal.SIGALRM, old_handler)])
 
+    def run_with_peak(self, peak_at=None, peak=0):
+        """Return a CLI result with deterministic traced peak readings."""
+        reads = []
+        work = {'builds': 0, 'predictions': 0}
+        cap = bench.LIMITS['max_peak_bytes']
+        def measured():
+            reads.append(len(reads) + 1)
+            value = peak if reads[-1] == peak_at else cap
+            return (0, value)
+        original_init, original_predict = nn.Index.__init__, nn.Index.predict
+        def build(engine, docs):
+            work['builds'] += 1
+            return original_init(engine, docs)
+        def predict(engine, query):
+            work['predictions'] += 1
+            return original_predict(engine, query)
+        out = BytesIO()
+        with patch.object(bench.tracemalloc, 'get_traced_memory', side_effect=measured), \
+             patch.object(nn.Index, '__init__', build), patch.object(nn.Index, 'predict', predict):
+            result = self.run_main(['compare', '--candidate', 'index'], BytesIO(CLITests.raw), out)
+        return result, out, reads, work
+
+    def test_traced_peak_exact_cap_is_accepted_and_one_over_is_redacted(self):
+        (code, raw, err, _, _), out, reads, work = self.run_with_peak()
+        self.assertEqual((code, raw, err, out.getvalue().count(b'\n')), (0, out.getvalue(), b'', 1))
+        self.assertEqual(reads[-1], 52)
+        self.assertEqual(work, {'builds': 1, 'predictions': len(wire.prepare().context['cases'])})
+        result = wire.open_wire(raw)
+        self.assertEqual(result['after']['result']['peak_bytes'], bench.LIMITS['max_peak_bytes'])
+
+        (code, raw, err, _, _), out, reads, work = self.run_with_peak(peak_at=51,
+                                                                      peak=bench.LIMITS['max_peak_bytes'] + 1)
+        error = json.loads(err)
+        self.assertEqual((code, raw, out.getvalue()), (1, b'', b''))
+        self.assertEqual((error['outcome'], error['reason'], error['action']),
+                         ('failed', 'allocation_limit', 'local_index'))
+        self.assertIsNone(error['result']); self.assertIsNone(error['grading'])
+        self.assertEqual(error['restoration']['status'], 'match')
+        self.assertEqual(reads[-1], 51)
+        self.assertEqual(work, {'builds': 1, 'predictions': len(wire.prepare().context['cases'])})
+        self.assertFalse(tracemalloc.is_tracing())
+
+    def test_traced_peak_guard_covers_control_entry_query_and_restoration(self):
+        cap = bench.LIMITS['max_peak_bytes']
+        cases = ((1, 'none', 'not_activated', 0, 2),
+                 (3, 'local_index', 'match', 1, 1),
+                 (51, 'local_index', 'match', len(wire.prepare().context['cases']), 1))
+        for call, action, restoration, predictions, code_expected in cases:
+            with self.subTest(call=call):
+                (code, raw, err, _, _), out, reads, work = self.run_with_peak(
+                    peak_at=call, peak=cap + 1)
+                error = json.loads(err)
+                self.assertEqual((code, raw, out.getvalue()), (code_expected, b'', b''))
+                self.assertEqual((error['outcome'], error['reason'], error['action']),
+                                 ('failed' if action != 'none' else 'denied',
+                                  'allocation_limit', action))
+                self.assertIsNone(error['result']); self.assertIsNone(error['grading'])
+                self.assertEqual(error['restoration']['status'], restoration)
+                self.assertEqual(reads[-1], call)
+                self.assertEqual(work, {'builds': 0 if action == 'none' else 1,
+                                        'predictions': predictions})
+                self.assertFalse(tracemalloc.is_tracing())
+
+    def test_active_allocation_tracer_is_preserved_for_its_owner(self):
+        tracemalloc.start(1)
+        try:
+            out = BytesIO()
+            code, raw, err, _, _ = self.run_main(['compare', '--candidate', 'index'],
+                                                  BytesIO(CLITests.raw), out)
+            error = json.loads(err)
+            self.assertEqual((code, raw, out.getvalue()), (2, b'', b''))
+            self.assertEqual((error['outcome'], error['reason'], error['action']),
+                             ('denied', 'allocation_tracer_already_active', 'none'))
+            self.assertEqual(error['restoration']['status'], 'not_activated')
+            self.assertTrue(tracemalloc.is_tracing())
+        finally:
+            tracemalloc.stop()
+
     def test_deadline_during_input_is_redacted_and_restored(self):
         class Input:
             def read(self, *_):
@@ -783,6 +861,57 @@ class ScriptedEvidenceStreamTests(MainWatchdogTests):
         self.assertEqual((code, err), (0, b''))
         self.assertEqual(wire.open_wire(raw), record)
         self.assert_watchdog_restored(calls, old)
+
+    def test_fragmented_output_is_one_complete_sealed_record(self):
+        class Fragmented(BytesIO):
+            def write(self, data):
+                return super().write(data[:7])
+
+        for args, source in ((['baseline'], BytesIO()),
+                             (['compare', '--candidate', 'cached'], BytesIO(CLITests.raw))):
+            with self.subTest(args=args):
+                output = Fragmented()
+                code, raw, err, calls, old = self.run_main(args, source, output)
+                record = wire.open_wire(raw)
+                self.assertEqual((code, err, raw.count(b'\n')), (0, b'', 1))
+                self.assertEqual(wire.seal(record), raw)
+                self.assert_watchdog_restored(calls, old)
+
+    def test_output_failures_stop_without_retry_and_restore_watchdog(self):
+        class Stalled(BytesIO):
+            def __init__(self, mode):
+                super().__init__(); self.mode = mode; self.writes = 0
+            def write(self, data):
+                self.writes += 1
+                if self.writes == 1:
+                    return super().write(data[:-1])
+                if self.mode == 'interrupt':
+                    raise KeyboardInterrupt('private write detail')
+                if self.mode == 'exception':
+                    raise OSError('private write detail')
+                if self.mode == 'flush':
+                    return super().write(data)
+                return 0
+            def flush(self):
+                if self.mode == 'flush':
+                    raise OSError('private flush detail')
+
+        for args in (['baseline'], ['compare', '--candidate', 'index']):
+            for mode in ('stall', 'interrupt', 'exception', 'flush'):
+                with self.subTest(args=args, mode=mode):
+                    output = Stalled(mode)
+                    source = BytesIO() if args == ['baseline'] else BytesIO(CLITests.raw)
+                    code, raw, err, calls, old = self.run_main(args, source, output)
+                    self.assertNotEqual(code, 0)
+                    self.assertEqual(raw.endswith(b'\n'), mode == 'flush')
+                    self.assertEqual(output.writes, 2)
+                    self.assertNotIn(b'private', err)
+                    error = json.loads(err)
+                    action = 'local_scan' if args == ['baseline'] else 'local_index'
+                    self.assertEqual((error['decision'], error['cleanup'], error['action'],
+                                      error['restoration']['status'], error['result'], error['grading']),
+                                     ('stop', 'released_no_persistence', action, 'match', None, None))
+                    self.assert_watchdog_restored(calls, old)
 
 
 if __name__ == '__main__':

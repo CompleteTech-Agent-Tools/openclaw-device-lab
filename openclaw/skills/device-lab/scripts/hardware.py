@@ -238,16 +238,23 @@ def _gpu(src, root, drm=False):
     entries = [entry for entry in entries if re.fullmatch(r'card[0-9]+', entry)] if drm else entries
     if not entries:
         return {'status': 'unknown', 'counts': None}
+    seen = {}
     for entry in entries:
         if '/' in entry or entry in ('.', '..'):
             raise ValueError('invalid entry')
+        if entry in seen:
+            if drm or seen[entry]:
+                raise ValueError('duplicate device entry')
+            continue
         base = root + '/' + entry + ('/device' if drm else '')
         if not drm:
             cls = src.read(base + '/class').strip().lower()
             if not re.fullmatch(r'0x[0-9a-f]{6}', cls):
                 raise ValueError('invalid PCI class')
             if not cls.startswith('0x03'):
+                seen[entry] = False
                 continue
+        seen[entry] = True
         vendor = src.read(base + '/vendor').strip().lower()
         if not re.fullmatch(r'0x[0-9a-f]{4}', vendor):
             raise ValueError('invalid vendor')

@@ -14,6 +14,7 @@
 /grading/test_fixture.py -export-ignore
 /grading/test_metrics.py -export-ignore
 /grading/test_oracles.py -export-ignore
+/grading/test_demo.py -export-ignore
 /measurement -export-ignore
 /measurement/README.md -export-ignore
 /measurement/__init__.py -export-ignore
