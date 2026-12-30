@@ -128,6 +128,44 @@ class AdmissionTests(unittest.TestCase):
             with self.subTest(total=total), self.assertRaises(ValueError):
                 admission.validate_dispatch(config, details, total)
 
+    def test_linear_kernel_dispatch_count_matches_batching(self):
+        for backend in ('cuda', 'rocm'):
+            for total, batch, launches in ((1, 8, 1), (8, 4, 2), (10, 4, 3)):
+                variant = backend + '-64'
+                details = {'kernel_backend': backend, 'kernel_variant': variant,
+                           'batch': batch, 'kernel_dispatches': launches,
+                           'kernel_block_size': 64, 'kernel_synchronized': True,
+                           'kernel_parity_verified': True}
+                with self.subTest(backend=backend, total=total, batch=batch):
+                    admission.validate_dispatch({'engine': variant, 'batch': batch}, details, total)
+                    for bad_count in (launches - 1, launches + 1):
+                        bad = dict(details, kernel_dispatches=bad_count)
+                        with self.subTest(kernel_dispatches=bad_count), self.assertRaises(ValueError):
+                            admission.validate_dispatch({'engine': variant, 'batch': batch}, bad, total)
+                    for key, value in (('batch', batch + 1), ('kernel_block_size', 128)):
+                        bad = dict(details, **{key: value})
+                        with self.subTest(field=key), self.assertRaises(ValueError):
+                            admission.validate_dispatch({'engine': variant, 'batch': batch}, bad, total)
+        for total, batch, launches in ((True, 4, 1), (8, True, 2), (8, 4, True)):
+            details = {'kernel_backend': 'cuda', 'kernel_variant': 'cuda-64',
+                       'batch': batch, 'kernel_dispatches': launches,
+                       'kernel_block_size': 64, 'kernel_synchronized': True,
+                       'kernel_parity_verified': True}
+            with self.subTest(total=total, batch=batch, launches=launches), self.assertRaises(ValueError):
+                admission.validate_dispatch({'engine': 'cuda-64', 'batch': batch}, details, total)
+
+    def test_route_rejects_wrong_positive_kernel_count(self):
+        trace = self.invoke('baseline', '--backend', 'cuda', '--device-index', '1')
+        events = [json.loads(line) for line in trace.splitlines()]
+        changed = copy.deepcopy(events)
+        after = next(e['data'] for e in changed if e['kind'] == 'event'
+                     and e['data']['kind'] == 'after' and e['data']['status'] == 'ok')
+        after['result']['details']['kernel_dispatches'] = 2
+        with self.assertRaises(ValueError):
+            admission.validate_route(events[2]['data'],
+                                     [(e['kind'], e['data']) for e in events[:2]],
+                                     [e['data'] for e in changed if e['kind'] == 'event'])
+
     def test_auto_fallback_and_explicit_refusals(self):
         trace = self.invoke('run', '--backend', 'auto', '--device-index', '9',
                             '--trials', '0')
