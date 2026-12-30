@@ -29,6 +29,8 @@ FILES = ('core', 'search', 'model', 'kernels', 'system_tuning', 'worker', 'tune'
          'host_trials', 'host_bridge', 'host_controls', 'host_supervisor', 'host_service',
          'host_authority')
 GOOD_STOPS = ('trial_limit', 'plateau', 'space_exhausted')
+SEARCH_EVENT_KINDS = ('before', 'after', 'decision')
+HOLD_EVENT_KINDS = ('deadline_hold', 'drift_hold', 'recovery_hold')
 MAX_LOG = 32 * 1024 * 1024
 
 
@@ -233,6 +235,9 @@ def replay(stream, expected_tip):
     if expected_tip is not None:
         require(expected_tip == chain.tip, 'tip_mismatch')
     if report is None:
+        require(all(type(event.get('kind')) is str and
+                    event['kind'] in SEARCH_EVENT_KINDS + HOLD_EVENT_KINDS
+                    for event in events), 'invalid_record')
         emit(dict(status='incomplete_hold', records=chain.seq, tip=chain.tip,
                   last_event=events[-1]['kind'] if events else None,
                   recommendation=None, deployed=False))
