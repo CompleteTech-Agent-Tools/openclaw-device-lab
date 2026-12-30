@@ -893,6 +893,85 @@ class FixtureTests(unittest.TestCase):
             self.assertEqual(sum(r['occupied_ns'] for r in rows), sum(rollup[k]['occupied_ns'] for k in LANES))
             self.assertEqual([r['verified_positive'] for r in rows if r['outcome'] == 'failed'], [None, None])
 
+    def _complete_with_durations(self, run, direct_ns, fresh_ns):
+        """Complete a pair with synthetic per-lane costs and a wrong positive."""
+        host = Fixture(self.journal, run=run)
+        tick = 0
+        for duration in (direct_ns, fresh_ns):
+            for ordinal in range(16):
+                data = scripted(host.prompt(), tick)
+                if ordinal == 0:
+                    data['reply'] = canonical({'answer': []})
+                span = data['span']
+                data['span'] = replace(span, end_ns=tick + duration,
+                                       recovery_ns=span.recovery_ns + duration - span.occupied_ns)
+                tick += duration
+                host.record(**data)
+        return host
+
+    def _budget_stop_for_lane(self, run, lane, completed_direct_ns=1_000_000_000):
+        host = Fixture(self.journal, run=run)
+        if lane == LANES[1]:
+            tick = 0
+            for _ in range(16):
+                tick = self._record_duration(host, tick, completed_direct_ns)
+        else:
+            tick = 0
+        with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+            self._record_duration(host, tick, 80_000_000_000)
+        self._assert_budget_stop(host, 80_000_000_000, 1)
+
+    def _assert_opposed_history_and_pair(self, stop_lane, completed_durations, final_durations,
+                                         history_winner, pair_winner):
+        self._complete_with_durations(10, *completed_durations)
+        for run in (11, 12):
+            self._budget_stop_for_lane(run, stop_lane, completed_durations[0])
+        self._reopen()
+        current = self._complete_with_durations(13, *final_durations)
+        tip = self.journal.verify()
+        encoded = current.report()
+        self.assertEqual(current.report(), encoded)
+        self.journal.verify(expected_tip=tip)
+        report = json.loads(encoded)
+        history = report['comparison_history']
+        pair_rates = [Fraction(*report[lane]['vu_per_min_ratio']) for lane in LANES]
+        history_rates = [Fraction(*history[lane]['vu_per_min_ratio']) for lane in LANES]
+        expected_pair_rates = [Fraction(60_000_000_000 * 13, duration * 16)
+                               for duration in final_durations]
+        self.assertEqual(pair_rates, expected_pair_rates)
+        self.assertEqual(LANES[0] if pair_rates[0] > pair_rates[1] else LANES[1], pair_winner)
+        self.assertEqual(LANES[0] if history_rates[0] > history_rates[1] else LANES[1], history_winner)
+        self.assertEqual([report[lane]['verified_positive'] for lane in LANES], [13, 13])
+        self.assertEqual([report[lane]['negative_failures'] for lane in LANES], [0, 0])
+        self.assertEqual([history[lane]['budget_failures'] for lane in LANES],
+                         [2, 0] if stop_lane == LANES[0] else [0, 2])
+        self.assertEqual([history[lane]['failed_occupied_ns'] for lane in LANES],
+                         [160_000_000_000, 0] if stop_lane == LANES[0] else [0, 160_000_000_000])
+        if stop_lane == LANES[0]:
+            expected_work, expected_time, expected_attempts = (26, 26), (192_000_000_000, 64_000_000_000), (4, 2)
+        else:
+            expected_work, expected_time, expected_attempts = (54, 26), (192_000_000_000, 224_000_000_000), (4, 4)
+        expected_history_rates = [Fraction(60_000_000_000 * work, occupied)
+                                  for work, occupied in zip(expected_work, expected_time, strict=True)]
+        self.assertEqual(history_rates, expected_history_rates)
+        self.assertEqual([history[lane]['verified_positive'] for lane in LANES], list(expected_work))
+        self.assertEqual([history[lane]['occupied_ns'] for lane in LANES], list(expected_time))
+        self.assertEqual([history[lane]['attempts'] for lane in LANES], list(expected_attempts))
+        self.assertEqual(Fraction(*report['fresh_minus_direct_vu_per_min_ratio']),
+                         pair_rates[1] - pair_rates[0])
+        self.assertEqual(Fraction(*history['fresh_minus_direct_vu_per_min_ratio']),
+                         history_rates[1] - history_rates[0])
+
+    def test_latest_direct_wins_while_history_favors_fresh_after_direct_stops(self):
+        self._assert_opposed_history_and_pair(
+            LANES[0], (1_000_000_000, 2_000_000_000), (1_000_000_000, 2_000_000_000),
+            LANES[1], LANES[0])
+
+    def test_latest_fresh_wins_while_history_favors_direct_after_fresh_stops(self):
+        self._assert_opposed_history_and_pair(
+            LANES[1], (3_000_000_000, 2_000_000_000), (3_000_000_000, 2_000_000_000),
+            LANES[0], LANES[1])
+
     def _historical_aggregate_fault(self, fault):
         """Write a hash-valid bad historical aggregate, then export a later pair."""
         from contextlib import redirect_stdout
