@@ -32,6 +32,7 @@ _CRASH = '''
 import json, os
 from measurement import Journal, journal
 stage = sys.argv[3]
+realm = sys.argv[4] if len(sys.argv) > 4 else 'fixture'
 write = journal._append_bytes
 def interrupt(root, blob):
     if stage == 'partial':
@@ -42,7 +43,7 @@ def interrupt(root, blob):
         raise ValueError(stage)
     os._exit(73)
 journal._append_bytes = interrupt
-Journal(sys.argv[2], 'fixture').append(json.load(sys.stdin))
+Journal(sys.argv[2], realm).append(json.load(sys.stdin))
 '''
 
 # Stop only the fixture writer, after replacement and before syncing the raw name.
@@ -665,6 +666,68 @@ class DurabilityTests(Synthetic):
                 self.assertEqual(f.row()['stage'], 'dispatched')
                 self.assertIsNone(f.row()['outcome'])
                 self.assertIsNone(f.row()['occupied_ns'])
+
+    def test_pending_restoration_and_recovery_events_replay_only_after_recover(self):
+        # The payload may change the state that permits later events. Cold replay
+        # must remain unavailable until the exact pending bytes are completed.
+        for pending_kind, stage in (('restoration', 'partial'),
+                                    ('restoration', 'synced'),
+                                    ('recovery', 'partial'),
+                                    ('recovery', 'synced')):
+            with self.subTest(pending=pending_kind, stage=stage):
+                f = self.new('live')
+                f.dispatch()
+                f.send('after', f.result())
+                if pending_kind == 'recovery':
+                    f.restore('mismatch')
+                    payload = {'clearance': h('clearance'), 'proof': h('restore'),
+                               'readback': h('entry')}
+                else:
+                    payload = {'status': 'mismatch', 'readback': h('readback'),
+                               'proof': h('restore')}
+                event = f.event(pending_kind, payload)
+                original_head = f.j.verify()
+                self.child(_CRASH, f.base, stage, f.realm, stdin=canonical(event), expected=73)
+                cold = Journal(f.base, f.realm)
+                snapshot = files(f.path)
+                for operation in (cold.verify, cold.records, cold.project):
+                    with self.subTest(operation=operation.__name__):
+                        with self.assertRaises(Interrupted):
+                            operation()
+                    self.assertEqual(files(f.path), snapshot)
+
+                recovered = cold.recover()
+                records = cold.records()
+                self.assertEqual(records[-1]['event'], event)
+                self.assertEqual(records[-1]['event']['producer'], event['producer'])
+                self.assertEqual(cold.recover(), recovered)
+                self.assertEqual(cold.append(event), recovered)
+                self.assertEqual(cold.records(), records)
+                row = json.loads(cold.project())['history'][0]
+                self.assertEqual(row['occupied_ns'], 2_000_000_000)
+                self.assertEqual(row['peak_bytes'], 500)
+                self.assertEqual(row['stage'], 'quarantined' if pending_kind == 'restoration'
+                                 else 'recovered_abort')
+                self.assertNotEqual(original_head, recovered)
+                f.last = recovered
+                f.n += 1  # The child appended the pending event at the prior counter.
+                with self.assertRaises(Invalid):
+                    f.send('grade', grade())
+                with self.assertRaises(Invalid):
+                    f.close('retain')
+                f.begin()
+                f.request()
+                with self.assertRaises(Invalid):
+                    f.lease()
+
+        # Matching restoration is the control: replay stays byte-identical
+        # across a cold interpreter and is eligible for ordinary assessment.
+        f = self.new()
+        f.dispatch()
+        f.send('after', f.result())
+        f.restore('match')
+        warm = f.j.project()
+        self.assertEqual(self.child(_REBUILD, f.base, f.j.verify()), warm)
 
     def test_damaged_prepared_record_with_empty_tail_is_integrity_failure(self):
         # Each mutation is made after a real durable prepare and before any
