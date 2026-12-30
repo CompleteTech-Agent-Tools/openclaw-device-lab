@@ -334,6 +334,61 @@ class ModelTests(unittest.TestCase):
             with self.subTest(manifest=invalid.index(manifest)), self.assertRaises(ValueError):
                 model.private_plan(manifest)
 
+    def test_private_manifest_isolation_across_all_groups(self):
+        weights = [[0] * model.FEATURES for _ in range(model.CLASSES)]
+        for i in range(model.CLASSES):
+            weights[i][i] = i + 1
+        cases = {
+            'baseline': [{'tokens': [0, 0, 1], 'label': 0}],
+            'dev': [{'tokens': [2, 2, 3], 'label': 1}],
+            'confirm-1': [{'tokens': [4, 4, 5], 'label': 2}],
+            'confirm-2': [{'tokens': [4, 5, 5], 'label': 3}],
+        }
+        manifest = {'schema': 'device-lab/linear/1', 'weights': weights, 'cases': cases}
+        base, _ = model.private_plan(manifest)
+
+        # Token order is immaterial to isolation, but repeated-token counts
+        # are material. Distinct multiplicities remain valid in each group.
+        measured = model.private_measure(manifest, base, 'baseline', 17)
+        self.assertEqual(measured['total'], 1)
+        long_case = copy.deepcopy(manifest)
+        long_case['cases']['confirm-2'] = [{'tokens': [8] * 64, 'label': 3}]
+        self.assertEqual(model.private_measure(long_case, base, 'confirm-2', 17)['total'], 1)
+
+        # A reordered copy of a sequence is still a duplicate across groups,
+        # including when its label differs.
+        for source, destination in (('confirm-1', 'confirm-2'), ('dev', 'confirm-2')):
+            bad = copy.deepcopy(manifest)
+            bad['cases'][destination] = [
+                {'tokens': list(reversed(bad['cases'][source][0]['tokens'])), 'label': 3}]
+            with self.subTest(source=source, destination=destination):
+                with self.assertRaises(ValueError):
+                    model.private_plan(bad)
+
+        duplicate = copy.deepcopy(manifest)
+        duplicate['cases']['confirm-2'].append(
+            {'tokens': [5, 4, 5], 'label': 0})
+        with self.assertRaises(ValueError):
+            model.private_plan(duplicate)
+
+        # Both planning and measurement validate every supplied group before
+        # execution, even if the malformed group is not the requested split.
+        malformed = copy.deepcopy(manifest)
+        malformed['cases']['confirm-2'][0]['tokens'] = [8] * 65
+        with self.assertRaises(ValueError):
+            model.private_plan(malformed)
+        with patch.object(model, '_run') as run:
+            with self.assertRaises(ValueError):
+                model.private_measure(malformed, base, 'baseline', 17)
+            run.assert_not_called()
+
+        # An absent confirmation is an error, never a fallback to another
+        # supplied confirmation cohort.
+        with patch.object(model, '_run') as run:
+            with self.assertRaises(ValueError):
+                model.private_measure(manifest, base, 'confirm-3', 17)
+            run.assert_not_called()
+
     def test_invalid_values(self):
         base, _ = model.plan()
         for config in ({**base, 'batch': True}, {**base, 'context': 3},
