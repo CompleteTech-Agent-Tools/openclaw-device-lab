@@ -73,8 +73,20 @@ class Routes:
                 require(text(v['scope']) and self.sources and set(self.sources) <= self.graph.keys())
             else:
                 require(text(v))
+        # Resolve every reference before dereferencing it so malformed bindings
+        # fail through require() as a controlled Hold rather than KeyError.
+        targets = list(self.alias.values())
+        require(all(text(task) and '/' not in task for task in targets) and
+                set(self.alias) <= self.graph.keys() and
+                set(targets) <= self.graph.keys(),
+                'unbound equivalent request')
         for k, task in self.alias.items():
-            require(task not in self.alias and self.graph[k] == self.graph[task])
+            # A source with its own condition must not borrow another task's
+            # condition. Conditionless requests may still inherit the target's
+            # requirements, which is the purpose of an equivalent request.
+            require(k not in self.conditions, 'conditional request cannot be aliased')
+            require(task not in self.alias and self.graph[k] == self.graph[task],
+                    'invalid equivalent request')
         require(self.production in self.scopes and self.plugin_action in self.actions and
                 self.plugin_tasks and set(self.plugin_tasks) <= self.graph.keys())
         self.producer = {}
