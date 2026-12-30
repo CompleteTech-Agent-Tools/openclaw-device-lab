@@ -40,6 +40,106 @@ def supplied_gguf(path):
                   for split in ('baseline', 'dev', 'confirm-1')}}
 
 
+class ProfileDispatch(unittest.TestCase):
+    """Exercise dispatcher routing without invoking adapter implementations."""
+
+    def test_missing_profile_uses_generated_plan_and_measure_only(self):
+        plan, result = ('generated-plan', {'generated': ['only']}), {'generated': 'measurement'}
+        with patch.object(profiles.model, 'plan', return_value=plan) as generated_plan, \
+                patch.object(profiles.model, 'measure', return_value=result) as generated_measure, \
+                patch.object(profiles.model, 'private_plan') as private_plan, \
+                patch.object(profiles.model, 'private_measure') as private_measure, \
+                patch.object(profiles.ADAPTERS['device-lab/gguf/1'], 'plan') as gguf_plan, \
+                patch.object(profiles.ADAPTERS['device-lab/gguf/1'], 'measure') as gguf_measure, \
+                patch.object(profiles.ADAPTERS['device-lab/onnx-classifier/1'], 'plan') as onnx_plan, \
+                patch.object(profiles.ADAPTERS['device-lab/onnx-classifier/1'], 'measure') as onnx_measure:
+            self.assertIs(profiles.plan(None, cuda=True, rocm=True), plan)
+            config = {'opaque': object()}
+            self.assertIs(profiles.measure(None, config, 'confirm-7', 91), result)
+        generated_plan.assert_called_once_with(cuda=True, rocm=True)
+        generated_measure.assert_called_once_with(config, 'confirm-7', 91)
+        for mock in (private_plan, private_measure, gguf_plan, gguf_measure, onnx_plan, onnx_measure):
+            mock.assert_not_called()
+
+    def test_linear_private_dispatch_forwards_full_manifest_and_options(self):
+        manifest = supplied_model()
+        plan, result = ('private-plan', {'private': 'sentinel'}), {'private': 'measurement'}
+        with patch.object(profiles.model, 'private_plan', return_value=plan) as private_plan, \
+                patch.object(profiles.model, 'private_measure', return_value=result) as private_measure, \
+                patch.object(profiles.model, 'plan') as generated_plan, \
+                patch.object(profiles.model, 'measure') as generated_measure, \
+                patch.object(profiles.ADAPTERS['device-lab/gguf/1'], 'plan') as gguf_plan, \
+                patch.object(profiles.ADAPTERS['device-lab/gguf/1'], 'measure') as gguf_measure, \
+                patch.object(profiles.ADAPTERS['device-lab/onnx-classifier/1'], 'plan') as onnx_plan, \
+                patch.object(profiles.ADAPTERS['device-lab/onnx-classifier/1'], 'measure') as onnx_measure:
+            self.assertIs(profiles.plan(manifest, cuda=True, rocm=True), plan)
+            config = {'custom': ['sentinel']}
+            self.assertIs(profiles.measure(manifest, config, 'confirm-3', 77), result)
+        private_plan.assert_called_once_with(manifest, cuda=True, rocm=True)
+        private_measure.assert_called_once_with(manifest, config, 'confirm-3', 77)
+        for mock in (generated_plan, generated_measure, gguf_plan, gguf_measure, onnx_plan, onnx_measure):
+            mock.assert_not_called()
+
+    def test_named_adapters_get_manifest_and_measurement_arguments(self):
+        for schema, adapter in profiles.ADAPTERS.items():
+            with self.subTest(schema=schema):
+                manifest = {'schema': schema, 'opaque': object()}
+                plan, result = (schema, 'plan-sentinel'), (schema, 'measure-sentinel')
+                config = {'configuration': object()}
+                other = next(value for key, value in profiles.ADAPTERS.items() if key != schema)
+                with patch.object(adapter, 'plan', return_value=plan) as adapter_plan, \
+                        patch.object(adapter, 'measure', return_value=result) as adapter_measure, \
+                        patch.object(other, 'plan') as other_plan, \
+                        patch.object(other, 'measure') as other_measure, \
+                        patch.object(profiles.model, 'plan') as generated_plan, \
+                        patch.object(profiles.model, 'measure') as generated_measure, \
+                        patch.object(profiles.model, 'private_plan') as private_plan, \
+                        patch.object(profiles.model, 'private_measure') as private_measure:
+                    self.assertIs(profiles.plan(manifest, cuda=False, rocm=False), plan)
+                    self.assertIs(profiles.measure(manifest, config, 'dev', 29), result)
+                adapter_plan.assert_called_once_with(manifest)
+                adapter_measure.assert_called_once_with(manifest, config, 'dev', 29)
+                for mock in (other_plan, other_measure, generated_plan, generated_measure,
+                             private_plan, private_measure):
+                    mock.assert_not_called()
+
+    def test_invalid_profiles_and_adapter_failures_never_fall_back_or_retry(self):
+        gguf, onnx = profiles.ADAPTERS['device-lab/gguf/1'], profiles.ADAPTERS['device-lab/onnx-classifier/1']
+        invalid = ('not a manifest', [], 0, {'schema': 'unknown/1'})
+        with patch.object(profiles.model, 'plan') as generated_plan, \
+                patch.object(profiles.model, 'measure') as generated_measure, \
+                patch.object(profiles.model, 'private_plan') as private_plan, \
+                patch.object(profiles.model, 'private_measure') as private_measure, \
+                patch.object(gguf, 'plan') as gguf_plan, patch.object(gguf, 'measure') as gguf_measure, \
+                patch.object(onnx, 'plan') as onnx_plan, patch.object(onnx, 'measure') as onnx_measure:
+            for profile in invalid:
+                with self.subTest(profile=profile), self.assertRaises(ValueError):
+                    profiles.plan(profile, cuda=False)
+                with self.subTest(profile=profile), self.assertRaises(ValueError):
+                    profiles.measure(profile, {}, 'dev', 17)
+            for mock in (generated_plan, generated_measure, private_plan, private_measure,
+                         gguf_plan, gguf_measure, onnx_plan, onnx_measure):
+                mock.assert_not_called()
+
+        for schema, adapter, other in (('device-lab/gguf/1', gguf, onnx),
+                                       ('device-lab/onnx-classifier/1', onnx, gguf)):
+            manifest = {'schema': schema, 'opaque': object()}
+            with self.subTest(schema=schema), \
+                    patch.object(adapter, 'plan', side_effect=RuntimeError('adapter plan failed')) as failed_plan, \
+                    patch.object(adapter, 'measure', side_effect=RuntimeError('adapter measure failed')) as failed_measure, \
+                    patch.object(other, 'plan') as other_plan, patch.object(other, 'measure') as other_measure, \
+                    patch.object(profiles.model, 'plan') as generated_plan, \
+                    patch.object(profiles.model, 'measure') as generated_measure:
+                with self.assertRaisesRegex(RuntimeError, 'adapter plan failed'):
+                    profiles.plan(manifest, cuda=False)
+                with self.assertRaisesRegex(RuntimeError, 'adapter measure failed'):
+                    profiles.measure(manifest, {}, 'dev', 17)
+                failed_plan.assert_called_once_with(manifest)
+                failed_measure.assert_called_once_with(manifest, {}, 'dev', 17)
+                for mock in (other_plan, other_measure, generated_plan, generated_measure):
+                    mock.assert_not_called()
+
+
 class RecordingStream(BytesIO):
     def __init__(self, raw=b''):
         super().__init__(raw)

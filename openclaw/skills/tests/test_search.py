@@ -287,7 +287,7 @@ class SearchTests(unittest.TestCase):
         # keeping a second implementation or a large literal event stream.
         old = search({'x': 1}, {'x': [1, 2, 3]}, measured, strategy='coverage',
                      max_trials=2, clock=Ticks())
-        self.assertEqual(old['plan'].pop('cohort_policy'), 'run/1')
+        self.assertEqual(old['plan'].pop('cohort_policy'), 'run/2')
         reused = hashlib.sha256(b'confirm-2').hexdigest()
         old['trials'][0]['samples'][-1]['result']['case_digest'] = reused
         for event in old['events']:
@@ -303,6 +303,97 @@ class SearchTests(unittest.TestCase):
         self.assertFalse(verify_report(old, allow_legacy=True))
         with self.assertRaises(ValueError):
             self.run_search(strategy='coverage', cohort_policy='unknown')
+
+    def test_rejection_plateau_resets_only_on_confirmed_promotion(self):
+        # x=2 is a confirmed win; later neighbors are rejected. With plateau=2,
+        # seeing three trials proves that the win cleared the earlier miss.
+        def measured(c, s, seed, timeout):
+            r = runner(c, s, seed, timeout)
+            r['elapsed_ns'] = 80 if c['x'] == 2 else 100
+            return r
+
+        for strategy in ('classic', 'coverage'):
+            with self.subTest(strategy=strategy):
+                callbacks = []
+                report = search({'x': 1}, {'x': [1, 2, 3, 4, 5]}, measured,
+                                strategy=strategy, clock=Ticks(), plateau=2,
+                                max_trials=3, on_event=callbacks.append)
+                expected = ([{'x': 2}, {'x': 1}, {'x': 3}] if strategy == 'classic'
+                            else [{'x': 2}, {'x': 3}, {'x': 4}])
+                self.assertEqual([t['candidate'] for t in report['trials']], expected)
+                self.assertEqual([t['decision'] for t in report['trials']],
+                                 ['promote', 'reject', 'reject'])
+                self.assertEqual([t['after'] for t in report['trials']],
+                                 [{'x': 2}, {'x': 2}, {'x': 2}])
+                self.assertEqual(report['stop'], 'plateau')
+                decisions = [e for e in callbacks if e['kind'] == 'decision']
+                self.assertEqual([(e['trial'], e['decision'], e['reason']) for e in decisions],
+                                 [(0, 'baseline', 'ok'), (1, 'promote', 'confirmed_gain'),
+                                  (2, 'reject', 'insufficient_gain'),
+                                  (3, 'reject', 'insufficient_gain')])
+                if strategy == 'coverage':
+                    self.assertEqual(report['coverage']['x']['deferred'],
+                                     [{'value': 5, 'reason': 'plateau'}])
+                encoded = json.dumps(report, sort_keys=True)
+                replayed = json.loads(encoded)
+                self.assertTrue(verify_report(replayed))
+                edited = copy.deepcopy(replayed)
+                edited['stop'] = 'trial_limit'
+                self.assertFalse(verify_report(edited))
+                invented = copy.deepcopy(replayed)
+                invented['trials'].append(copy.deepcopy(invented['trials'][-1]))
+                self.assertFalse(verify_report(invented))
+
+    def test_failed_confirmation_counts_toward_plateau_and_limits_win_tie(self):
+        def measured(c, s, seed, timeout):
+            r = runner(c, s, seed, timeout)
+            r['elapsed_ns'] = 60 if c['x'] == 3 else (80 if c['x'] == 2 else 100)
+            if s == 'confirm-2':
+                r['correct'] = 3
+            return r
+
+        callbacks = []
+        report = search({'x': 1}, {'x': [1, 2, 3, 4]}, measured,
+                        strategy='coverage', clock=Ticks(), plateau=2,
+                        max_trials=3, on_event=callbacks.append)
+        self.assertEqual([t['candidate'] for t in report['trials']],
+                         [{'x': 2}, {'x': 3}, {'x': 4}])
+        self.assertEqual([t['reason'] for t in report['trials']],
+                         ['confirmed_gain', 'quality_failed', 'insufficient_gain'])
+        self.assertEqual([t['after'] for t in report['trials']],
+                         [{'x': 2}, {'x': 2}, {'x': 2}])
+        self.assertEqual(report['stop'], 'plateau')
+        decisions = [e for e in callbacks if e['kind'] == 'decision']
+        self.assertEqual([e['decision'] for e in decisions],
+                         ['baseline', 'promote', 'reject', 'reject'])
+        self.assertEqual(report['coverage']['x']['deferred'], [])
+        self.assertTrue(verify_report(json.loads(json.dumps(report))))
+
+    def test_plateau_space_exhaustion_and_incumbent_failure_stops(self):
+        def rejected(c, s, seed, timeout):
+            r = runner(c, s, seed, timeout)
+            r['elapsed_ns'] = 100
+            return r
+
+        # A finite neighborhood ends before reaching the requested threshold.
+        exhausted = search({'x': 1}, {'x': [1, 2]}, rejected,
+                           clock=Ticks(), plateau=3)
+        self.assertEqual([t['candidate'] for t in exhausted['trials']], [{'x': 2}])
+        self.assertEqual(exhausted['stop'], 'space_exhausted')
+        self.assertTrue(verify_report(json.loads(json.dumps(exhausted))))
+
+        def incumbent_fails(c, s, seed, timeout):
+            if c['x'] == 1 and s == 'dev':
+                return {'error': 'unavailable', 'restored': True, 'elapsed_ns': 1}
+            return runner(c, s, seed, timeout)
+
+        stopped = search({'x': 1}, {'x': [1, 2, 3]}, incumbent_fails,
+                         clock=Ticks(), plateau=1)
+        self.assertEqual(stopped['stop'], 'incumbent_runner_error')
+        self.assertEqual(len(stopped['trials']), 1)
+        self.assertEqual(stopped['trials'][0]['decision'], 'stop')
+        self.assertEqual(stopped['trials'][0]['after'], {'x': 1})
+        self.assertTrue(verify_report(json.loads(json.dumps(stopped))))
 
     def test_coverage_repeated_dev_and_fresh_confirmation_are_valid(self):
         r = self.run_search(strategy='coverage')
@@ -477,6 +568,95 @@ class SearchTests(unittest.TestCase):
                 self.assertEqual(after['status'], 'budget_exhausted')
                 self.assertIsNone(after['result'])
                 self.assertTrue(verify_report(json.loads(json.dumps(r))))
+
+    def test_coverage_counts_dispatch_even_when_result_is_none(self):
+        base = {'engine': 0, 'memory': 0}
+        space = {'engine': [0, 1], 'memory': [0, 1]}
+
+        def run_case(expire_before_dispatch):
+            calls = []
+
+            def measured(config, split, seed, timeout):
+                calls.append((config.copy(), split, seed))
+                if config['engine'] == 1 and split == 'dev':
+                    return None
+                return dict(elapsed_ns=100, correct=1, total=1, peak_bytes=1,
+                            effective=config,
+                            case_digest=hashlib.sha256(split.encode()).hexdigest(),
+                            restored=True, details={})
+
+            if expire_before_dispatch:
+                # Start, baseline and incumbent dev take seven reads. Candidate
+                # dev's pre-dispatch read follows its `before` event.
+                clock = SequenceClock([0, 1, 2, 3, 4, 5, 6, 7,
+                                       1_000_000_000, 1_000_000_000])
+            else:
+                clock = Ticks()
+            report = search(base, space, measured, strategy='coverage',
+                            seconds=1, max_trials=1, clock=clock)
+            return report, calls
+
+        dispatched, calls = run_case(False)
+        self.assertEqual(calls, [
+            ({'engine': 0, 'memory': 0}, 'baseline', 17),
+            ({'engine': 0, 'memory': 0}, 'dev', 17),
+            ({'engine': 1, 'memory': 0}, 'dev', 17),
+        ])
+        self.assertEqual(dispatched['stop'], 'quarantine')
+        self.assertEqual(dispatched['coverage']['engine']['attempted'], [1])
+        self.assertEqual(dispatched['coverage']['engine']['deferred'], [])
+        self.assertEqual(dispatched['coverage']['memory']['attempted'], [])
+        self.assertEqual(dispatched['coverage']['memory']['deferred'],
+                         [{'value': 1, 'reason': 'quarantine'}])
+        self.assertTrue(verify_report(json.loads(json.dumps(dispatched, sort_keys=True))))
+
+        timed_out, calls = run_case(True)
+        self.assertEqual(calls, [
+            ({'engine': 0, 'memory': 0}, 'baseline', 17),
+            ({'engine': 0, 'memory': 0}, 'dev', 17),
+        ])
+        self.assertEqual(timed_out['stop'], 'budget_exhausted')
+        self.assertEqual(timed_out['coverage']['engine']['attempted'], [])
+        self.assertEqual(timed_out['coverage']['engine']['deferred'],
+                         [{'value': 1, 'reason': 'budget_exhausted'}])
+        self.assertEqual(timed_out['coverage']['memory']['attempted'], [])
+        self.assertEqual(timed_out['coverage']['memory']['deferred'],
+                         [{'value': 1, 'reason': 'budget_exhausted'}])
+        self.assertTrue(verify_report(json.loads(json.dumps(timed_out, sort_keys=True))))
+
+        altered = copy.deepcopy(dispatched)
+        altered['coverage']['engine']['attempted'] = []
+        self.assertFalse(verify_report(altered))
+        altered = copy.deepcopy(timed_out)
+        altered['coverage']['engine']['attempted'] = [1]
+        self.assertFalse(verify_report(altered))
+
+    def test_run_one_and_unversioned_none_reports_keep_result_based_coverage(self):
+        base = {'engine': 0, 'memory': 0}
+        space = {'engine': [0, 1], 'memory': [0, 1]}
+
+        def measured(config, split, seed, timeout):
+            if config['engine'] == 1 and split == 'dev':
+                return None
+            return dict(elapsed_ns=100, correct=1, total=1, peak_bytes=1,
+                        effective=config,
+                        case_digest=hashlib.sha256(split.encode()).hexdigest(),
+                        restored=True, details={})
+
+        current = search(base, space, measured, strategy='coverage',
+                         seconds=1, max_trials=1, clock=Ticks())
+        for versioned in (True, False):
+            historical = copy.deepcopy(current)
+            historical['coverage']['engine']['attempted'] = []
+            historical['coverage']['engine']['deferred'] = [
+                {'value': 1, 'reason': 'quarantine'}]
+            if versioned:
+                historical['plan']['cohort_policy'] = 'run/1'
+            else:
+                historical['plan'].pop('cohort_policy')
+            self.assertTrue(verify_report(historical, allow_legacy=True))
+            if not versioned:
+                self.assertFalse(verify_report(historical))
 
     def test_deadline_after_runner_return_preserves_result_and_stops(self):
         # The final completion check can expire after the runner has already

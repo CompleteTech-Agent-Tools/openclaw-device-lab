@@ -21,6 +21,13 @@ from common import Hold, decode, encode, load, now, save, sha
 from control import BRANCH, HOOKS, Repo, checked_paths, message, scan
 
 
+def oc(number):
+    return 'OC-' + f'{number:03d}'
+
+
+RUN_ID = 'run' + 'Id'
+
+
 class HistoricalIdentity(unittest.TestCase):
     def fixture(self):
         current = dict(
@@ -206,13 +213,35 @@ class HistoricalOpenReservation(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
         db = root / 'ledger.sqlite3'
-        row = dict(
-            id=number(1), plan='Z90', parentOC=None, actor='writer', utc='2001-01-01T00:00:00Z',
-            model='synthetic', effort='fixture', prompt_sha256=sha(b'prompt'),
-            source_sha256=sha(b'source'), scope='bootstrap', lease='none', base_revision=None,
-            paths=[], seconds=10, concurrency=1, remainingUSD=1, privateReference='private-fixture')
-        data = dict(source='synthetic-register', prerequisites={}, current=number(1),
-                    records=[row | {'status': 'reserved'}])
+        def row(i, plan, actor, model, at, parent=None):
+            return dict(id=number(i), plan=plan, parentOC=parent, actor=actor, utc=at,
+                        model=model, effort='fixture', prompt_sha256=sha((str(i) + ':prompt').encode()),
+                        source_sha256=sha((str(i) + ':source').encode()), scope='bootstrap', lease='none',
+                        base_revision=None, paths=[], seconds=10, concurrency=1, remainingUSD=1,
+                        privateReference='private-fixture-' + str(i))
+
+        native = dict(sessionId='synthetic', session_key='synthetic', runId='identity-run',
+                      model='synthetic', effort='fixture', start='1999-01-01T00:00:00Z',
+                      end='1999-01-01T00:01:00Z', requestCount=1, history_sha256=sha(b'history'),
+                      response_sha256=sha(b'response'), terminalStop='stop', client_sha256=sha(b'client'),
+                      finalLFomitted=True, costType='unknown')
+        identity = row(1, 'Z90', 'writer', 'synthetic', '1999-01-01T00:00:00Z') | {
+            'native': native, 'reportedUSD': None, 'tools': 0}
+        review_native = native | {RUN_ID: 'review-run', 'start': '1999-01-01T00:01:00Z',
+                                  'end': '1999-01-01T00:02:00Z',
+                                  'model': 'reviewer-model',
+                                  'response_sha256': sha(b'review-response')}
+        review = row(2, 'Z90', 'reviewer', 'reviewer-model', '1999-01-01T00:01:00Z',
+                     identity['id']) | {'native': review_native, 'reportedUSD': None, 'tools': 0}
+        review['verdict'] = dict(review=review['id'], target=identity['id'],
+                                 digest=native['response_sha256'],
+                                 reviewDigest=review_native['response_sha256'], verdict='ACCEPT',
+                                 appliesTo='Z90', operatorChecks='synthetic',
+                                 time='1999-01-01T00:03:00Z')
+        turn = row(3, 'Z91', 'writer', 'synthetic', '2000-01-01T00:01:30Z') | {
+            'status': 'reserved'}
+        data = dict(source='synthetic-register', prerequisites={'Z90': review['verdict']},
+                    current=number(3), records=[identity, review, turn])
         pin = save(root / 'register.json', data)
         with journal(db, create=True) as log:
             log.migrate(data, pin)
@@ -221,11 +250,11 @@ class HistoricalOpenReservation(unittest.TestCase):
         hashes = {'register.json': pin, 'routes.json': sha(b'routes'),
                   'destination.json': sha(b'destination')}
         dest, ready, identity_intent, _turn = HistoricalIdentity().fixture()
-        ready['oc'] = number(1)
-        identity_intent['oc'] = number(1)
-        identity_intent['recheck']['oc'] = number(1)
+        ready['oc'] = number(3)
+        identity_intent['oc'] = number(3)
+        identity_intent['recheck']['oc'] = number(3)
         intent = identity_intent | {'metadata': sha(b'metadata'), 'ready': sha(b'ready'),
-                                    'inputs': hashes, 'plan': 'Z90', 'parent': None,
+                                    'inputs': hashes, 'plan': 'Z91', 'parent': None,
                                     'model': 'synthetic'}
         files = {str(root / 'intent.json'): intent,
                  str(root / 'metadata-hashes.json'): hashes,
@@ -244,17 +273,11 @@ class HistoricalOpenReservation(unittest.TestCase):
 
         def run(head):
             argv[argv.index('--head') + 1] = head
-            data['prerequisites'] = {}
-
-            def bootstrap_fixture(_routes, register, _intent):
-                register['prerequisites']['identity'] = {'time': '1999-01-01T00:00:00Z'}
-                return 0
-
             with patch.object(sys, 'argv', argv), \
                     patch.object(evidence, 'load', side_effect=loaded), \
                     patch.object(evidence, 'Routes', return_value=type('RoutesFixture', (), {
-                        'roles': {'identity': 'identity'}, 'graph': {}, 'conditions': {}})()), \
-                    patch.object(evidence, 'bootstrap', side_effect=bootstrap_fixture), \
+                        'roles': {'identity': 'Z90'}, 'graph': {'Z90': [], 'Z91': ['Z90']},
+                        'conditions': {'Z90': 'identity'}})()), \
                     patch.object(evidence, 'now', return_value=datetime(2001, 1, 1, 0, 3, tzinfo=UTC)):
                 return evidence.main()
 
@@ -262,13 +285,12 @@ class HistoricalOpenReservation(unittest.TestCase):
         ready['scope'] = intent['scope'] = intent['recheck']['scope'] = 'other-scope'
         with self.assertRaises(Hold):
             run(open_head)
-        data['prerequisites'] = {}
         with journal(db, head=open_head) as log:
             self.assertEqual(log.head, open_head)
             log.compare(data, pin)
         ready['scope'] = intent['scope'] = intent['recheck']['scope'] = 'bootstrap'
         with journal(db, head=open_head, write=True) as log:
-            log.append('interrupt', dict(id=number(1), value=dict(
+            log.append('interrupt', dict(id=number(3), value=dict(
                 utc='2001-01-01T00:01:00Z', evidence_sha256=sha(b'private-interruption'))))
             interrupted_head = log.head
         with self.assertRaises(Hold) as caught:
@@ -287,7 +309,7 @@ class HistoricalOpenReservation(unittest.TestCase):
                       terminalStop='stop', client_sha256=sha(b'client'), finalLFomitted=True,
                       costType='unknown')
         with journal(db, head=interrupted_head, write=True) as log:
-            log.append('outcome', dict(id=number(1), value=dict(native=native, reportedUSD=None, tools=0)))
+            log.append('outcome', dict(id=number(3), value=dict(native=native, reportedUSD=None, tools=0)))
             reconciled_head = log.head
         with self.assertRaises(Hold) as caught:
             run(reconciled_head)
@@ -296,6 +318,152 @@ class HistoricalOpenReservation(unittest.TestCase):
         with journal(db, head=reconciled_head) as log:
             self.assertEqual(log.head, reconciled_head)
             log.compare(data, pin)
+
+
+class HistoricalBootstrap(unittest.TestCase):
+    """Exercise the real bootstrap closure audit with a small ledger-shaped graph."""
+
+    def test_bootstrap_fixtures_are_allowed_source(self):
+        control.scan('release/test_control.py', Path(__file__).read_bytes())
+
+    def fixture(self):
+        def native(start, end, run):
+            return dict(sessionId='synthetic', session_key='synthetic', runId=run,
+                        model='writer-model', effort='fixture', start=start, end=end,
+                        requestCount=1, history_sha256=sha(run.encode()),
+                        response_sha256=sha((run + '-response').encode()), terminalStop='stop',
+                        client_sha256=sha((run + '-client').encode()), finalLFomitted=True,
+                        costType='unknown')
+
+        def row(i, plan, actor, model, at, parent=None):
+            return dict(id=f'OC-{i:03d}', plan=plan, parentOC=parent, actor=actor, utc=at,
+                        model=model, effort='fixture', paths=[], scope='bootstrap',
+                        base_revision=None)
+
+        records = [row(1, 'work', 'writer', 'writer-model', '2001-01-01T00:00:00Z')]
+        records[0]['native'] = native('2001-01-01T00:00:00Z', '2001-01-01T00:01:00Z', 'work')
+        review_work = row(2, 'work', 'reviewer', 'review-model', '2001-01-01T00:01:00Z', records[0]['id'])
+        review_work['native'] = native('2001-01-01T00:01:00Z', '2001-01-01T00:02:00Z', 'review-work')
+        review_work['verdict'] = dict(review=review_work['id'], target=records[0]['id'],
+            digest=records[0]['native']['response_sha256'], reviewDigest=review_work['native']['response_sha256'],
+            verdict='ACCEPT', appliesTo='work', operatorChecks='synthetic', time='2001-01-01T00:03:00Z')
+        records.append(review_work)
+        identity = row(3, 'identity', 'writer', 'writer-model', '2001-01-01T00:03:00Z')
+        identity['native'] = native('2001-01-01T00:03:00Z', '2001-01-01T00:04:00Z', 'identity')
+        records.append(identity)
+        review_identity = row(4, 'identity', 'reviewer', 'review-model', '2001-01-01T00:04:00Z', identity['id'])
+        review_identity['native'] = native('2001-01-01T00:04:00Z', '2001-01-01T00:05:00Z', 'review-identity')
+        review_identity['verdict'] = dict(review=review_identity['id'], target=identity['id'],
+            digest=identity['native']['response_sha256'], reviewDigest=review_identity['native']['response_sha256'],
+            verdict='ACCEPT', appliesTo='identity', operatorChecks='synthetic', time='2001-01-01T00:06:00Z')
+        records.append(review_identity)
+        turn = row(5, 'Z90', 'writer', 'writer-model', '2001-01-01T00:07:00Z')
+        turn.update(status='reserved', remainingUSD=1, concurrency=1)
+        records.append(turn)
+        graph = {'work': [], 'identity': ['work'], 'Z90': ['identity']}
+        routes = type('RoutesFixture', (), {
+            'roles': {'identity': 'identity'}, 'graph': graph, 'conditions': {'identity': 'identity'}})()
+        data = {'records': records, 'current': turn['id'], 'prerequisites': {
+            'work': review_work['verdict'], 'identity': review_identity['verdict']}}
+        intent = {'oc': turn['id'], 'plan': 'Z90', 'parent': None, 'model': 'writer-model',
+                  'recorded': '2001-01-01T00:08:00Z'}
+        return routes, data, intent
+
+    def test_actual_bootstrap_counts_exact_closure_and_accepts_ordering_equality(self):
+        routes, data, intent = self.fixture()
+        self.assertEqual(evidence.bootstrap(routes, data, intent), 2)
+
+    def test_rejects_missing_or_additional_prerequisite(self):
+        for edit in ('missing', 'additional'):
+            routes, data, intent = self.fixture()
+            if edit == 'missing':
+                del data['prerequisites']['work']
+            else:
+                data['prerequisites']['extra'] = data['prerequisites']['work']
+            with self.subTest(edit=edit), self.assertRaises(Hold):
+                evidence.bootstrap(routes, data, intent)
+
+    def test_rejects_parent_acceptance_after_dependent_work(self):
+        routes, data, intent = self.fixture()
+        data['prerequisites']['work']['time'] = '2001-01-01T00:04:00Z'
+        with self.assertRaises(Hold):
+            evidence.bootstrap(routes, data, intent)
+
+    def test_accepts_corrected_prerequisite_after_changes_required(self):
+        routes, data, intent = self.fixture()
+        records = data['records']
+        original, first_review, old_identity, old_identity_review, old_turn = records
+        first_review['verdict']['verdict'] = 'CHANGES REQUIRED'
+        correction = original | {'id': oc(5), 'parentOC': first_review['id'],
+                                 'utc': '2001-01-01T00:07:00Z'}
+        correction['native'] = correction['native'] | {
+            'start': '2001-01-01T00:07:00Z', 'end': '2001-01-01T00:08:00Z', RUN_ID: 'corrected-work'}
+        correction_review = first_review | {'id': oc(6), 'parentOC': correction['id'],
+                                            'utc': '2001-01-01T00:08:00Z'}
+        correction_review['native'] = first_review['native'] | {
+            'start': '2001-01-01T00:08:00Z', 'end': '2001-01-01T00:09:00Z', RUN_ID: 'review-correction'}
+        correction_review['verdict'] = first_review['verdict'] | {
+            'review': correction_review['id'], 'target': correction['id'],
+            'digest': correction['native']['response_sha256'],
+            'reviewDigest': correction_review['native']['response_sha256'], 'verdict': 'ACCEPT',
+            'time': '2001-01-01T00:09:00Z'}
+        identity = old_identity | {'id': oc(7), 'utc': '2001-01-01T00:09:00Z'}
+        identity['native'] = identity['native'] | {
+            'start': '2001-01-01T00:09:00Z', 'end': '2001-01-01T00:10:00Z', RUN_ID: 'identity-corrected'}
+        identity_review = old_identity_review | {'id': oc(8), 'parentOC': identity['id'],
+                                                 'utc': '2001-01-01T00:10:00Z'}
+        identity_review['native'] = identity_review['native'] | {
+            'start': '2001-01-01T00:10:00Z', 'end': '2001-01-01T00:11:00Z', RUN_ID: 'review-identity-corrected'}
+        identity_review['verdict'] = old_identity_review['verdict'] | {
+            'review': identity_review['id'], 'target': identity['id'],
+            'digest': identity['native']['response_sha256'],
+            'reviewDigest': identity_review['native']['response_sha256'],
+            'time': '2001-01-01T00:11:00Z'}
+        turn = old_turn | {'id': oc(9), 'utc': '2001-01-01T00:12:00Z'}
+        data['records'] = [original, first_review, correction, correction_review,
+                           identity, identity_review, turn]
+        data['current'] = turn['id']
+        data['prerequisites']['work'] = correction_review['verdict']
+        data['prerequisites']['identity'] = identity_review['verdict']
+        intent['oc'] = turn['id']
+        intent['recorded'] = '2001-01-01T00:13:00Z'
+        self.assertEqual(evidence.bootstrap(routes, data, intent), 2)
+
+    def test_rejects_superseded_acceptance(self):
+        routes, data, intent = self.fixture()
+        old_turn = data['records'][-1]
+        review = dict(id=oc(5), plan='work', parentOC=oc(1), actor='reviewer',
+                      utc='2001-01-01T00:07:00Z', model='review-model', effort='fixture',
+                      paths=[], scope='bootstrap', base_revision=None)
+        review['native'] = dict(sessionId='synthetic', session_key='synthetic', **{RUN_ID: 'later-review'},
+            model='review-model', effort='fixture', start='2001-01-01T00:07:00Z',
+            end='2001-01-01T00:08:00Z', requestCount=1, history_sha256=sha(b'later'),
+            response_sha256=sha(b'later-response'), terminalStop='stop', client_sha256=sha(b'later-client'),
+            finalLFomitted=True, costType='unknown')
+        review['verdict'] = dict(review=review['id'], target=oc(1), digest=data['records'][0]['native']['response_sha256'],
+            reviewDigest=review['native']['response_sha256'], verdict='CHANGES REQUIRED', appliesTo='work',
+            operatorChecks='synthetic', time='2001-01-01T00:08:00Z')
+        turn = old_turn | {'id': oc(6), 'utc': '2001-01-01T00:09:00Z'}
+        data['records'][-1:] = [review, turn]
+        data['current'] = turn['id']
+        intent['oc'] = turn['id']
+        intent['recorded'] = '2001-01-01T00:10:00Z'
+        with self.assertRaises(Hold):
+            evidence.bootstrap(routes, data, intent)
+
+    def test_rejects_shared_reviewer_model(self):
+        routes, data, intent = self.fixture()
+        data['records'][1]['model'] = 'writer-model'
+        data['records'][3]['model'] = 'writer-model'
+        with self.assertRaises(Hold):
+            evidence.bootstrap(routes, data, intent)
+
+    def test_rejects_overlapping_native_work(self):
+        routes, data, intent = self.fixture()
+        data['records'][1]['native']['end'] = '2001-01-01T00:04:00Z'
+        data['records'][2]['utc'] = '2001-01-01T00:03:30Z'
+        with self.assertRaises(Hold):
+            evidence.bootstrap(routes, data, intent)
 
 
 

@@ -331,7 +331,7 @@ Use the help available from the pinned local build to determine whether its docu
 
 For an authorized run, require a dedicated loopback-only service, one text slot, and drafting disabled. Set context to 8192 tokens only when the pinned build supports that setting and the operator has verified it is affordable; otherwise record the supported affordable limit or leave it unknown and do not proceed. Before the first prompt, verify and record the exact service identity, start time, version, loaded model, context size, and idle status. If any value differs from the worksheet or cannot be confirmed, do not send prompts.
 
-Agree on an interruption path before starting. On interruption, stop the workload and have the operator shut down the service. Verify it is idle and stopped, then privately remove temporary prompts, outputs, logs, and other run artifacts according to the operator's local handling rules. Do not publish private paths, endpoints, model data, or outputs in this worksheet.
+Agree on an interruption path before starting. On interruption, stop the workload. Verify that the original service instance is idle, then have the authorized operator use the locally verified shutdown procedure and independently verify that this same instance is stopped. Idle evidence and stopped evidence are separate observations. Only after verified closeout, privately remove disposable run files under the operator's local handling rules. Preserve unresolved evidence privately for operator reconciliation. Do not publish private paths, endpoints, model data, or outputs in this worksheet.
 
 ### Pin comparison walkthrough
 
@@ -447,3 +447,90 @@ stopped and no longer busy. Remove temporary prompts, outputs, logs, and
 other run artifacts under local handling rules, then verify the private
 scratch area is empty. Record shutdown and cleanup observations privately;
 do not put paths or live commands in this worksheet.
+
+### Worked service closeout
+
+Closeout applies only to the instance admitted by the pre-prompt check. Keep
+its identity and start-time pair together in the private record. First
+establish that this exact instance is idle; a report that it is no longer
+busy is idle evidence only. Then have the authorized operator use the locally
+verified shutdown procedure and independently establish that the same
+instance has stopped. A stopped observation is separate evidence and does
+not follow from an idle observation.
+
+The examples use synthetic placeholders only. A null evidence value means
+that observation has not been established. Keep unresolved evidence private
+for operator reconciliation.
+
+```json
+{
+  "intended": {
+    "identity": "<synthetic-service-a>",
+    "started_at": "<synthetic-time-a>"
+  },
+  "cases": {
+    "normal_completion": {
+      "workload_complete": true,
+      "idle_evidence": {
+        "identity": "<synthetic-service-a>",
+        "started_at": "<synthetic-time-a>",
+        "busy": false
+      },
+      "stopped_evidence": {
+        "identity": "<synthetic-service-a>",
+        "started_at": "<synthetic-time-a>",
+        "stopped": true
+      }
+    },
+    "busy_interruption": {
+      "workload_complete": false,
+      "idle_evidence": {
+        "identity": "<synthetic-service-a>",
+        "started_at": "<synthetic-time-a>",
+        "busy": true
+      },
+      "stopped_evidence": null
+    },
+    "apparent_replacement": {
+      "idle_evidence": {
+        "identity": "<synthetic-service-a>",
+        "started_at": "<synthetic-time-a>",
+        "busy": false
+      },
+      "observed_instance": {
+        "identity": "<synthetic-service-a>",
+        "started_at": "<synthetic-time-b>",
+        "busy": false
+      },
+      "stopped_evidence": null
+    }
+  },
+  "outcomes": {
+    "normal_completion": "record idle, then shutdown and verify stopped; close out only when both observations match the intended pair",
+    "busy_interruption": "hold; operator reconciles interrupted work and obtains fresh evidence; do not claim shutdown",
+    "apparent_replacement": "hold for operator reconciliation; do not act on the apparent replacement or use its idle state as evidence about the intended instance"
+  },
+  "cleanup_categories": {
+    "disposable_run_files": ["<temporary-prompts>", "<run-outputs>", "<run-logs>", "<scratch-files>"],
+    "pinned_artifacts": ["<pinned-source>", "<pinned-model>", "<pinned-tokenizer>", "<built-artifacts>"],
+    "pre_existing_operator_data": ["<pre-existing-data>"]
+  }
+}
+```
+
+For normal completion, finish the workload, verify the intended instance is
+idle, then shut it down and verify it is stopped. If an interrupted service
+is busy, hold for the operator to reconcile the workload; do not infer that
+shutdown succeeded or remove evidence needed to understand the interruption.
+If a later observation has a different start time, treat it as a different
+instance even when its identity label matches. Do not send work to it, shut
+it down, or count its state toward the intended instance's closeout. The
+operator must reconcile the instance change from private evidence before
+proceeding.
+
+After verified closeout, remove only disposable run files confirmed as
+created for this run, under local handling rules. Keep pinned source, model,
+tokenizer, and build artifacts intact; they are inputs or evidence, not run
+scratch. Preserve pre-existing operator data. When ownership or disposition
+is unclear, leave the item untouched and preserve the unresolved evidence
+privately for operator reconciliation.

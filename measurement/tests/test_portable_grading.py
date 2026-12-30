@@ -1,10 +1,11 @@
 """The repository grader and installable skill grader stay behaviorally aligned."""
 from copy import deepcopy
+from hashlib import sha256
 import importlib.util
 from pathlib import Path
 import unittest
 
-from measurement import digest
+from measurement import digest, schema
 from measurement.inference import _grade as repository_grade, verify
 from measurement.tests.support import h
 from measurement.tests.test_inference import fixture as inference_fixture
@@ -137,6 +138,60 @@ class PortableGradingTests(unittest.TestCase):
         if verdict['metrics'] is not None:
             self.assertEqual(verdict['benchmark_admissibility'], 'fixture_only')
         return verdict
+
+    def test_canonical_wire_bytes_and_digest_are_shared(self):
+        value = {
+            'result': {'wide': 2**128 - 1,
+                       'samples': [{'latency_ns': -(2**63), 'answer_sha256': '雪'}]},
+            'cases': [{'positive': False, 'meta': {'n': None, 'enabled': True},
+                       'input_sha256': 'café\n"'}],
+        }
+        expected = (b'{"cases":[{"input_sha256":"caf\\u00e9\\n\\\"",'
+                    b'"meta":{"enabled":true,"n":null},"positive":false}],'
+                    b'"result":{"samples":[{"answer_sha256":"\\u96ea",'
+                    b'"latency_ns":-9223372036854775808}],'
+                    b'"wide":340282366920938463463374607431768211455}}')
+        expected_digest = '5e04cf7f87a25c413c67a5ab6972462880a626343cbb231248026d74995e3705'
+        for implementation in (schema, portable_core_impl):
+            with self.subTest(implementation=implementation.__name__):
+                self.assertEqual(implementation.canonical(value), expected)
+                self.assertEqual(implementation.digest(value), expected_digest)
+                self.assertEqual(implementation.digest(value), sha256(expected).hexdigest())
+                self.assertNotEqual(implementation.digest(value), sha256(expected + b'\n').hexdigest())
+
+    def test_canonical_ordering_and_wire_types(self):
+        left = {'z': [None, True, 1], 'a': {'é': '雪'}}
+        right = {'a': {'é': '雪'}, 'z': [None, True, 1]}
+        for implementation in (schema, portable_core_impl):
+            with self.subTest(implementation=implementation.__name__):
+                self.assertEqual(implementation.canonical(left), implementation.canonical(right))
+                self.assertNotEqual(implementation.canonical([True]), implementation.canonical([1]))
+
+    def test_canonical_depth_limit_is_inclusive(self):
+        accepted = 0
+        rejected = 0
+        for _ in range(24):
+            accepted = [accepted]
+            rejected = [rejected]
+        rejected = [rejected]
+        for implementation in (schema, portable_core_impl):
+            with self.subTest(implementation=implementation.__name__):
+                self.assertIsInstance(implementation.canonical(accepted), bytes)
+                with self.assertRaises(ValueError):
+                    implementation.canonical(rejected)
+
+    def test_canonical_refuses_invalid_values_without_mutating_inputs(self):
+        invalid_values = (
+            [1.25], [float('nan')], [2**128], [-(2**63) - 1], [(1, 2)],
+            {1: 'non-string key'}, {'nested': {False: 1}},
+        )
+        for value in invalid_values:
+            before = deepcopy(value)
+            for implementation in (schema, portable_core_impl):
+                with self.subTest(implementation=implementation.__name__, value=value):
+                    with self.assertRaises(ValueError):
+                        implementation.canonical(value)
+                    self.assertEqual(value, before)
 
     def test_mixed_cases_and_all_simultaneous_limits(self):
         contract, result = grading_input(max_latency=44, max_occupied=154, max_peak=99)
