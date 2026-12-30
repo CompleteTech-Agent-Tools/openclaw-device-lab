@@ -293,6 +293,92 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(r['incumbent'], {'x': 2})
         self.assertTrue(verify_report(r))
 
+    def test_coverage_exact_gain_is_paired_per_seed_and_replays(self):
+        # Each seed has its own incumbent duration and digest. Comparing pooled
+        # durations or adjacent arms would not exercise the paired threshold.
+        incumbent_ns = {17: 100, 29: 200, 43: 300, 101: 400}
+        candidate_ns = {17: 95, 29: 190, 43: 285, 101: 380}
+        calls = []
+
+        def measured(config, split, seed, timeout):
+            calls.append((split, seed, config['x']))
+            digest = hashlib.sha256(f'{split}:{seed}'.encode()).hexdigest()
+            elapsed = (incumbent_ns if config['x'] == 1 else candidate_ns)[seed]
+            return dict(elapsed_ns=elapsed, correct=1, total=1, peak_bytes=1,
+                        effective=config, case_digest=digest, restored=True, details={})
+
+        r = search({'x': 1}, {'x': [1, 2]}, measured, strategy='coverage',
+                   min_gain_pct=5, clock=Ticks())
+        trial = r['trials'][0]
+        self.assertEqual(trial['reason'], 'confirmed_gain')
+        self.assertEqual(trial['decision'], 'promote')
+        self.assertEqual(r['incumbent'], {'x': 2})
+        self.assertEqual(calls, [
+            ('baseline', 17, 1),
+            ('dev', 17, 1), ('dev', 17, 2),
+            ('dev', 29, 2), ('dev', 29, 1),
+            ('dev', 43, 1), ('dev', 43, 2),
+            ('confirm-1', 101, 2), ('confirm-1', 101, 1),
+        ])
+        self.assertEqual([sample['seed'] for sample in trial['samples']],
+                         [17, 17, 29, 29, 43, 43, 101, 101])
+        digests = {sample['result']['case_digest'] for sample in trial['samples']}
+        digests.add(r['baseline']['case_digest'])
+        self.assertEqual(len(digests), 5)
+        self.assertEqual(r['events'][-1]['reason'], 'confirmed_gain')
+        encoded = json.dumps(r, sort_keys=True)
+        self.assertTrue(verify_report(json.loads(encoded)))
+
+    def test_coverage_one_nanosecond_over_threshold_stops_at_each_pair(self):
+        # Each selected candidate is one ns above its exact 5% boundary;
+        # every other candidate is 50% of its paired incumbent duration.
+        incumbent_ns = {17: 100, 29: 200, 43: 300, 101: 400}
+        large_gain_ns = {17: 50, 29: 100, 43: 150, 101: 200}
+        seeds = (17, 29, 43)
+        for failed_index, failed_seed in enumerate(seeds):
+            with self.subTest(seed=failed_seed):
+                candidate_ns = dict(large_gain_ns)
+                candidate_ns[failed_seed] = incumbent_ns[failed_seed] * 95 // 100 + 1
+                calls = []
+
+                def measured(config, split, seed, timeout):
+                    calls.append((split, seed, config['x']))
+                    digest = hashlib.sha256(f'{split}:{seed}'.encode()).hexdigest()
+                    elapsed = (incumbent_ns if config['x'] == 1 else candidate_ns)[seed]
+                    return dict(elapsed_ns=elapsed, correct=1, total=1, peak_bytes=1,
+                                effective=config, case_digest=digest, restored=True, details={})
+
+                r = search({'x': 1}, {'x': [1, 2]}, measured, strategy='coverage',
+                           min_gain_pct=5, max_trials=1, clock=Ticks())
+                trial = r['trials'][0]
+                self.assertEqual(trial['reason'], 'insufficient_gain')
+                self.assertEqual(trial['decision'], 'reject')
+                self.assertEqual(r['incumbent'], {'x': 1})
+                self.assertEqual(len(trial['samples']), 2 * (failed_index + 1))
+                self.assertNotIn('confirm-1', [sample['split'] for sample in trial['samples']])
+                self.assertEqual(calls[-2:], [
+                    ('dev', failed_seed, 1), ('dev', failed_seed, 2)
+                ] if failed_seed in (17, 43) else [
+                    ('dev', failed_seed, 2), ('dev', failed_seed, 1)
+                ])
+                self.assertEqual(r['events'][-1]['reason'], 'insufficient_gain')
+                self.assertTrue(verify_report(json.loads(json.dumps(r, sort_keys=True))))
+
+    def test_coverage_indivisible_duration_does_not_round_into_gain(self):
+        def measured(config, split, seed, timeout):
+            digest = hashlib.sha256(f'{split}:{seed}'.encode()).hexdigest()
+            elapsed = 101 if config['x'] == 1 else 96
+            return dict(elapsed_ns=elapsed, correct=1, total=1, peak_bytes=1,
+                        effective=config, case_digest=digest, restored=True, details={})
+
+        r = search({'x': 1}, {'x': [1, 2]}, measured, strategy='coverage',
+                   min_gain_pct=5, max_trials=1, clock=Ticks())
+        self.assertEqual(r['trials'][0]['reason'], 'insufficient_gain')
+        self.assertEqual(r['trials'][0]['decision'], 'reject')
+        self.assertEqual(r['incumbent'], {'x': 1})
+        self.assertEqual(len(r['trials'][0]['samples']), 2)
+        self.assertTrue(verify_report(json.loads(json.dumps(r, sort_keys=True))))
+
     def test_coverage_budget_and_quarantine_are_replayable(self):
         r = search({'x': 1}, {'x': [1, 2]}, runner, strategy='coverage',
                    seconds=1, clock=Ticks(400_000_000))

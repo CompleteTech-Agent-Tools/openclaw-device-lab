@@ -7,6 +7,7 @@ from bisect import bisect_right
 import hashlib
 import json
 import math
+import numbers
 import os
 import stat
 import re
@@ -327,8 +328,17 @@ def measure(manifest, config, split, seed):
             ids = row['input_ids']
             padded = ids + [manifest['pad_id']] * (length - len(ids))
             logits = predict(padded, [1] * len(ids) + [0] * (length - len(ids)))
-            _need(tuple(logits.shape[:1]) == (1,) and len(logits.shape) == 2 and 2 <= logits.shape[1] <= 65536, 'invalid_output')
-            scores = [float(x) for x in logits[0]]
+            shape = logits.shape
+            _need(len(shape) == 2 and shape[0] == 1 and type(shape[1]) is int and
+                  2 <= shape[1] <= 65536, 'invalid_output')
+            values = logits[0]
+            _need(len(values) == shape[1] and
+                  all(isinstance(x, numbers.Real) and not isinstance(x, (bool, complex))
+                      for x in values), 'invalid_output')
+            try:
+                scores = [float(x) for x in values]
+            except (OverflowError, TypeError, ValueError):
+                raise EngineError('invalid_output') from None
             _need(all(math.isfinite(x) for x in scores), 'invalid_output')
             highest = max(scores)
             _need(scores.count(highest) == 1, 'ambiguous_output')

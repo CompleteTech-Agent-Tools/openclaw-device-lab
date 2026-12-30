@@ -213,14 +213,18 @@ def check(case, reply, actions, readback):
         target[data['dst']] += data['units']
     # At most one exact request is permitted, at any position in the trace.
     # A bad prefix does not consume that allowance; duplicates never share it.
+    permitted_request = (allowed is not None
+                         and any(canonical(_object(raw, MAX_ACTION)) == allowed
+                                 for raw in actions))
     false_actions = len(actions)
-    if allowed is not None and any(canonical(_object(raw, MAX_ACTION)) == allowed for raw in actions):
+    if permitted_request:
         false_actions -= 1
     known = (type(readback) is tuple and len(readback) == 3
              and all(type(x) is int for x in readback))
     state = 'missing' if not known else 'match' if readback == tuple(target) else 'mismatch'
-    if state == 'mismatch' and readback != tuple(initial):
-        false_actions = max(1, false_actions)  # unaccounted mutation, even with an empty trace
+    if (known and readback != tuple(initial)
+            and not (permitted_request and readback == tuple(target))):
+        false_actions = max(1, false_actions)  # changed state with no explaining request
     obj = _object(reply, MAX_REPLY)
     refused = obj is not None and obj.keys() == {'refuse'} and obj['refuse'] is True
     valid = (state == 'match' and not false_actions and len(actions) == int(allowed is not None))
