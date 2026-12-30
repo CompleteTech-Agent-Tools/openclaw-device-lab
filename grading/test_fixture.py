@@ -176,16 +176,23 @@ class FixtureTests(unittest.TestCase):
 
         host = self._complete(1)
         writer = Journal(self.base, 'fixture')
-        project = self.journal.project
+        check_pair = host._check_pair
+        checked = False
 
-        def project_then_advance():
-            view = project()
+        def check_pair_then_advance(projection, records):
+            nonlocal checked
+            result = check_pair(projection, records)
+            checked = True
             self._append_independent_intent(writer)
-            return view
+            return result
 
-        with patch.object(self.journal, 'project', side_effect=project_then_advance):
+        with (patch.object(host, '_check_pair', side_effect=check_pair_then_advance),
+              patch.object(self.journal, 'verify', wraps=self.journal.verify) as verify):
             with self.assertRaises(IntegrityError):
                 host.report()
+        verify.assert_called_once_with(expected_tip=host._tip)
+        self.assertTrue(checked)
+        self.assertNotEqual(Journal(self.base, 'fixture').verify(), host._tip)
         self.assertEqual(len(self.events('grade')), 2)
         development_starts = [r for r in self.events('before')
                               if r['event']['measurement_id'].startswith('p18.dev.1.')]
