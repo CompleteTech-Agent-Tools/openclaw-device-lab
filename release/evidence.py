@@ -96,7 +96,9 @@ def main():
     data = entries['register.json']
     with journal(args.db, head=args.head) as log:
         log.compare(data, hashes['register.json'])
-        require(len(log.records) == len(data['records']) and 'native' not in log.records[data['current']],
+        require(len(log.records) == len(data['records']) and
+                'native' not in log.records[data['current']] and
+                'interruption' not in log.records[data['current']],
                 'bootstrap is historical only')
         count = bootstrap(routes, data, intent)
         v = data['prerequisites'][routes.roles['identity']]
