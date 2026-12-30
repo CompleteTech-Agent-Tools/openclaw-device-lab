@@ -494,6 +494,101 @@ class DurabilityTests(Synthetic):
             f.j.put_raw(b'synthetic:readback')
         self.assertEqual(raw.read_bytes(), b'synthetic:tamper')
 
+    def test_multiblock_private_proof_reads_fail_closed_and_retry_exactly(self):
+        # Exercise both sides of the block edge through the ordinary fixture
+        # flow, then reopen and read the exact proof bytes back.
+        for size in (65535, 65536, 65537):
+            with self.subTest(boundary_size=size):
+                boundary_proof = bytes((i * 13 + 5) % 256 for i in range(size))
+                boundary = self.new()
+                boundary_key = boundary.j.put_raw(boundary_proof)
+                boundary.begin()
+                boundary.send('decision', decision('measure_once', boundary.last))
+                boundary.send('authority', {'status': 'granted', 'proof': boundary_key})
+                reopened = Journal(boundary.base, boundary.realm)
+                self.assertEqual(reopened._read_raw(boundary_key), boundary_proof)
+
+        # Distinct blocks make a later-block mutation observable, and the short
+        # tail exercises EOF handling after more than one successful read.
+        first = bytes((i * 17 + 3) % 256 for i in range(65536))
+        second = bytes((i * 29 + 11) % 256 for i in range(65536))
+        proof = first + second + b'synthetic-private-tail'
+        key = sha256(proof).hexdigest()
+
+        f = self.new()
+        self.assertEqual(f.j.put_raw(proof), key)
+        f.begin()
+        f.send('decision', decision('measure_once', f.last))
+        pinned = f.send('authority', {'status': 'granted', 'proof': key})
+        cold = Journal(f.base, f.realm)
+        obj = f.path / 'raw' / key
+        original_stat = obj.stat()
+
+        # Limit only reads of this proof descriptor. Both presence checking and
+        # byte retrieval must loop until EOF, even when every read is short.
+        read = os.read
+
+        def short_proof_reads(fd, count):
+            if os.path.samestat(os.fstat(fd), original_stat):
+                count = min(count, 997)
+            return read(fd, count)
+
+        with patch.object(os, 'read', short_proof_reads):
+            self.assertEqual(cold._read_raw(key), proof)
+            self.assertEqual(cold.verify(expected_tip=pinned), pinned)
+            self.assertEqual(cold.put_raw(proof), key)
+        self.assertEqual(obj.read_bytes(), proof)
+
+        # Each damaged form is tested from the same committed, pinned history.
+        mutations = {
+            'later block': first + b'X' + second[1:] + proof[131072:],
+            'truncated tail': proof[:-1],
+        }
+        for damage, broken in mutations.items():
+            with self.subTest(damage=damage):
+                obj.write_bytes(broken)
+                bad_stat = obj.stat()
+                for action in (lambda: cold._read_raw(key),
+                               lambda: cold.verify(expected_tip=pinned), cold.project):
+                    with self.assertRaises(IntegrityError):
+                        action()
+                # Retrying the original hash must refuse the corrupt existing
+                # name and leave its bytes untouched.
+                with self.assertRaises(IntegrityError):
+                    cold.put_raw(proof)
+                self.assertEqual(obj.read_bytes(), broken)
+                self.assertTrue(os.path.samestat(bad_stat, obj.stat()))
+                obj.write_bytes(proof)
+                self.assertEqual(cold.verify(expected_tip=pinned), pinned)
+                self.assertEqual(cold._read_raw(key), proof)
+
+        # A read error after one complete block cannot be mistaken for a valid
+        # prefix by either reader. Scope the injected error to the proof inode.
+        successful = 0
+        raw_read = os.read
+
+        def fail_after_first_block(fd, count):
+            nonlocal successful
+            if os.path.samestat(os.fstat(fd), obj.stat()):
+                if successful:
+                    raise OSError(errno.EIO, 'synthetic later proof read failure')
+                successful += 1
+                return raw_read(fd, count)
+            return raw_read(fd, count)
+
+        with patch.object(os, 'read', fail_after_first_block):
+            for action in (lambda: cold._read_raw(key),
+                           lambda: cold.verify(expected_tip=pinned), cold.project):
+                successful = 0
+                with self.assertRaises(IntegrityError):
+                    action()
+        self.assertEqual(cold.verify(expected_tip=pinned), pinned)
+        self.assertEqual(cold._read_raw(key), proof)
+        self.assertEqual(obj.read_bytes(), proof)
+        projection = cold.project()
+        self.assertNotIn(b'synthetic-private-tail', projection)
+        self.assertNotIn(proof, projection)
+
     def test_raw_retry_requires_directory_sync(self):
         f = self.new()
         raw = f.path / 'raw'
