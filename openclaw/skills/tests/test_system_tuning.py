@@ -78,6 +78,42 @@ print(json.dumps({'received':len(payload['v']), 'private':os.getcwd()==os.enviro
         self.assertEqual(r['error'], 'unexpected_stderr')
         self.assertNotIn('private', str(r))
 
+    def test_worker_rejects_ambiguous_or_out_of_contract_json(self):
+        outputs = [
+            # Conflicting top-level score values must not silently select one.
+            '{"score":1,"score":999,"private":"private-score"}',
+            # Duplicate names are rejected at every nesting level.
+            '{"details":{"score":1,"score":2,"private":"private-details"}}',
+            '{"value":1.0}',
+            '{"value":1e999}',
+            '{"value":NaN}',
+            '{"value":Infinity}',
+            '{"value":-Infinity}',
+            '[' * 1100 + '0' + ']' * 1100,
+        ]
+        for output in outputs:
+            with self.subTest(output=output[:80]):
+                r = self.invoke_fake(f"print({output!r})")
+                self.assertTrue(r['restored'], r)
+                self.assertEqual(r, {
+                    'error': 'invalid_response', 'restored': True,
+                    'elapsed_ns': r['elapsed_ns']})
+                self.assertNotIn('private', str(r))
+
+    def test_worker_accepts_valid_nested_integer_json(self):
+        r = self.invoke_fake("print('{\\\"score\\\":7,\\\"details\\\":{\\\"counts\\\":[0,2,5],\\\"ok\\\":true,\\\"note\\\":null}}')")
+        self.assertTrue(r['restored'], r)
+        self.assertEqual(r['score'], 7)
+        self.assertEqual(r['details'], {'counts': [0, 2, 5], 'ok': True, 'note': None})
+
+    def test_invalid_response_stays_sanitized_when_restoration_fails(self):
+        original = tuning.parent_state()
+        with patch.object(tuning, 'parent_state', side_effect=[original, OSError('private restore detail')]):
+            r = self.invoke_fake("print('{\\\"score\\\":1,\\\"score\\\":2,\\\"private\\\":\\\"private-output\\\"}')")
+        self.assertEqual(r['error'], 'cleanup_unverified')
+        self.assertFalse(r['restored'])
+        self.assertNotIn('private', str(r))
+
     def test_parent_state_mismatch_is_not_restored(self):
         original = tuning.parent_state()
         changed = {**original, 'nice': original['nice'] + 1}

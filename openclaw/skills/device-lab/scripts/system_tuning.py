@@ -21,6 +21,7 @@ _MAX_INPUT = 1048576
 _MAX_OUTPUT = 1048576
 _guarded_pid = None
 _KEYS = frozenset(('affinity', 'scheduler', 'nice_delta', 'address_mib'))
+_MAX_JSON_DEPTH = 24
 
 
 
@@ -215,6 +216,49 @@ def _group_gone(pid):
     return False
 
 
+def _worker_json(raw):
+    """Decode one unambiguous response using the skill's integer JSON wire."""
+    def object_without_duplicates(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('duplicate_json_name')
+            result[key] = value
+        return result
+
+    def integer(text):
+        value = int(text)
+        if not -(2**63) <= value < 2**128:
+            raise ValueError('integer_out_of_range')
+        return value
+
+    def reject_number(_text):
+        raise ValueError('non_integer_json_number')
+
+    def check(value, depth=0):
+        if depth > _MAX_JSON_DEPTH:
+            raise ValueError('json_too_deep')
+        if type(value) is dict:
+            for key, item in value.items():
+                if type(key) is not str:
+                    raise ValueError('invalid_json_name')
+                check(item, depth + 1)
+        elif type(value) is list:
+            for item in value:
+                check(item, depth + 1)
+        elif type(value) is int:
+            if not -(2**63) <= value < 2**128:
+                raise ValueError('integer_out_of_range')
+        elif value is not None and type(value) not in (str, bool):
+            raise ValueError('invalid_json_value')
+
+    value = json.loads(raw.decode('utf-8'), object_pairs_hook=object_without_duplicates,
+                       parse_int=integer, parse_float=reject_number,
+                       parse_constant=reject_number)
+    check(value)
+    return value
+
+
 def run_worker(payload, timeout_s):
     """Run the bundled worker without ambient environment, and reap its group."""
     start = time.monotonic_ns()
@@ -306,7 +350,7 @@ def run_worker(payload, timeout_s):
                             time.sleep(min(0.01, max(0, end - time.monotonic())))
                         code = info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
                         if code == 0 and not stderr:
-                            decoded = json.loads(output.decode('utf-8'))
+                            decoded = _worker_json(bytes(output))
                             if type(decoded) is dict and 'restored' not in decoded and 'elapsed_ns' not in decoded:
                                 result = decoded
                             else:
@@ -315,7 +359,7 @@ def run_worker(payload, timeout_s):
                             error = 'unexpected_stderr'
                     except subprocess.TimeoutExpired:
                         error = 'timeout'
-                    except (UnicodeError, ValueError):
+                    except (UnicodeError, ValueError, RecursionError):
                         error = 'invalid_response'
     except (OSError, ValueError, TypeError, OverflowError):
         error = 'worker_unavailable' if state is not None else 'invalid_request'
