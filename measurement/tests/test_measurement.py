@@ -93,6 +93,92 @@ class ContractTests(Synthetic):
             f.send('after', empty(), measurement_id='other')
         self.assertEqual(f.j.verify(), f.last)
 
+    def test_interleaved_attempts_keep_global_and_causal_predecessors_separate(self):
+        f = self.new('live')
+        clocks = {'a': 'synthetic-clock-a', 'b': 'synthetic-clock-b'}
+        previous, ticks, ids = {'a': None, 'b': None}, {'a': 0, 'b': 0}, {'a': 0, 'b': 0}
+        receipts = {}
+
+        def snapshot():
+            records = f.j.records()
+            histories = {
+                which: tuple(record for record in records
+                             if record['event']['measurement_id'] == f'm-{which}')
+                for which in ('a', 'b')
+            }
+            return f.j.verify(), records, histories
+
+        def append(which, kind, data):
+            ticks[which] += 1
+            ids[which] += 1
+            event = f.event(kind, data, event_id=f'{which}-{ids[which]}',
+                            measurement_id=f'm-{which}', cause=previous[which],
+                            clock_id=clocks[which], monotonic_ns=ticks[which] * 1_000_000_000)
+            result = f.j.append(event)
+            previous[which] = result
+            receipts[event['event_id']] = result
+            return event, result
+
+        contexts = {
+            'a': {**context(), 'request_id': 'request-a', 'device_group': 'group-a'},
+            'b': {**context(), 'request_id': 'request-b', 'device_group': 'group-b'},
+        }
+        first_a, a_before = append('a', 'before', contexts['a'])
+        _, b_before = append('b', 'before', contexts['b'])
+
+        before_rejection = snapshot()
+        with self.assertRaises(Invalid):
+            f.j.append(f.event('decision', decision('measure_once'), event_id='a-wrong-cause',
+                               measurement_id='m-a', cause=b_before, clock_id=clocks['a'],
+                               monotonic_ns=2_000_000_000))
+        self.assertEqual(snapshot(), before_rejection)
+        event_a, _ = append('a', 'decision', decision('measure_once', a_before))
+        event_b, _ = append('b', 'decision', decision('measure_once', b_before))
+        self.assertEqual((event_a['cause'], event_b['cause']), (a_before, b_before))
+
+        stale = f.event('authority', {'status': 'granted', 'proof': h('grant')},
+                        event_id='a-stale', measurement_id='m-a', cause=a_before,
+                        clock_id=clocks['a'], monotonic_ns=3_000_000_000)
+        before_rejection = snapshot()
+        with self.assertRaises(Invalid):
+            f.j.append(stale)
+        self.assertEqual(snapshot(), before_rejection)
+
+        # An exact retry still returns the original receipt after unrelated appends.
+        retry_receipt = f.j.append(first_a)
+        self.assertEqual(retry_receipt, a_before)
+        receipts[first_a['event_id']] = retry_receipt
+        self.assertEqual(f.j.verify(), before_rejection[0])
+
+        append('a', 'authority', {'status': 'granted', 'proof': h('grant')})
+        append('b', 'authority', {'status': 'granted', 'proof': h('grant')})
+        for which, target, fence in (('a', 'target-a', 1), ('b', 'target-b', 2)):
+            append(which, 'lease', {'lease_id': f'lease-{which}', 'target_id': target,
+                                    'boot_id': f'boot-{which}', 'fence': fence,
+                                    'proof': h('lease')})
+        for which in ('a', 'b'):
+            append(which, 'snapshot', {'entry': h('entry'), 'armed': h('armed')})
+            append(which, 'action', {'job_id': f'job-{which}', 'binding': h('binding'),
+                                     'resolved': treatment()})
+        for which in ('b', 'a'):
+            append(which, 'after', f.result())
+            append(which, 'restoration', {'status': 'match', 'readback': h('entry'),
+                                          'proof': h('restore')})
+            append(which, 'next_decision', decision('stop'))
+
+        reopened = Journal(f.base, f.realm)
+        records = reopened.records()
+        self.assertEqual([r['event']['measurement_id'] for r in records[:2]], ['m-a', 'm-b'])
+        self.assertEqual([r['previous'] for r in records[1:]], [r['digest'] for r in records[:-1]])
+        self.assertEqual({r['event']['event_id']: r['digest'] for r in records}, receipts)
+        for which in ('a', 'b'):
+            own = [r for r in records if r['event']['measurement_id'] == f'm-{which}']
+            self.assertEqual([r['event']['cause'] for r in own[1:]],
+                             [r['digest'] for r in own[:-1]])
+        projection = json.loads(reopened.project())['history']
+        self.assertEqual([row['ordinal'] for row in projection], [1, 2])
+        self.assertEqual([row['attempt_ns'] for row in projection], [6_000_000_000, 6_000_000_000])
+
     def test_no_run_and_denial_have_no_numbers(self):
         for status, outcome in (('denied', 'denied'), ('missing', 'no_run'), (None, 'no_run')):
             f = self.new()
