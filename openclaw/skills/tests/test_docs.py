@@ -1,9 +1,9 @@
-import hashlib
 import json
 import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 
 
@@ -77,23 +77,46 @@ class DocumentationLinkTests(unittest.TestCase):
         blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
         self.assertEqual(len(blocks), 1)
         example = json.loads(blocks[0])
+        self.assertRegex(example["expected_sha256"], r"^[0-9a-f]{64}$")
+        code_blocks = re.findall(r"```(?:python|sh)\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(code_blocks), 1)
+        documented_code = code_blocks[0]
+        heredoc = re.search(r"python3\s+-\s+<<'PY'\n([\s\S]*?)\nPY", documented_code)
+        if heredoc:
+            documented_code = heredoc.group(1)
 
-        artifact = bytes.fromhex(example["bytes_hex"])
-        expected = example["expected_sha256"]
-        self.assertRegex(expected, r"^[0-9a-f]{64}$")
+        outcomes = example["outcomes"]
+        self.assertEqual(set(outcomes), {"match", "changed_copy", "missing_input"})
+        old_names = (
+            "synthetic-artifact.bin",
+            "synthetic-artifact-changed.bin",
+            "synthetic-artifact-missing.bin",
+        )
+        sentinels = {name: f"sentinel:{name}".encode() for name in old_names}
+        with tempfile.TemporaryDirectory() as scratch:
+            work = pathlib.Path(scratch)
+            for name, contents in sentinels.items():
+                (work / name).write_bytes(contents)
 
-        def outcome(data):
-            if data is None:
-                return "missing"
-            return "match" if hashlib.sha256(data).hexdigest() == expected else "mismatch"
-
-        changed_copy = artifact + b"changed\n"
-        self.assertEqual(outcome(artifact), "match")
-        self.assertEqual(outcome(changed_copy), "mismatch")
-        self.assertEqual(outcome(None), "missing")
-        self.assertIn("match", section)
-        self.assertIn("mismatch", section)
-        self.assertIn("missing", section)
+            for run in range(2):
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", documented_code],
+                    cwd=work,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                observed = {}
+                for line in result.stdout.splitlines():
+                    label, value = line.split(maxsplit=1)
+                    observed[label] = value
+                self.assertEqual(observed, outcomes, f"run {run + 1}")
+                self.assertEqual(
+                    {path.name for path in work.iterdir()}, set(old_names),
+                    f"run {run + 1} left artifacts in the working directory",
+                )
+                for name, contents in sentinels.items():
+                    self.assertEqual((work / name).read_bytes(), contents)
 
     def test_this_test_is_included_in_source_archives(self):
         repo = SKILL_DIR.parents[2]
