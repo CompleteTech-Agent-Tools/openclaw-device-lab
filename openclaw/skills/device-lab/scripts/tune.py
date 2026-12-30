@@ -159,12 +159,16 @@ def validate_workload(header):
     else:
         engine_packages = {'onnxruntime': 'onnxruntime', 'onnxruntime-cuda': 'onnxruntime-gpu',
                            'openvino': 'openvino'}
-        require(all(engine in engine_packages for engine in options), 'runtime_mismatch')
+        runtime_options = header['route']['runtime_engine_options']
+        require(type(runtime_options) is list and
+                all(type(engine) is str and engine in engine_packages
+                    for engine in runtime_options) and
+                set(options) <= set(runtime_options), 'runtime_mismatch')
         # profiles.versions records distributions for the complete original
         # engine list. Admission may filter that list later, so replay must
         # bind the exact pre-filter set rather than the selected provider.
         expected_runtimes = {'numpy', 'onnx'} | {
-            engine_packages[engine] for engine in options
+            engine_packages[engine] for engine in runtime_options
         }
         require(set(runtimes) == expected_runtimes, 'runtime_mismatch')
         allowed = {'padding': {'context', 'bucket'}, 'memory': {'default', 'optimized'}}
@@ -471,6 +475,10 @@ def execute(args, profile, mode, plan, missing, build, state, masks, inventory, 
         plan['base'], plan['space'], mode, args.device_index,
         run=None if args.action == 'plan' else system.run_worker, emit=evidence.send,
         deadline=start + plan['seconds'] * 1_000_000_000, build=build, state=state)
+    route['runtime_engine_options'] = (list(profile['space']['engine'])
+                                       if profile is not None and
+                                       profiles.name(profile) == 'device-lab/onnx-classifier/1'
+                                       else list(route['engine_options'] or []))
     search.validate_plan(**plan)
     header = dict(schema=SCHEMA, build=build, workload=profiles.name(profile), host=host,
                   manifest_sha256=args.manifest_sha256, binding=digest(profile),

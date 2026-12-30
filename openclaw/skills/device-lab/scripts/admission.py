@@ -38,13 +38,15 @@ def prepare(base, space, mode, index, *, run, emit, deadline, build, state):
     # Only engine alternatives are filtered. Preserve the original set for replay.
     return initial, filtered, dict(selection=decision, probes=probes, device_index=index,
                                    initial_engine=base.get('engine'),
-                                   engine_options=space.get('engine'))
+                                   engine_options=space.get('engine'),
+                                   runtime_engine_options=space.get('engine') or [])
 
 
 def validate_route(header, records, events):
     route, plan = header['route'], header['plan']
     require(type(route) is dict and set(route) == {
-        'selection', 'probes', 'device_index', 'initial_engine', 'engine_options'},
+        'selection', 'probes', 'device_index', 'initial_engine', 'engine_options',
+        'runtime_engine_options'},
         'routing_mismatch')
     base, space = dict(plan['base']), dict(plan['space'])
     if route['initial_engine'] is not None:

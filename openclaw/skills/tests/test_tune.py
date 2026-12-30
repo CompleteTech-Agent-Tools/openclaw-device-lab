@@ -210,7 +210,8 @@ except Exception as exc:
                 'plan': {'base': base, 'space': space},
                 'route': {'selection': selection, 'probes': {}, 'device_index': None,
                           'initial_engine': 'onnxruntime',
-                          'engine_options': ['onnxruntime']},
+                          'engine_options': ['onnxruntime'],
+                          'runtime_engine_options': ['onnxruntime']},
                 'manifest_sha256': 'a' * 64, 'binding': 'b' * 64,
                 'runtimes': {'numpy': None, 'onnx': None, 'onnxruntime': None},
                 'missing_confirmations': [],
@@ -240,7 +241,9 @@ except Exception as exc:
         tune = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(tune)
 
-        def header(options, selected, runtimes):
+        def header(options, selected, runtimes, runtime_options=None):
+            if runtime_options is None:
+                runtime_options = options
             space = {
                 'engine': selected, 'model': ['alpha'], 'context': [8],
                 'padding': ['context'], 'memory': ['default'],
@@ -252,7 +255,8 @@ except Exception as exc:
                 'workload': 'device-lab/onnx-classifier/1',
                 'plan': {'base': base, 'space': space},
                 'route': {'selection': {}, 'probes': {}, 'device_index': None,
-                          'initial_engine': options[0], 'engine_options': options},
+                          'initial_engine': options[0], 'engine_options': options,
+                          'runtime_engine_options': runtime_options},
                 'manifest_sha256': 'a' * 64, 'binding': 'b' * 64,
                 'runtimes': runtimes,
                 'missing_confirmations': [],
@@ -296,6 +300,14 @@ except Exception as exc:
                 value = header(options, selected, expected)
                 self.assertIsNone(expected['onnx'])
                 accepts(value, True)
+
+        # --axes model narrows the searched route to the baseline engine,
+        # while profiles.versions still records every manifest engine.
+        full_options = ['onnxruntime', 'onnxruntime-cuda', 'openvino']
+        narrowed = ['onnxruntime']
+        full_runtimes = writer_runtimes(full_options)
+        accepts(header(narrowed, narrowed, full_runtimes,
+                       runtime_options=full_options), True)
 
         options = ['onnxruntime', 'onnxruntime-cuda', 'openvino']
         selected = ['onnxruntime-cuda']
