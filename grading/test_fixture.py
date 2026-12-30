@@ -178,6 +178,125 @@ class FixtureTests(unittest.TestCase):
     def test_export_rejects_setup_substitution_with_budget_failure_after_reopen(self):
         self._run_with_setup_fault('isolated-bins', reopen=True, budget_failure=True)
 
+    def _run_with_resource_fault(self, change, *, budget_failure=False):
+        """Keep a malformed but P15-valid synthetic resource reading in history."""
+        from unittest.mock import patch
+
+        append = self.journal.append
+        injected = False
+
+        def append_fault(event):
+            nonlocal injected
+            if event['kind'] == 'after' and not injected and '_grade_uncertainty' not in change:
+                event = dict(event)
+                data = dict(event['data'])
+                result = dict(data['result'])
+                resources = dict(result['resources'])
+                resources.update(change)
+                result['resources'] = resources
+                data['result'] = result
+                event['data'] = data
+                injected = True
+            elif event['kind'] == 'grade' and '_grade_uncertainty' in change and not injected:
+                event = dict(event)
+                data = dict(event['data'])
+                data['uncertainty'] = change['_grade_uncertainty']
+                event['data'] = data
+                injected = True
+            return append(event)
+
+        with patch.object(self.journal, 'append', side_effect=append_fault):
+            first = Fixture(self.journal, run=12)
+            if budget_failure:
+                with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+                    self._record_duration(first, 0, 84_000_000_000)
+            else:
+                tick = 0
+                while (packet := first.prompt()) is not None:
+                    data = scripted(packet, tick)
+                    first.record(**data)
+                    tick = data['span'].end_ns
+        self.assertTrue(injected)
+        self._reopen()
+        current = self._complete(3)
+        with self.assertRaises(IntegrityError):
+            current.report()
+
+    def test_export_rejects_non_null_historical_simulated_resources_after_reopen(self):
+        for field in ('engine_ns', 'operator_ns', 'peak_bytes', 'temperature_mc', 'tokens'):
+            with self.subTest(field=field):
+                self.setUp()
+                self._run_with_resource_fault({field: 0})
+        # P15 requires an energy value and domain to be present together. Zero
+        # is still a reading and must not be accepted as the fixture's null.
+        self.setUp()
+        self._run_with_resource_fault({'energy_uj': 0, 'energy_domain': 'synthetic'})
+
+    def test_export_rejects_non_null_historical_resources_on_budget_failure(self):
+        self._run_with_resource_fault({'peak_bytes': 0}, budget_failure=True)
+
+    def test_export_rejects_historical_fixture_uncertainty_after_reopen(self):
+        self._run_with_resource_fault({'_grade_uncertainty': {
+            'samples': 1, 'method': 'synthetic', 'relative_ppm': 0}})
+
+    def _run_with_clock_fault(self, kind, mode, *, historical=False, occurrence=1,
+                              budget_failure=False):
+        from unittest.mock import patch
+
+        append = self.journal.append
+        seen = 0
+
+        def append_fault(event):
+            nonlocal seen
+            if event['kind'] == kind:
+                seen += 1
+                if seen == occurrence:
+                    event = dict(event)
+                    if mode == 'tick':
+                        event['monotonic_ns'] += 1
+                    else:
+                        event['clock_id'] = 'alternate.simulated'
+                    return append(event)
+            return append(event)
+
+        with patch.object(self.journal, 'append', side_effect=append_fault):
+            first = Fixture(self.journal, run=12)
+            if budget_failure:
+                with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+                    self._record_duration(first, 0, 84_000_000_000)
+            else:
+                tick = 0
+                while (packet := first.prompt()) is not None:
+                    data = scripted(packet, tick)
+                    first.record(**data)
+                    tick = data['span'].end_ns
+        self.assertGreaterEqual(seen, occurrence)
+        if historical:
+            self._reopen()
+            current = self._complete(3)
+            with self.assertRaises(IntegrityError):
+                current.report()
+        else:
+            with self.assertRaises(IntegrityError):
+                first.report()
+
+    def test_report_reconciles_every_simulated_event_clock(self):
+        for kind, mode, occurrence in (
+                ('action', 'tick', 1), ('next_decision', 'tick', 1),
+                ('authority', 'domain', 1),
+                # The second decision is in fresh, whose proper start is the
+                # nonzero end tick of the completed direct lane.
+                ('action', 'tick', 2)):
+            for historical in (False, True):
+                with self.subTest(kind=kind, mode=mode, occurrence=occurrence,
+                                  historical=historical):
+                    self.setUp()
+                    self._run_with_clock_fault(kind, mode, historical=historical,
+                                               occurrence=occurrence)
+
+    def test_report_checks_clock_on_historical_failed_lane_without_grade(self):
+        self._run_with_clock_fault('action', 'domain', historical=True, budget_failure=True)
+
     def test_confirmation_burns_before_first_prompt_even_if_abandoned(self):
         Fixture(self.journal, 'confirmation', run=8)
         pinned = self.journal.verify()
@@ -601,6 +720,8 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(len(history), 4)
         for index, field, value in ((2, 'verified_positive', 13), (3, 'negative_failures', True),
                                     (2, 'occupied_ns', 1), (3, 'vu_per_min_ratio', [0, 1]),
+                                    (2, 'peak_bytes', 0), (3, 'peak_bytes', 4096),
+                                    (2, 'samples', 1), (3, 'relative_ppm', 0),
                                     (2, 'grade', 'fail'), (3, 'ordinal', 2), (2, 'stage', 'graded'),
                                     (3, 'revoked', True), (3, 'eligible', True)):
             changed = history.copy()
