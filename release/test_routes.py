@@ -180,9 +180,11 @@ class Checker(unittest.TestCase):
         self.check('certify')
         self.tasks(self.roles['readiness'])
         self.held('ready')
-        # Readiness itself must follow certification approval.
+        # Keep the task and decision times separated to reach each gate check.
         self.add('task/' + self.roles['readiness'], issued='2001-02-02T00:00:00Z')
         self.add('decision/readiness', verdict='COMPLETE', issued='2001-02-05T00:00:00Z')
+        self.held('ready')
+        self.add('task/' + self.roles['readiness'], issued='2001-02-04T00:00:00Z')
         self.held('ready')
         self.add('decision/readiness', issued='2001-02-03T00:00:00Z')
         self.held('ready', reason='premature')
