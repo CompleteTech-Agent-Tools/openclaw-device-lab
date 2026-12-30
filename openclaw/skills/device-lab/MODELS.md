@@ -226,6 +226,96 @@ Use one row per source, build input, model, and tokenizer. Replace every example
 | Prompt template | `<template-revision-or-none>` | `<template-digest-or-record>` |
 | Built artifacts | `<artifact-identifiers>` | `<artifact-byte-digests>` |
 
+### Worked offline build record
+
+Carry the selected build path through to the exact binary under review. Use
+local, revision-specific instructions for `<source-revision>` and record the
+instruction file's digest and source location in the private build record.
+Do not infer commands, flags, supported targets, or successful revisions from
+this worksheet. The entries below are placeholders for a real local record.
+
+| Record field | Native path | Optional Nix path |
+| --- | --- | --- |
+| Instructions | `<local-native-build-instructions-at-source-revision>` | `<local-nix-build-instructions-at-source-revision>` |
+| Target | `<target-triple-selected-from-this-device>` | `<target-triple-selected-from-this-device>` |
+| Toolchain | `<compiler-linker-and-toolchain-revisions>` | `<nixpkgs-and-toolchain-input-revisions>` |
+| Dependency closure | `<dependency-locks-and-local-input-digests>` | `<flake-lock-and-all-local-input-digests>` |
+| Options | `<options-copied-from-local-instructions>` | `<options-copied-from-local-instructions>` |
+| Output pin | `<output-path-private-and-sha256>` | `<output-path-private-and-sha256>` |
+
+For the native path, read the instructions belonging to the pinned local
+source revision, choose a target from evidence for the intended device, and
+record the compiler, linker, dependency closure, and options those
+instructions require. Verify every input against its independent local pin
+before building. Record the output's byte digest and the source, target,
+toolchain, dependency, and option record together so a reviewer can identify
+which binary is being reviewed.
+
+For the optional Nix path, first establish whether the local Nix tooling and
+the pinned source's instructions support this build. If Nix is unavailable
+or the instructions do not support it, record `Nix unavailable` and follow
+the native path. That is different from having supported Nix tooling but
+missing a locked source or dependency in the offline store: record `offline
+input missing`, identify the missing input privately, and stop that path
+until the exact pinned input is available. Do not replace it with a network
+fetch or a different revision. When the inputs are present, record the flake
+and lock revisions, every dependency input pin, selected target and options,
+and the output digest. Nix availability alone does not prove that the build
+is supported or reproducible.
+
+### Synthetic artifact byte comparison
+
+This example checks comparison mechanics only. It is not a Strata binary or
+an upstream digest. The expected digest is stated independently from the
+artifact bytes:
+
+```json
+{
+  "bytes_hex": "7374726174612d6275696c642d6578616d706c650a",
+  "expected_sha256": "2de9974d1ce0e5b9ff9771b7f1b350a4d29154828c6f9d6a90830b66fe6f2bb2",
+  "outcomes": {
+    "match": "match",
+    "changed_copy": "mismatch",
+    "missing_input": "missing"
+  }
+}
+```
+
+Reproduce those outcomes offline with Python's standard library. The example
+creates a tiny artifact and a changed copy, then compares each to the
+separately stated expected digest. The missing path is reported as missing,
+not as a digest mismatch.
+
+```sh
+python3 - <<'PY'
+from hashlib import sha256
+from pathlib import Path
+
+expected = "2de9974d1ce0e5b9ff9771b7f1b350a4d29154828c6f9d6a90830b66fe6f2bb2"
+artifact = Path("synthetic-artifact.bin")
+changed = Path("synthetic-artifact-changed.bin")
+missing = Path("synthetic-artifact-missing.bin")
+artifact.write_bytes(bytes.fromhex("7374726174612d6275696c642d6578616d706c650a"))
+changed.write_bytes(b"strata-build-example changed\n")
+
+def compare(path):
+    try:
+        actual = sha256(path.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        return "missing"
+    return "match" if actual == expected else "mismatch"
+
+print("match", compare(artifact))
+print("changed_copy", compare(changed))
+print("missing_input", compare(missing))
+PY
+```
+
+The expected output is `match match`, `changed_copy mismatch`, and
+`missing_input missing`. A matching digest establishes byte equality with
+the expected value only; the separately obtained pin still needs its own
+provenance.
+
 Before selecting a target, compare the bytes actually present on the local machine against each independently obtained pin. Record the observed digest beside the pin and mark each item `match`, `mismatch`, or `unknown`. A matching digest permits further review; it does not authenticate the source of the pin. A mismatch means stop and resolve the discrepancy. Do not silently substitute a nearby revision or rebuild input. If a pin or local artifact is missing, leave it unknown and do not claim a verified match.
 
 Select a native target only from capabilities verified for the exact local build and machine. Record the evidence source for each capability. Leave support, build flags, and tested revisions explicitly `unknown` unless local evidence establishes them. Do not infer support from a target name, a successful download, or another machine's result.
