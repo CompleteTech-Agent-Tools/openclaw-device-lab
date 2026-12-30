@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import replace
+import json
 from math import gcd
 
 from measurement import IntegrityError, Invalid, Journal, canonical, validate
@@ -194,6 +195,53 @@ class RecoveryTests(Synthetic):
         f.close('stop')
         self.assertEqual(f.row()['restoration'], 'unchanged')
         self.assertEqual(f.view()['confirmed_frontier'], [])
+
+    def test_interrupted_dispatch_preserves_known_costs_and_rejects_bad_receipts(self):
+        for field in ('reason', 'basis', 'occupancy'):
+            f = self.new()
+            f.dispatch()
+            data = {**f.result(), 'outcome': 'interrupted', 'reason': 'synthetic-interrupt'}
+            if field == 'reason':
+                data['reason'] = None
+            elif field == 'basis':
+                data['basis'] = None
+            else:
+                data['result']['resources']['occupied_ns'] = 9_000_000_000
+            tip = f.j.verify()
+            with self.subTest(field=field), self.assertRaises(Invalid):
+                f.send('after', data)
+            self.assertEqual(f.j.verify(), tip)
+            # A rejected receipt must not consume its event ID or advance the attempt.
+            f.send('after', f.result() | {'outcome': 'interrupted', 'reason': 'synthetic-interrupt'})
+            f.restore()
+            f.close('hold')
+            reopened = Journal(f.base, f.realm)
+            row = json.loads(reopened.project())['history'][0]
+            self.assertEqual((row['occupied_ns'], row['peak_bytes']), (2_000_000_000, 500))
+            self.assertEqual(row['stage'], 'closed')
+            self.assertEqual(json.loads(reopened.project())['confirmed_frontier'], [])
+
+        f = self.new()
+        f.dispatch()
+        payload = {**f.result(), 'outcome': 'interrupted', 'reason': 'synthetic-interrupt'}
+        tip = f.j.verify()
+        with self.assertRaises(Invalid):
+            f.send('after', payload, clock_id='synthetic-new-epoch')
+        self.assertEqual(f.j.verify(), tip)
+
+    def test_interrupted_dispatch_unknown_costs_and_cross_epoch_time_stay_unknown(self):
+        f = self.new()
+        f.dispatch()
+        f.send('after', empty(), clock_id='synthetic-new-epoch')
+        f.restore()
+        f.close('hold')
+        reopened = Journal(f.base, f.realm)
+        row = json.loads(reopened.project())['history'][0]
+        self.assertIsNone(row['attempt_ns'])
+        self.assertIsNone(row['occupied_ns'])
+        self.assertIsNone(row['peak_bytes'])
+        self.assertEqual(row['stage'], 'closed')
+        self.assertEqual(json.loads(reopened.project())['confirmed_frontier'], [])
 
     def test_missing_restoration_quarantines_and_blocks_reuse(self):
         f = self.new()
