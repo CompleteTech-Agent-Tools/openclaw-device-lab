@@ -745,6 +745,114 @@ class ProjectionTests(Synthetic):
         self.assertEqual(f.view(f.review())['confirmed_frontier'], [1])
         self.assertEqual(Journal(f.base, 'live').verify(), f.last)
 
+    def test_grade_corrections_cannot_undo_direct_or_shared_grant_revocation(self):
+        def append_attempt(f, measurement_id, previous, event_id, kind, data, tick):
+            event = f.event(kind, data, event_id=event_id, measurement_id=measurement_id,
+                            cause=previous, monotonic_ns=tick * 1_000_000_000)
+            return f.j.append(event)
+
+        def complete_with_grant(f, proof):
+            f.j.put_raw(('synthetic:' + ('grant' if proof == h('grant') else
+                                        'separate-grant')).encode())
+            f.begin()
+            f.send('decision', decision('measure_once'))
+            f.send('authority', {'status': 'granted', 'proof': proof})
+            f.lease()
+            f.arm_snapshot()
+            f.action()
+            f.send('after', f.result())
+            f.restore()
+            f.send('grade', grade())
+            f.confirm()
+            confirmation = f.last
+            f.close('retain')
+            return f.last, f.hashes['grade'], confirmation
+
+        for withdrawal in (False, True):
+            with self.subTest(withdrawal_through_other_holder=withdrawal):
+                f = self.new('live')
+                target_tip, target_grade, target_confirmation = complete_with_grant(f, h('grant'))
+                shared_tip, _, shared_confirmation = complete_with_grant(f, h('grant'))
+                independent_tip, _, independent_confirmation = complete_with_grant(
+                    f, h('separate-grant'))
+                confirmations = frozenset({target_confirmation, shared_confirmation,
+                                           independent_confirmation})
+                f.j.put_raw(b'synthetic:corrected-two')
+
+                if withdrawal:
+                    # The second retained attempt withdraws the shared grant.
+                    revoked_tip = append_attempt(
+                        f, 'm2', shared_tip, 'withdraw-shared-grant', 'revoke',
+                        {'reason': 'withdrawn', 'proof': h('grant')}, 100)
+                else:
+                    revoked_tip = append_attempt(
+                        f, 'm1', target_tip, 'revoke-target', 'revoke',
+                        {'reason': 'withdrawn', 'proof': h('revoked')}, 100)
+
+                # A valid correction chain remains auditable after revocation.
+                first = append_attempt(
+                    f, 'm1', target_tip if withdrawal else revoked_tip,
+                    'correct-target-one', 'correction',
+                    {'reason': 'recount', 'supersedes': target_grade,
+                     'grade': grade(verdict='fail', verified_positive=0,
+                                    proof=h('corrected'))}, 101)
+                reopened = Journal(f.base, 'live')
+                self.assertEqual(reopened.verify(), first)
+                original_review = Review(
+                    first, context()['release_id'], context()['build_id'], context()['plan_id'],
+                    context()['plan_digest'], context()['registry_id'],
+                    confirmations, frozenset())
+                row = json.loads(reopened.project(original_review))['history'][0]
+                self.assertEqual(row['corrections'], 1)
+                self.assertTrue(row['revoked'])
+                self.assertFalse(row['eligible'])
+
+                second = append_attempt(
+                    f, 'm1', first, 'correct-target-two', 'correction',
+                    {'reason': 'verified-recount', 'supersedes': first,
+                     'grade': grade(verified_positive=10_000, proof=h('corrected-two'))}, 102)
+                reopened = Journal(f.base, 'live')
+                self.assertEqual(reopened.verify(), second)
+                review = Review(
+                    second, context()['release_id'], context()['build_id'], context()['plan_id'],
+                    context()['plan_digest'], context()['registry_id'],
+                    confirmations, frozenset())
+                projection = json.loads(reopened.project(review))
+                affected = projection['history'][0]
+                self.assertEqual(affected['corrections'], 2)
+                self.assertEqual(affected['verified_positive'], 10_000)
+                self.assertTrue(affected['revoked'])
+                self.assertFalse(affected['eligible'])
+                self.assertNotIn(1, projection['confirmed_frontier'])
+
+                for action in (lambda: append_attempt(
+                        f, 'm1', second, 'reconfirm-revoked', 'confirmation',
+                        {'grade': second, 'status': 'confirmed', 'long_run': h('long_run'),
+                         'proof': h('confirm')}, 103),
+                               lambda: append_attempt(
+                        f, 'm1', second, 'retain-revoked', 'next_decision',
+                        decision('retain'), 103),
+                               lambda: append_attempt(
+                        f, 'm1', second, 'next-revoked', 'next_decision',
+                        decision('next_candidate'), 103)):
+                    with self.assertRaises(Invalid):
+                        action()
+                    self.assertEqual(Journal(f.base, 'live').verify(), second)
+
+                append_attempt(f, 'm1', second, 'hold-corrected', 'next_decision',
+                               decision('hold'), 104)
+                final_review = Review(
+                    f.j.verify(), context()['release_id'], context()['build_id'],
+                    context()['plan_id'], context()['plan_digest'], context()['registry_id'],
+                    confirmations, frozenset())
+                final = json.loads(f.j.project(final_review))
+                self.assertTrue(final['history'][2]['eligible'])
+                self.assertEqual(final['history'][2]['reported_confirmation'], 'confirmed')
+                self.assertFalse(final['history'][0]['eligible'])
+                self.assertTrue(final['history'][1]['revoked'])
+                self.assertFalse(final['history'][1]['eligible'])
+                self.assertEqual(Journal(f.base, 'live').verify(), f.j.verify())
+
     def test_missing_private_evidence_across_grade_corrections_is_recoverable(self):
         f = self.new('live')
 
