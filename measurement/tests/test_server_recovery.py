@@ -142,8 +142,10 @@ class ScriptedService:
             return {'status': 'hold', 'reason': reason}
         self.requests += 1
         self.history.append('dispatch')
+        restarted = False
         if restart_during and self.state is not None:
             self.state['start_generation'] += 1
+            restarted = True
         if interrupt:
             if self.state is not None:
                 self.state['idle'] = False
@@ -154,7 +156,7 @@ class ScriptedService:
         if tick >= self.deadline:
             return {'status': 'held_completion_deadline'}
         after = self.observe('completion')
-        if not observation_matches(after, self.EXPECTED):
+        if restarted or not observation_matches(after, self.EXPECTED):
             return {'status': 'held_completion_state'}
         return {'status': 'complete'}
 
@@ -338,6 +340,53 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertEqual(service.requests, 1)
         self.assertEqual(service.history, ['dispatch'])
         self.assertNotIn('promote', service.history)
+
+    def test_restart_during_request_holds_with_stale_clean_completion(self):
+        stale = dict(ScriptedService.EXPECTED)
+        service = ScriptedService(completion_observation=stale,
+                                  operator_observation=stale)
+        result = service.request(restart_during=True)
+        self.assertEqual(result['status'], 'held_completion_state')
+        self.assertEqual(service.requests, 1)
+        self.assertEqual(service.history, ['dispatch'])
+        self.assertEqual(service.state['start_generation'], 2)
+        self.assertTrue(service.operator_recheck())
+        self.assertEqual(result['status'], 'held_completion_state')
+        self.assertEqual(service.requests, 1)
+        self.assertEqual(service.history, ['dispatch'])
+
+    def test_explicit_clean_completion_control_and_restart_fault_precedence(self):
+        clean = ScriptedService(completion_observation=dict(ScriptedService.EXPECTED))
+        self.assertEqual(clean.request(), {'status': 'complete'})
+        self.assertEqual((clean.requests, clean.history), (1, ['dispatch']))
+
+        interrupted = ScriptedService(
+            completion_observation=dict(ScriptedService.EXPECTED))
+        self.assertEqual(interrupted.request(interrupt=True, restart_during=True),
+                         {'status': 'held_interrupted'})
+        self.assertEqual((interrupted.requests, interrupted.history), (1, ['dispatch']))
+
+        expired = ScriptedService(deadline=15, ticks=(10, 15),
+                                  completion_observation=dict(ScriptedService.EXPECTED))
+        self.assertEqual(expired.request(restart_during=True),
+                         {'status': 'held_completion_deadline'})
+        self.assertEqual((expired.requests, expired.history), (1, ['dispatch']))
+
+    def test_restart_with_stale_completion_holds_capacity_pair(self):
+        control = ScriptedService(record=server_record(
+            fixture_id='synthetic-control'))
+        stale = dict(ScriptedService.EXPECTED)
+        candidate = ScriptedService(
+            record=server_record(fixture_id='synthetic-candidate'),
+            completion_observation=stale)
+        candidate.request = lambda **kwargs: ScriptedService.request(
+            candidate, restart_during=True, **kwargs)
+        choice = choose_baseline_only(control, candidate, 20_000_000_000)
+        self.assertEqual(choice['decision'], 'hold')
+        self.assertEqual(choice['reason'], 'candidate_request_held:held_completion_state')
+        self.assertIsNone(choice['paired_result'])
+        self.assertEqual((control.requests, candidate.requests), (1, 1))
+        self.assertEqual((control.history, candidate.history), (['dispatch'], ['dispatch']))
 
     def test_operator_idle_replacement_cannot_establish_original_recovery(self):
         replacement = dict(ScriptedService.EXPECTED, identity='replacement-service')
