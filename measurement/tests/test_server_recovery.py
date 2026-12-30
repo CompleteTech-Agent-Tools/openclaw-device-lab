@@ -83,7 +83,8 @@ class ScriptedService:
 
     def __init__(self, *, state=MISSING, preflight_observation=MISSING,
                  completion_observation=MISSING, operator_observation=MISSING,
-                 record=MISSING, operator_limits=MISSING, memory=8_000_000_000,
+                 record=MISSING, completion_record=MISSING, operator_limits=MISSING,
+                 memory=8_000_000_000,
                  deadline=100,
                  ticks=(10, 20, 30, 40, 50, 60, 70, 80)):
         self.state = dict(self.EXPECTED) if state is self.MISSING else state
@@ -95,6 +96,8 @@ class ScriptedService:
         self.memory = memory
         self.record = (server_record(memory=memory) if record is self.MISSING
                        else record)
+        self.completion_record = (self.record if completion_record is self.MISSING
+                                  else completion_record)
         self.operator_limits = limits() if operator_limits is self.MISSING else operator_limits
         self.deadline = deadline
         self.clock = Clock(ticks)
@@ -158,6 +161,17 @@ class ScriptedService:
         after = self.observe('completion')
         if restarted or not observation_matches(after, self.EXPECTED):
             return {'status': 'held_completion_state'}
+        try:
+            resource_check = compare(self.completion_record, self.operator_limits)
+        except Invalid:
+            return {'status': 'held_completion_resources',
+                    'reason': 'server_evidence_invalid'}
+        if resource_check['status'] != 'ready':
+            return {'status': 'held_completion_resources',
+                    'reason': resource_check['hold_reasons'][0]}
+        if resource_check['fixture_id'] != self.record['fixture_id']:
+            return {'status': 'held_completion_resources',
+                    'reason': 'fixture_id_mismatch'}
         return {'status': 'complete'}
 
     def operator_recheck(self):
@@ -371,6 +385,84 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertEqual(expired.request(restart_during=True),
                          {'status': 'held_completion_deadline'})
         self.assertEqual((expired.requests, expired.history), (1, ['dispatch']))
+
+    def test_completion_resource_record_is_compared_against_preflight_limits(self):
+        baseline = server_record()
+        cases = (
+            (None, 'server_record_missing'),
+            (dict(server_record(), steady_state=dict(
+                server_record()['steady_state'],
+                available_headroom_bytes=999_999_999)),
+             'insufficient_steady_state_available_headroom_bytes'),
+            (dict(server_record(), steady_state=dict(
+                server_record()['steady_state'], throttling=True)),
+             'steady_state_throttled'),
+            (dict(server_record(), steady_state=dict(
+                server_record()['steady_state'],
+                accelerator_memory_bytes=9_000_000_001)),
+             'insufficient_steady_state_accelerator_memory_bytes'),
+            (dict(server_record(), placement={'configured': 'full', 'observed': 'cpu'}),
+             'contradictory_placement'),
+            (server_record(fixture_id='synthetic-candidate'), 'fixture_id_mismatch'),
+        )
+        for completion_record, reason in cases:
+            with self.subTest(reason=reason):
+                service = ScriptedService(record=baseline,
+                                          completion_record=completion_record)
+                self.assertEqual(service.request(), {
+                    'status': 'held_completion_resources', 'reason': reason})
+                self.assertEqual(service.requests, 1)
+                self.assertEqual(service.history, ['dispatch'])
+
+        unchanged = ScriptedService(record=baseline, completion_record=server_record())
+        self.assertEqual(unchanged.request(), {'status': 'complete'})
+        self.assertEqual((unchanged.requests, unchanged.history), (1, ['dispatch']))
+
+    def test_completion_resource_hold_stops_control_lane_without_retry(self):
+        control = ScriptedService(completion_record=None)
+        candidate = ScriptedService(record=server_record(
+            fixture_id='synthetic-candidate'))
+        ticks = (10, 10, 10, 10, 10, 10)
+        control.clock = Clock(ticks)
+        candidate.clock = Clock(ticks)
+        choice = choose_baseline_only(control, candidate, 20_000_000_000)
+        self.assertEqual(choice, {
+            'history': [('control', {'status': 'held_completion_resources',
+                                     'reason': 'server_record_missing'})],
+            'decision': 'hold',
+            'reason': 'control_request_held:held_completion_resources',
+            'paired_result': None,
+        })
+        self.assertEqual((control.requests, candidate.requests), (1, 0))
+        self.assertEqual(control.history, ['dispatch'])
+        self.assertEqual(candidate.history, [])
+
+    def test_completion_resource_hold_in_candidate_lane_prevents_pair_without_retry(self):
+        control = ScriptedService()
+        candidate_record = server_record(fixture_id='synthetic-candidate')
+        candidate = ScriptedService(
+            record=candidate_record,
+            completion_record=dict(server_record(fixture_id='synthetic-candidate'),
+                                   steady_state=dict(
+                                       server_record(fixture_id='synthetic-candidate')[
+                                           'steady_state'],
+                                       available_headroom_bytes=999_999_999)))
+        ticks = (10, 10, 10, 10, 10, 10)
+        control.clock = Clock(ticks)
+        candidate.clock = Clock(ticks)
+        choice = choose_baseline_only(control, candidate, 20_000_000_000)
+        self.assertEqual(choice, {
+            'history': [('control', {'status': 'complete'}),
+                        ('candidate', {'status': 'held_completion_resources',
+                                       'reason':
+                                       'insufficient_steady_state_available_headroom_bytes'})],
+            'decision': 'hold',
+            'reason': 'candidate_request_held:held_completion_resources',
+            'paired_result': None,
+        })
+        self.assertEqual((control.requests, candidate.requests), (1, 1))
+        self.assertEqual(control.history, ['dispatch'])
+        self.assertEqual(candidate.history, ['dispatch'])
 
     def test_restart_with_stale_completion_holds_capacity_pair(self):
         control = ScriptedService(record=server_record(
