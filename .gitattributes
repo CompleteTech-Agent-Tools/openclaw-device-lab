@@ -24,10 +24,12 @@
 /measurement/schema.py -export-ignore
 /measurement/tests -export-ignore
 /measurement/tests/__init__.py -export-ignore
+/measurement/tests/server_record.py -export-ignore
 /measurement/tests/support.py -export-ignore
 /measurement/tests/test_durability.py -export-ignore
 /measurement/tests/test_inference.py -export-ignore
 /measurement/tests/test_measurement.py -export-ignore
+/measurement/tests/test_server_record.py -export-ignore
 /openclaw -export-ignore
 /openclaw/skills -export-ignore
 /openclaw/skills/device-lab -export-ignore

@@ -170,6 +170,37 @@ def validate_workload(header):
                 all(engine_packages.get(v) in runtimes for v in options), 'runtime_mismatch')
 
 
+def validate_campaign_header(header):
+    """Validate the exact offline metadata emitted by the current writer."""
+    fields = {'schema', 'build', 'workload', 'host', 'manifest_sha256', 'binding',
+              'missing_confirmations', 'runtimes', 'hardware', 'capability_sha256',
+              'route', 'controls', 'masks_sha256', 'python', 'utc', 'plan'}
+    require(set(header) == fields, 'invalid_header_fields')
+
+    def is_hash(value):
+        return type(value) is str and re.fullmatch(r'[0-9a-f]{64}', value) is not None
+
+    require(is_hash(header['build']) and is_hash(header['binding']) and
+            is_hash(header['capability_sha256']) and is_hash(header['masks_sha256']),
+            'invalid_header_digest')
+    require(header['manifest_sha256'] is None or is_hash(header['manifest_sha256']),
+            'invalid_header_digest')
+    require(is_hash(header['controls']), 'invalid_controls')
+    version = header['python']
+    require(type(version) is list and len(version) == 3 and
+            all(type(component) is int and component >= 0 for component in version),
+            'invalid_python_version')
+    stamp = header['utc']
+    require(type(stamp) is str and
+            re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{6})?\+00:00', stamp),
+            'invalid_utc')
+    try:
+        parsed = datetime.fromisoformat(stamp)
+    except ValueError as exc:
+        raise Invalid('invalid_utc') from exc
+    require(parsed.tzinfo is timezone.utc, 'invalid_utc')
+
+
 def replay(stream, expected_tip):
     chain = Evidence()
     header = report = None
@@ -206,6 +237,8 @@ def replay(stream, expected_tip):
                   last_event=events[-1]['kind'] if events else None,
                   recommendation=None, deployed=False))
         return 3
+    if header['schema'] == SCHEMA:
+        validate_campaign_header(header)
     require('events' not in report, 'duplicate_event_source')
     report['events'] = events
     require(canonical(report['plan']) == canonical(header['plan']) and

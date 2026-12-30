@@ -112,6 +112,65 @@ class InstalledTuning(unittest.TestCase):
         self.invoke('verify', '--tip', tip, data=evidence, code=2)
         self.invoke('verify', data=raw)
 
+    def test_campaign_header_metadata_is_checked_offline(self):
+        raw = self.invoke('baseline')
+        records = list(map(json.loads, raw.splitlines()))
+
+        def rechained(mutate):
+            lines = json.loads(json.dumps(records))
+            mutate(lines[0]['data'])
+            tip = '0' * 64
+            output = []
+            for line in lines:
+                body = {k: line[k] for k in ('seq', 'prior', 'kind', 'data')}
+                body['prior'] = tip
+                canonical = lambda x: json.dumps(x, sort_keys=True, separators=(',', ':'),
+                                                  ensure_ascii=False).encode()
+                tip = sha256(canonical(body)).hexdigest()
+                output.append(canonical({**body, 'sha256': tip}) + b'\n')
+            return b''.join(output), tip
+
+        # The writer's header verifies successfully as historical evidence.
+        self.assertEqual(json.loads(self.invoke('verify', data=raw))['status'], 'replayed')
+
+        # datetime.isoformat() omits fractional seconds when microseconds are zero.
+        evidence, tip = rechained(lambda h: h.__setitem__('utc', '2026-12-30T12:00:00+00:00'))
+        replay = json.loads(self.invoke('verify', '--tip', tip, data=evidence))
+        self.assertEqual(replay['status'], 'replayed')
+
+        mutations = [
+            lambda h: h.pop('controls'),
+            lambda h: h.pop('masks_sha256'),
+            lambda h: h.pop('python'),
+            lambda h: h.pop('utc'),
+            lambda h: h.__setitem__('controls', 'injected controls'),
+            lambda h: h.__setitem__('controls', True),
+            lambda h: h.__setitem__('controls', {'affinity': {'nested': True}}),
+            lambda h: h.__setitem__('masks_sha256', 'A' * 64),
+            lambda h: h.__setitem__('masks_sha256', 'g' * 64),
+            lambda h: h.__setitem__('build', 'A' * 64),
+            lambda h: h.__setitem__('build', 'g' * 64),
+            lambda h: h.__setitem__('binding', 'A' * 64),
+            lambda h: h.__setitem__('binding', 'g' * 64),
+            lambda h: h.__setitem__('capability_sha256', 'A' * 64),
+            lambda h: h.__setitem__('capability_sha256', 'g' * 64),
+            lambda h: h.__setitem__('manifest_sha256', 'A' * 64),
+            lambda h: h.__setitem__('manifest_sha256', 'g' * 64),
+            lambda h: h.__setitem__('python', [3, 13]),
+            lambda h: h.__setitem__('python', [3, True, 0]),
+            lambda h: h.__setitem__('python', [3, 13, '0']),
+            lambda h: h.__setitem__('utc', 'not a timestamp: injected text'),
+            lambda h: h.__setitem__('utc', '2026-02-30T12:00:00+00:00'),
+            lambda h: h.__setitem__('utc', '2026-12-30T12:00:00'),
+            lambda h: h.__setitem__('unexpected', 'injected text'),
+        ]
+        for mutate in mutations:
+            with self.subTest(mutation=mutate):
+                evidence, tip = rechained(mutate)
+                output = self.invoke('verify', '--tip', tip, data=evidence, code=2)
+                self.assertNotIn(b'injected text', output)
+                self.assertEqual(output, b'')
+
     def test_refusal_and_resource_hold(self):
         for args in (('run', '--trials', '129'), ('baseline', '--cuda'),
                      ('run', '--axes', 'engine,unknown'), ('run', '--seconds', '0')):
