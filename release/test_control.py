@@ -285,7 +285,7 @@ class HistoricalOpenReservation(unittest.TestCase):
             argv[argv.index('--head') + 1] = head
             data['prerequisites'] = {}
 
-            def bootstrap_fixture(_routes, register, _intent):
+            def bootstrap_fixture(_routes, register, _intent, _kinds=None):
                 register['prerequisites']['identity'] = {'time': '1999-01-01T00:00:00Z'}
                 return 0
 
