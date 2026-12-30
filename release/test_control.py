@@ -133,6 +133,94 @@ class HistoricalIdentity(unittest.TestCase):
                     self.audit(fixture)
 
 
+class HistoricalOpenReservation(unittest.TestCase):
+    def test_first_write_requires_current_ledger_slot_to_remain_open(self):
+        from ledger import journal, number
+
+        temp = tempfile.TemporaryDirectory(dir=os.environ['LAB_SCRATCH'], prefix='evidence-')
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        db = root / 'ledger.sqlite3'
+        row = dict(
+            id=number(1), plan='Z90', parentOC=None, actor='writer', utc='2001-01-01T00:00:00Z',
+            model='synthetic', effort='fixture', prompt_sha256=sha(b'prompt'),
+            source_sha256=sha(b'source'), scope='bootstrap', lease='none', base_revision=None,
+            paths=[], seconds=10, concurrency=1, remainingUSD=1, privateReference='private-fixture')
+        data = dict(source='synthetic-register', prerequisites={}, current=number(1),
+                    records=[row | {'status': 'reserved'}])
+        pin = save(root / 'register.json', data)
+        with journal(db, create=True) as log:
+            log.migrate(data, pin)
+            open_head = log.head
+
+        hashes = {'register.json': pin, 'routes.json': sha(b'routes'),
+                  'destination.json': sha(b'destination')}
+        intent = {'metadata': sha(b'metadata'), 'ready': sha(b'ready'), 'inputs': hashes}
+        ready = {'synthetic': True}
+        files = {str(root / 'intent.json'): intent,
+                 str(root / 'metadata-hashes.json'): hashes,
+                 str(root / 'register.json'): data,
+                 str(root / 'routes.json'): {},
+                 str(root / 'destination.json'): {},
+                 str(root / 'ready.json'): ready,
+                 'checks.json': {}}
+
+        def loaded(path, _pin):
+            return files[str(path)]
+
+        argv = ['evidence.py', '--db', str(db), '--head', open_head,
+                '--handoff', str(root), '--intent', str(root / 'intent.json'), '--pin', sha(b'intent'),
+                '--bindings', 'checks.json', '--bindings-pin', sha(b'checks')]
+
+        def run(head):
+            argv[argv.index('--head') + 1] = head
+            data['prerequisites'] = {}
+
+            def bootstrap_fixture(_routes, register, _intent):
+                register['prerequisites']['identity'] = {'time': '2001-01-01T00:00:00Z'}
+                return 0
+
+            with patch.object(sys, 'argv', argv), \
+                    patch.object(evidence, 'load', side_effect=loaded), \
+                    patch.object(evidence, 'Routes', return_value=type('RoutesFixture', (), {
+                        'roles': {'identity': 'identity'}, 'graph': {}, 'conditions': {}})()), \
+                    patch.object(evidence, 'bootstrap', side_effect=bootstrap_fixture), \
+                    patch.object(evidence, 'identity'):
+                return evidence.main()
+
+        self.assertEqual(run(open_head)['current'], 'reserved')
+        with journal(db, head=open_head, write=True) as log:
+            log.append('interrupt', dict(id=number(1), value=dict(
+                utc='2001-01-01T00:01:00Z', evidence_sha256=sha(b'private-interruption'))))
+            interrupted_head = log.head
+        with self.assertRaises(Hold) as caught:
+            run(interrupted_head)
+        self.assertEqual(str(caught.exception), 'bootstrap is historical only')
+        self.assertNotIn('private-fixture', str(caught.exception))
+        self.assertNotIn('private-interruption', str(caught.exception))
+        with journal(db, head=interrupted_head) as log:
+            self.assertEqual(log.head, interrupted_head)
+            log.compare(data, pin)
+
+        native = dict(sessionId='synthetic', session_key='synthetic', runId='synthetic-run',
+                      model='synthetic', effort='fixture', start='2001-01-01T00:01:00Z',
+                      end='2001-01-01T00:02:00Z', requestCount=1,
+                      history_sha256=sha(b'history'), response_sha256=sha(b'response'),
+                      terminalStop='stop', client_sha256=sha(b'client'), finalLFomitted=True,
+                      costType='unknown')
+        with journal(db, head=interrupted_head, write=True) as log:
+            log.append('outcome', dict(id=number(1), value=dict(native=native, reportedUSD=None, tools=0)))
+            reconciled_head = log.head
+        with self.assertRaises(Hold) as caught:
+            run(reconciled_head)
+        self.assertEqual(str(caught.exception), 'bootstrap is historical only')
+        self.assertNotIn('synthetic-run', str(caught.exception))
+        with journal(db, head=reconciled_head) as log:
+            self.assertEqual(log.head, reconciled_head)
+            log.compare(data, pin)
+
+
+
 class Staging(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(dir=os.environ['LAB_SCRATCH'], prefix='fixture-')
