@@ -157,8 +157,16 @@ def validate_workload(header):
                         'invalid_workload_shape')
         require(base['n_batch'] <= base['n_ctx'], 'invalid_workload_shape')
     else:
-        allowed_runtime = {'numpy', 'onnx', 'onnxruntime', 'onnxruntime-gpu', 'openvino'}
-        require({'numpy', 'onnx'} <= set(runtimes) <= allowed_runtime, 'runtime_mismatch')
+        engine_packages = {'onnxruntime': 'onnxruntime', 'onnxruntime-cuda': 'onnxruntime-gpu',
+                           'openvino': 'openvino'}
+        require(all(engine in engine_packages for engine in options), 'runtime_mismatch')
+        # profiles.versions records distributions for the complete original
+        # engine list. Admission may filter that list later, so replay must
+        # bind the exact pre-filter set rather than the selected provider.
+        expected_runtimes = {'numpy', 'onnx'} | {
+            engine_packages[engine] for engine in options
+        }
+        require(set(runtimes) == expected_runtimes, 'runtime_mismatch')
         allowed = {'padding': {'context', 'bucket'}, 'memory': {'default', 'optimized'}}
         for key, choices in allowed.items():
             require(all(type(v) is str and v in choices for v in space[key]), 'invalid_workload_shape')
@@ -168,10 +176,7 @@ def validate_workload(header):
                 'invalid_workload_shape')
         require(len(space['model']) <= 2 and len(space['context']) <= 16,
                 'invalid_workload_shape')
-        engine_packages = {'onnxruntime': 'onnxruntime', 'onnxruntime-cuda': 'onnxruntime-gpu',
-                           'openvino': 'openvino'}
-        require(initial in ('onnxruntime', 'openvino') and
-                all(engine_packages.get(v) in runtimes for v in options), 'runtime_mismatch')
+        require(initial in ('onnxruntime', 'openvino'), 'runtime_mismatch')
 
 
 def validate_gguf_evidence(events):

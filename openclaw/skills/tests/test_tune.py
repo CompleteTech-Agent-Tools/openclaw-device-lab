@@ -233,6 +233,93 @@ except Exception as exc:
         validate(header(['alpha', 'beta', 'gamma'], [8]), False)
         validate(header(['alpha'], list(range(1, 18))), False)
 
+    def test_onnx_runtime_commitment_matches_profile_writer(self):
+        # Replay checks the exact distributions the writer records from the
+        # original route options, even when backend admission filters options.
+        spec = importlib.util.spec_from_file_location('installed_tune_onnx_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+
+        def header(options, selected, runtimes):
+            space = {
+                'engine': selected, 'model': ['alpha'], 'context': [8],
+                'padding': ['context'], 'memory': ['default'],
+                'affinity': [None], 'scheduler': ['other'],
+                'nice_delta': [0], 'address_mib': [0],
+            }
+            base = {key: values[0] for key, values in space.items()}
+            return {
+                'workload': 'device-lab/onnx-classifier/1',
+                'plan': {'base': base, 'space': space},
+                'route': {'selection': {}, 'probes': {}, 'device_index': None,
+                          'initial_engine': options[0], 'engine_options': options},
+                'manifest_sha256': 'a' * 64, 'binding': 'b' * 64,
+                'runtimes': runtimes,
+                'missing_confirmations': [],
+            }
+
+        def writer_runtimes(options):
+            profile = {
+                'schema': 'device-lab/onnx-classifier/1',
+                'space': {'engine': options},
+            }
+
+            def mocked_version(package):
+                # Exercise the writer's recorded null for an unavailable
+                # distribution without importing or probing any runtime.
+                if package == 'onnx':
+                    raise tune.profiles.PackageNotFoundError(package)
+                return '1.2.3'
+
+            with patch.object(tune.profiles, 'version', side_effect=mocked_version):
+                return tune.profiles.versions(profile)
+
+        def accepts(value, accepted):
+            if accepted:
+                tune.validate_workload(value)
+            else:
+                with self.assertRaises(tune.Invalid):
+                    tune.validate_workload(value)
+
+        cases = [
+            (['onnxruntime'], ['onnxruntime']),
+            (['openvino'], ['openvino']),
+            (['onnxruntime', 'onnxruntime-cuda', 'openvino'],
+             ['onnxruntime', 'onnxruntime-cuda', 'openvino']),
+            # The route preserves the original list; backend filtering left
+            # only the CUDA engine in the searched axis.
+            (['onnxruntime', 'onnxruntime-cuda', 'openvino'], ['onnxruntime-cuda']),
+        ]
+        for options, selected in cases:
+            with self.subTest(options=options, selected=selected):
+                expected = writer_runtimes(options)
+                value = header(options, selected, expected)
+                self.assertIsNone(expected['onnx'])
+                accepts(value, True)
+
+        options = ['onnxruntime', 'onnxruntime-cuda', 'openvino']
+        selected = ['onnxruntime-cuda']
+        expected = writer_runtimes(options)
+        invalid = []
+        cpu_options = ['onnxruntime']
+        cpu_expected = writer_runtimes(cpu_options)
+        extra = dict(cpu_expected)
+        extra['openvino'] = '1.2.3'
+        invalid.append((cpu_options, ['onnxruntime'], extra))
+        missing = dict(expected)
+        missing.pop('numpy')
+        invalid.append((options, selected, missing))
+        swapped = dict(expected)
+        swapped['onnxruntime'] = swapped.pop('onnxruntime-gpu')
+        invalid.append((options, selected, swapped))
+        # A replay header cannot omit packages for engines that were recorded
+        # in the original route merely because only one engine was selected.
+        selected_only = writer_runtimes(selected)
+        invalid.append((options, selected, selected_only))
+        for bad_options, bad_selected, runtimes in invalid:
+            with self.subTest(runtimes=runtimes):
+                accepts(header(bad_options, bad_selected, runtimes), False)
+
     def test_gguf_replay_binds_successful_arm_artifacts(self):
         # Validate the replay projection directly: it uses only recorded arm
         # evidence and never reads a model or imports the inference runtime.
