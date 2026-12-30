@@ -336,6 +336,88 @@ class DurabilityTests(Synthetic):
         for p in [f.path, *f.path.rglob('*')]:
             self.assertEqual(p.stat().st_mode & 0o077, 0)
 
+    def test_referenced_raw_object_must_remain_private_and_single_linked(self):
+        blob = b'synthetic:referenced-durable-evidence'
+        key = sha256(blob).hexdigest()
+
+        def object_state(path):
+            st = path.lstat()
+            if path.is_symlink():
+                detail = os.readlink(path)
+            elif path.is_file():
+                detail = path.read_bytes()
+            else:
+                detail = tuple(sorted(p.name for p in path.iterdir()))
+            return st.st_ino, st.st_mode, st.st_nlink, detail
+
+        for fault in ('second hard link', 'matching symlink', 'group readable', 'directory'):
+            with self.subTest(fault=fault):
+                f = self.new()
+                f.j.put_raw(blob)
+                f.begin()
+                f.send('decision', decision('measure_once', f.last))
+                pinned = f.send('authority', {'status': 'granted', 'proof': key})
+                original_projection = f.j.project()
+                obj = f.path / 'raw' / key
+                log = f.path / 'events.jsonl'
+                tip = f.path / 'tip.json'
+                journal_bytes = (log.read_bytes(), tip.read_bytes())
+                spare = self.area / f'{fault.replace(" ", "-")}-{self.i}'
+
+                if fault == 'second hard link':
+                    os.link(obj, spare)
+                elif fault == 'matching symlink':
+                    obj.unlink()
+                    obj.symlink_to(spare)
+                    spare.write_bytes(blob)
+                    spare.chmod(0o600)
+                elif fault == 'group readable':
+                    obj.chmod(0o640)
+                else:
+                    obj.unlink()
+                    obj.mkdir(mode=0o700)
+
+                cold = Journal(f.base, f.realm)
+                unsafe_state = object_state(obj)
+                for action in (cold.verify, cold.project, lambda: cold.put_raw(blob)):
+                    with self.assertRaises(IntegrityError):
+                        action()
+                    self.assertEqual((log.read_bytes(), tip.read_bytes()), journal_bytes)
+                    self.assertEqual(object_state(obj), unsafe_state)
+                self.assertEqual(cold.records()[-1]['digest'], pinned)
+
+                if fault == 'second hard link':
+                    spare.unlink()
+                elif fault == 'matching symlink':
+                    obj.unlink()
+                    spare.unlink()
+                    obj.write_bytes(blob)
+                    obj.chmod(0o600)
+                elif fault == 'group readable':
+                    obj.chmod(0o600)
+                else:
+                    obj.rmdir()
+                    obj.write_bytes(blob)
+                    obj.chmod(0o600)
+                self.assertEqual(cold.verify(expected_tip=pinned), pinned)
+                self.assertEqual(cold.project(), original_projection)
+
+        # A genuinely absent reference is projected as missing; it is not an
+        # integrity failure. records() still verifies the private chain alone.
+        f = self.new()
+        f.j.put_raw(blob)
+        f.begin()
+        f.send('decision', decision('measure_once', f.last))
+        pinned = f.send('authority', {'status': 'granted', 'proof': key})
+        obj = f.path / 'raw' / key
+        obj.unlink()
+        cold = Journal(f.base, f.realm)
+        self.assertEqual(cold.records()[-1]['digest'], pinned)
+        self.assertEqual(cold.project(), f.j.project())
+        self.assertTrue(json.loads(cold.project())['history'][-1]['missing_raw'])
+        with self.assertRaises(IntegrityError):
+            cold.verify(expected_tip=pinned)
+
     def test_fractured_or_reordered_log_never_self_heals(self):
         f = self.new()
         f.begin()
