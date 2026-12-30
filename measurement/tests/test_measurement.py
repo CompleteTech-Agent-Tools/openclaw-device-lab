@@ -4,7 +4,7 @@ from copy import deepcopy
 from dataclasses import replace
 from math import gcd
 
-from measurement import IntegrityError, Invalid, Journal, canonical, validate
+from measurement import IntegrityError, Invalid, Journal, Review, canonical, validate
 from measurement.schema import ORIGINS
 from .support import Synthetic, context, decision, empty, grade, h, treatment
 
@@ -252,6 +252,54 @@ class RecoveryTests(Synthetic):
 
 
 class ProjectionTests(Synthetic):
+    def test_review_constructor_rejects_malformed_snapshots_without_changing_tip(self):
+        f = self.new('live')
+        f.complete()
+        review = f.review()
+        tip = f.j.verify()
+        fields = Review.__dataclass_fields__
+        original = {name: getattr(review, name) for name in fields}
+
+        # Each commitment field is checked directly by Review, independent of projection.
+        for field in ('tip', 'release_id', 'build_id', 'plan_digest', 'registry_id'):
+            for malformed in (None, 17, 'g' * 64, 'short'):
+                values = dict(original)
+                values[field] = malformed
+                with self.subTest(field=field, malformed=malformed), self.assertRaises(Invalid):
+                    Review(**values)
+
+        for field in ('confirmations', 'revoked'):
+            for malformed in (set(), [], frozenset([h('valid'), 'bad'])):
+                values = dict(original)
+                values[field] = malformed
+                with self.subTest(field=field, malformed=malformed), self.assertRaises(Invalid):
+                    Review(**values)
+
+        values = dict(original)
+        values['release_id'] = review.build_id
+        with self.assertRaises(Invalid):
+            Review(**values)
+        for plan_id in ('', 'p99', 'P9', 'P00000', 'P99ZZ', None, 99):
+            values = dict(original)
+            values['plan_id'] = plan_id
+            with self.subTest(plan_id=plan_id), self.assertRaises(Invalid):
+                Review(**values)
+
+        # The supported lower and upper plan forms remain accepted.
+        for plan_id in ('P00', 'P9999', 'P00A', 'P9999Z'):
+            values = dict(original)
+            values['plan_id'] = plan_id
+            self.assertEqual(Review(**values).plan_id, plan_id)
+
+        # Empty confirmations and a well-formed stale tip are valid snapshots, but
+        # neither can admit a point. The current matching snapshot preserves it.
+        no_confirmations = replace(review, confirmations=frozenset())
+        stale_tip = replace(review, tip=h('well-formed-stale-tip'))
+        self.assertEqual(f.view(no_confirmations)['confirmed_frontier'], [])
+        self.assertEqual(f.view(stale_tip)['confirmed_frontier'], [])
+        self.assertEqual(f.view(review)['confirmed_frontier'], [1])
+        self.assertEqual(f.j.verify(), tip)
+
     def test_empty_and_allowlist(self):
         f = self.new()
         self.assertEqual(f.view()['history'], [])
