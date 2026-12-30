@@ -260,3 +260,106 @@ class MetricTests(unittest.TestCase):
                 section['direct_tool']['vu_per_min_ratio'] = [value, 1]
                 with self.subTest(scope=scope, value=value), self.assertRaises(Invalid):
                     encode_report(report)
+
+    def test_report_lanes_are_closed_at_every_nested_level(self):
+        from copy import deepcopy
+        from .metrics import encode_report
+        from .oracles import LANES
+
+        lane = summarize([sample()])
+        report = comparison('development', lane, lane)
+        with_history = self._budget_report()
+
+        # Both lanes accept the summarize shape, including nullable ratios and
+        # a family map containing only families observed in this partial pair.
+        for value in (report, with_history):
+            with self.subTest(history='comparison_history' in value):
+                self.assertEqual(encode_report(value), encode_report(deepcopy(value)))
+
+        for base in (report, with_history):
+            for lane_name in LANES:
+                mutations = []
+                for key in ('cases', 'phases', 'variant_accuracy', 'family_accuracy',
+                            'visible_ttft', 'occupied_latency'):
+                    altered = deepcopy(base)
+                    destination = altered[lane_name]
+                    obj = destination[key]
+                    if type(obj) is dict:
+                        obj['private_text'] = 'must not serialize'
+                    else:
+                        destination['private_text'] = 'must not serialize'
+                    mutations.append((altered, f'{key} extra'))
+
+                for key, child in (('phases', 'queue_ns'), ('variant_accuracy', 'base'),
+                                   ('family_accuracy', 'mock'), ('visible_ttft', 'samples')):
+                    altered = deepcopy(base)
+                    del altered[lane_name][key][child]
+                    mutations.append((altered, f'{key} missing'))
+
+                altered = deepcopy(base)
+                del altered[lane_name]['verdict']
+                mutations.append((altered, 'missing lane field'))
+
+                for altered, reason in mutations:
+                    with self.subTest(lane=f'current {lane_name}', reason=reason), self.assertRaises(ValueError):
+                        encode_report(altered)
+
+        for lane in LANES:
+            altered = deepcopy(with_history)
+            altered['comparison_history'][lane]['private_text'] = 'must not serialize'
+            with self.subTest(lane=f'history {lane}'), self.assertRaises(ValueError):
+                encode_report(altered)
+
+    def test_report_lane_numeric_counters_reject_booleans(self):
+        from copy import deepcopy
+        from .metrics import encode_report
+        from .oracles import LANES
+
+        sample_lane = summarize([sample()])
+        reports = [comparison('development', sample_lane, sample_lane), self._budget_report()]
+        for base in reports:
+            for name in LANES:
+                # Scalar counters, nested accuracy counts, phase totals,
+                # latency counts, and ratio pair members all reject bool.
+                paths = [('cases',), ('phases', 'queue_ns'),
+                         ('variant_accuracy', 'base', 'cases'),
+                         ('family_accuracy', 'mock', 'correct'),
+                         ('visible_ttft', 'samples'), ('occupied_latency', 'p50_ns'),
+                         ('vu_per_min_ratio', 0)]
+                for path in paths:
+                    altered = deepcopy(base)
+                    obj = altered[name]
+                    for part in path[:-1]:
+                        obj = obj[part]
+                    obj[path[-1]] = True
+                    with self.subTest(lane=f'current {name}', path=path), self.assertRaises(ValueError):
+                        encode_report(altered)
+                if 'comparison_history' in base:
+                    for path in (('attempts',), ('budget_failures',),
+                                 ('vu_per_min_ratio', 0), ('vu_per_min_ratio', 1)):
+                        altered = deepcopy(base)
+                        obj = altered['comparison_history'][name]
+                        for part in path[:-1]:
+                            obj = obj[part]
+                        obj[path[-1]] = True
+                        with self.subTest(lane=f'history {name}', path=path), self.assertRaises(ValueError):
+                            encode_report(altered)
+
+    def test_confirmation_and_partial_null_lane_metrics_remain_valid(self):
+        import json
+        from measurement import canonical
+        from .metrics import encode_report
+        from .oracles import LANES
+
+        partial = summarize([sample(correct=False, visible=None, calls=0)])
+        self.assertIsNone(partial['calls_per_success'])
+        self.assertIsNone(partial['visible_ttft']['p50_ns'])
+        self.assertEqual(set(partial['family_accuracy']), {'mock'})
+        for family in ('development', 'confirmation'):
+            report = comparison(family, partial, partial)
+            encoded = encode_report(report)
+            self.assertEqual(encoded, canonical(report))
+            self.assertEqual(json.loads(encoded), report)
+            self.assertEqual(report['family'], family)
+            for lane in LANES:
+                self.assertEqual(report[lane]['family_accuracy'], {'mock': partial['family_accuracy']['mock']})
