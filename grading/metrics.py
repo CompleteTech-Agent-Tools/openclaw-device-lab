@@ -260,9 +260,20 @@ def encode_report(report):
             latency = lane[name]
             exact_keys(latency, ('samples', 'p50_ns', 'p95_ns'), name)
             integer(latency['samples'], name)
-            for percentile in ('p50_ns', 'p95_ns'):
-                if latency[percentile] is not None:
-                    integer(latency[percentile], name)
+            p50, p95 = latency['p50_ns'], latency['p95_ns']
+            if latency['samples'] == 0:
+                if p50 is not None or p95 is not None:
+                    raise ValueError(f'invalid {name}')
+            else:
+                if p50 is None or p95 is None:
+                    raise ValueError(f'invalid {name}')
+                integer(p50, name)
+                integer(p95, name)
+                if p50 > p95:
+                    raise ValueError(f'invalid {name}')
+        if (lane['occupied_latency']['samples'] != lane['cases']
+                or lane['visible_ttft']['samples'] > lane['cases']):
+            raise ValueError('invalid latency sample counts')
         if lane['verdict'] not in ('pass', 'fail') or type(lane['verdict']) is not str:
             raise ValueError('invalid verdict')
 
