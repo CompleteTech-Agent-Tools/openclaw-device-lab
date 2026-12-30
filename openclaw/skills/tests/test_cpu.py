@@ -661,13 +661,14 @@ class ScriptedEvidenceStreamTests(MainWatchdogTests):
         raw = CLITests.raw
         source = self.Input([raw[:1], raw[1:7], raw[7:31], raw[31:]])
         output = self.Output()
-        record = wire.open_wire(raw)
-        with patch.object(bench, 'experiment', return_value=record) as experiment:
-            code, sent, err, calls, old = self.run_main(
-                ['compare', '--candidate', 'cached'], source, output)
-        self.assertEqual((code, sent, err), (0, wire.seal(record), b''))
-        self.assertEqual(output.getvalue(), wire.seal(record))
-        self.assertEqual(experiment.call_count, 1)
+        code, sent, err, calls, old = self.run_main(
+            ['compare', '--candidate', 'cached'], source, output)
+        self.assertEqual((code, err), (0, b''))
+        self.assertEqual(sent, output.getvalue())
+        record = wire.open_wire(sent)
+        self.assertEqual(sent, wire.seal(record))
+        self.assertEqual(record['before']['binding']['treatment'], 'cached')
+        self.assertGreater(source.reads, 1)
         self.assertGreater(output.calls, 1)
         self.assert_watchdog_restored(calls, old)
 
