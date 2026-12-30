@@ -13,6 +13,7 @@ MAX_DIM = 4096
 MAX_ELEMENTS = 1_048_576
 MAX_MULTIPLIES = 2_000_000
 INT32_MAX = 2**31 - 1
+_MAX_MEMORY_BYTES = 2**63 - 1
 
 
 class KernelError(ValueError):
@@ -44,7 +45,7 @@ def _matrix(value, *, allow_empty=False):
 def _memory(backend, required):
     free, total = backend.memory_info()
     if (type(free) is not int or type(total) is not int or free < 0 or total <= 0
-            or free > total):
+            or free > _MAX_MEMORY_BYTES or total > _MAX_MEMORY_BYTES or free > total):
         _fail('invalid_memory_info')
     if free < RESERVE_BYTES + required:
         _fail('insufficient_memory')
@@ -86,8 +87,9 @@ class _CuPyBackend:
             if type(hip) is not bool or hip != (name == 'rocm'):
                 _fail('unverified_device')
             self.visible_devices = runtime.getDeviceCount()
+            current_device = runtime.getDevice()
             if (type(self.visible_devices) is not int or self.visible_devices != 1
-                    or runtime.getDevice() != 0):
+                    or type(current_device) is not int or current_device != 0):
                 _fail('unverified_device')
             properties = runtime.getDeviceProperties(0)
             if type(properties) is not dict:

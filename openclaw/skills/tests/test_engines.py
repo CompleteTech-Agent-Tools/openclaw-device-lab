@@ -382,6 +382,86 @@ class ContractTests(unittest.TestCase):
         with self.assertRaisesRegex(engines.EngineError, '^gpu_baseline_forbidden$'):
             engines.plan(m)
 
+    def test_onnx_runtime_results_must_be_single_ordered_collection(self):
+        class Options:
+            def __init__(self):
+                self.enable_mem_pattern = False
+                self.enable_cpu_mem_arena = False
+                self.intra_op_num_threads = 1
+                self.inter_op_num_threads = 1
+                self.entries = {}
+            def add_session_config_entry(self, key, value):
+                self.entries[key] = value
+            def get_session_config_entry(self, key):
+                return self.entries[key]
+
+        class Session:
+            result = None
+            last_dir = None
+            def __init__(self, raw, sess_options, providers):
+                self.options = sess_options
+                if getattr(sess_options, 'enable_profiling', False):
+                    Session.last_dir = os.path.dirname(sess_options.profile_file_prefix)
+            def disable_fallback(self):
+                pass
+            def get_providers(self):
+                return (['CUDAExecutionProvider', 'CPUExecutionProvider']
+                        if getattr(self.options, 'enable_profiling', False)
+                        else ['CPUExecutionProvider'])
+            def get_provider_options(self):
+                return {'CUDAExecutionProvider': {'device_id': '0'}}
+            def get_session_options(self):
+                return self.options
+            def get_inputs(self):
+                return [types.SimpleNamespace(name=name, type='tensor(int64)', shape=[1, None])
+                        for name in ('input_ids', 'attention_mask')]
+            def get_outputs(self):
+                return [object()]
+            def run(self, _, feed):
+                return Session.result
+            def end_profiling(self):
+                path = self.options.profile_file_prefix + '.json'
+                with open(path, 'w') as f:
+                    json.dump([
+                        {'cat': 'Session', 'name': 'model_run', 'ts': 0, 'dur': 3},
+                        {'cat': 'Node', 'name': 'x_kernel_time', 'ts': 1, 'dur': 1,
+                         'args': {'provider': 'CUDAExecutionProvider'}},
+                    ], f)
+                return path
+
+        ort = types.SimpleNamespace(SessionOptions=Options, InferenceSession=Session,
+            get_available_providers=lambda: ['CPUExecutionProvider', 'CUDAExecutionProvider'])
+        numpy = types.SimpleNamespace(asarray=lambda value, **kwargs: value,
+                                      zeros=lambda shape, **kwargs: [[0] * shape[1]],
+                                      int64=object())
+        cases = [
+            ('empty', [], False),
+            ('two arrays', [Logits([[0, 1]]), Logits([[1, 0]])], False),
+            ('numeric-key mapping', {0: Logits([[0, 1]])}, False),
+            ('singleton', [Logits([[0, 1]])], True),
+        ]
+        m = manifest()
+        configs = [m['baseline']]
+        m['space']['engine'].append('onnxruntime-cuda')
+        configs.append({**m['baseline'], 'engine': 'onnxruntime-cuda'})
+        with patch.dict(sys.modules, {'onnxruntime': ort, 'numpy': numpy}), \
+                patch.object(engines, '_artifact', return_value=b'model'):
+            for cfg in configs:
+                for label, output, valid in cases:
+                    with self.subTest(engine=cfg['engine'], result=label):
+                        Session.result = output
+                        if valid:
+                            result = engines.measure(m, cfg, 'baseline', 1)
+                            self.assertEqual(result['correct'], 1)
+                        else:
+                            with self.assertRaises(engines.EngineError) as caught:
+                                engines.measure(m, cfg, 'baseline', 1)
+                            self.assertEqual(str(caught.exception), 'invalid_output')
+                            self.assertNotIn('private', str(caught.exception))
+                            self.assertNotIn('correct', caught.exception.args)
+                            if cfg['engine'] == 'onnxruntime-cuda':
+                                self.assertFalse(os.path.exists(Session.last_dir))
+
     def test_cuda_run_evidence_is_distinct_and_unambiguous(self):
         import tempfile
 

@@ -202,6 +202,83 @@ class GGUFTests(unittest.TestCase):
                                side_effect=lambda self, raw, **kw: [1, raw[0] % 4]):
             self.assertNotEqual(self.measure()['case_digest'], before)
 
+    def test_effective_case_validation_rejects_bad_vocab_and_tokens_before_scoring(self):
+        bad_cases = (
+            ('invalid vocabulary', lambda model: setattr(model, 'n_vocab', lambda: 0),
+             lambda raw: [0], 'invalid_vocabulary'),
+            ('boolean vocabulary', lambda model: setattr(model, 'n_vocab', lambda: True),
+             lambda raw: [0], 'invalid_vocabulary'),
+            ('negative vocabulary', lambda model: setattr(model, 'n_vocab', lambda: -1),
+             lambda raw: [0], 'invalid_vocabulary'),
+            ('boolean token', None, lambda raw: [0, True], 'invalid_case'),
+            ('negative token', None, lambda raw: [0, -1], 'invalid_case'),
+            ('token equals vocabulary', None, lambda raw: [0, 4], 'invalid_case'),
+            ('empty tokens', None, lambda raw: [], 'context_exceeded'),
+            ('tuple tokens', None, lambda raw: (0, 1), 'context_exceeded'),
+            ('bytes tokens', None, lambda raw: b'\x00\x01', 'context_exceeded'),
+        )
+        for label, mutate, tokenize, code in bad_cases:
+            FakeLlama.instances = []
+            FakeLlama.evaluated = []
+            FakeLlama.mutation = staticmethod(mutate) if mutate else None
+            with self.subTest(case=label), mock.patch.object(
+                    FakeLlama, 'tokenize', autospec=True,
+                    side_effect=lambda model, raw, add_bos, special, f=tokenize: f(raw)):
+                with self.assertRaisesRegex(gguf.GGUFError, '^' + code + '$'):
+                    self.measure()
+            self.assertEqual(FakeLlama.evaluated, [])
+            self.assertEqual(len(FakeLlama.instances), 1)
+            self.assertTrue(FakeLlama.instances[0].closed)
+
+    def test_effective_cases_validate_all_groups_before_any_scoring(self):
+        # A baseline measurement must still validate the confirmation group's
+        # expected token before evaluating the selected baseline case.
+        self.manifest['cases']['confirm-1'][0]['expected_token'] = 4
+        FakeLlama.instances = []
+        FakeLlama.evaluated = []
+        with self.assertRaisesRegex(gguf.GGUFError, '^invalid_case$'):
+            self.measure(split='baseline')
+        self.assertEqual(FakeLlama.evaluated, [])
+        self.assertEqual(len(FakeLlama.instances), 1)
+        self.assertTrue(FakeLlama.instances[0].closed)
+
+        # An invalid prompt token in an unselected group also blocks scoring.
+        self.manifest['cases']['confirm-1'][0]['expected_token'] = 2
+        FakeLlama.instances = []
+        FakeLlama.evaluated = []
+        with mock.patch.object(FakeLlama, 'tokenize', autospec=True,
+                               side_effect=lambda model, raw, **kw:
+                               ([0, 4] if raw.startswith(b'confirm') else
+                                [0, 2] if raw.startswith(b'dev') else [0, 1])):
+            with self.assertRaisesRegex(gguf.GGUFError, '^invalid_case$'):
+                self.measure(split='baseline')
+        self.assertEqual(FakeLlama.evaluated, [])
+        self.assertEqual(len(FakeLlama.instances), 1)
+        self.assertTrue(FakeLlama.instances[0].closed)
+
+    def test_zero_and_last_valid_effective_tokens_can_win(self):
+        for expected in (0, 3):
+            with self.subTest(expected=expected):
+                FakeLlama.instances = []
+                FakeLlama.evaluated = []
+                self.manifest['cases']['baseline'][0]['expected_token'] = expected
+
+                def score_expected(model, target=expected):
+                    model.scores = [[-5, -4, -3, -2] for _ in range(16)]
+                    model.scores = [list(row) for row in model.scores]
+                    model.scores[1][target] = 1
+
+                FakeLlama.mutation = staticmethod(score_expected)
+                with mock.patch.object(FakeLlama, 'tokenize', autospec=True,
+                                       side_effect=lambda model, raw, **kw:
+                                       ([0, 1] if raw.startswith(b'a') else
+                                        [0, 2] if raw.startswith(b'dev') else [0, 3])):
+                    result = self.measure()
+                self.assertEqual((result['correct'], result['total']), (1, 1))
+                self.assertEqual(FakeLlama.evaluated, [(0, 1)])
+                self.assertTrue(FakeLlama.instances[0].closed)
+        self.manifest['cases']['baseline'][0]['expected_token'] = 2
+
     def test_digest_mismatch_and_missing_artifact(self):
         with open(self.path, 'ab') as f:
             f.write(b'changed')
