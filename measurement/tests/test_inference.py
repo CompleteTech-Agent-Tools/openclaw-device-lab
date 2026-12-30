@@ -401,14 +401,62 @@ class PairTests(unittest.TestCase):
                 other = 'measured_here' if origin == 'measured_elsewhere' else 'measured_elsewhere'
                 self.held(original, 'independent_pins_mismatch', pins=MeasurementPins(other, prior_seal, digest(original)))
 
-    def test_denied_no_run_and_interrupted_have_no_benchmark(self):
-        for outcome in ('no_run', 'denied', 'interrupted', 'failed'):
-            with self.subTest(outcome=outcome):
-                p = fixture(); a = p['candidate']['run']; data = a['result']
-                a.update(result=None, outcome=outcome, origin='unknown')
-                v = self.held(p, 'candidate_'+outcome); self.assertEqual(v['origins']['candidate'], 'unknown')
-                a['result'] = data
-                with self.assertRaises(Invalid): verify(p)
+    def test_incomplete_runs_hold_each_lane_before_comparison(self):
+        # Denial and no-run are explicit unknown-origin observations in either lane.
+        for lane in ('baseline', 'candidate'):
+            for outcome in ('denied', 'no_run'):
+                with self.subTest(lane=lane, outcome=outcome):
+                    p = fixture()
+                    run = p['baseline'] if lane == 'baseline' else p['candidate']['run']
+                    run.update(origin='unknown', outcome=outcome, result=None)
+                    p['candidate']['baseline_sha256'] = digest(p['baseline'])
+                    v = self.held(p, f'{lane}_{outcome}')
+                    self.assertEqual(v['origins'][lane], 'unknown')
+                    self.assertEqual(v['action'], 'none')
+                    self.assertEqual(v['confirmation'], 'not_verified')
+
+        # Failed and interrupted claims, and completed/reported claims without a
+        # result, have their own lane-specific holds. Use fresh packets and seals.
+        for lane in ('baseline', 'candidate'):
+            for outcome, origin in (('failed', 'dry_run'), ('interrupted', 'dry_run'),
+                                    ('completed', 'dry_run'), ('reported', 'measured_elsewhere')):
+                with self.subTest(lane=lane, outcome=outcome):
+                    p = fixture(origin=origin, realm='fixture' if origin == 'dry_run' else 'live')
+                    run = p['baseline'] if lane == 'baseline' else p['candidate']['run']
+                    run.update(origin=origin, outcome=outcome, result=None)
+                    p['candidate']['baseline_sha256'] = digest(p['baseline'])
+                    v = self.held(p, f'{lane}_missing_result' if outcome in ('completed', 'reported')
+                                  else f'{lane}_{outcome}')
+                    self.assertIsNone(v['metrics'])
+                    self.assertEqual(v['benchmark_admissibility'], 'inadmissible')
+                    self.assertEqual((v['action'], v['device_authority'], v['restoration'], v['confirmation']),
+                                     ('none', 'none', 'not_verified', 'not_verified'))
+
+        # Baseline incompleteness wins if both lanes are incomplete.
+        p = fixture()
+        p['baseline'].update(origin='unknown', outcome='denied', result=None)
+        p['candidate']['run'].update(origin='unknown', outcome='no_run', result=None)
+        p['candidate']['baseline_sha256'] = digest(p['baseline'])
+        self.held(p, 'baseline_denied')
+
+    def test_malformed_fabricated_result_is_invalid_before_any_hold(self):
+        # Even an incomplete baseline cannot mask an invalid denial carrying data.
+        p = fixture()
+        p['baseline'].update(origin='unknown', outcome='no_run', result=None)
+        p['candidate']['run'].update(origin='unknown', outcome='denied',
+                                     result=deepcopy(fixture()['candidate']['run']['result']))
+        p['candidate']['baseline_sha256'] = digest(p['baseline'])
+        with self.assertRaisesRegex(Invalid, 'fabricated_measurement'):
+            verify(p)
+
+    def test_complete_fixture_control_keeps_simulation_semantics(self):
+        p = fixture()
+        result = verify(p)
+        self.assertEqual((result['decision'], result['benchmark_admissibility']),
+                         ('prefer_candidate', 'fixture_only'))
+        self.assertIsNotNone(result['metrics'])
+        self.assertEqual((result['action'], result['device_authority'], result['confirmation']),
+                         ('none', 'none', 'not_verified'))
 
     def test_wire_types_units_and_ambiguous_profiles_fail_closed(self):
         for bad in (False, -1, 0, 2**64, 0.5):

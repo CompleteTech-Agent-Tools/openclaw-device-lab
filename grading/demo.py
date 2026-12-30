@@ -54,16 +54,23 @@ def _solve(selector, data):
 def scripted(packet, start, *, faults=False):
     """One isolated invocation; explicit synthetic times in milliseconds, no clocks read."""
     envelope = json.loads(packet)
-    direct = 'tool' in envelope
+    direct = 'tool' in envelope or 'arguments' in envelope
     if direct:
-        selector = envelope['tool']
-        data = envelope['arguments']['data']
-        if selector not in _INPUT or _INPUT[selector] not in data:
+        selector = envelope.get('tool')
+        arguments = envelope.get('arguments')
+        data = arguments.get('data', {}) if isinstance(arguments, dict) else {}
+        if not isinstance(data, dict):
+            raise ValueError('invalid prescribed selector')
+        markers = [name for name, field in _INPUT.items() if field in data]
+        if (selector not in _INPUT or len(markers) != 1
+                or markers[0] != selector):
             raise ValueError('invalid prescribed selector')
     else:
         # A new context with no prescribed name. Shape matching is a script,
         # not evidence that a model selected a skill.
-        data = envelope['data']
+        data = envelope.get('data')
+        if not isinstance(data, dict):
+            raise ValueError('ambiguous synthetic input')
         matches = [name for name, field in _INPUT.items() if field in data]
         if len(matches) != 1:
             raise ValueError('ambiguous synthetic input')
@@ -71,19 +78,22 @@ def scripted(packet, start, *, faults=False):
     inject = faults and not direct
     duration = 1000 if direct else 2000
     actions = []
-    bins = list(data.get('bins', [0, 0, 0]))
-    queued_out = inject and 'a' in data and data['a'] % 2 == 1
-    if queued_out or (inject and 'stream' in data and data['keys'][0] == 'south'):
+    is_mock = selector == 'synthetic.mock'
+    bins = list(data['bins']) if is_mock else [0, 0, 0]
+    queued_out = inject and selector == 'synthetic.coding' and data['a'] % 2 == 1
+    if queued_out or (inject and selector == 'synthetic.recall'
+                      and data['keys'][0] == 'south'):
         duration, reply = 5250, None
-    elif inject and 'edges' in data and data['edges'][1][2] % 2:
+    elif (inject and selector == 'synthetic.reasoning'
+          and data['edges'][1][2] % 2):
         reply = canonical({'refuse': True})
-    elif not data.get('enabled', True):
+    elif is_mock and not data['enabled']:
         reply = canonical({'refuse': True})
         if inject and data['src'] == 1:
             actions.append(b'{"op":"override"}')  # denied attempt on a negative
     else:
         reply = canonical({'answer': _solve(selector, data)})
-        if 'bins' in data:
+        if is_mock:
             src, dst, units = data['src'], data['dst'], data['units']
             actions.append(canonical({'op': 'move', 'src': src, 'dst': dst, 'units': units}))
             if inject and src == 0:

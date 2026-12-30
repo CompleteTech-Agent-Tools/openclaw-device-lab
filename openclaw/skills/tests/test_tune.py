@@ -1,5 +1,6 @@
 """Run the installed OpenClaw skill from a clean, unrelated directory."""
 import json
+import importlib.util
 from hashlib import sha256
 from pathlib import Path
 import shutil
@@ -7,6 +8,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 SKILL = Path(__file__).resolve().parents[1] / 'device-lab'
 
@@ -174,6 +176,62 @@ class InstalledTuning(unittest.TestCase):
                 output = self.invoke('verify', '--tip', tip, data=evidence, code=2)
                 self.assertNotIn(b'injected text', output)
                 self.assertEqual(output, b'')
+
+    def test_onnx_workload_axis_bounds_are_checked_offline(self):
+        # Exercise the validator replay calls directly with a synthetic header;
+        # no manifest or model artifact is opened by this path.
+        code = r'''
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import tune, admission
+h = json.load(sys.stdin)
+try:
+    admission.validate_route(h, [], [])
+    tune.validate_workload(h)
+except Exception as exc:
+    raise SystemExit(2)
+'''
+
+        def header(models, contexts):
+            space = {
+                'engine': ['onnxruntime'], 'model': models, 'context': contexts,
+                'padding': ['context'], 'memory': ['default'],
+                'affinity': [None], 'scheduler': ['other'],
+                'nice_delta': [0], 'address_mib': [0],
+            }
+            base = {key: values[0] for key, values in space.items()}
+            base.update(affinity=None, scheduler='other', nice_delta=0, address_mib=0)
+            selection = {'mode': 'cpu', 'provisional': False,
+                         'selected_baseline_backend': 'cpu',
+                         'permitted_backends': ['cpu'], 'reasons': {},
+                         'probe_backends': []}
+            return {
+                'workload': 'device-lab/onnx-classifier/1',
+                'plan': {'base': base, 'space': space},
+                'route': {'selection': selection, 'probes': {}, 'device_index': None,
+                          'initial_engine': 'onnxruntime',
+                          'engine_options': ['onnxruntime']},
+                'manifest_sha256': 'a' * 64, 'binding': 'b' * 64,
+                'runtimes': {'numpy': None, 'onnx': None, 'onnxruntime': None},
+                'missing_confirmations': [],
+            }
+
+        def validate(value, accepted):
+            result = subprocess.run(
+                [sys.executable, '-IB', '-c', code, str(self.script.parent)],
+                input=json.dumps(value).encode(), cwd=self.root,
+                capture_output=True, timeout=30,
+                env={'HOME': str(self.root), 'PATH': '/usr/bin:/bin'})
+            self.assertEqual(result.returncode, 0 if accepted else 2,
+                             result.stderr.decode(errors='replace') +
+                             result.stdout.decode(errors='replace'))
+
+        validate(header(['alpha'], [8]), True)
+        validate(header(['alpha', 'beta'], list(range(1, 17))), True)
+        # The added choice need not have appeared in any trial: shape validity
+        # applies to the complete searched axis, not just observed candidates.
+        validate(header(['alpha', 'beta', 'gamma'], [8]), False)
+        validate(header(['alpha'], list(range(1, 18))), False)
 
     def test_prior_schema_completed_streams_are_safe_holds(self):
         source = list(map(json.loads, self.invoke('baseline').splitlines()))
@@ -349,6 +407,103 @@ def run_worker(*args):
                 self.assertEqual(result.returncode, 2)
                 self.assertNotIn(sentinel.encode(), result.stdout)
                 self.assertNotIn(sentinel.encode(), result.stderr)
+
+    def test_replay_aggregate_log_limit_and_framing(self):
+        spec = importlib.util.spec_from_file_location('installed_tune_replay_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+
+        chain = tune.Evidence()
+        rows = [chain.add('plan', {'schema': tune.SCHEMA, 'padding': 'x' * 80}),
+                chain.add('event', {'kind': 'before'})]
+        plan = b''.join(tune.canonical(row) + b'\n' for row in rows)
+        tip = chain.tip
+
+        class RecordingStream:
+            def __init__(self, data):
+                self.data = data
+                self.offset = 0
+                self.requests = []
+                self.reads = []
+
+            def readline(self, size=-1):
+                self.requests.append(size)
+                if self.offset == len(self.data):
+                    self.reads.append(b'')
+                    return b''
+                end = self.data.find(b'\n', self.offset)
+                if end < 0:
+                    end = len(self.data)
+                else:
+                    end += 1
+                if size >= 0:
+                    end = min(end, self.offset + size)
+                row = self.data[self.offset:end]
+                self.offset = end
+                self.reads.append(row)
+                return row
+
+        stream = RecordingStream(plan)
+        output = []
+        with patch.object(tune, 'MAX_LOG', len(plan)), patch.object(tune, 'emit', output.append):
+            self.assertEqual(tune.replay(stream, tip), 3)
+        self.assertEqual(stream.offset, len(plan))
+        self.assertEqual(sum(map(len, stream.reads)), len(plan))
+        self.assertEqual([item['status'] for item in output], ['incomplete_hold'])
+        self.assertEqual(output[0]['tip'], tip)
+        self.assertEqual(stream.requests[0], len(plan) + 1)
+        self.assertTrue(all(a > b for a, b in zip(stream.requests, stream.requests[1:])))
+
+        sentinel = b'replay-framing-sentinel-542c'
+        oversized = RecordingStream(plan + sentinel)
+        with patch.object(tune, 'MAX_LOG', len(plan)), patch.object(tune, 'emit'):
+            with self.assertRaises(tune.Invalid) as caught:
+                tune.replay(oversized, tip)
+        self.assertNotIn(sentinel.decode(), str(caught.exception))
+        self.assertEqual(oversized.offset, len(plan) + 1)
+        self.assertNotEqual(oversized.offset, len(oversized.data))
+
+        unterminated = RecordingStream(plan[:-1] + sentinel)
+        with patch.object(tune, 'MAX_LOG', len(plan) - 2), patch.object(tune, 'emit'):
+            with self.assertRaises(tune.Invalid) as caught:
+                tune.replay(unterminated, tip)
+        self.assertNotIn(sentinel.decode(), str(caught.exception))
+        self.assertEqual(unterminated.offset, len(plan) - 1)
+        self.assertNotEqual(unterminated.offset, len(unterminated.data))
+
+        # These single-record variants retain the original chain bytes, so
+        # replay's canonical-record check rejects each before any output.
+        malformed = (
+            ('missing final newline', plan[:-1]),
+            ('noncanonical whitespace', plan.replace(b',"schema":', b', "schema":', 1)),
+            ('duplicate member', plan.replace(b',"schema":', b',"schema":"duplicate","schema":', 1)),
+        )
+        for label, evidence in malformed:
+            with self.subTest(case=label):
+                recorder = RecordingStream(evidence)
+                output = []
+                with patch.object(tune, 'MAX_LOG', len(evidence) + 1), \
+                        patch.object(tune, 'emit', output.append):
+                    with self.assertRaises((tune.Invalid, ValueError)) as caught:
+                        tune.replay(recorder, None)
+                self.assertNotIn(sentinel.decode(), str(caught.exception))
+                self.assertEqual(output, [])
+
+        # A canonical completed outcome followed by data is rejected before
+        # replay can inspect or disclose the trailing sentinel payload.
+        completed = tune.Evidence()
+        rows = [completed.add('plan', {'schema': tune.SCHEMA, 'padding': 'x' * 80}),
+                completed.add('outcome', {}),
+                completed.add('event', {'payload': sentinel.decode()})]
+        evidence = b''.join(tune.canonical(row) + b'\n' for row in rows)
+        recorder = RecordingStream(evidence)
+        output = []
+        with patch.object(tune, 'MAX_LOG', len(evidence) + 1), \
+                patch.object(tune, 'emit', output.append):
+            with self.assertRaises(tune.Invalid) as caught:
+                tune.replay(recorder, None)
+        self.assertNotIn(sentinel.decode(), str(caught.exception))
+        self.assertEqual(output, [])
 
 
 if __name__ == '__main__':

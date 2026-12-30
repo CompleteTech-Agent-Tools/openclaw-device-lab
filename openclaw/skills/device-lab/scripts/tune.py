@@ -166,6 +166,8 @@ def validate_workload(header):
                     for v in space['model']) and
                 all(type(v) is int and 1 <= v <= 8192 for v in space['context']),
                 'invalid_workload_shape')
+        require(len(space['model']) <= 2 and len(space['context']) <= 16,
+                'invalid_workload_shape')
         engine_packages = {'onnxruntime': 'onnxruntime', 'onnxruntime-cuda': 'onnxruntime-gpu',
                            'openvino': 'openvino'}
         require(initial in ('onnxruntime', 'openvino') and

@@ -59,6 +59,34 @@ class HistoricalIdentity(unittest.TestCase):
     def test_accepts_exact_120_seconds(self):
         self.audit(self.fixture())
 
+    def test_rejects_equal_nonempty_or_nonlist_remote_refs_without_echoing(self):
+        cases = (
+            ('refs/heads/main', ['refs/heads/main']),
+            ('refs/tags/v1', ['refs/tags/v1']),
+            ('sentinel-null', None),
+            ('sentinel-object', {}),
+            ('sentinel-string', ''),
+        )
+        for label, refs in cases:
+            fixture = self.fixture()
+            fixture[1]['remoteRefs'] = copy.deepcopy(refs)
+            fixture[2]['recheck']['remoteRefs'] = copy.deepcopy(refs)
+            with self.subTest(case=label):
+                with self.assertRaises(Hold) as caught:
+                    self.audit(fixture)
+                self.assertEqual(str(caught.exception), 'invalid evidence')
+                self.assertNotIn(label, str(caught.exception))
+                if isinstance(refs, list):
+                    self.assertNotIn(refs[0], str(caught.exception))
+
+    def test_rejects_missing_remote_refs_in_both_equal_rechecks(self):
+        fixture = self.fixture()
+        del fixture[1]['remoteRefs']
+        del fixture[2]['recheck']['remoteRefs']
+        with self.assertRaises(Hold) as caught:
+            self.audit(fixture)
+        self.assertNotIn('remoteRefs', str(caught.exception))
+
     def test_rejects_mismatched_recheck_types_and_values(self):
         edits = (
             lambda f: f[1]['remoteRefs'].append('refs/heads/main'),

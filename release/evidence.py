@@ -9,7 +9,8 @@ from routes import Routes, ordered
 
 def identity(dest, ready, intent, turn, accepted):
     require(encode(ready) == encode(intent['recheck']) and ready['oc'] == turn['id'] == intent['oc'] and
-            ready['scope'] == intent['scope'] and ready['emptyLocal'] is True)
+            ready['scope'] == intent['scope'] and ready['emptyLocal'] is True and
+            type(ready.get('remoteRefs')) is list and ready['remoteRefs'] == [])
     current, old, local = dest['current'], dest['preserved'], dest['local']
     require(encode(current) == encode(ready['destination']) and
             type(old['id']) is int and type(ready['original']) is int and type(current['id']) is int and
