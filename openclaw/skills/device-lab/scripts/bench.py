@@ -51,6 +51,47 @@ def limits_since(start):
         raise MemoryError('peak_allocation_limit')
 
 
+def read_evidence(stream):
+    """Read through EOF, retaining at most the wire limit plus one byte."""
+    limit = LIMITS['max_wire_bytes'] + 1
+    chunks = []
+    size = 0
+    while size < limit:
+        chunk = stream.read(limit - size)
+        if not isinstance(chunk, bytes):
+            raise Invalid('invalid_evidence_input')
+        if not chunk:
+            return b''.join(chunks)
+        chunks.append(chunk)
+        size += len(chunk)
+        if size > limit:
+            # A stream must honor its requested bound. Do not retain or parse
+            # data beyond the explicit sentinel byte.
+            raise Invalid('invalid_evidence_input')
+    # The extra byte is the overflow sentinel. A valid record is accepted
+    # only after EOF, so delayed trailing input cannot hide behind its seal.
+    raise Invalid('invalid_evidence_input')
+
+
+def write_all(stream, data):
+    view = memoryview(data)
+    offset = 0
+    while offset < len(view):
+        count = stream.write(view[offset:])
+        if type(count) is not int or count <= 0 or count > len(view) - offset:
+            raise OSError('output_write_failed')
+        offset += count
+    stream.flush()
+
+
+def write_diagnostic(stream, data):
+    """Best effort error reporting; a broken diagnostic pipe stays bounded."""
+    try:
+        write_all(stream, data)
+    except BaseException:
+        pass
+
+
 def experiment(plan, stream, state):
     require(plan in PLANS, 'unsupported_plan')
     require(not tracemalloc.is_tracing(), 'allocation_tracer_already_active')
@@ -63,7 +104,7 @@ def experiment(plan, stream, state):
         if plan == 'scan':
             require(stream.isatty() or not stream.read(1), 'baseline_takes_no_input')
         else:
-            raw = stream.read(LIMITS['max_wire_bytes'] + 1)
+            raw = read_evidence(stream)
             baseline = open_wire(raw)
             base_sha = sha256(raw).hexdigest()  # binds the exact line, including its LF
             del raw
@@ -170,8 +211,7 @@ def main(args):
         try:
             signal.setitimer(signal.ITIMER_REAL, LIMITS['wall_seconds'])
             record = experiment(plan, sys.stdin.buffer, state)
-            sys.stdout.buffer.write(seal(record))
-            sys.stdout.buffer.flush()
+            write_all(sys.stdout.buffer, seal(record))
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, handler)
@@ -185,7 +225,7 @@ def main(args):
                  'origin': 'unknown', 'result': None, 'grading': None, 'decision': 'stop',
                  'authority': 'none', 'confirmation': 'not_verified', 'confirmed_frontier': [],
                  'persistence': 'none', **state}
-        sys.stderr.buffer.write(canonical(error) + b'\n')
+        write_diagnostic(sys.stderr.buffer, canonical(error) + b'\n')
         return 130 if isinstance(e, KeyboardInterrupt) else (2 if outcome == 'denied' else 1)
 
 
