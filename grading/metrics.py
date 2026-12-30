@@ -198,10 +198,11 @@ def encode_report(report):
             raise ValueError(f'invalid {label}')
 
     def integer(value, label):
-        # Let canonical retain its established errors and range limits for
-        # other invalid numeric values; bool needs an explicit guard because
-        # it is an int subclass and otherwise survives JSON encoding.
-        if type(value) is bool:
+        # Aggregate counters are unsigned JSON integers. Leave upper-bound
+        # enforcement to canonical so its measurement.Invalid behavior stays
+        # consistent for values outside the wire format's canonical range.
+        if (type(value) in (bool, str, list, dict) or value is None
+                or type(value) is int and -(2**63) <= value < 0):
             raise ValueError(f'invalid {label}')
 
     def ratio(value, label, *, nullable=True):
