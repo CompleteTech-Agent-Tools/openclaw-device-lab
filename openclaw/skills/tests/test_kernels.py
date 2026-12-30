@@ -117,14 +117,17 @@ class FakeCuPy:
         def tolist(self):
             return self.data
 
-    def __init__(self, *, low_after_sync=False, fail_at=None, hip=False, arch=b'gfx90a:sramecc+:xnack-'):
+    def __init__(self, *, low_after_sync=False, fail_at=None, hip=False, arch=b'gfx90a:sramecc+:xnack-',
+                 ordinal=0, memory_values=None):
         self.events = []
         self.launch = None
         self.low_after_sync = low_after_sync
         self.fail_at = fail_at
         self.synced = False
+        self.ordinal = ordinal
+        self.memory_values = list(memory_values) if memory_values is not None else None
         self.int32 = self.Int32
-        runtime = SimpleNamespace(is_hip=hip, getDeviceCount=lambda: 1, getDevice=lambda: 0,
+        runtime = SimpleNamespace(is_hip=hip, getDeviceCount=lambda: 1, getDevice=lambda: self.ordinal,
                                   getDeviceProperties=lambda device: {'major': 8, 'minor': 0,
                                                                          'name': b'Fake GPU', 'gcnArchName': arch},
                                   runtimeGetVersion=lambda: 12000, memGetInfo=self.memory_info)
@@ -139,6 +142,8 @@ class FakeCuPy:
 
     def memory_info(self):
         self.event('memory')
+        if self.memory_values is not None:
+            return self.memory_values.pop(0)
         free = kernels.RESERVE_BYTES - 1 if self.low_after_sync and self.synced else 2 * kernels.RESERVE_BYTES
         return free, 2 * kernels.RESERVE_BYTES
 
@@ -265,6 +270,53 @@ class BackendProbeTests(unittest.TestCase):
         self.assertEqual(b.calls, [])
         b.name = 'rocm'
         self.assertEqual(kernels.score([[1]], [[1]], 'rocm-64', backend=b)[1]['backend'], 'rocm')
+
+    def test_invalid_current_ordinal_is_refused_for_both_backend_names(self):
+        for name, hip in [('cuda', False), ('rocm', True)]:
+            for ordinal in (False, 0.0):
+                fake = FakeCuPy(hip=hip, ordinal=ordinal)
+                with self.subTest(backend=name, ordinal=ordinal), patch.dict(sys.modules, {'cupy': fake}):
+                    with self.assertRaisesRegex(kernels.KernelError, '^unverified_device$'):
+                        kernels.probe(name)
+                    with self.assertRaisesRegex(kernels.KernelError, '^unverified_device$'):
+                        kernels.score([[1]], [[1]], name + '-64')
+                self.assertNotIn('pool', fake.events)
+
+    def test_maximum_legal_memory_totals_probe_and_score_for_both_backends(self):
+        maximum = 2**63 - 1
+        for name, hip in [('cuda', False), ('rocm', True)]:
+            fake = FakeCuPy(hip=hip, memory_values=[(maximum, maximum)] * 8)
+            with self.subTest(backend=name), patch.dict(sys.modules, {'cupy': fake}):
+                info = kernels.probe(name)
+                result, details = kernels.score([[1]], [[1]], name + '-64')
+            self.assertEqual(info['total_bytes'], maximum)
+            self.assertEqual(details['total_bytes'], maximum)
+            self.assertEqual(result, [[1]])
+
+    def test_overrange_free_memory_is_refused_before_allocation(self):
+        maximum = 2**63 - 1
+        for name, hip in [('cuda', False), ('rocm', True)]:
+            fake = FakeCuPy(hip=hip, memory_values=[(maximum + 1, maximum + 1)] * 2)
+            with self.subTest(backend=name), patch.dict(sys.modules, {'cupy': fake}):
+                with self.assertRaisesRegex(kernels.KernelError, '^invalid_memory_info$'):
+                    kernels.probe(name)
+                with self.assertRaisesRegex(kernels.KernelError, '^invalid_memory_info$'):
+                    kernels.score([[1]], [[1]], name + '-64')
+            self.assertNotIn('pool', fake.events)
+
+    def test_late_invalid_memory_read_refuses_scores_and_releases_pool(self):
+        maximum = 2**63 - 1
+        for name, hip in [('cuda', False), ('rocm', True)]:
+            # Initial admission and the pre-allocation recheck succeed. The next
+            # read rejects an over-range total after weights were allocated.
+            fake = FakeCuPy(hip=hip, memory_values=[(maximum, maximum), (maximum, maximum),
+                                                    (maximum, maximum + 1)])
+            with self.subTest(backend=name), patch.dict(sys.modules, {'cupy': fake}):
+                with self.assertRaisesRegex(kernels.KernelError, '^invalid_memory_info$'):
+                    kernels.score([[1]], [[1]], name + '-64')
+            self.assertEqual(fake.events[-3:], ['memory', 'exit_allocator', 'free_pool'])
+            self.assertEqual(fake.events.count('asarray'), 1)
+            self.assertNotIn('get', fake.events)
 
     def test_arch_device_runtime_and_memory_refusals(self):
         for arch in (b'gfx', b'gfx90z', b'notgfx90a', b'', b'gfx90a' + b'x' * 130):
