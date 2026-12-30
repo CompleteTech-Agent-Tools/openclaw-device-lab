@@ -1,5 +1,6 @@
 """Installed manifest admission, real CPU evaluation and private input handling."""
 from hashlib import sha256
+from io import BytesIO
 import json
 from pathlib import Path
 import shutil
@@ -7,10 +8,12 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 SKILL = Path(__file__).resolve().parents[1] / 'device-lab'
 sys.path.insert(0, str(SKILL / 'scripts'))
 import tune
+import profiles
 
 
 def wire(data):
@@ -35,6 +38,79 @@ def supplied_gguf(path):
         'space': {'use_mmap': [False]},
         'cases': {split: [{'prompt': 'private-example-' + split, 'expected_token': 2}]
                   for split in ('baseline', 'dev', 'confirm-1')}}
+
+
+class RecordingStream(BytesIO):
+    def __init__(self, raw=b''):
+        super().__init__(raw)
+        self.read_sizes = []
+
+    def read(self, size=-1):
+        self.read_sizes.append(size)
+        return super().read(size)
+
+    def isatty(self):
+        return False
+
+
+class ProfileRead(unittest.TestCase):
+    def pin(self, raw):
+        return sha256(raw).hexdigest()
+
+    def test_input_limit_accepts_exact_bytes_and_rejects_one_over(self):
+        prefix = b'{"schema":"device-lab/linear/1","padding":"'
+        suffix = b'"}'
+        exact = prefix + b'x' * (profiles.MAX_INPUT - len(prefix) - len(suffix)) + suffix
+        over = exact + b' '
+        self.assertEqual(len(exact), profiles.MAX_INPUT)
+        stream = RecordingStream(exact)
+        self.assertEqual(profiles.read(stream, self.pin(exact))['schema'], profiles.LINEAR)
+        self.assertEqual(stream.read_sizes, [profiles.MAX_INPUT + 1])
+        stream = RecordingStream(over)
+        with self.assertRaises(ValueError):
+            profiles.read(stream, self.pin(over))
+        self.assertEqual(stream.read_sizes, [profiles.MAX_INPUT + 1])
+
+    def test_canonical_encoding_has_a_separate_limit(self):
+        raw = json.dumps({'schema': profiles.LINEAR, 'padding': 'é' * 90000},
+                         ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        self.assertLessEqual(len(raw), profiles.MAX_INPUT)
+        self.assertGreater(len(profiles.canonical(json.loads(raw))), profiles.MAX_INPUT)
+        with self.assertRaises(ValueError):
+            profiles.read(BytesIO(raw), self.pin(raw))
+
+    def test_newline_is_part_of_the_pin(self):
+        raw = b'{"schema":"device-lab/linear/1"}'
+        newline = raw + b'\n'
+        self.assertEqual(profiles.read(BytesIO(raw), self.pin(raw))['schema'], profiles.LINEAR)
+        with self.assertRaises(ValueError):
+            profiles.read(BytesIO(newline), self.pin(raw))
+        self.assertEqual(profiles.read(BytesIO(newline), self.pin(newline))['schema'], profiles.LINEAR)
+
+    def test_invalid_utf8_and_nested_duplicate_keys_are_rejected(self):
+        invalid_utf8 = b'{"schema":"device-lab/linear/1","x":"\xff"}'
+        with self.assertRaises(UnicodeDecodeError):
+            profiles.read(BytesIO(invalid_utf8), self.pin(invalid_utf8))
+        nested_duplicate = b'{"schema":"device-lab/linear/1","nested":{"x":1,"x":2}}'
+        with self.assertRaisesRegex(ValueError, 'duplicate_key'):
+            profiles.read(BytesIO(nested_duplicate), self.pin(nested_duplicate))
+
+    def test_unpinned_empty_input_is_distinct_from_supplied_bytes(self):
+        empty = RecordingStream()
+        self.assertIsNone(profiles.read(empty, None))
+        self.assertEqual(empty.read_sizes, [1])
+        supplied = RecordingStream(b'{')
+        with self.assertRaisesRegex(ValueError, 'manifest_pin_required'):
+            profiles.read(supplied, None)
+        self.assertEqual(supplied.read_sizes, [1])
+
+    def test_rejected_private_input_cannot_select_generated_workload(self):
+        raw = b'{"schema":"device-lab/linear/1","x":"\xff"}'
+        with patch.object(profiles, 'name', wraps=profiles.name) as name:
+            with self.assertRaises(UnicodeDecodeError):
+                profile = profiles.read(BytesIO(raw), self.pin(raw))
+                profiles.name(profile)
+            name.assert_not_called()
 
 
 class InstalledProfiles(unittest.TestCase):
