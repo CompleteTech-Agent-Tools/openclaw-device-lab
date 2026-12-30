@@ -482,10 +482,13 @@ os._exit(73)'''
             reviewed_head = log.head
 
         with sqlite3.connect(db) as connection:
-            stored = decode(connection.execute(
-                "SELECT body FROM events WHERE op='decision' AND ref=4").fetchone()[0].encode())
+            seq, body, previous, event_hash = connection.execute(
+                "SELECT seq, body, previous, hash FROM events WHERE op='decision' AND ref=4").fetchone()
+            stored = decode(body.encode())
         self.assertEqual(stored, {'format': 'bound-decision-v1', 'decision': writer_decision,
                                   'boundPlan': 'Z92'})
+        self.assertEqual(event_hash, sha(encode([seq, 'decision', 4, stored, previous])))
+        self.assertNotEqual(event_hash, sha(encode([seq, 'decision', 4, writer_decision, previous])))
 
         with journal(db, head=reviewed_head) as log:
             self.assertEqual(log.index()['entries'][2]['kind'], 'turn')
