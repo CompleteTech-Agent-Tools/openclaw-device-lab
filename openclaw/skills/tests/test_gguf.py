@@ -1,3 +1,4 @@
+from array import array
 import copy
 import hashlib
 import importlib.util
@@ -230,6 +231,50 @@ class GGUFTests(unittest.TestCase):
         FakeLlama.mutation = staticmethod(broken_reset)
         with self.assertRaisesRegex(gguf.GGUFError, '^unsupported_options$'):
             self.measure()
+
+    def test_score_rows_require_finite_ordered_real_scalars(self):
+        malformed_rows = (
+            ['0', '1', '9', '2'],       # numeric strings must not win lexicographically
+            [0, 1, True, 2],            # bool is not a logit
+            [0, 1, float('nan'), 2],
+            [0, 1, float('inf'), 2],
+            [0, 1, float('-inf'), 2],
+            [0, 1, 3],                  # short row
+            [0, 1, 3, 2, 9],            # overlong row
+            {0: 0, 1: 1, 2: 3, 3: 2},  # mappings are not ordered score rows
+            [0, 1, {'score': 3}, 2],    # mappings are not scalars
+            [0, 1, [3], 2],             # nested values are not scalars
+        )
+        for row in malformed_rows:
+            def malformed(model, row=row):
+                model.scores = [row for _ in range(16)]
+
+            FakeLlama.instances = []
+            FakeLlama.mutation = staticmethod(malformed)
+            with self.subTest(row=row), self.assertRaisesRegex(
+                    gguf.GGUFError, '^unsupported_options$') as caught:
+                self.measure()
+            self.assertNotIn('secret prompt', str(caught.exception))
+            self.assertNotIn(self.path, str(caught.exception))
+            self.assertEqual(len(FakeLlama.instances), 1)
+            self.assertTrue(FakeLlama.instances[0].closed)
+
+    def test_array_backed_and_negative_score_rows_are_accepted(self):
+        def valid_array(model):
+            model.scores = [array('d', [-8.0, -4.0, -1.0, -6.0]) for _ in range(16)]
+
+        FakeLlama.mutation = staticmethod(valid_array)
+        result = self.measure()
+        self.assertEqual((result['correct'], result['total']), (1, 1))
+        self.assertTrue(FakeLlama.instances[0].closed)
+
+        def valid_negative(model):
+            model.scores = [[-8, -4, -1, -6] for _ in range(16)]
+
+        FakeLlama.mutation = staticmethod(valid_negative)
+        result = self.measure()
+        self.assertEqual((result['correct'], result['total']), (1, 1))
+        self.assertTrue(FakeLlama.instances[1].closed)
 
     def test_reset_failure_and_post_eval_token_mismatch_close_model(self):
         def reset_failure(model):
