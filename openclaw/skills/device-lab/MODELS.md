@@ -282,32 +282,37 @@ artifact bytes:
 ```
 
 Reproduce those outcomes offline with Python's standard library. The example
-creates a tiny artifact and a changed copy, then compares each to the
-separately stated expected digest. The missing path is reported as missing,
-not as a digest mismatch.
+creates a fresh temporary directory, writes a tiny artifact and a changed
+copy there, then compares each to the separately stated expected digest. The
+missing path is reported as missing, not as a digest mismatch. The directory
+and its files are removed automatically when the example finishes.
 
 ```sh
 python3 - <<'PY'
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 expected = "2de9974d1ce0e5b9ff9771b7f1b350a4d29154828c6f9d6a90830b66fe6f2bb2"
-artifact = Path("synthetic-artifact.bin")
-changed = Path("synthetic-artifact-changed.bin")
-missing = Path("synthetic-artifact-missing.bin")
-artifact.write_bytes(bytes.fromhex("7374726174612d6275696c642d6578616d706c650a"))
-changed.write_bytes(b"strata-build-example changed\n")
 
-def compare(path):
-    try:
-        actual = sha256(path.read_bytes()).hexdigest()
-    except FileNotFoundError:
-        return "missing"
-    return "match" if actual == expected else "mismatch"
+with TemporaryDirectory() as temporary_directory:
+    scratch = Path(temporary_directory)
+    artifact = scratch / "synthetic-artifact.bin"
+    changed = scratch / "synthetic-artifact-changed.bin"
+    missing = scratch / "synthetic-artifact-missing.bin"
+    artifact.write_bytes(bytes.fromhex("7374726174612d6275696c642d6578616d706c650a"))
+    changed.write_bytes(b"strata-build-example changed\n")
 
-print("match", compare(artifact))
-print("changed_copy", compare(changed))
-print("missing_input", compare(missing))
+    def compare(path):
+        try:
+            actual = sha256(path.read_bytes()).hexdigest()
+        except FileNotFoundError:
+            return "missing"
+        return "match" if actual == expected else "mismatch"
+
+    print("match", compare(artifact))
+    print("changed_copy", compare(changed))
+    print("missing_input", compare(missing))
 PY
 ```
 

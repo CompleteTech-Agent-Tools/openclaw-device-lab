@@ -389,6 +389,7 @@ def validate_inventory(inventory):
                                  all(type(value) is str and value in allowed_features
                                      for value in features) and
                                  features == sorted(set(features))))
+    require(features is None or cpu['affinity_count'] is not None)
     ratio = cpu['visible_quota_cores']
     require(ratio is None or (type(ratio) is list and len(ratio) == 2 and
                               all(type(value) is int and value > 0 for value in ratio) and
@@ -433,7 +434,7 @@ def validate_inventory(inventory):
             fields(counts, ('nvidia', 'amd', 'intel', 'other'))
             require(all(type(counts[name]) is int and counts[name] >= 0
                         for name in ('nvidia', 'amd', 'intel', 'other')))
-            require(sum(counts.values()) > 0)
+            require(0 < sum(counts.values()) <= _MAX_ENTRIES)
 
     if not supported:
         require(cpu['affinity_count'] is None and features is None and ratio is None and
