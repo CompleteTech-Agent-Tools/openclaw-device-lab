@@ -308,6 +308,91 @@ class Checker(unittest.TestCase):
         self.add(key, evidence=h('check/' + self.roles['operation'] + '/' + h('unit') + '/fenced-lease'))
         self.held(reason='transfer')
 
+    def test_authority_reuse_tracks_receipt_role_not_key_text(self):
+        shared = h('shared-but-not-authority-by-itself')
+
+        def proofs_with(keys):
+            self.select('scope', 'portable-only')
+            for key in keys:
+                self.add(key, evidence=shared)
+            return Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+
+        # These labels contain authority words but their receipt roles do not.
+        # Renaming them must not affect the same pinned evidence decision.
+        for labels in (('task/release', 'evidence/grant-audit'),
+                       ('task/ordinary', 'evidence/receipt-audit')):
+            with self.subTest(labels=labels):
+                p = proofs_with((*labels, 'action/explicit-grant'))
+                p.need(labels[0], 'ACCEPT')
+                p.need(labels[1])
+                p.need('action/explicit-grant', authority=True)
+
+        # Genuine authority reuse is blocked across device receipts and across
+        # grant/lease checks, regardless of which role is visited first.
+        device_keys = ('check/cold/' + h('unit') + '/fresh-grant',
+                       'check/hot/' + h('other-unit') + '/fenced-lease')
+        grant_lease_keys = ('check/cold/' + h('unit') + '/fresh-grant',
+                            'check/cold/' + h('unit') + '/fenced-lease')
+        for keys in (device_keys, grant_lease_keys):
+            for order in (keys, tuple(reversed(keys))):
+                with self.subTest(order=order):
+                    p = proofs_with(order)
+                    p.need(order[0], authority=True)
+                    with self.assertRaisesRegex(Hold, 'authority cannot transfer'):
+                        p.need(order[1], authority=True)
+
+        # Rechecking one pinned authority receipt under the same key is allowed.
+        key = 'check/cold/' + h('unit') + '/fenced-lease'
+        p = proofs_with((key,))
+        p.need(key, authority=True)
+        p.need(key, authority=True)
+
+    def test_gate_ignores_authority_words_in_task_and_scope_evidence_labels(self):
+        shared = h('shared-scope-and-task-evidence')
+        outcomes = []
+        for task, tag in (('release', 'lease-audit'), ('ordinary', 'receipt-audit')):
+            with self.subTest(task=task, tag=tag):
+                self.raw, self.bindings = fixture()
+                self.raw['dispatch'].append(dict(id=task, requires=[]))
+                self.raw['scopedGates']['portable-only']['tasks'] = [task]
+                self.raw['scopedGates']['portable-only']['evidence'] = [tag]
+                self.select('scope', 'portable-only')
+                self.add('task/' + task, 'evidence/' + tag, evidence=shared)
+                outcomes.append(self.check())
+        self.assertEqual([len(used) for used in outcomes], [2, 2])
+
+    def test_gate_marks_per_device_simple_authority_checks(self):
+        task = self.roles['operation']
+        devices = [h('unit'), h('other-unit')]
+        for ordered_devices in (devices, list(reversed(devices))):
+            with self.subTest(devices=ordered_devices):
+                self.select('task', task, classes=['restart'], devices=ordered_devices,
+                            release=h('active'))
+                self.tasks(task)
+                shared = h('reused-device-authority')
+                for device in ordered_devices:
+                    self.checks(task + '/' + device, SIMPLE['operation'])
+                    key = 'check/' + task + '/' + device + '/fresh-grant'
+                    self.add(key, evidence=shared)
+                self.held(reason='authority cannot transfer')
+
+    def test_gate_checks_marks_grant_and_lease_authority_in_both_orders(self):
+        task, device = self.roles['operation'], h('unit')
+        for tags in (('fresh-grant fenced-lease').split(),
+                     ('fenced-lease fresh-grant').split()):
+            with self.subTest(tags=tags):
+                self.live(task)
+                shared = h('shared-grant-lease-authority')
+                keys = ['check/' + task + '/' + device + '/' + tag for tag in tags]
+                for key in keys:
+                    self.add(key, evidence=shared)
+                proofs = Proofs(self.s, self.catalog, self.data,
+                                utc('2002-01-01T00:00:00Z'))
+                gate = Gate(Routes(self.raw, self.bindings), self.s, proofs)
+                with self.assertRaisesRegex(Hold, 'authority cannot transfer'):
+                    gate.checks('check/' + task + '/' + device, ' '.join(tags),
+                                authority={'fresh-grant', 'fenced-lease'})
+
     def test_retained_claim_without_verified_winner_and_reboot(self):
         self.live(self.roles['retention'], source='sample', variant='reboot')
         self.tasks('sample')
