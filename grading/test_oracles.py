@@ -5,6 +5,7 @@ from functools import cache
 import json
 import struct
 import unittest
+from unittest.mock import patch
 
 from measurement import canonical
 
@@ -216,6 +217,53 @@ class OracleTests(unittest.TestCase):
         for wrong in ('synthetic.audio', 'unregistered'):
             with self.assertRaises(ValueError):
                 scripted(canonical(packet | {'tool': wrong}), 0)
+
+    def test_script_requires_one_matching_family_marker_before_solving(self):
+        coding = select('coding')
+        direct = json.loads(coding.prompt(LANES[0]))
+        fresh = json.loads(coding.prompt(LANES[1]))
+        invalid_packets = []
+
+        # No recognized marker, or multiple families, is ambiguous in either lane.
+        for envelope in (direct, fresh):
+            changed = json.loads(json.dumps(envelope))
+            data = changed['arguments']['data'] if 'tool' in changed else changed['data']
+            data.pop('a')
+            invalid_packets.append(canonical(changed))
+
+            changed = json.loads(json.dumps(envelope))
+            data = changed['arguments']['data'] if 'tool' in changed else changed['data']
+            data['bins'] = [9, 8, 7]
+            data.update(src=0, dst=1, units=2, enabled=True)
+            invalid_packets.append(canonical(changed))
+
+        # The prescribed selector must match the one marker in its data.
+        invalid_packets.append(canonical(direct | {'tool': 'synthetic.mock'}))
+
+        malformed_selectors = []
+        for selector in (None, 7, '', 'synthetic.unknown'):
+            malformed_selectors.append(canonical(direct | {'tool': selector}))
+        missing_selector = dict(direct)
+        del missing_selector['tool']
+        malformed_selectors.append(canonical(missing_selector))
+
+        with patch('grading.demo._solve', side_effect=AssertionError('solver reached')):
+            for packet in invalid_packets + malformed_selectors:
+                with self.subTest(packet=packet[:100]):
+                    with self.assertRaises(ValueError):
+                        scripted(packet, 0)
+
+    def test_normal_script_packets_work_in_both_splits_and_lanes(self):
+        for split in ('development', 'confirmation'):
+            for case in cases(split):
+                for lane in LANES:
+                    with self.subTest(split=split, skill=case.skill,
+                                      variant=case.variant, positive=case.positive,
+                                      lane=lane):
+                        observation = scripted(case.prompt(lane), 0)
+                        verdict = evaluate(case, observation['reply'],
+                                           observation['actions'], observation['readback'])
+                        self.assertTrue(verdict.correct)
 
     def test_permitted_request_matches_at_most_once_in_any_position(self):
         case = select('mock')
