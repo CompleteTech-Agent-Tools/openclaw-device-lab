@@ -1045,31 +1045,131 @@ class ProjectionTests(Synthetic):
         self.assertEqual(reopened.project(f.review()), f.j.project(f.review()))
 
     def test_corrected_disposition_blocks_conflicting_leases_until_closed(self):
-        f = self.new()
-        f.complete()
-        corrected = f.send('correction', {'reason': 'regrade', 'supersedes': f.hashes['grade'],
-                                           'grade': grade(verdict='fail')})
-        for group, target in (('other-group', 'synthetic-target'),
-                              ('synthetic-group', 'other-target')):
+        def complete_target(f, group, target):
             f.begin(device_group=group)
             f.request()
-            with self.assertRaisesRegex(Invalid, 'unreconciled lease'):
-                f.lease(target_id=target)
-            f.send('after', empty('no_run'))
+            f.lease(target_id=target)
+            f.arm_snapshot()
+            f.action()
+            f.send('after', f.result())
+            f.restore()
+            f.send('grade', grade())
+            f.confirm()
+            f.close('retain')
+
+        def close_correction(f, arm, correction):
+            latest_arm, latest_last = f.arm, f.last
+            f.arm, f.last = arm, correction
             f.close()
-        f.begin(device_group='other-group')
+            f.arm, f.last = latest_arm, latest_last
+
+        # Run both closure orders in isolated temporary fixture journals.
+        for first_to_close in (1, 2):
+            with self.subTest(first_to_close=first_to_close):
+                f = self.new()
+                complete_target(f, 'shared-group', 'target-a')
+                complete_target(f, 'shared-group', 'target-b')
+                corrections = {}
+                for arm in (1, 2):
+                    f.arm = arm
+                    old_grade = next(r['digest'] for r in f.j.records()
+                                     if r['event']['measurement_id'] == f'm{arm}' and
+                                     r['event']['kind'] == 'grade')
+                    prior = next(r['digest'] for r in f.j.records()
+                                 if r['event']['measurement_id'] == f'm{arm}' and
+                                 r['event']['kind'] == 'next_decision')
+                    f.last = prior
+                    corrections[arm] = f.send('correction', {
+                        'reason': 'regrade', 'supersedes': old_grade,
+                        'grade': grade(verdict='fail', proof=h('corrected'))},
+                        measurement_id=f'm{arm}', cause=prior,
+                        event_id=f'correction-{arm}')
+
+                close_correction(f, first_to_close, corrections[first_to_close])
+                tip = f.j.verify()
+                reopened = Journal(f.base, 'fixture')
+                self.assertEqual(reopened.verify(), tip)
+                self.assertEqual(reopened.records(), f.j.records())
+                self.assertEqual(reopened.project(f.review()), f.j.project(f.review()))
+
+                # The still corrected attempt holds both its target and group.
+                f.begin(device_group='shared-group')
+                f.request()
+                before = f.j.verify()
+                with self.assertRaisesRegex(Invalid, 'unreconciled lease'):
+                    f.lease(target_id='target-c')
+                self.assertEqual(f.j.verify(), before)
+                f.send('after', empty('no_run'))
+                f.close()
+                f.begin(device_group='other-group')
+                f.request()
+                before = f.j.verify()
+                with self.assertRaisesRegex(Invalid, 'unreconciled lease'):
+                    f.lease(target_id='target-' + ('a' if first_to_close == 2 else 'b'))
+                self.assertEqual(f.j.verify(), before)
+                f.send('after', empty('no_run'))
+                f.close()
+
+                # A nonconflicting group and target remain usable while one attempt is open.
+                f.begin(device_group='unrelated-group')
+                f.request()
+                f.lease(target_id='unrelated-target')
+                f.send('after', empty('interrupted'))
+                f.send('restoration', {'status': 'unchanged', 'readback': None,
+                                       'proof': h('restore')})
+                f.close()
+
+                other = 3 - first_to_close
+                close_correction(f, other, corrections[other])
+                f.begin(device_group='shared-group')
+                f.request()
+                f.lease(target_id='target-a', fence=3)
+                f.send('after', empty('interrupted'))
+                f.send('restoration', {'status': 'unchanged', 'readback': None,
+                                       'proof': h('restore')})
+                f.close()
+                f.begin(device_group='other-group')
+                f.request()
+                with self.assertRaisesRegex(Invalid, 'lease or fence reuse'):
+                    f.lease(target_id='target-a', fence=1)
+                f.send('after', empty('no_run'))
+                f.close()
+                latest = f.j.verify()
+                reopened = Journal(f.base, 'fixture')
+                self.assertEqual(reopened.verify(), latest)
+                self.assertEqual(reopened.records(), f.j.records())
+                self.assertEqual(reopened.project(f.review()), f.j.project(f.review()))
+
+        # Converse topology: distinct groups still conflict on the same target.
+        f = self.new()
+        complete_target(f, 'group-a', 'shared-target')
+        complete_target(f, 'group-b', 'shared-target')
+        correction = {}
+        for arm in (1, 2):
+            records = f.j.records()
+            prior = next(r['digest'] for r in records
+                         if r['event']['measurement_id'] == f'm{arm}' and
+                         r['event']['kind'] == 'next_decision')
+            old_grade = next(r['digest'] for r in records
+                             if r['event']['measurement_id'] == f'm{arm}' and
+                             r['event']['kind'] == 'grade')
+            f.arm, f.last = arm, prior
+            correction[arm] = f.send('correction', {
+                'reason': 'regrade', 'supersedes': old_grade,
+                'grade': grade(verdict='fail', proof=h('corrected'))},
+                measurement_id=f'm{arm}', cause=prior,
+                event_id=f'converse-correction-{arm}')
+        f.arm = 3
+        close_correction(f, 1, correction[1])
+        f.begin(device_group='third-group')
         f.request()
-        f.lease(target_id='other-target')
-        f.send('after', empty('interrupted'))
-        f.send('restoration', {'status': 'unchanged', 'readback': None, 'proof': h('restore')})
+        before = f.j.verify()
+        with self.assertRaisesRegex(Invalid, 'unreconciled lease'):
+            f.lease(target_id='shared-target')
+        self.assertEqual(f.j.verify(), before)
+        f.send('after', empty('no_run'))
         f.close()
-        latest_arm = f.arm
-        f.arm, f.last = 1, corrected
-        f.close()
-        f.arm = latest_arm
-        f.begin()
-        f.request()
-        f.lease()
+        close_correction(f, 2, correction[2])
 
     def test_exact_frontier_is_cohort_local(self):
         f = self.new('live')
