@@ -332,6 +332,122 @@ class DurabilityTests(Synthetic):
         self.assertEqual(attempts, 3)
         self.assertTrue(os.path.samestat(original, obj.stat()))
 
+    def test_atomic_replace_failures_leave_authoritative_state_recoverable(self):
+        # A failed raw publication is not evidence, even when the .next bytes
+        # remain visible. Reopen before checking the reference boundary.
+        f = self.new()
+        f.begin()
+        head = f.send('decision', decision('measure_once', f.last))
+        blob = b'synthetic:replace-fault-raw'
+        key = sha256(blob).hexdigest()
+        raw = f.path / 'raw'
+        raw_next = raw / '.next'
+        raw_object = raw / key
+        replace = os.replace
+
+        def fail_raw(src, dst):
+            if os.fspath(dst) == os.fspath(raw_object):
+                raise OSError(errno.EIO, 'synthetic raw replace failure')
+            replace(src, dst)
+
+        with patch.object(os, 'replace', fail_raw), self.assertRaisesRegex(
+                OSError, 'raw replace failure'):
+            f.j.put_raw(blob)
+        self.assertEqual(raw_next.read_bytes(), blob)
+        self.assertFalse(raw_object.exists())
+        j = Journal(f.base, f.realm)
+        event = f.event('authority', {'status': 'granted', 'proof': key})
+        log_before = (f.path / 'events.jsonl').read_bytes()
+        tip_before = (f.path / 'tip.json').read_bytes()
+        with self.assertRaises(Invalid):
+            j.append(event)
+        self.assertEqual((f.path / 'events.jsonl').read_bytes(), log_before)
+        self.assertEqual((f.path / 'tip.json').read_bytes(), tip_before)
+        self.assertFalse(raw_object.exists())
+        self.assertEqual(j.verify(), head)
+        self.assertEqual(j.put_raw(blob), key)
+        tip = j.append(event)
+        private = raw_object.read_bytes()
+        self.assertEqual(private, blob)
+        self.assertEqual(j.append(event), tip)
+        cold = Journal(f.base, f.realm)
+        self.assertEqual(cold.verify(expected_tip=tip), tip)
+        self.assertEqual([r['event'] for r in cold.records()].count(event), 1)
+        self.assertEqual(raw_object.read_bytes(), blob)
+
+        # Failing the prepare rename must leave both authoritative files at
+        # the old head; the scratch tip is not a commit.
+        f = self.new()
+        head = f.begin()
+        event = f.event('decision', decision('abstain', head))
+        log = f.path / 'events.jsonl'
+        tip_path = f.path / 'tip.json'
+        old_log, old_tip = log.read_bytes(), tip_path.read_bytes()
+
+        def fail_prepare(src, dst):
+            if os.fspath(dst) == os.fspath(tip_path):
+                raise OSError(errno.EIO, 'synthetic prepare replace failure')
+            replace(src, dst)
+
+        with patch.object(os, 'replace', fail_prepare), self.assertRaisesRegex(
+                OSError, 'prepare replace failure'):
+            f.j.append(event)
+        next_tip = f.path / '.next'
+        self.assertTrue(next_tip.is_file())
+        self.assertNotEqual(next_tip.read_bytes(), old_tip)
+        self.assertEqual(log.read_bytes(), old_log)
+        self.assertEqual(tip_path.read_bytes(), old_tip)
+        j = Journal(f.base, f.realm)
+        self.assertEqual(j.verify(), head)
+        self.assertEqual(j.records()[-1]['digest'], head)
+        digest = j.append(event)
+        self.assertEqual(j.append(event), digest)
+        self.assertEqual(len(j.records()), 2)
+        self.assertEqual(Journal(f.base, f.realm).verify(expected_tip=digest), digest)
+
+        # The final rename fails only after the prepared tip and durable log
+        # line exist. Reopen must demand explicit recovery before retry.
+        f = self.new()
+        head = f.begin()
+        event = f.event('decision', decision('abstain', head))
+        log = f.path / 'events.jsonl'
+        tip_path = f.path / 'tip.json'
+        old_log = log.read_bytes()
+        replacements = 0
+
+        def fail_final(src, dst):
+            nonlocal replacements
+            if os.fspath(dst) == os.fspath(tip_path):
+                replacements += 1
+                if replacements == 2:
+                    raise OSError(errno.EIO, 'synthetic final replace failure')
+            replace(src, dst)
+
+        with patch.object(os, 'replace', fail_final), self.assertRaisesRegex(
+                OSError, 'final replace failure'):
+            f.j.append(event)
+        self.assertEqual(replacements, 2)
+        self.assertNotEqual(log.read_bytes(), old_log)
+        self.assertTrue((f.path / '.next').is_file())
+        prepared_tip = json.loads(tip_path.read_bytes())['body']
+        self.assertIsNotNone(prepared_tip['pending'])
+        j = Journal(f.base, f.realm)
+        with self.assertRaises(Interrupted):
+            j.verify()
+        with self.assertRaises(Interrupted):
+            j.append(event)
+        recovered = j.recover()
+        self.assertEqual(j.append(event), recovered)
+        records = j.records()
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[-1]['event'], event)
+        self.assertEqual(records[-1]['digest'], recovered)
+        durable_log = log.read_bytes()
+        cold = Journal(f.base, f.realm)
+        self.assertEqual(cold.verify(expected_tip=recovered), recovered)
+        self.assertEqual(cold.records(), tuple(records))
+        self.assertEqual(log.read_bytes(), durable_log)
+
     def test_realm_binding_aliases_and_isolation(self):
         f = self.new()
         f.complete()
