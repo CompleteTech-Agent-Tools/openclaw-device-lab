@@ -11,6 +11,7 @@ import numbers
 from decimal import Decimal
 from fractions import Fraction
 from collections.abc import Mapping, Set
+from itertools import islice
 import os
 import stat
 import re
@@ -186,8 +187,8 @@ def _profile_json(raw):
 
 class _CudaPredictor:
     """Collect private ORT node execution evidence and dispose of it on every path."""
-    def __init__(self, session, inputs, np, scratch, memory='default', profile_prefix=None):
-        self.session, self.inputs, self.np, self.scratch = session, inputs, np, scratch
+    def __init__(self, session, input_names, np, scratch, memory='default', profile_prefix=None):
+        self.session, self.input_names, self.np, self.scratch = session, input_names, np, scratch
         self.memory_optimized = memory == 'optimized'
         self.profile_prefix = profile_prefix
         self.runs = 0
@@ -208,7 +209,7 @@ class _CudaPredictor:
     def __call__(self, ids, mask):
         feed = {'input_ids': self.np.asarray([ids], dtype=self.np.int64),
                 'attention_mask': self.np.asarray([mask], dtype=self.np.int64)}
-        if len(self.inputs) == 3:
+        if 'token_type_ids' in self.input_names:
             feed['token_type_ids'] = self.np.zeros((1, len(ids)), dtype=self.np.int64)
         self._check()
         result = self.session.run(None, feed)
@@ -328,20 +329,23 @@ def _open(engine, raw, memory):
                           'profile_mismatch')
 
             check_ort_state()
-            inputs = session.get_inputs()
-            input_names = [i.name for i in inputs]
+            # Consume a bounded prefix once. Some runtime adapters expose one-shot
+            # collections, and retaining the runtime collection leaves feed shape
+            # decisions vulnerable to later mutation.
+            ports = tuple(islice(iter(session.get_inputs()), 4))
+            input_names = tuple(i.name for i in ports)
             _need(len(input_names) in (2, 3) and all(type(name) is str for name in input_names) and
                   len(set(input_names)) == len(input_names) and
                   set(input_names) in ({'input_ids', 'attention_mask'},
                                        {'input_ids', 'attention_mask', 'token_type_ids'}) and
-                  all(i.type == 'tensor(int64)' and len(i.shape) == 2 for i in inputs),
+                  all(i.type == 'tensor(int64)' and len(i.shape) == 2 for i in ports),
                   'unsupported_model')
             _need(len(session.get_outputs()) == 1, 'unsupported_model')
             if cuda:
-                return _CudaPredictor(session, inputs, np, scratch, memory, options.profile_file_prefix)
+                return _CudaPredictor(session, input_names, np, scratch, memory, options.profile_file_prefix)
             def predict(ids, mask):
                 feed = {'input_ids': np.asarray([ids], dtype=np.int64), 'attention_mask': np.asarray([mask], dtype=np.int64)}
-                if len(inputs) == 3:
+                if 'token_type_ids' in input_names:
                     feed['token_type_ids'] = np.zeros((1, len(ids)), dtype=np.int64)
                 check_ort_state()
                 result = session.run(None, feed)

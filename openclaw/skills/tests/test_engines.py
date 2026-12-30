@@ -995,6 +995,150 @@ class ContractTests(unittest.TestCase):
                 engines._open('onnxruntime-cuda', b'model', 'default')
         self.assertFalse(os.path.exists(CudaSession.profile_dir))
 
+    def test_ort_input_signature_is_stable_after_session_open(self):
+        class Port:
+            def __init__(self, name, port_type='tensor(int64)', shape=None):
+                self.name = name
+                self.type = port_type
+                self.shape = [1, None] if shape is None else shape
+
+        class Options:
+            enable_mem_pattern = False
+            enable_cpu_mem_arena = False
+            intra_op_num_threads = 1
+            inter_op_num_threads = 1
+
+        class Numpy:
+            int64 = object()
+            @staticmethod
+            def asarray(value, **kwargs): return value
+            @staticmethod
+            def zeros(shape, **kwargs): return [[0] * shape[1] for _ in range(shape[0])]
+
+        for names in (('attention_mask', 'input_ids'),
+                      ('token_type_ids', 'attention_mask', 'input_ids')):
+            with self.subTest(names=names):
+                ports = [Port(name) for name in names]
+                observed = []
+                class Session:
+                    input_reads = 0
+                    def get_providers(self): return ['CPUExecutionProvider']
+                    def get_session_options(self): return Options()
+                    def get_inputs(self):
+                        Session.input_reads += 1
+                        return ports
+                    def get_outputs(self): return [object()]
+                    def run(self, _, feed):
+                        observed.append(feed)
+                        return [Logits([[0, 1]])]
+
+                ort = types.SimpleNamespace(SessionOptions=Options,
+                    InferenceSession=lambda *args, **kwargs: Session(),
+                    get_available_providers=lambda: ['CPUExecutionProvider'])
+                with patch.dict(sys.modules, {'onnxruntime': ort, 'numpy': Numpy}):
+                    predict = engines._open('onnxruntime', b'model', 'default')
+                    # Mutate the exact collection returned by the session after
+                    # opening and again between calls. The validated signature
+                    # must continue to determine both feeds.
+                    ports[:] = [Port('input_ids')]
+                    predict([3, 4], [1, 1])
+                    ports[:] = [Port('input_ids'), Port('attention_mask'), Port('extra')]
+                    predict([5, 6], [1, 1])
+
+                self.assertEqual(Session.input_reads, 1)
+                self.assertEqual(len(observed), 2)
+                for feed, ids in zip(observed, ([[3, 4]], [[5, 6]])):
+                    self.assertEqual(set(feed), set(names))
+                    self.assertEqual(feed['input_ids'], ids)
+                    self.assertEqual(feed['attention_mask'], [[1, 1]])
+                    if 'token_type_ids' in names:
+                        self.assertEqual(feed['token_type_ids'], [[0, 0]])
+
+        # The profiled CUDA predictor uses the same captured signature. Its
+        # temporary directory is explicitly disposed after these predictions.
+        class CudaOptions(Options):
+            def __init__(self):
+                self.enable_mem_pattern = False
+                self.enable_cpu_mem_arena = False
+                self.intra_op_num_threads = 1
+                self.inter_op_num_threads = 1
+                self.enable_profiling = False
+                self.profile_file_prefix = None
+            def add_session_config_entry(self, key, value): pass
+            def get_session_config_entry(self, key): return '1'
+
+        names = ('token_type_ids', 'attention_mask', 'input_ids')
+        ports = [Port(name) for name in names]
+        observed = []
+        class CudaSession:
+            profile_dir = None
+            input_reads = 0
+            def __init__(self, raw, sess_options, providers):
+                self.options = sess_options
+                CudaSession.profile_dir = os.path.dirname(sess_options.profile_file_prefix)
+            def disable_fallback(self): pass
+            def get_providers(self): return ['CUDAExecutionProvider', 'CPUExecutionProvider']
+            def get_provider_options(self): return {'CUDAExecutionProvider': {'device_id': '0'}}
+            def get_session_options(self): return self.options
+            def get_inputs(self):
+                CudaSession.input_reads += 1
+                return ports
+            def get_outputs(self): return [object()]
+            def run(self, _, feed):
+                observed.append(feed)
+                return [Logits([[0, 1]])]
+            def end_profiling(self): return ''
+
+        ort = types.SimpleNamespace(SessionOptions=CudaOptions,
+            InferenceSession=lambda *args, **kwargs: CudaSession(*args, **kwargs),
+            get_available_providers=lambda: ['CUDAExecutionProvider', 'CPUExecutionProvider'])
+        with patch.dict(sys.modules, {'onnxruntime': ort, 'numpy': Numpy}):
+            predict = engines._open('onnxruntime-cuda', b'model', 'default')
+            ports[:] = [Port('input_ids')]
+            predict([7, 8], [1, 1])
+            ports[:] = [Port('input_ids'), Port('attention_mask')]
+            predict([9, 10], [1, 1])
+            predict.finish(verify=False)
+        self.assertEqual(CudaSession.input_reads, 1)
+        self.assertEqual([set(feed) for feed in observed], [set(names), set(names)])
+        self.assertEqual([feed['token_type_ids'] for feed in observed], [[[0, 0]], [[0, 0]]])
+        self.assertFalse(os.path.exists(CudaSession.profile_dir))
+
+    def test_ort_single_pass_input_signatures_validate_type_and_rank(self):
+        class Options:
+            enable_mem_pattern = False
+            enable_cpu_mem_arena = False
+            intra_op_num_threads = 1
+            inter_op_num_threads = 1
+
+        class Port:
+            def __init__(self, name, port_type='tensor(int64)', shape=None):
+                self.name = name
+                self.type = port_type
+                self.shape = [1, None] if shape is None else shape
+
+        for label, bad_port in (
+                ('type', Port('attention_mask', 'tensor(float)')),
+                ('rank', Port('attention_mask', shape=[None]))):
+            with self.subTest(label=label):
+                calls = []
+                ports = [Port('input_ids'), bad_port]
+                class Session:
+                    def get_providers(self): return ['CPUExecutionProvider']
+                    def get_session_options(self): return Options()
+                    def get_inputs(self): return iter(ports)
+                    def get_outputs(self): return [object()]
+                    def run(self, *_): calls.append('run')
+
+                ort = types.SimpleNamespace(SessionOptions=Options,
+                    InferenceSession=lambda *args, **kwargs: Session(),
+                    get_available_providers=lambda: ['CPUExecutionProvider'])
+                with patch.dict(sys.modules, {'onnxruntime': ort,
+                                               'numpy': types.SimpleNamespace()}):
+                    with self.assertRaisesRegex(engines.EngineError, '^unsupported_model$'):
+                        engines._open('onnxruntime', b'model', 'default')
+                self.assertEqual(calls, [])
+
     def test_ort_options_are_rechecked_before_and_after_each_prediction(self):
         class Options:
             def __init__(self):
