@@ -329,11 +329,19 @@ no LF); external capture links name immutable private evidence, not paths to ope
   Vulkan identifiers; none is support by name. If the requested profile is unknown,
   missing or incompatible, only an independently evidenced CPU profile at the same
   batch can substitute. The candidate must actually have used the selected profile.
+  A missing probe is insufficient evidence. A probe capture cannot qualify profiles
+  at different `(backend,batch)` settings, even when one is the CPU fallback; reuse
+  of that capture is shared evidence and holds the comparison. The verifier also
+  holds if either benchmark result claims a capture used as a qualification probe.
 - `baseline` and `candidate.run` bind the same contract and complete capability snapshot.
   `candidate` also seals the original baseline and names the requested backend and batch.
   Each completed result names a distinct capture and observed profile. Its serial samples
   must cover *all* inputs in order. Negative controls consume time but earn no useful units.
   Denial/no-run is `unknown` with a null result, never zero cost. Incomplete runs cannot win.
+  Both arms may use the same qualified profile setting when their benchmark captures
+  are distinct and the qualification evidence is independent. Holds for missing probes
+  and holds for shared capture evidence are separate outcomes. These checks expose only
+  fixed reason codes; verdicts do not disclose probe or benchmark capture digests.
 - The verifier regrades both arms, enforces worst-case latency, occupied time and peak
   bytes, and uses the exact grading rate: verified positive units per **occupied** minute.
   `time_error_ns` is a nonnegative absolute bound on each reported latency and total
