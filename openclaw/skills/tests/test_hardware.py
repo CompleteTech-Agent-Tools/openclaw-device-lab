@@ -295,6 +295,56 @@ class HardwareTests(unittest.TestCase):
         self.assertEqual(inventory['cpu']['visible_quota_cores'], [3, 2])
         self.assertEqual(inventory['memory']['cgroup_status'], 'visible_only')
 
+    def test_memory_zero_and_exhausted_limits_round_trip_through_probe_and_validation(self):
+        cases = [
+            ('leaf zero limit', '/cg/tenant/job/memory.max', '0',
+             '/cg/tenant/job/memory.current', '0', 0),
+            ('ancestor zero limit with usage', '/cg/tenant/memory.max', '0',
+             '/cg/tenant/memory.current', '7', 0),
+            ('positive limit exhausted by usage', '/cg/tenant/job/memory.max', '123',
+             '/cg/tenant/job/memory.current', '123', 123),
+        ]
+        for name, limit_path, limit, current_path, current, expected_limit in cases:
+            with self.subTest(case=name):
+                source = Fake()
+                source.files[limit_path] = limit
+                source.files[current_path] = current
+                inventory = hardware.probe(source)
+                memory = inventory['memory']
+                self.assertEqual(memory['visible_cgroup_limit_bytes'], expected_limit)
+                self.assertEqual(memory['visible_cgroup_headroom_bytes'], 0)
+                self.assertIsNone(memory['effective_available_bytes'])
+                self.assertEqual(memory['cgroup_status'], 'visible_only')
+                self.assertIsNone(hardware.validate_inventory(inventory))
+
+                # Identity includes the observed constraint, including zero,
+                # while live headroom and effective availability stay out.
+                changed = copy.deepcopy(inventory)
+                changed['memory']['visible_cgroup_headroom_bytes'] = 0
+                changed['memory']['available_bytes'] = 17
+                self.assertEqual(hardware.identity(inventory), hardware.identity(changed))
+                changed['memory']['visible_cgroup_limit_bytes'] = expected_limit + 1
+                self.assertNotEqual(hardware.identity(inventory), hardware.identity(changed))
+
+    def test_memory_unlimited_and_missing_reading_remain_distinct(self):
+        unlimited = Fake()
+        for path in ('/cg/tenant/job/memory.max', '/cg/tenant/memory.max', '/cg/memory.max'):
+            unlimited.files[path] = 'max'
+        inventory = hardware.probe(unlimited)
+        self.assertIsNone(hardware.validate_inventory(inventory))
+        self.assertIsNone(inventory['memory']['visible_cgroup_limit_bytes'])
+        self.assertIsNone(inventory['memory']['visible_cgroup_headroom_bytes'])
+        self.assertIsNone(inventory['memory']['effective_available_bytes'])
+
+        missing = Fake()
+        missing.files['/cg/tenant/job/memory.current'] = FileNotFoundError()
+        inventory = hardware.probe(missing)
+        self.assertIsNone(hardware.validate_inventory(inventory))
+        self.assertEqual(inventory['memory']['cgroup_status'], 'unknown')
+        self.assertIsNone(inventory['memory']['visible_cgroup_limit_bytes'])
+        self.assertIsNone(inventory['memory']['visible_cgroup_headroom_bytes'])
+        self.assertIsNone(inventory['memory']['effective_available_bytes'])
+
     def test_validator_rejects_mutated_impossible_inventories(self):
         base = hardware.probe(Fake())
         mutations = [
@@ -313,6 +363,13 @@ class HardwareTests(unittest.TestCase):
             lambda r: r['memory'].__setitem__('visible_cgroup_headroom_bytes',
                                               r['memory']['visible_cgroup_limit_bytes'] + 1),
             lambda r: r['memory'].__setitem__('effective_available_bytes', 1),
+            lambda r: r['memory'].__setitem__('visible_cgroup_limit_bytes', True),
+            lambda r: r['memory'].__setitem__('visible_cgroup_limit_bytes', -1),
+            lambda r: r['memory'].__setitem__('visible_cgroup_headroom_bytes', None),
+            lambda r: r['memory'].update(visible_cgroup_limit_bytes=None,
+                                         visible_cgroup_headroom_bytes=0),
+            lambda r: r['memory'].update(visible_cgroup_limit_bytes=0,
+                                         visible_cgroup_headroom_bytes=1),
             lambda r: r['memory'].__setitem__('effective_quota_bytes', 100),
             lambda r: r['memory'].__setitem__('total_bytes', True),
             lambda r: r['gpu'].__setitem__('backend_status', 'ready'),
