@@ -457,6 +457,59 @@ class ProjectionTests(Synthetic):
         self.assertEqual(f.view(f.review())['confirmed_frontier'], [1])
         self.assertEqual(Journal(f.base, 'live').verify(), f.last)
 
+    def test_grade_and_replacement_producers_cannot_confirm(self):
+        f = self.new('live')
+        f.dispatch()
+        f.send('after', f.result())
+        f.restore()
+        f.send('grade', grade(), producer='synthetic-original-grader')
+
+        for producer in ('synthetic-controller', 'synthetic-worker',
+                         'synthetic-original-grader'):
+            with self.subTest(producer=producer):
+                tip = f.j.verify()
+                pending = f.row()['stage']
+                prior_bytes = (f.path / 'events.jsonl').read_bytes()
+                with self.assertRaises(Invalid):
+                    f.send('confirmation', {'grade': tip, 'status': 'confirmed',
+                                            'long_run': h('long_run'), 'proof': h('confirm')},
+                           producer=producer)
+                self.assertEqual(f.j.verify(), tip)
+                self.assertEqual(f.row()['stage'], pending)
+                self.assertEqual((f.path / 'events.jsonl').read_bytes(), prior_bytes)
+
+        old_grade = f.last
+        f.send('correction', {'reason': 'regrade', 'supersedes': old_grade,
+                              'grade': grade(proof=h('corrected'))},
+               producer='synthetic-replacement-grader')
+        replacement_grade = f.last
+        tip = f.j.verify()
+        pending = f.row()['stage']
+        prior_bytes = (f.path / 'events.jsonl').read_bytes()
+        with self.assertRaises(Invalid):
+            f.send('confirmation', {'grade': replacement_grade, 'status': 'confirmed',
+                                    'long_run': h('long_run'), 'proof': h('confirm')},
+                   producer='synthetic-replacement-grader')
+        self.assertEqual(f.j.verify(), tip)
+        self.assertEqual(f.row()['stage'], pending)
+        self.assertEqual((f.path / 'events.jsonl').read_bytes(), prior_bytes)
+
+        with self.assertRaises(Invalid):
+            f.send('correction', {'reason': 'regrade', 'supersedes': replacement_grade,
+                                  'grade': grade(proof=h('corrected'))},
+                   producer='synthetic-worker')
+        self.assertEqual(f.j.verify(), tip)
+        self.assertEqual(f.row()['stage'], pending)
+        self.assertEqual((f.path / 'events.jsonl').read_bytes(), prior_bytes)
+
+        f.confirm()
+        f.close('retain')
+        closed_tip = f.j.verify()
+        reopened = Journal(f.base, 'live')
+        self.assertEqual(reopened.verify(), closed_tip)
+        self.assertEqual(reopened.records(), f.j.records())
+        self.assertEqual(reopened.project(f.review()), f.j.project(f.review()))
+
     def test_corrected_disposition_blocks_conflicting_leases_until_closed(self):
         f = self.new()
         f.complete()
