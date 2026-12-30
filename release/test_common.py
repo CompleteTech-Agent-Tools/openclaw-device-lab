@@ -4,10 +4,12 @@ import io
 import os
 import tempfile
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
 import common
+import control
 
 
 class PrivateExportTests(unittest.TestCase):
@@ -133,6 +135,103 @@ class PrivateExportTests(unittest.TestCase):
                 self.assertNotIn('hidden', message)
                 self.assertNotIn(str(path), message)
                 self.assertEqual(stderr.getvalue(), '')
+
+
+class UtcTimestampTests(unittest.TestCase):
+    def test_utc_parser_accepts_documented_spellings_and_fractional_precision(self):
+        cases = (
+            ('2024-01-02T03:04:05Z', datetime(2024, 1, 2, 3, 4, 5, tzinfo=UTC)),
+            ('2024-01-02T03:04:05+00:00', datetime(2024, 1, 2, 3, 4, 5, tzinfo=UTC)),
+        )
+        for digits in range(1, 7):
+            value = '1' * digits
+            micros = int(value.ljust(6, '0'))
+            expected = datetime(2024, 1, 2, 3, 4, 5, micros, tzinfo=UTC)
+            cases += ((f'2024-01-02T03:04:05.{value}Z', expected),
+                      (f'2024-01-02T03:04:05.{value}+00:00', expected))
+        for spelling, expected in cases:
+            with self.subTest(spelling=spelling):
+                parsed = common.utc(spelling)
+                self.assertEqual(parsed, expected)
+                self.assertEqual(parsed.utcoffset(), timedelta(0))
+
+    def test_utc_parser_handles_leap_days_and_date_rollover(self):
+        cases = (
+            ('2024-02-29T23:59:59.123456Z', datetime(2024, 2, 29, 23, 59, 59, 123456, tzinfo=UTC)),
+            ('2024-12-31T23:59:59.9+00:00', datetime(2024, 12, 31, 23, 59, 59, 900000, tzinfo=UTC)),
+            ('2025-01-01T00:00:00.000001Z', datetime(2025, 1, 1, 0, 0, 0, 1, tzinfo=UTC)),
+        )
+        for spelling, expected in cases:
+            with self.subTest(spelling=spelling):
+                self.assertEqual(common.utc(spelling), expected)
+
+    def test_utc_parser_rejects_invalid_or_unsupported_forms(self):
+        cases = (
+            '2023-02-29T12:00:00Z',
+            '2024-02-30T12:00:00Z',
+            '2024-13-01T12:00:00Z',
+            '2024-01-01T24:00:00Z',
+            '2024-01-01T12:00:60Z',
+            '2024-01-01T12:00:00',
+            '2024-01-01T12:00:00+01:00',
+            '2024-01-01T12:00:00-00:00',
+            '2024-01-01T12:00:00+00',
+            '2024-01-01T12:00:00+0000',
+            '2024-01-01T12:00:00.1234567Z',
+            ' 2024-01-01T12:00:00Z',
+            '2024-01-01T12:00:00Z ',
+            '',
+            None,
+            0,
+            datetime(2024, 1, 1, tzinfo=UTC),
+        )
+        for value in cases:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                common.utc(value)
+
+    def test_proof_freshness_uses_fixed_clock_across_midnight(self):
+        issued_z = '2024-12-31T23:59:00Z'
+        expires_offset = '2025-01-01T00:01:00+00:00'
+        equivalent = (
+            (issued_z, expires_offset),
+            ('2024-12-31T23:59:00+00:00', '2025-01-01T00:01:00Z'),
+        )
+        at_issuance = datetime(2024, 12, 31, 23, 59, 0, tzinfo=UTC)
+        before_expiry = datetime(2025, 1, 1, 0, 0, 59, 999999, tzinfo=UTC)
+        at_expiry = datetime(2025, 1, 1, 0, 1, 0, tzinfo=UTC)
+        for issued, expires in equivalent:
+            proof = {'issued': issued, 'expires': expires}
+            with self.subTest(issued=issued, expires=expires):
+                with patch.object(control, 'now', return_value=at_issuance):
+                    control.current(proof)
+                with patch.object(control, 'now', return_value=before_expiry):
+                    control.current(proof)
+                with patch.object(control, 'now', return_value=at_expiry):
+                    with self.assertRaisesRegex(common.Hold, 'stale parent verification'):
+                        control.current(proof)
+
+    def test_proof_lifetime_accepts_120_seconds_and_rejects_more(self):
+        issued = '2024-12-31T23:59:00Z'
+        accepted = {'issued': issued, 'expires': '2025-01-01T00:01:00+00:00'}
+        rejected = {'issued': issued, 'expires': '2025-01-01T00:01:00.000001Z'}
+        fixed = datetime(2024, 12, 31, 23, 59, 30, tzinfo=UTC)
+        with patch.object(control, 'now', return_value=fixed):
+            control.current(accepted)
+            with self.assertRaisesRegex(common.Hold, 'stale parent verification'):
+                control.current(rejected)
+
+    def test_cli_hides_malformed_private_timestamp(self):
+        supplied = 'private timestamp 2024-02-30T12:00:00Z and private detail'
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as raised:
+                common.cli(lambda: common.utc(supplied))
+        message = str(raised.exception.code)
+        self.assertTrue(message.startswith('HOLD: '), message)
+        self.assertNotIn(supplied, message)
+        self.assertNotIn('private detail', message)
+        self.assertEqual(stdout.getvalue(), '')
+        self.assertEqual(stderr.getvalue(), '')
 
 
 if __name__ == '__main__':
