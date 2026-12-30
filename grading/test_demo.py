@@ -1,6 +1,7 @@
 """The documented demo entry point is a deterministic offline process."""
 
 import json
+from base64 import b64decode
 from fractions import Fraction
 import io
 from pathlib import Path
@@ -35,6 +36,87 @@ def copy_source(destination):
 
 
 class DemoTests(unittest.TestCase):
+    def test_malformed_replies_are_charged_and_replayed_in_development(self):
+        scripted = demo.scripted
+        def faulted_script(packet, start, *, faults=False):
+            # Keep the transport's own fault behaviour off. These are wire
+            # mutations of otherwise clean scripted replies only.
+            observed = scripted(packet, start, faults=False)
+            envelope = json.loads(packet)
+            direct = 'tool' in envelope
+            body = envelope['arguments'] if direct else envelope
+            data = body['data']
+            selected = None
+            if not direct:
+                if 'notes' in data and data['topic'] == 'fern':
+                    selected = 'duplicate'
+                elif ('pcm16le' in data and data['sample_hz'] == 8000
+                      and int.from_bytes(b64decode(data['pcm16le'])[:2], 'little', signed=True)
+                      == -1311):
+                    selected = 'utf8'
+                elif ('gray8' in data and data['width'] == 7
+                      and data['gray8'].startswith('NV')):
+                    selected = 'float'
+                elif 'bins' in data and not data['enabled'] and data['src'] == 0:
+                    selected = 'refusal'
+            if selected == 'duplicate':
+                answer = json.loads(observed['reply'])['answer']
+                value = canonical({'answer': answer})[len(b'{"answer":'):-1]
+                observed['reply'] = b'{"answer":null,"answer":' + value + b'}'
+            elif selected == 'utf8':
+                observed['reply'] = b'\xffRAW_REPLY_MARKER'
+            elif selected == 'float':
+                answer = json.loads(observed['reply'])['answer']
+                answer[0][0] = float(answer[0][0])
+                observed['reply'] = json.dumps({'answer': answer}, separators=(',', ':')).encode()
+            elif selected == 'refusal':
+                observed['reply'] = b'{"refuse":true,"refuse":true}'
+            return observed
+
+        def run_pair(parent, name, *, faulted, run, journal=None):
+            if journal is None:
+                fixture_dir = Path(parent, f'.fixture-{name}')
+                fixture_dir.mkdir()
+                journal = demo.Journal.create(fixture_dir, 'fixture')
+            transport = faulted_script if faulted else demo.scripted
+            with patch.object(demo, 'scripted', side_effect=transport):
+                return json.loads(demo.exercise(journal, faults=False, run=run))
+
+        with TemporaryDirectory(dir=Path(__file__).parent, prefix='.fixture-test-') as owned:
+            clean = run_pair(owned, 'clean', faulted=False, run=1)
+            damaged = run_pair(owned, 'damaged', faulted=True, run=1)
+            direct, fresh = damaged['direct_tool'], damaged['fresh_openclaw']
+            clean_fresh = clean['fresh_openclaw']
+            self.assertEqual(damaged['direct_tool'], clean['direct_tool'])
+            self.assertEqual((fresh['verified_positive'], fresh['negative_failures'],
+                              fresh['correct_refusals']), (11, 1, 1))
+            self.assertEqual((clean_fresh['verified_positive'], clean_fresh['negative_failures'],
+                              clean_fresh['correct_refusals']), (14, 0, 2))
+            self.assertEqual(fresh['family_accuracy']['retrieval'],
+                             {'cases': 2, 'correct': 1, 'accuracy': [1, 2]})
+            self.assertEqual(fresh['family_accuracy']['audio'],
+                             {'cases': 2, 'correct': 1, 'accuracy': [1, 2]})
+            self.assertEqual(fresh['family_accuracy']['raster'],
+                             {'cases': 2, 'correct': 1, 'accuracy': [1, 2]})
+            self.assertEqual(fresh['family_accuracy']['mock'],
+                             {'cases': 4, 'correct': 3, 'accuracy': [3, 4]})
+            self.assertEqual((fresh['occupied_ns'], clean_fresh['occupied_ns']),
+                             (32_000_000_000, 32_000_000_000))
+            self.assertEqual(fresh['calls'], clean_fresh['calls'])
+            self.assertEqual(fresh['variant_accuracy']['perturbed'],
+                             clean_fresh['variant_accuracy']['perturbed'])
+            self.assertEqual((direct['verified_positive'], direct['occupied_ns'], direct['calls']),
+                             (14, 16_000_000_000, 16))
+            self.assertEqual(fresh['vu_per_min_ratio'], [165, 8])
+            self.assertEqual(damaged['fresh_minus_direct_vu_per_min_ratio'], [-255, 8])
+            raw = json.dumps(damaged, sort_keys=True).encode()
+            self.assertNotIn(b'RAW_REPLY_MARKER', raw)
+
+            replay = run_pair(owned, 'replay', faulted=True, run=2,
+                              journal=demo.Journal(Path(owned, '.fixture-damaged'), 'fixture'))
+            self.assertEqual(replay['fresh_openclaw']['verified_positive'], 11)
+            self.assertEqual(replay['fresh_openclaw']['negative_failures'], 1)
+
     def test_module_process_is_compact_clean_and_byte_deterministic(self):
         outputs = []
         with TemporaryDirectory() as scratch:
