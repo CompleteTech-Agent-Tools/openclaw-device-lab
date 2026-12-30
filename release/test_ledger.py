@@ -7,6 +7,7 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 from common import Hold, decode, encode, load, save, sha
@@ -427,7 +428,7 @@ os._exit(73)'''
         with self.assertRaises(Hold), journal(self.root / 'legacy-events', create=True) as log:
             log.migrate(data, pin)
 
-    def test_legacy_reservation_kind_is_stable_after_later_decision(self):
+    def legacy_history(self):
         def legacy_row(tag, allocation, timestamp, *, parent=None, actor='writer', model='synthetic',
                        plan='Z90', reviewer=False):
             row = request(tag) | {'id': number(allocation), 'parentOC': parent, 'actor': actor,
@@ -447,6 +448,88 @@ os._exit(73)'''
                                        plan='Z93', reviewer=True)
         data = dict(source='synthetic', prerequisites={}, current=number(4),
                     records=[first, review, legacy_writer, descendant_review])
+        review_decision = dict(target=number(1), digest=h('stable-root:response'), review=number(2),
+                               reviewDigest=h('stable-review:response'), verdict='CHANGES REQUIRED',
+                               appliesTo='Z90', operatorChecks='synthetic',
+                               time='2001-01-01T00:00:08Z')
+        writer_decision = dict(target=number(3), digest=h('stable-writer:response'),
+                               review=number(4), reviewDigest=h('stable-descendant-review:response'),
+                               verdict='ACCEPT', appliesTo='Z92',
+                               operatorChecks='synthetic descendant review',
+                               time='2001-01-01T00:00:09Z')
+        return data, review_decision, writer_decision
+
+    def test_replay_holds_unwrapped_decision_that_reclassified_a_turn(self):
+        data, rejection, acceptance = self.legacy_history()
+        pin = save(self.root / 'old-projection', data)
+        db = self.root / 'old-events'
+        with journal(db, create=True) as log:
+            log.migrate(data, pin)
+            log.apply('decision', 2, rejection)
+            previous, seq = log.head, log.seq + 1
+
+        # Write the exact event main could append, independent of today's validator.
+        body = acceptance | {'appliesTo': 'Z90'}
+        head = sha(encode([seq, 'decision', 4, body, previous]))
+        with closing(sqlite3.connect(db)) as connection, connection:
+            connection.execute('INSERT INTO events VALUES (?,?,?,?,?,?)',
+                               (seq, 'decision', 4, encode(body).decode(), previous, head))
+        with self.assertRaisesRegex(Hold, 'review not bound to exact response'):
+            with journal(db, head=head):
+                self.fail('inconsistent ancestry reached journal consumers')
+
+    def test_unwrapped_decision_matches_index_and_first_write_gate(self):
+        from evidence import bootstrap
+        from ledger import BASE, RESULT
+
+        data, rejection, acceptance = self.legacy_history()
+        current = request('next') | dict(id=number(5), plan='Z94', status='reserved',
+                                         utc='2001-01-01T00:00:10Z')
+        del current['kind']
+        data['records'].append(current)
+        data['records'][1]['verdict'] = rejection
+        data['records'][3]['verdict'] = acceptance
+        data.update(current=current['id'], prerequisites={'Z92': acceptance})
+        pin = save(self.root / 'gate-projection', data)
+        db = self.root / 'gate-events'
+
+        # Replay the original event order. Migrating the final rows in order
+        # would apply the rejection before the third reservation.
+        with journal(db, create=True) as log:
+            log.apply('source', 0, dict(source=data['source'], current=current['id'],
+                                        prerequisites=data['prerequisites'], pin=pin))
+            for i, row in enumerate(data['records'][:4], 1):
+                log.apply('reserve', i, {k: row[k] for k in ('id ' + BASE).split()})
+                log.apply('outcome', i, {k: row[k] for k in RESULT.split()})
+            log.apply('decision', 2, rejection)
+            log.apply('decision', 4, acceptance)
+            log.apply('reserve', 5, {k: current[k] for k in ('id ' + BASE).split()})
+            log.apply('seal', 5, {})
+            head = log.head
+
+        routes = type('RoutesFixture', (), {
+            'graph': {'Z90': [], 'Z91': [], 'Z92': [], 'Z93': [], 'Z94': ['Z92']},
+            'conditions': {'Z92': {}}, 'roles': {'identity': 'Z92'}})()
+        intent = dict(oc=current['id'], plan='Z94', parent=None, model='synthetic',
+                      recorded=current['utc'])
+        with journal(db, head=head) as log:
+            log.compare(data, pin)
+            self.assertEqual(log.index()['entries'][2]['kind'], 'turn')
+            kinds = {key: row['_reserved_kind'] for key, row in log.records.items()}
+            self.assertEqual(bootstrap(routes, data, intent, kinds), 1)
+            log.compare(data, pin)
+
+    def test_bound_decision_requires_a_non_null_plan(self):
+        data, rejection, _ = self.legacy_history()
+        pin = save(self.root / 'bound-projection', data)
+        with journal(self.root / 'bound-events', create=True) as log:
+            log.migrate(data, pin)
+            with self.assertRaisesRegex(Hold, 'decision binding mismatch'):
+                log.apply('decision', 2, dict(format='bound-decision-v1', decision=rejection,
+                                              boundPlan=None))
+
+    def test_legacy_reservation_kind_is_stable_after_later_decision(self):
+        data, review_decision, writer_decision = self.legacy_history()
         projection = self.root / 'stable-projection'
         pin = save(projection, data)
         projection_bytes = projection.read_bytes()
@@ -460,10 +543,6 @@ os._exit(73)'''
             log.compare(data, pin)
             self.assertEqual(projection.read_bytes(), projection_bytes)
 
-        review_decision = dict(target=number(1), digest=h('stable-root:response'), review=number(2),
-                               reviewDigest=h('stable-review:response'), verdict='CHANGES REQUIRED',
-                               appliesTo='Z90', operatorChecks='synthetic',
-                               time='2001-01-01T00:00:08Z')
         with journal(db, head=imported_head, write=True) as log:
             # Main wrote the original decision body directly, without a binding
             # envelope. Keep this on-disk format in the regression fixture.
@@ -472,16 +551,11 @@ os._exit(73)'''
 
         # Bind a new decision to the legacy writer's cached reservation kind,
         # even though an earlier verdict would make the legacy inference differ.
-        writer_decision = dict(target=number(3), digest=h('stable-writer:response'),
-                               review=number(4), reviewDigest=h('stable-descendant-review:response'),
-                               verdict='ACCEPT', appliesTo='Z92',
-                               operatorChecks='synthetic descendant review',
-                               time='2001-01-01T00:00:09Z')
         with journal(db, head=decided_head, write=True) as log:
             log.append('decision', dict(id=number(4), value=writer_decision))
             reviewed_head = log.head
 
-        with sqlite3.connect(db) as connection:
+        with closing(sqlite3.connect(db)) as connection:
             seq, body, previous, event_hash = connection.execute(
                 "SELECT seq, body, previous, hash FROM events WHERE op='decision' AND ref=4").fetchone()
             stored = decode(body.encode())

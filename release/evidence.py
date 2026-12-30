@@ -3,7 +3,7 @@ import argparse
 from pathlib import Path
 
 from common import cli, encode, fields, load, now, require, text, utc
-from ledger import complete, journal, kind
+from ledger import complete, journal
 from routes import Routes, ordered
 
 
@@ -40,11 +40,8 @@ def identity(dest, ready, intent, turn, accepted):
             and (started - seen).total_seconds() <= 120, 'invalid first-write recheck')
 
 
-def bootstrap(routes, data, intent, reserved_kinds=None):
+def bootstrap(routes, data, intent, reserved_kinds):
     records = {r['id']: r for r in data['records']}
-    if reserved_kinds is not None:
-        for row in data['records']:
-            row['_reserved_kind'] = reserved_kinds[row['id']]
     turn = records[data['current']]
     require(turn['id'] == intent['oc'] and turn['plan'] == intent['plan'] and
             turn.get('status') == 'reserved' and intent['parent'] is None and
@@ -74,7 +71,7 @@ def bootstrap(routes, data, intent, reserved_kinds=None):
         require(latest.get(plan) == v and v['verdict'] == 'ACCEPT' and v['appliesTo'] == plan)
         target = records[v['target']]
         require(complete(target) and utc(v['time']) <= utc(turn['utc']))
-        while kind(target, records) == 'correction':
+        while reserved_kinds[target['id']] == 'correction':
             rejected = records[target['parentOC']]
             require(rejected['verdict']['verdict'] == 'CHANGES REQUIRED' and
                     rejected['verdict']['appliesTo'] == plan)

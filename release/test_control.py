@@ -231,12 +231,14 @@ class HistoricalOpenReservation(unittest.TestCase):
             'graph': {'Z90': [], 'Z91': [], 'identity': [], 'Z92': ['identity'], 'Z93': []},
             'conditions': {'identity': {}}, 'roles': {'identity': 'identity'}})()
 
+        kinds = {number(1): 'turn', number(2): 'review', number(3): 'turn',
+                 number(4): 'review', number(5): 'turn'}
+        original = encode(data)
         with self.assertRaises(Hold):
-            evidence.bootstrap(routes, data, intent)
-        self.assertEqual(evidence.bootstrap(routes, data, intent,
-                                            {number(1): 'turn', number(2): 'review',
-                                             number(3): 'turn', number(4): 'review',
-                                             number(5): 'turn'}), 1)
+            evidence.bootstrap(routes, data, intent, kinds | {number(3): 'correction'})
+        self.assertEqual(encode(data), original)
+        self.assertEqual(evidence.bootstrap(routes, data, intent, kinds), 1)
+        self.assertEqual(encode(data), original)
 
     def test_first_write_requires_current_ledger_slot_to_remain_open(self):
         from ledger import journal, number
@@ -285,7 +287,8 @@ class HistoricalOpenReservation(unittest.TestCase):
             argv[argv.index('--head') + 1] = head
             data['prerequisites'] = {}
 
-            def bootstrap_fixture(_routes, register, _intent, _kinds=None):
+            def bootstrap_fixture(_routes, register, _intent, kinds):
+                self.assertEqual(kinds, {number(1): 'turn'})
                 register['prerequisites']['identity'] = {'time': '1999-01-01T00:00:00Z'}
                 return 0
 

@@ -101,29 +101,24 @@ def result(rec, body, seen):
     rec.update(body)
 
 
-def root_plan(target, records, *, legacy=False):
+def root_plan(target, records):
     root = target
-    while (kind(root, records) if not legacy else legacy_kind(root, records)) == 'correction':
+    while kind(root, records) == 'correction':
         root = records[records[root['parentOC']]['parentOC']]
     return root['plan']
 
 
-def legacy_kind(rec, records):
-    if 'kind' in rec:
-        return rec['kind']
-    if rec['actor'] == 'reviewer':
-        return 'review'
-    parent = records.get(rec['parentOC'], {})
-    return 'correction' if parent.get('verdict', {}).get('verdict') == 'CHANGES REQUIRED' else 'turn'
-
-
-def decision(rec, v, records, bound_plan=None):
-    fields(v, 'target digest review reviewDigest verdict appliesTo operatorChecks time')
+def decision(rec, v, records):
     require(kind(rec, records) == 'review' and complete(rec) and 'verdict' not in rec)
     target = records[rec['parentOC']]
-    plan = root_plan(target, records, legacy=bound_plan is None)
-    if bound_plan is not None:
-        require(bound_plan == plan, 'decision binding mismatch')
+    # Even unwrapped decisions must agree with the index and first-write gate.
+    plan = root_plan(target, records)
+    if type(v) is dict and 'format' in v:
+        require(v['format'] == BOUND_DECISION_FORMAT, 'unsupported decision event format')
+        fields(v, 'format decision boundPlan')
+        require(v['boundPlan'] == plan, 'decision binding mismatch')
+        v = v['decision']
+    fields(v, 'target digest review reviewDigest verdict appliesTo operatorChecks time')
     require(v['review'] == rec['id'] and v['target'] == target['id'] and
             v['digest'] == target['native']['response_sha256'] and
             v['reviewDigest'] == rec['native']['response_sha256'] and v['appliesTo'] == plan,
@@ -173,13 +168,7 @@ class Journal:
             if op == 'outcome':
                 result(rec, value, self.seen)
             elif op == 'decision':
-                if type(value) is dict and value.get('format') == BOUND_DECISION_FORMAT:
-                    fields(value, 'format decision boundPlan')
-                    decision(rec, value['decision'], self.records, value['boundPlan'])
-                else:
-                    require(not (type(value) is dict and 'format' in value),
-                            'unsupported decision event format')
-                    decision(rec, value, self.records)
+                decision(rec, value, self.records)
             else:
                 require(op == 'interrupt' and 'native' not in rec and 'interruption' not in rec)
                 fields(value, 'utc evidence_sha256')
