@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import numbers
+from collections.abc import Mapping, Set
 import os
 import stat
 import re
@@ -338,15 +339,26 @@ def measure(manifest, config, split, seed):
             padded = ids + [manifest['pad_id']] * (length - len(ids))
             logits = predict(padded, [1] * len(ids) + [0] * (length - len(ids)))
             shape = logits.shape
-            _need(len(shape) == 2 and shape[0] == 1 and type(shape[1]) is int and
+            _need(len(shape) == 2 and type(shape[0]) is int and shape[0] == 1 and type(shape[1]) is int and
                   2 <= shape[1] <= 65536, 'invalid_output')
             values = logits[0]
-            _need(len(values) == shape[1] and
-                  all(isinstance(x, numbers.Real) and not isinstance(x, (bool, complex))
-                      for x in values), 'invalid_output')
+            _need(not isinstance(values, (Mapping, Set, bytes, bytearray, str)), 'invalid_output')
             try:
-                scores = [float(x) for x in values]
-            except (OverflowError, TypeError, ValueError):
+                iterator = iter(values)
+                scores = []
+                for _ in range(shape[1]):
+                    value = next(iterator)
+                    _need(isinstance(value, numbers.Real) and not isinstance(value, (bool, complex)), 'invalid_output')
+                    scores.append(float(value))
+                try:
+                    next(iterator)
+                except StopIteration:
+                    pass
+                else:
+                    raise EngineError('invalid_output')
+            except EngineError:
+                raise
+            except Exception:
                 raise EngineError('invalid_output') from None
             _need(all(math.isfinite(x) for x in scores), 'invalid_output')
             highest = max(scores)

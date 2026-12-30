@@ -36,6 +36,25 @@ class Logits:
         return self.rows[key]
 
 
+class ArrayLikeLogits:
+    """Minimal array protocol used to keep output checks independent of NumPy."""
+    def __init__(self, row, shape=None):
+        self.row = row
+        self.shape = shape if shape is not None else (1, len(row))
+    def __getitem__(self, key):
+        if key != 0:
+            raise IndexError(key)
+        return self.row
+
+
+class ChangingRow:
+    def __init__(self):
+        self.iterations = 0
+    def __iter__(self):
+        self.iterations += 1
+        return iter((0.0, 1.0) if self.iterations == 1 else (1.0, 0.0))
+
+
 class ContractTests(unittest.TestCase):
     def test_plan_no_import_or_artifact_access(self):
         m = manifest()
@@ -102,6 +121,12 @@ class ContractTests(unittest.TestCase):
             ('long row', Logits([[1.0, 0.0, -1.0]], shape=(1, 2))),
             ('ragged rows', Logits([[1.0, 0.0], [2.0]])),
             ('multiple rows', Logits([[1.0, 0.0], [0.0, 1.0]])),
+            ('boolean batch dimension', Logits([[1.0, 0.0]], shape=(True, 2))),
+            # Iterating dict keys used to turn this into scores [0, 1],
+            # falsely selecting the expected class without looking at values.
+            ('mapping row', ArrayLikeLogits({0: -5.0, 1: -6.0})),
+            ('set row', ArrayLikeLogits({-5.0, -6.0})),
+            ('bytes row', ArrayLikeLogits(b'\x00\x01')),
         ]
         for label, logits in malformed:
             with self.subTest(label=label), \
@@ -116,6 +141,34 @@ class ContractTests(unittest.TestCase):
                 patch.object(engines, '_open', return_value=lambda *_: Logits([[-3.5, -1.0]])):
             result = engines.measure(m, m['baseline'], 'baseline', 1)
         self.assertEqual((result['correct'], result['total']), (1, 1))
+
+    def test_cpu_logits_snapshots_one_array_like_row_before_scoring(self):
+        m = manifest()
+        m['cases']['baseline'][0]['expected'] = 0
+        row = ChangingRow()
+        predictor_calls = []
+        def fake_cpu_predictor(ids, mask):
+            predictor_calls.append((ids, mask))
+            return ArrayLikeLogits(row, shape=(1, 2))
+
+        with patch.object(engines, '_artifact', return_value=b'model'), \
+                patch.object(engines, '_open', return_value=fake_cpu_predictor):
+            result = engines.measure(m, m['baseline'], 'baseline', 1)
+        # The first and only row snapshot is [0, 1], so class 0 is incorrect.
+        # A second iteration would reverse the winner and fabricate a correct
+        # score for class 0 in this fixture.
+        self.assertEqual((result['correct'], result['total']), (0, 1))
+        self.assertEqual(row.iterations, 1)
+        self.assertEqual(len(predictor_calls), 1)
+
+    def test_cpu_mapping_keys_cannot_create_a_spurious_correct_answer(self):
+        m = manifest()
+        m['cases']['baseline'][0]['expected'] = 1
+        output = ArrayLikeLogits({0: -10.0, 1: -20.0})
+        with patch.object(engines, '_artifact', return_value=b'model'), \
+                patch.object(engines, '_open', return_value=lambda *_: output), \
+                self.assertRaisesRegex(engines.EngineError, '^invalid_output$'):
+            engines.measure(m, m['baseline'], 'baseline', 1)
 
     def test_asset_digest_fails_before_parser(self):
         import tempfile
