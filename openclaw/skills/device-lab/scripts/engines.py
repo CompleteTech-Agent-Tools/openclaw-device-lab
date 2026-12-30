@@ -41,6 +41,18 @@ def _single_ort_output(result):
     return result[0]
 
 
+def _single_openvino_output(result, port):
+    """Accept one mapping-style OpenVINO result for the declared output port."""
+    try:
+        keys = list(result.keys())
+        _need(len(keys) == 1 and any(key == port for key in keys), 'invalid_output')
+        return result[port]
+    except EngineError:
+        raise
+    except Exception:
+        raise EngineError('invalid_output') from None
+
+
 def plan(manifest):
     """Validate the closed manifest structurally, without opening files or imports."""
     _need(type(manifest) is dict and set(manifest) == {'schema', 'models', 'cases', 'space', 'baseline', 'pad_id'}, 'invalid_manifest')
@@ -364,7 +376,7 @@ def _open(engine, raw, memory):
             check_openvino_state()
             result = compiled(feed)
             check_openvino_state()
-            return result[compiled.output(0)]
+            return _single_openvino_output(result, compiled.output(0))
         return predict
     except EngineError:
         if scratch is not None:
