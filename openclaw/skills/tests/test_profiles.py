@@ -441,7 +441,7 @@ class WorkerMeasure(unittest.TestCase):
         with patch.object(worker.system, 'parent_state', side_effect=[state, {**state, 'nice': 1}]), \
              patch.object(worker.system, 'control_space', return_value=(dict(affinity='inherit', scheduler='inherit', nice_delta=0, address_mib=0), {})), \
              patch.object(worker.system, 'apply_controls', return_value={**settings, **state}) as apply, \
-             patch.object(profiles, 'versions', return_value={}), \
+             patch.object(profiles, 'versions', return_value={}) as versions, \
              patch.object(profiles, 'measure', return_value=result) as measure, \
              patch.object(tune, 'build_digest', return_value='build-pin'), \
              patch('resource.getrusage', return_value=type('Usage', (), {'ru_maxrss': 1})()):
@@ -452,6 +452,59 @@ class WorkerMeasure(unittest.TestCase):
         measure.assert_called_once_with(profile, {k: v for k, v in payload['config'].items()
                                                   if k not in {'affinity', 'scheduler', 'nice_delta', 'address_mib'}},
                                         'baseline', 17)
+        versions.assert_called_once_with(profile)
+
+    def test_runtime_inventory_is_rechecked_after_measurement(self):
+        worker = self.worker
+        cases = (
+            ('changed version', {'engine-runtime': '1.0'}, {'engine-runtime': '2.0'}),
+            ('disappearance', {'engine-runtime': '1.0'}, {'engine-runtime': None}),
+            ('appearance after missing', {'engine-runtime': None}, {'engine-runtime': '1.0'}),
+        )
+        for label, original, fresh in cases:
+            with self.subTest(label=label):
+                payload, state = self.payload()
+                payload['runtimes'] = original
+                result = {'details': {}, 'effective': {}, 'total': 4, 'peak_bytes': 0}
+                with patch.object(worker.system, 'parent_state', return_value=state), \
+                     patch.object(worker.system, 'control_space', return_value=(dict(affinity='inherit', scheduler='inherit', nice_delta=0, address_mib=0), {})), \
+                     patch.object(worker.system, 'apply_controls', return_value={
+                         **{k: payload['config'][k] for k in
+                            ('affinity', 'scheduler', 'nice_delta', 'address_mib')}, **state}), \
+                     patch.object(profiles, 'versions', side_effect=[original, fresh]) as versions, \
+                     patch.object(profiles, 'measure', return_value=result) as measure, \
+                     patch.object(tune, 'build_digest', return_value='build-pin'), \
+                     patch('resource.getrusage') as getrusage:
+                    with self.assertRaisesRegex(ValueError, '^runtime_drift$') as raised:
+                        worker.measure(payload)
+                self.assertNotIn('engine-runtime', str(raised.exception))
+                self.assertNotIn('1.0', str(raised.exception))
+                self.assertNotIn('2.0', str(raised.exception))
+                self.assertEqual(versions.call_count, 2)
+                versions.assert_called_with(payload['profile'])
+                measure.assert_called_once()
+                getrusage.assert_not_called()
+
+    def test_unchanged_runtime_inventory_returns_measured_result(self):
+        worker = self.worker
+        payload, state = self.payload()
+        snapshot = {}
+        payload['runtimes'] = snapshot
+        result = {'details': {}, 'effective': {}, 'total': 4, 'peak_bytes': 0}
+        with patch.object(worker.system, 'parent_state', return_value=state), \
+             patch.object(worker.system, 'control_space', return_value=(dict(affinity='inherit', scheduler='inherit', nice_delta=0, address_mib=0), {})), \
+             patch.object(worker.system, 'apply_controls', return_value={
+                 **{k: payload['config'][k] for k in
+                    ('affinity', 'scheduler', 'nice_delta', 'address_mib')}, **state}), \
+             patch.object(profiles, 'versions', side_effect=[dict(snapshot), dict(snapshot)]) as versions, \
+             patch.object(profiles, 'measure', return_value=result) as measure, \
+             patch.object(tune, 'build_digest', return_value='build-pin'), \
+             patch('resource.getrusage', return_value=type('Usage', (), {'ru_maxrss': 1})()):
+            returned = worker.measure(payload)
+        self.assertIs(returned, result)
+        self.assertEqual(versions.call_count, 2)
+        versions.assert_called_with(payload['profile'])
+        measure.assert_called_once()
 
     def accelerator_payload(self):
         payload, state = self.payload()
@@ -461,10 +514,16 @@ class WorkerMeasure(unittest.TestCase):
 
     @staticmethod
     def accelerator_result():
+        mib = 1024 * 1024
         return {'details': {'batch': 32, 'kernel_backend': 'cuda',
                             'kernel_variant': 'cuda-64', 'kernel_block_size': 64,
                             'kernel_dispatches': 1, 'kernel_synchronized': True,
-                            'kernel_parity_verified': True},
+                            'kernel_parity_verified': True,
+                            'kernel_elapsed_ns': 1,
+                            'kernel_free_bytes_before': 900 * mib,
+                            'kernel_total_bytes': 2 * 1024 * mib,
+                            'kernel_workspace_bytes': 100 * mib,
+                            'kernel_reserve_bytes': 768 * mib},
                 'effective': {}, 'total': 4, 'peak_bytes': 0}
 
     def accelerator_probe(self, key='device-a', free=900):
@@ -485,6 +544,24 @@ class WorkerMeasure(unittest.TestCase):
                 worker.measure(payload)
         measure.assert_not_called()
         probe.assert_called_once_with('cuda')
+
+    def test_accelerator_dispatch_failure_still_checks_final_device(self):
+        worker = self.worker
+        payload, state = self.accelerator_payload()
+        result = self.accelerator_result()
+        result['details']['kernel_dispatches'] = 0
+        observations = [self.accelerator_probe(), self.accelerator_probe(key='other-device')]
+        with patch.object(worker.system, 'parent_state', return_value=state), \
+             patch.object(worker.system, 'control_space', return_value=(dict(affinity='inherit', scheduler='inherit', nice_delta=0, address_mib=0), {})), \
+             patch.object(worker.system, 'apply_controls', return_value={**payload['config'], **state}), \
+             patch.object(profiles, 'versions', return_value={}), \
+             patch.object(profiles, 'measure', return_value=result) as measure, \
+             patch('kernels.probe', side_effect=observations) as probe, \
+             patch.object(tune, 'build_digest', return_value='build-pin'):
+            with self.assertRaisesRegex(ValueError, 'device_changed'):
+                worker.measure(payload)
+        measure.assert_called_once()
+        self.assertEqual(probe.call_count, 2)
 
     def test_accelerator_final_device_change_prevents_returning_result(self):
         worker = self.worker
@@ -517,7 +594,7 @@ class WorkerMeasure(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'missing_dispatch'):
                 worker.measure(payload)
         measure.assert_called_once()
-        probe.assert_called_once_with('cuda')
+        self.assertEqual(probe.call_count, 2)
 
     def test_accelerator_matching_devices_report_observations_and_call_order(self):
         worker = self.worker
@@ -566,7 +643,7 @@ class WorkerMeasure(unittest.TestCase):
             result = worker.measure(payload)
 
         self.assertEqual(events, ['parent', 'versions', 'control_space', 'apply_controls',
-                                  'probe', 'measure', 'probe', 'parent'])
+                                  'probe', 'measure', 'probe', 'parent', 'versions'])
         self.assertEqual(result['details']['executed_backend'], 'cuda')
         self.assertEqual(result['details']['device_key'], 'device-a')
         self.assertEqual(result['details']['free_device_bytes_before'], 900)

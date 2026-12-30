@@ -56,6 +56,71 @@ class ModelTests(unittest.TestCase):
         for plan in nn.PLANS.values():
             self.assertEqual([plan(docs).predict(s) for _, s in queries], expected)
 
+    def test_full_retrieval_work_signal_after_each_query(self):
+        # Repeated words count once, each positive document counts once, and
+        # Index visits the union of postings before K truncates the answers.
+        docs = (('a', 'x x y'), ('b', 'x z'), ('c', 'y z'),
+                ('d', 'x y z'), ('e', 'w'))
+        queries = (('overlap', 'x x y'), ('overlap', 'x z'),
+                   ('repeat', 'x x y'), ('negative', 'missing'))
+        expected = {
+            'scan': [(5, 5, 4), (10, 10, 8), (15, 15, 12), (20, 20, 12)],
+            'cached': [(5, 5, 4), (5, 10, 8), (5, 15, 12), (5, 20, 12)],
+            'index': [(5, 4, 4), (5, 8, 8), (5, 12, 12), (5, 12, 12)],
+        }
+        for name, plan in nn.PLANS.items():
+            engine = plan(docs)
+            counts = []
+            for _, query in queries:
+                answer = engine.predict(query)
+                counts.append((engine.splits, engine.visits, engine.hits))
+                self.assertLessEqual(len(answer['ids']), nn.K)
+            with self.subTest(plan=name):
+                self.assertEqual(counts, expected[name])
+
+    def test_generated_signal_is_independent_of_probe_work(self):
+        task = wire.prepare()
+        vocab = [set(text.split()) for _, text in task.docs]
+        overlap_counts = [sum(bool(set(query.split()) & terms) for terms in vocab)
+                          for _, query in task.queries]
+        positive = sum(overlap_counts)
+        pairs = len(task.docs) * len(task.queries)
+        self.assertEqual(positive, task.nonzero)
+        baseline = bench.experiment('scan', BytesIO(), bench.initial_state())
+        records = [('scan', baseline)]
+        raw = wire.seal(baseline)
+        for name in ('cached', 'index'):
+            records.append((name, bench.experiment(name, BytesIO(raw), bench.initial_state())))
+        for name, record in records:
+            signal = record['after']['result']['signal']
+            index_visits = sum(len({i for term in set(query.split()) for i, terms in enumerate(vocab)
+                                    if term in terms}) for _, query in task.queries)
+            expected_visits = index_visits if name == 'index' else pairs
+            with self.subTest(plan=name):
+                self.assertEqual(signal, {
+                    'document_splits': len(task.docs) * len(task.queries) if name == 'scan' else len(task.docs),
+                    'documents_examined': expected_visits,
+                    'nonzero_matches': positive,
+                    'possible_pairs': pairs,
+                })
+
+    def test_resealed_baseline_signal_tampering_is_refused_before_candidate(self):
+        baseline = bench.experiment('scan', BytesIO(), bench.initial_state())
+        for field in ('document_splits', 'documents_examined', 'nonzero_matches', 'possible_pairs', 'extra'):
+            with self.subTest(field=field):
+                changed = copy.deepcopy(baseline)
+                signal = changed['after']['result']['signal']
+                if field == 'extra':
+                    signal[field] = 1
+                else:
+                    signal[field] += 1
+                state = bench.initial_state()
+                with patch.object(nn.Cached, '__init__', side_effect=AssertionError('candidate constructed')):
+                    with self.assertRaises(core.Invalid):
+                        bench.experiment('cached', BytesIO(wire.seal(changed)), state)
+                self.assertEqual(state['action'], 'none')
+                self.assertEqual(state['restoration']['status'], 'not_activated')
+
 
 class CounterfactualTests(unittest.TestCase):
     """Illustrative numbers only. These objects are not records from the CLI."""
@@ -467,6 +532,118 @@ class InstalledSourceCommitmentTests(unittest.TestCase):
         self.assertEqual((out.returncode, out.stderr), (0, b''))
         self.assertEqual(wire.open_wire(out.stdout)['context']['build_sha256'],
                          self.record['context']['build_sha256'])
+
+
+class MainWatchdogTests(unittest.TestCase):
+    """Exercise main's watchdog and error envelope without process alarms."""
+    def run_main(self, args, stdin, stdout, *, prediction=False, prediction_exception=None):
+        stderr = BytesIO()
+        old_handler = object()
+        calls = []
+        def signal_call(which, handler):
+            calls.append(('signal', which, handler))
+            return old_handler
+        def timer_call(which, seconds):
+            calls.append(('timer', which, seconds))
+            return (0, 0)
+        flags = type('Flags', (), {'isolated': 1, 'dont_write_bytecode': 1, 'optimize': 0})()
+        with patch.object(bench.sys, 'platform', 'linux'), patch.object(bench.sys, 'flags', flags), \
+             patch.object(bench.signal, 'signal', side_effect=signal_call), \
+             patch.object(bench.signal, 'setitimer', side_effect=timer_call), \
+             patch.object(bench.sys, 'stdin', type('Input', (), {'buffer': stdin})()), \
+             patch.object(bench.sys, 'stdout', type('Output', (), {'buffer': stdout})()), \
+             patch.object(bench.sys, 'stderr', type('Error', (), {'buffer': stderr})()):
+            if prediction:
+                failure = prediction_exception or bench.deadline
+                with patch.object(nn.Index, 'predict', side_effect=failure):
+                    code = bench.main(args)
+            else:
+                code = bench.main(args)
+        return code, stdout.getvalue(), stderr.getvalue(), calls, old_handler
+
+    def assert_watchdog_restored(self, calls, old_handler):
+        self.assertEqual(calls, [('signal', bench.signal.SIGALRM, bench.deadline),
+                                 ('timer', bench.signal.ITIMER_REAL, bench.LIMITS['wall_seconds']),
+                                 ('timer', bench.signal.ITIMER_REAL, 0),
+                                 ('signal', bench.signal.SIGALRM, old_handler)])
+
+    def test_deadline_during_input_is_redacted_and_restored(self):
+        class Input:
+            def read(self, *_):
+                bench.deadline()
+        out = BytesIO()
+        code, raw, err, calls, old = self.run_main(['compare', '--candidate', 'index'], Input(), out)
+        self.assertEqual((code, raw), (1, b''))
+        e = json.loads(err)
+        self.assertEqual((e['outcome'], e['reason'], e['action'], e['result'], e['grading']),
+                         ('interrupted', 'budget_or_stop', 'none', None, None))
+        self.assertEqual((e['authority'], e['decision'], e['cleanup'], e['restoration']['status']),
+                         ('none', 'stop', 'released_no_persistence', 'not_activated'))
+        self.assert_watchdog_restored(calls, old)
+
+    def test_deadline_during_candidate_cleans_up_without_grade(self):
+        source = BytesIO(CLITests.raw)
+        out = BytesIO()
+        code, raw, err, calls, old = self.run_main(['compare', '--candidate', 'index'], source, out,
+                                                   prediction=True)
+        self.assertEqual((code, raw), (1, b''))
+        self.assertNotIn(b'invocation_deadline', err)
+        e = json.loads(err)
+        self.assertEqual((e['outcome'], e['reason'], e['action']),
+                         ('interrupted', 'budget_or_stop', 'local_index'))
+        self.assertIsNone(e['grading']); self.assertIsNone(e['result'])
+        self.assertEqual((e['authority'], e['cleanup'], e['restoration']['status']),
+                         ('none', 'released_no_persistence', 'match'))
+        self.assert_watchdog_restored(calls, old)
+
+    def test_deadline_during_output_and_keyboard_interrupt_restore_handler(self):
+        class Output:
+            def write(self, _):
+                bench.deadline()
+            def flush(self):
+                pass
+            def getvalue(self):
+                return b''
+        out = Output()
+        # Reuse a valid synthetic record and seal it, so the callback is reached only in output.
+        record = bench.experiment('scan', BytesIO(), bench.initial_state())
+        def completed_baseline(plan, stream, state):
+            state.update(action='local_scan',
+                         restoration={'status': 'match', 'entry_sha256': 'entry', 'readback_sha256': 'entry'},
+                         cleanup='released_no_persistence')
+            return record
+        with patch.object(bench, 'experiment', side_effect=completed_baseline):
+            code, _, err, calls, old = self.run_main(['baseline'], BytesIO(), out)
+        self.assertEqual(code, 1)
+        self.assertNotIn(b'invocation_deadline', err)
+        e = json.loads(err)
+        self.assertEqual((e['outcome'], e['reason'], e['action']),
+                         ('interrupted', 'budget_or_stop', 'local_scan'))
+        self.assertIsNone(e['grading']); self.assertIsNone(e['result'])
+        self.assertEqual((e['authority'], e['cleanup'], e['restoration']['status']),
+                         ('none', 'released_no_persistence', 'match'))
+        self.assert_watchdog_restored(calls, old)
+
+        code, raw, err, calls, old = self.run_main(
+            ['compare', '--candidate', 'index'], BytesIO(CLITests.raw), BytesIO(), prediction=True,
+            prediction_exception=KeyboardInterrupt('private sentinel'))
+        self.assertEqual((code, raw), (130, b''))
+        self.assertNotIn(b'private sentinel', err)
+        e = json.loads(err)
+        self.assertEqual((e['outcome'], e['reason'], e['action'], e['grading'], e['result']),
+                         ('interrupted', 'budget_or_stop', 'local_index', None, None))
+        self.assertEqual((e['authority'], e['cleanup'], e['restoration']['status']),
+                         ('none', 'released_no_persistence', 'match'))
+        self.assert_watchdog_restored(calls, old)
+
+    def test_success_arms_disarms_restores_and_writes_record(self):
+        record = bench.experiment('scan', BytesIO(), bench.initial_state())
+        output = BytesIO()
+        with patch.object(bench, 'experiment', return_value=record):
+            code, raw, err, calls, old = self.run_main(['baseline'], BytesIO(), output)
+        self.assertEqual((code, err), (0, b''))
+        self.assertEqual(wire.open_wire(raw), record)
+        self.assert_watchdog_restored(calls, old)
 
 
 if __name__ == '__main__':
