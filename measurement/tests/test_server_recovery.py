@@ -609,6 +609,151 @@ class ServerRecoveryTests(unittest.TestCase):
             ScriptedService(record=sample, operator_limits=stricter),
             'insufficient_cold_start_server_ram_bytes')
 
+    def test_chooser_applies_each_lanes_own_headroom_limits(self):
+        readings = server_record(memory=8_000_000_000,
+                                 fixture_id='synthetic-candidate')
+        readings['cold_start']['available_headroom_bytes'] = 111
+        readings['steady_state']['available_headroom_bytes'] = 222
+        control_limits = limits()
+        control_limits['min_cold_headroom_bytes'] = 101
+        control_limits['min_steady_headroom_bytes'] = 202
+        candidate_limits = limits()
+        candidate_limits['min_cold_headroom_bytes'] = 111
+        candidate_limits['min_steady_headroom_bytes'] = 222
+
+        # The same sample can qualify with its own threshold and fail a stricter one.
+        for lane, field, threshold, reason in (
+                ('cold', 'min_cold_headroom_bytes', 'cold_start',
+                 'insufficient_cold_start_available_headroom_bytes'),
+                ('steady', 'min_steady_headroom_bytes', 'steady_state',
+                 'insufficient_steady_state_available_headroom_bytes')):
+            with self.subTest(lane=lane, outcome='at minimum'):
+                record = dict(readings)
+                record[threshold] = dict(readings[threshold])
+                record[threshold]['available_headroom_bytes'] = 111 if lane == 'cold' else 222
+                passing_limits = dict(candidate_limits)
+                passing_limits[field] = record[threshold]['available_headroom_bytes']
+                control = ScriptedService(
+                    record=server_record(fixture_id='synthetic-control'),
+                    operator_limits=control_limits)
+                candidate = ScriptedService(
+                    record=record, operator_limits=passing_limits)
+                choice = choose_baseline_only(control, candidate, MAX_COUNTER,
+                                              shared_accelerator_budget=MAX_COUNTER)
+                self.assertEqual(choice['decision'], 'paired')
+                self.assertEqual(choice['reason'], None)
+                self.assertEqual((control.requests, candidate.requests), (1, 1))
+                self.assertEqual(choice['history'], [
+                    ('control', {'status': 'complete'}),
+                    ('candidate', {'status': 'complete'})])
+
+            for value, expected_reason in (
+                    ((111 if lane == 'cold' else 222) - 1, reason),
+                    (None, f'missing_{threshold}_available_headroom_bytes')):
+                with self.subTest(lane=lane, reading=value):
+                    record = server_record(fixture_id='synthetic-candidate')
+                    record[threshold]['available_headroom_bytes'] = value
+                    control = ScriptedService(
+                        record=server_record(fixture_id='synthetic-control'),
+                        operator_limits=control_limits)
+                    candidate = ScriptedService(
+                        record=record, operator_limits=candidate_limits)
+                    choice = choose_baseline_only(
+                        control, candidate, MAX_COUNTER,
+                        shared_accelerator_budget=MAX_COUNTER)
+                    self.assertEqual(choice['decision'], 'baseline_only')
+                    self.assertEqual(choice['reason'],
+                                     f'candidate_not_ready:{expected_reason}')
+                    self.assertIsNone(choice['paired_result'])
+                    self.assertEqual(choice['history'], [
+                        ('control', {'status': 'complete'})])
+                    self.assertEqual((control.requests, candidate.requests), (1, 0))
+                    self.assertEqual((control.history, candidate.history),
+                                     (['dispatch'], []))
+
+    def test_chooser_applies_each_lanes_own_cold_start_duration_limit(self):
+        control_limits = limits()
+        control_limits['max_cold_start_ms'] = 301
+        candidate_limits = limits()
+        candidate_limits['max_cold_start_ms'] = 300
+        cases = (
+            (300, candidate_limits, 'paired', None),
+            (301, candidate_limits, 'baseline_only',
+             'candidate_not_ready:insufficient_cold_start_duration_ms'),
+            (None, candidate_limits,
+             'baseline_only', 'candidate_not_ready:missing_cold_start_duration_ms'),
+            (300, dict(candidate_limits, max_cold_start_ms=301), 'paired', None),
+        )
+        for duration, operator_limits, decision, reason in cases:
+            with self.subTest(duration=duration, max=operator_limits['max_cold_start_ms']):
+                candidate_record = server_record(fixture_id='synthetic-candidate')
+                candidate_record['cold_start']['duration_ms'] = duration
+                control = ScriptedService(
+                    record=server_record(fixture_id='synthetic-control'),
+                    operator_limits=control_limits)
+                candidate = ScriptedService(record=candidate_record,
+                                            operator_limits=operator_limits)
+                choice = choose_baseline_only(control, candidate, MAX_COUNTER,
+                                              shared_accelerator_budget=MAX_COUNTER)
+                self.assertEqual(choice['decision'], decision)
+                self.assertEqual(choice['reason'], reason)
+                self.assertEqual((control.requests, candidate.requests),
+                                 (1, 1) if decision == 'paired' else (1, 0))
+                self.assertEqual(choice['history'], [
+                    ('control', {'status': 'complete'})] +
+                    ([('candidate', {'status': 'complete'})] if decision == 'paired' else []))
+                if decision == 'baseline_only':
+                    self.assertIsNone(choice['paired_result'])
+                    self.assertEqual((control.history, candidate.history),
+                                     (['dispatch'], []))
+
+    def test_zero_headroom_qualifies_with_zero_minimum(self):
+        for lane, phase, limit_name in (
+                ('cold', 'cold_start', 'min_cold_headroom_bytes'),
+                ('steady', 'steady_state', 'min_steady_headroom_bytes')):
+            with self.subTest(lane=lane):
+                candidate_record = server_record(fixture_id='synthetic-candidate')
+                candidate_record[phase]['available_headroom_bytes'] = 0
+                candidate_limits = limits()
+                candidate_limits[limit_name] = 0
+                control = ScriptedService(
+                    record=server_record(fixture_id='synthetic-control'))
+                candidate = ScriptedService(record=candidate_record,
+                                            operator_limits=candidate_limits)
+                choice = choose_baseline_only(control, candidate, MAX_COUNTER,
+                                              shared_accelerator_budget=MAX_COUNTER)
+                self.assertEqual(choice['decision'], 'paired')
+                self.assertIsNone(choice['reason'])
+                self.assertEqual(choice['history'], [
+                    ('control', {'status': 'complete'}),
+                    ('candidate', {'status': 'complete'})])
+                self.assertEqual((control.requests, candidate.requests), (1, 1))
+                self.assertEqual((control.history, candidate.history),
+                                 (['dispatch'], ['dispatch']))
+                self.assertEqual(choice['paired_result'], ('complete', 'complete'))
+
+    def test_chooser_preserves_first_service_limit_failure_reason(self):
+        candidate_record = server_record(fixture_id='synthetic-candidate')
+        candidate_record['cold_start']['duration_ms'] = 301
+        candidate_record['cold_start']['available_headroom_bytes'] = 100
+        candidate_record['steady_state']['available_headroom_bytes'] = None
+        candidate_limits = limits()
+        candidate_limits['max_cold_start_ms'] = 300
+        candidate_limits['min_cold_headroom_bytes'] = 101
+        candidate_limits['min_steady_headroom_bytes'] = 222
+        control = ScriptedService(record=server_record(fixture_id='synthetic-control'))
+        candidate = ScriptedService(record=candidate_record,
+                                    operator_limits=candidate_limits)
+        choice = choose_baseline_only(control, candidate, MAX_COUNTER,
+                                      shared_accelerator_budget=MAX_COUNTER)
+        self.assertEqual(choice['decision'], 'baseline_only')
+        self.assertEqual(choice['reason'],
+                         'candidate_not_ready:insufficient_cold_start_duration_ms')
+        self.assertEqual(choice['history'], [('control', {'status': 'complete'})])
+        self.assertIsNone(choice['paired_result'])
+        self.assertEqual((control.requests, candidate.requests), (1, 0))
+        self.assertEqual((control.history, candidate.history), (['dispatch'], []))
+
     def test_baseline_only_when_two_variants_cannot_fit(self):
         memory_budget = 12_000_000_000
         control = ScriptedService(memory=7_000_000_000,
