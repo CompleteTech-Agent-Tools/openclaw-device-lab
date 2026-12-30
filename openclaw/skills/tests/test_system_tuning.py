@@ -66,6 +66,91 @@ print(json.dumps({'received':len(payload['v']), 'private':os.getcwd()==os.enviro
         self.assertGreater(r['elapsed_ns'], 0)
         self.assertEqual(tuning.parent_state(), before)
 
+    def test_worker_requires_complete_input_before_accepting_reply(self):
+        """A convincing response cannot make a failed request transmission succeed."""
+        code = "import json; print(json.dumps({'candidate': 'must-not-escape'}))"
+        real_popen = subprocess.Popen
+        real_write = os.write
+
+        for mode in ('broken_pipe_after_prefix', 'zero_progress'):
+            with self.subTest(mode=mode):
+                created = []
+                input_fds = set()
+                write_counts = {}
+                def spawn(*args, **kwargs):
+                    proc = real_popen(*args, **kwargs)
+                    created.append(proc)
+                    input_fds.add(proc.stdin.fileno())
+                    return proc
+
+                def injected_write(fd, data):
+                    if fd not in input_fds:
+                        return real_write(fd, data)
+                    count = write_counts.get(fd, 0)
+                    write_counts[fd] = count + 1
+                    if mode == 'zero_progress':
+                        return 0
+                    if count == 0:
+                        return real_write(fd, data[:1])
+                    raise BrokenPipeError('private pipe detail')
+
+                before = tuning.parent_state()
+                with patch.object(tuning.subprocess, 'Popen', side_effect=spawn), \
+                     patch.object(tuning.os, 'write', side_effect=injected_write):
+                    result = self.invoke_fake(code, payload={'request': 'complete me'})
+                self.assertTrue(result['restored'], result)
+                self.assertNotIn('candidate', result)
+                self.assertEqual(result['error'], 'input_incomplete')
+                self.assertNotIn('private pipe detail', str(result))
+                self.assertEqual(tuning.parent_state(), before)
+                self.assertEqual(len(created), 1)
+                self.assertIsNotNone(created[0].returncode)
+                with self.assertRaises(ProcessLookupError):
+                    os.killpg(created[0].pid, 0)
+
+    def test_worker_retries_backpressure_and_short_writes(self):
+        code = "import json,sys; payload=json.load(sys.stdin); print(json.dumps({'received': payload['request']}))"
+        real_popen = subprocess.Popen
+        real_write = os.write
+        created = []
+        input_fds = set()
+        calls = {}
+        transmitted = bytearray()
+
+        def spawn(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            created.append(proc)
+            input_fds.add(proc.stdin.fileno())
+            return proc
+
+        def injected_write(fd, data):
+            if fd not in input_fds:
+                return real_write(fd, data)
+            count = calls.get(fd, 0)
+            calls[fd] = count + 1
+            if count == 0:
+                raise BlockingIOError()
+            amount = min(3, len(data))
+            written = real_write(fd, data[:amount])
+            transmitted.extend(data[:written])
+            return written
+
+        payload = {'request': 'short writes must preserve offsets'}
+        expected_input = json.dumps(payload, separators=(',', ':')).encode()
+        before = tuning.parent_state()
+        with patch.object(tuning.subprocess, 'Popen', side_effect=spawn), \
+             patch.object(tuning.os, 'write', side_effect=injected_write):
+            result = self.invoke_fake(code, payload=payload)
+        self.assertTrue(result['restored'], result)
+        self.assertEqual(result['received'], payload['request'])
+        self.assertEqual(bytes(transmitted), expected_input)
+        self.assertGreater(calls[next(iter(input_fds))], 2)
+        self.assertEqual(tuning.parent_state(), before)
+        self.assertEqual(len(created), 1)
+        self.assertIsNotNone(created[0].returncode)
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(created[0].pid, 0)
+
     def test_timeout_and_malformed_output(self):
         r = self.invoke_fake('import time; time.sleep(10)', timeout=0.15)
         self.assertTrue(r['restored'], r)
