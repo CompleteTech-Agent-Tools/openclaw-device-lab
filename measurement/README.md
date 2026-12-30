@@ -232,6 +232,73 @@ value within its limit (for example `0`) and `placement.observed` to `accelerato
 the result is then `ready` with no reasons. Readiness supplies no benchmark or
 dispatch permission.
 
+## Recovery walkthrough (scripted fixture)
+
+The following runnable doctest uses the existing in-memory `ScriptedService` fixture
+from `measurement/tests/test_server_recovery.py`. Its observation fields, request
+counter and outcomes are fixture conventions for teaching the control flow; they are
+not an upstream service API or claims about a real server. A preflight hold means the
+fixture never accepted a request. An interruption means it accepted one request but
+did not complete it. An operator recheck only reports whether the supplied observation
+matches the original instance and expected state. It neither changes the earlier
+outcome nor retries the request.
+
+First, preflight rejects a busy instance, an unloaded instance, a different model, and
+a changed start generation. All four holds happen before a request is accepted:
+
+```pycon
+>>> from measurement.tests.test_server_recovery import ScriptedService
+>>> expected = ScriptedService.EXPECTED
+>>> busy = dict(expected, idle=False)
+>>> unloaded = dict(expected, loaded=False)
+>>> wrong_model = dict(expected, model='model-b')
+>>> changed_generation = dict(expected, start_generation=2)
+>>> cases = [
+...     busy, unloaded, wrong_model, changed_generation,
+... ]
+>>> services = [ScriptedService(preflight_observation=observation)
+...             for observation in cases]
+>>> [service.request() for service in services] == [
+...     {'status': 'hold', 'reason': 'state_mismatch'} for _ in cases]
+True
+>>> [service.requests for service in services] == [0] * len(cases)
+True
+>>> [service.history for service in services] == [[] for _ in cases]
+True
+
+```
+
+Here the preflight matches, so one request is accepted and then interrupted. A later
+still-busy observation and an idle replacement do not match the original instance.
+An idle observation matching the original identity, model and generation does match.
+That confirmation leaves the original held outcome and request count intact:
+
+```pycon
+>>> still_busy = dict(expected, idle=False)
+>>> idle_replacement = dict(expected, identity='replacement-service')
+>>> service = ScriptedService(operator_observation=still_busy)
+>>> attempt = service.request(interrupt=True)
+>>> assert attempt == {'status': 'held_interrupted'}
+>>> assert service.requests == 1
+>>> assert service.operator_recheck() is False  # the original is still busy
+>>> service.observations['operator'] = idle_replacement
+>>> assert service.operator_recheck() is False  # idle, but a replacement instance
+>>> service.observations['operator'] = dict(expected)
+>>> assert service.operator_recheck() is True  # matching idle original instance
+>>> assert attempt == {'status': 'held_interrupted'}  # confirmation preserves outcome
+>>> assert service.requests == 1  # confirmation did not retry
+
+```
+
+Run these examples and the offline recovery suite serially from the repository root:
+
+```sh
+python3.13 -B -m doctest measurement/README.md && python3.13 -B -m unittest measurement.tests.test_server_recovery -v
+```
+
+The fixture uses only in-memory state and synthetic observations. It starts no service,
+measures no recovery time and provides no automatic restart behavior.
+
 ## Offline inference comparison
 
 `measurement.inference.verify(packet, *, pins=None)` returns a verdict; malformed input
