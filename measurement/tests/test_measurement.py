@@ -439,3 +439,82 @@ class ProjectionTests(Synthetic):
         f.complete(grading=grade(verified_positive=n), result=f.result(occupied_ns=123457))
         scale = gcd(n * 60_000_000_000, 123457)
         self.assertEqual(f.row()['vu_per_min_ratio'], [n * 60_000_000_000 // scale, 123457 // scale])
+
+    def test_exact_frontier_ties_and_float_near_rates(self):
+        f = self.new('live')
+        # Equal rate and memory is a tie; an exactly faster point with more memory
+        # and a slower point with less memory are both nondominated.
+        f.complete(grading=grade(verified_positive=1), result=f.result(occupied_ns=300, peak_bytes=100))
+        f.complete(grading=grade(verified_positive=2), result=f.result(occupied_ns=600, peak_bytes=100))
+        f.complete(grading=grade(verified_positive=2), result=f.result(occupied_ns=300, peak_bytes=200))
+        f.complete(grading=grade(verified_positive=1), result=f.result(occupied_ns=400, peak_bytes=50))
+        rows = f.view(f.review())['history']
+        self.assertEqual([r['vu_per_min_ratio'] for r in rows],
+                         [[200_000_000, 1], [200_000_000, 1],
+                          [400_000_000, 1], [150_000_000, 1]])
+        self.assertEqual([r['eligible'] for r in rows], [True] * 4)
+        self.assertEqual(f.view(f.review())['confirmed_frontier'], [1, 2, 3, 4])
+
+        # These ratios become the same IEEE float, but exact integer arithmetic
+        # keeps the slightly faster second point and rejects the first.
+        g = self.new('live')
+        n = 2**54
+        g.complete(grading=grade(verified_positive=n),
+                   result=g.result(occupied_ns=2_000_000_000, peak_bytes=100))
+        g.complete(grading=grade(verified_positive=n + 1),
+                   result=g.result(occupied_ns=2_000_000_000, peak_bytes=100))
+        rows = g.view(g.review())['history']
+        self.assertEqual([r['vu_per_min_ratio'] for r in rows],
+                         [[30 * n, 1], [30 * (n + 1), 1]])
+        self.assertEqual([r['eligible'] for r in rows], [True, True])
+        self.assertEqual(float(rows[0]['vu_per_min_ratio'][0] / rows[0]['vu_per_min_ratio'][1]),
+                         float(rows[1]['vu_per_min_ratio'][0] / rows[1]['vu_per_min_ratio'][1]))
+        self.assertEqual(g.view(g.review())['confirmed_frontier'], [2])
+
+    def test_frontier_cohorts_vary_one_comparable_input(self):
+        f = self.new('live')
+        f.complete(grading=grade(verified_positive=7), result=f.result(occupied_ns=2_000_000_000, peak_bytes=500))
+        variations = (
+            {'model': {**context()['model'], 'revision': h('other-revision')}},
+            {'environment_sha256': h('other-environment')},
+            {'controller_sha256': h('other-controller')},
+            {'seeds': {'draw': 18}},
+            {'inputs': {'work': h('other-input')}},
+            {'device_group': 'other-group'},
+            {'budget': {'occupied_ns': 4_000_000_000, 'peak_bytes': 1024}},
+        )
+        for change in variations:
+            with self.subTest(change=change):
+                f.complete(before=change,
+                           grading=grade(verified_positive=1),
+                           result=f.result(occupied_ns=4_000_000_000, peak_bytes=900))
+        f.complete(grading=grade(rubric=h('other-rubric'), verified_positive=1),
+                   result=f.result(occupied_ns=4_000_000_000, peak_bytes=900))
+        # A slower eligible point in each distinct cohort survives its local frontier.
+        self.assertEqual(f.view(f.review())['confirmed_frontier'], list(range(1, 10)))
+
+    def test_first_intent_ordinals_survive_reopen_and_review_confirmation_removal(self):
+        f = self.new('live')
+        f.complete(grading=grade(verified_positive=1),
+                   result=f.result(occupied_ns=2_000_000_000, peak_bytes=100))
+        f.complete(grading=grade(verified_positive=2),
+                   result=f.result(occupied_ns=2_000_000_000, peak_bytes=100))
+        f.complete(grading=grade(verified_positive=1),
+                   result=f.result(occupied_ns=2_000_000_000, peak_bytes=100))
+        tip = f.j.verify()
+        before = (f.path / 'events.jsonl').read_bytes()
+        review = f.review()
+        self.assertEqual(f.view(review)['confirmed_frontier'], [2])
+        reopened = Journal(f.base, 'live')
+        self.assertEqual(reopened.verify(), tip)
+        self.assertEqual(__import__('json').loads(reopened.project(review))['confirmed_frontier'], [2])
+
+        # Removing only the dominant point's confirmation from the trusted snapshot
+        # restores the previously dominated point without changing journal bytes.
+        records = reopened.records()
+        dominant_confirmation = next(r['digest'] for r in records
+                                     if r['event']['kind'] == 'confirmation'
+                                     and r['event']['measurement_id'] == 'm2')
+        reduced = replace(review, confirmations=frozenset(f.confirmations - {dominant_confirmation}))
+        self.assertEqual(__import__('json').loads(reopened.project(reduced))['confirmed_frontier'], [1, 3])
+        self.assertEqual((f.path / 'events.jsonl').read_bytes(), before)
