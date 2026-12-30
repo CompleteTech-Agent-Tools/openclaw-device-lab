@@ -461,13 +461,14 @@ class MetricTests(unittest.TestCase):
         for lane_name in LANES:
             for path in ((), ('variant_accuracy', 'base'), ('family_accuracy', 'mock')):
                 for field in ('cases', 'correct'):
-                    altered = deepcopy(report)
-                    target = altered[lane_name]
-                    for part in path:
-                        target = target[part]
-                    target[field] = float(target[field])
-                    with self.subTest(lane=lane_name, path=path, field=field), self.assertRaises(Invalid):
-                        encode_report(altered)
+                    for bad in (0.0, 1.0, float('inf'), float('nan')):
+                        altered = deepcopy(report)
+                        target = altered[lane_name]
+                        for part in path:
+                            target = target[part]
+                        target[field] = bad
+                        with self.subTest(lane=lane_name, path=path, field=field, bad=bad), self.assertRaises(Invalid):
+                            encode_report(altered)
 
     def test_report_latency_nullability_counts_and_order(self):
         from copy import deepcopy
