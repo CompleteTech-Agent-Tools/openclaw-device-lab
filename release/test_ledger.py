@@ -316,6 +316,14 @@ os._exit(73)'''
                     log.compare(self.data, self.pin)
 
         self.append('decision', dict(id=review, value=valid))
+        prior = self.head
+        with self.assertRaises(Hold):
+            self.append('decision', dict(id=review, value=valid | {'verdict': 'ACCEPT'}))
+        self.assertEqual(self.head, prior)
+        with journal(self.db, head=prior) as log:
+            self.assertEqual(log.records[review]['verdict'], valid)
+            log.compare(self.data, self.pin)
+
         fix = self.append('reserve', request('fix', 'correction', review) | {'plan': 'Z94'})
         self.assertEqual([first, sibling, review, sibling_review, fix],
                          list(map(number, (4, 5, 6, 7, 8))))
