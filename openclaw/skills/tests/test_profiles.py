@@ -141,13 +141,25 @@ class ProfileDispatch(unittest.TestCase):
 
 
 class RecordingStream(BytesIO):
-    def __init__(self, raw=b''):
+    def __init__(self, raw=b'', fragments=None, fail=False):
         super().__init__(raw)
         self.read_sizes = []
+        self.read_lengths = []
+        self.fragments = list(fragments or [])
+        self.fail = fail
+        self.eof_reads = 0
 
     def read(self, size=-1):
         self.read_sizes.append(size)
-        return super().read(size)
+        if self.fail:
+            raise OSError('read failed')
+        if self.fragments:
+            size = min(size, self.fragments.pop(0))
+        result = super().read(size)
+        self.read_lengths.append(len(result))
+        if not result:
+            self.eof_reads += 1
+        return result
 
     def isatty(self):
         return False
@@ -165,11 +177,51 @@ class ProfileRead(unittest.TestCase):
         self.assertEqual(len(exact), profiles.MAX_INPUT)
         stream = RecordingStream(exact)
         self.assertEqual(profiles.read(stream, self.pin(exact))['schema'], profiles.LINEAR)
-        self.assertEqual(stream.read_sizes, [profiles.MAX_INPUT + 1])
+        self.assertEqual(stream.eof_reads, 1)
+        consumed = 0
+        for size, length in zip(stream.read_sizes, stream.read_lengths):
+            self.assertLessEqual(size, profiles.MAX_INPUT + 1 - consumed)
+            consumed += length
         stream = RecordingStream(over)
         with self.assertRaises(ValueError):
             profiles.read(stream, self.pin(over))
-        self.assertEqual(stream.read_sizes, [profiles.MAX_INPUT + 1])
+        self.assertEqual(stream.eof_reads, 0)
+        consumed = 0
+        for size, length in zip(stream.read_sizes, stream.read_lengths):
+            self.assertLessEqual(size, profiles.MAX_INPUT + 1 - consumed)
+            consumed += length
+
+    def test_fragmented_utf8_and_split_final_newline_are_fully_read(self):
+        raw = '{"schema":"device-lab/linear/1","label":"café"}\n'.encode()
+        stream = RecordingStream(raw, fragments=[1] * len(raw))
+        self.assertEqual(profiles.read(stream, self.pin(raw))['label'], 'café')
+        self.assertEqual(stream.eof_reads, 1)
+        self.assertEqual(stream.read_lengths[-2:], [1, 0])
+
+    def test_pinned_valid_prefix_followed_by_extra_data_is_rejected(self):
+        prefix = b'{"schema":"device-lab/linear/1"}'
+        stream = RecordingStream(prefix + b' trailing', fragments=[len(prefix), 2, 5])
+        with self.assertRaises(ValueError):
+            profiles.read(stream, self.pin(prefix))
+        self.assertEqual(stream.eof_reads, 1)
+
+    def test_short_input_is_read_through_eof_before_json_rejection(self):
+        raw = b'{"schema":"device-lab/linear/1"'
+        stream = RecordingStream(raw, fragments=[3, 4, 1])
+        with self.assertRaises(json.JSONDecodeError):
+            profiles.read(stream, self.pin(raw))
+        self.assertEqual(stream.eof_reads, 1)
+
+    def test_read_error_and_invalid_read_are_rejected(self):
+        with self.assertRaisesRegex(OSError, 'read failed'):
+            profiles.read(RecordingStream(b'{}', fail=True), self.pin(b'{}'))
+
+        class InvalidRead:
+            def read(self, size):
+                return None
+
+        with self.assertRaises(ValueError):
+            profiles.read(InvalidRead(), self.pin(b'{}'))
 
     def test_canonical_encoding_has_a_separate_limit(self):
         raw = json.dumps({'schema': profiles.LINEAR, 'padding': 'é' * 90000},
@@ -205,12 +257,15 @@ class ProfileRead(unittest.TestCase):
         self.assertEqual(supplied.read_sizes, [1])
 
     def test_rejected_private_input_cannot_select_generated_workload(self):
-        raw = b'{"schema":"device-lab/linear/1","x":"\xff"}'
-        with patch.object(profiles, 'name', wraps=profiles.name) as name:
-            with self.assertRaises(UnicodeDecodeError):
-                profile = profiles.read(BytesIO(raw), self.pin(raw))
+        prefix = b'{"schema":"device-lab/linear/1"}'
+        stream = RecordingStream(prefix + b' extra', fragments=[len(prefix), 6])
+        with patch.object(profiles, 'name', wraps=profiles.name) as name, \
+                patch.object(profiles.model, 'plan') as generated_plan:
+            with self.assertRaises(ValueError):
+                profile = profiles.read(stream, self.pin(prefix))
                 profiles.name(profile)
             name.assert_not_called()
+            generated_plan.assert_not_called()
 
 
 class ProfileVersions(unittest.TestCase):
