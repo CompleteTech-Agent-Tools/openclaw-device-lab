@@ -974,6 +974,101 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertEqual(choice['decision'], 'paired')
         self.assertEqual(choice['paired_result'], ('complete', 'complete'))
 
+    def test_maximum_shared_budgets_add_large_counters_without_wrapping(self):
+        cases = (
+            ('ram', MAX_COUNTER - 1, MAX_COUNTER - 2, 1,
+             MAX_COUNTER, MAX_COUNTER - 1, 1,
+             MAX_COUNTER + 1, MAX_COUNTER - 1, 2,
+             'combined_shared_ram_exceeds_budget'),
+            ('accelerator', MAX_COUNTER - 1, 1, MAX_COUNTER - 2,
+             MAX_COUNTER, 1, MAX_COUNTER - 1,
+             MAX_COUNTER + 1, 2, MAX_COUNTER - 1,
+             'combined_shared_accelerator_exceeds_budget'),
+        )
+        for (resource, under_total, under_control, under_candidate,
+             exact_total, exact_control, exact_candidate,
+             over_total, over_control, over_candidate, overflow_reason) in cases:
+            field = (f'{resource}_memory_bytes' if resource == 'accelerator'
+                     else 'server_ram_bytes')
+            limit_name = (f'max_{{phase}}_{resource}_memory_bytes'
+                          if resource == 'accelerator'
+                          else 'max_{phase}_server_ram_bytes')
+
+            for total, control_value, candidate_value, overflow in (
+                    (under_total, under_control, under_candidate, False),
+                    (exact_total, exact_control, exact_candidate, False),
+                    (over_total, over_control, over_candidate, True)):
+                with self.subTest(resource=resource, total=total):
+                    control_record = server_record(
+                        memory=0, fixture_id='synthetic-control')
+                    candidate_record = server_record(
+                        memory=0, fixture_id='synthetic-candidate')
+                    for phase in ('cold_start', 'steady_state'):
+                        control_record[phase][field] = control_value
+                        candidate_record[phase][field] = candidate_value
+                    control_limits = limits()
+                    candidate_limits = limits()
+                    for phase in ('cold', 'steady'):
+                        name = limit_name.format(phase=phase)
+                        control_limits[name] = MAX_COUNTER
+                        candidate_limits[name] = MAX_COUNTER
+                    control = ScriptedService(record=control_record,
+                                              operator_limits=control_limits)
+                    candidate = ScriptedService(record=candidate_record,
+                                                operator_limits=candidate_limits)
+
+                    # Verify each large reading is independently admitted by its own limits.
+                    self.assertIsNone(control.preflight())
+                    self.assertIsNone(candidate.preflight())
+                    self.assertEqual(control_value + candidate_value, total)
+                    self.assertEqual(type(control_value + candidate_value), int)
+                    choice = choose_baseline_only(
+                        control, candidate, MAX_COUNTER,
+                        shared_accelerator_budget=MAX_COUNTER)
+                    if overflow:
+                        self.assertEqual(choice['decision'], 'baseline_only')
+                        self.assertEqual(choice['reason'], overflow_reason)
+                        self.assertEqual(choice['history'], [('control', {'status': 'complete'})])
+                        self.assertEqual((control.requests, candidate.requests), (1, 0))
+                        self.assertEqual((control.history, candidate.history),
+                                         (['dispatch'], []))
+                        self.assertIsNone(choice['paired_result'])
+                    else:
+                        self.assertEqual(choice['decision'], 'paired')
+                        self.assertIsNone(choice['reason'])
+                        self.assertEqual(choice['history'], [
+                            ('control', {'status': 'complete'}),
+                            ('candidate', {'status': 'complete'})])
+                        self.assertEqual((control.requests, candidate.requests), (1, 1))
+                        self.assertEqual((control.history, candidate.history),
+                                         (['dispatch'], ['dispatch']))
+                        self.assertEqual(choice['paired_result'], ('complete', 'complete'))
+
+        control_record = server_record(memory=0, fixture_id='synthetic-control')
+        candidate_record = server_record(memory=0, fixture_id='synthetic-candidate')
+        for phase in ('cold_start', 'steady_state'):
+            control_record[phase]['server_ram_bytes'] = MAX_COUNTER - 1
+            candidate_record[phase]['server_ram_bytes'] = 2
+        control_limits = limits()
+        candidate_limits = limits()
+        for operator_limits in (control_limits, candidate_limits):
+            operator_limits['max_cold_server_ram_bytes'] = MAX_COUNTER
+            operator_limits['max_steady_server_ram_bytes'] = MAX_COUNTER
+        control = ScriptedService(record=control_record,
+                                  operator_limits=control_limits)
+        candidate = ScriptedService(record=candidate_record,
+                                    operator_limits=candidate_limits)
+        self.assertIsNone(control.preflight())
+        self.assertIsNone(candidate.preflight())
+        choice = choose_baseline_only(control, candidate, MAX_COUNTER,
+                                      control_interrupt=True)
+        self.assertEqual(choice['decision'], 'hold')
+        self.assertEqual(choice['reason'], 'control_request_held:held_interrupted')
+        self.assertEqual(choice['history'], [('control', {'status': 'held_interrupted'})])
+        self.assertEqual((control.requests, candidate.requests), (1, 0))
+        self.assertEqual((control.history, candidate.history), (['dispatch'], []))
+        self.assertIsNone(choice['paired_result'])
+
     def test_missing_candidate_record_preserves_control_only_fallback(self):
         control = ScriptedService(record=server_record(fixture_id='synthetic-control'))
         candidate = ScriptedService(record=None)
