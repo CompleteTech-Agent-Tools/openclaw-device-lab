@@ -30,6 +30,27 @@ class InstalledTuning(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stderr or result.stdout[-1200:])
         return result.stdout
 
+    @staticmethod
+    def rechained(records):
+        tip = '0' * 64
+        output = []
+        for seq, row in enumerate(records):
+            body = dict(seq=seq, prior=tip, kind=row['kind'], data=row['data'])
+            canonical = json.dumps(body, sort_keys=True, separators=(',', ':'),
+                                   ensure_ascii=False).encode()
+            tip = sha256(canonical).hexdigest()
+            output.append(json.dumps({**body, 'sha256': tip}, sort_keys=True,
+                                     separators=(',', ':'), ensure_ascii=False).encode() + b'\n')
+        return b''.join(output), tip
+
+    def synthetic_deadline_log(self, raw, elapsed_ns):
+        records = list(map(json.loads, raw.splitlines()))
+        header, report = records[0]['data'], records[-1]['data']
+        header['plan']['seconds'] = report['plan']['seconds'] = 1
+        report['elapsed_ns'] = elapsed_ns
+        report['clock_trace'][-1] = report['clock_trace'][0] + elapsed_ns
+        return self.rechained(records)
+
     def test_plan_and_baseline_are_separate(self):
         plan = json.loads(self.invoke('plan', '--axes', 'engine'))
         self.assertEqual(plan['plan']['space']['engine'], ['dense', 'sparse'])
@@ -65,6 +86,23 @@ class InstalledTuning(unittest.TestCase):
         partial = json.loads(self.invoke('verify', data=b''.join(lines[:2]), code=3))
         self.assertEqual(partial['status'], 'incomplete_hold')
         self.assertIsNone(partial['recommendation'])
+
+    def test_current_baseline_replay_enforces_exact_campaign_deadline(self):
+        raw = self.invoke('baseline')
+        for elapsed_ns, expired in ((999_999_999, False),
+                                    (1_000_000_000, True),
+                                    (1_000_000_001, True)):
+            with self.subTest(elapsed_ns=elapsed_ns):
+                evidence, tip = self.synthetic_deadline_log(raw, elapsed_ns)
+                replay = json.loads(self.invoke('verify', '--tip', tip, data=evidence,
+                                                code=3 if expired else 0))
+                if expired:
+                    self.assertNotEqual(replay['status'], 'replayed')
+                    self.assertIsNone(replay['selected_backend'])
+                    self.assertIsNone(replay['recommendation'])
+                else:
+                    self.assertEqual(replay['status'], 'replayed')
+                    self.assertIsNotNone(replay['recommendation'])
 
     def test_replay_rejects_rechained_contradictions(self):
         raw = self.invoke('baseline')
