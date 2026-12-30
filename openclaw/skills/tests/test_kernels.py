@@ -157,6 +157,55 @@ class KernelTests(unittest.TestCase):
             with self.assertRaisesRegex(kernels.KernelError, '^unverified_device$'):
                 kernels.score([[1]], [[1]], 'cuda-64', backend=b)
             self.assertEqual(b.calls, [])
+
+    def test_memory_readback_requires_ordered_two_counter_pairs(self):
+        malformed = [
+            {kernels.RESERVE_BYTES * 2: kernels.RESERVE_BYTES * 2,
+             kernels.RESERVE_BYTES * 3: kernels.RESERVE_BYTES * 3},
+            {kernels.RESERVE_BYTES * 2, kernels.RESERVE_BYTES * 3},
+            (kernels.RESERVE_BYTES * 2,),
+            (kernels.RESERVE_BYTES * 2, kernels.RESERVE_BYTES * 3, 7),
+        ]
+
+        class ReadingFake(Fake):
+            def __init__(self, reading, name):
+                super().__init__()
+                self.reading = reading
+                self.name = name
+
+            def memory_info(self):
+                return self.reading
+
+        for name in ('cuda', 'rocm'):
+            for reading in malformed:
+                with self.subTest(backend=name, reading_type=type(reading).__name__):
+                    adapter = ReadingFake(reading, name)
+                    with self.assertRaisesRegex(kernels.KernelError, '^invalid_memory_info$'):
+                        kernels.score([[1]], [[1]], name + '-64', backend=adapter)
+                    self.assertEqual(adapter.calls, [])
+
+                    probe_adapter = ReadingFake(reading, name)
+                    with patch.object(kernels, '_CuPyBackend', return_value=probe_adapter):
+                        with self.assertRaisesRegex(kernels.KernelError, '^invalid_memory_info$'):
+                            kernels.probe(name)
+
+        # Tuple and list pairs remain supported at the exact reserve boundary.
+        for name in ('cuda', 'rocm'):
+            for reading in ([kernels.RESERVE_BYTES + 12, kernels.RESERVE_BYTES + 12],
+                            (kernels.RESERVE_BYTES + 12, kernels.RESERVE_BYTES + 12)):
+                adapter = ReadingFake(reading, name)
+                result, details = kernels.score([[1]], [[1]], name + '-64', backend=adapter)
+                self.assertEqual(result, [[1]])
+                self.assertEqual(details['backend'], name)
+                self.assertEqual(details['free_bytes_before'], kernels.RESERVE_BYTES + 12)
+
+                probe_adapter = ReadingFake(reading, name)
+                probe_adapter.device_key = 'a' * 64
+                with patch.object(kernels, '_CuPyBackend', return_value=probe_adapter):
+                    info = kernels.probe(name, 12)
+                self.assertEqual(info['backend'], name)
+                self.assertEqual(info['free_bytes'], kernels.RESERVE_BYTES + 12)
+
         for memory in [(True, 10), (-1, 10), (11, 10), (1, 0)]:
             b = Fake(); b.memory_info = lambda: memory
             with self.assertRaisesRegex(kernels.KernelError, '^invalid_memory_info$'):
@@ -269,6 +318,28 @@ class FakeCuPy:
 
 
 class CuPyAdapterTests(unittest.TestCase):
+    def test_default_adapter_rejects_malformed_runtime_memory_shapes(self):
+        malformed = [
+            {2 * kernels.RESERVE_BYTES: 3 * kernels.RESERVE_BYTES,
+             3 * kernels.RESERVE_BYTES: 2 * kernels.RESERVE_BYTES},
+            {2 * kernels.RESERVE_BYTES, 3 * kernels.RESERVE_BYTES},
+            (2 * kernels.RESERVE_BYTES,),
+            (2 * kernels.RESERVE_BYTES, 3 * kernels.RESERVE_BYTES, 9),
+        ]
+        for name, hip in [('cuda', False), ('rocm', True)]:
+            for reading in malformed:
+                for operation in ('probe', 'score'):
+                    fake = FakeCuPy(hip=hip, memory_values=[reading])
+                    with self.subTest(backend=name, operation=operation,
+                                      shape=type(reading).__name__), \
+                            patch.dict(sys.modules, {'cupy': fake}), \
+                            self.assertRaisesRegex(kernels.KernelError, '^invalid_memory_info$'):
+                        if operation == 'probe':
+                            kernels.probe(name)
+                        else:
+                            kernels.score([[1]], [[1]], name + '-64')
+                    self.assertEqual(fake.events, ['memory'])
+
     def test_default_adapter_launches_with_int32_scalars_and_synchronizes(self):
         for variant, block in [('cuda-64', 64), ('cuda-128', 128)]:
             fake = FakeCuPy()
@@ -293,6 +364,28 @@ class CuPyAdapterTests(unittest.TestCase):
         self.assertEqual(fake.events[-4:], ['sync', 'memory', 'exit_allocator', 'free_pool'])
         self.assertNotIn('get', fake.events)
         self.assertIsNotNone(fake.launch)
+
+    def test_malformed_memory_read_stops_work_and_releases_pool(self):
+        good = (2 * kernels.RESERVE_BYTES, 3 * kernels.RESERVE_BYTES)
+        # Integer keys can look like counters, but a mapping is not a pair.
+        bad = {2 * kernels.RESERVE_BYTES: 3 * kernels.RESERVE_BYTES,
+               3 * kernels.RESERVE_BYTES: 2 * kernels.RESERVE_BYTES}
+        for name, hip in [('cuda', False), ('rocm', True)]:
+            for bad_index, expected in [
+                    (2, ['memory', 'pool', 'enter_allocator', 'memory', 'asarray',
+                         'memory', 'exit_allocator', 'free_pool']),
+                    (5, ['memory', 'pool', 'enter_allocator', 'memory', 'asarray',
+                         'memory', 'asarray', 'memory', 'empty', 'compile', 'memory',
+                         'launch', 'sync', 'memory', 'exit_allocator', 'free_pool'])]:
+                readings = [good] * bad_index + [bad]
+                fake = FakeCuPy(hip=hip, memory_values=readings)
+                with self.subTest(backend=name, bad_index=bad_index), \
+                        patch.dict(sys.modules, {'cupy': fake}), \
+                        self.assertRaisesRegex(kernels.KernelError, '^invalid_memory_info$'):
+                    kernels.score([[1]], [[1]], name + '-64')
+                self.assertEqual(fake.events, expected)
+                self.assertNotIn('get', fake.events)
+                self.assertEqual(fake.events[-2:], ['exit_allocator', 'free_pool'])
 
     def test_remaining_workspace_at_each_allocation_and_launch_boundary(self):
         # Distinct dimensions make the three allocation sizes distinguishable:
