@@ -259,6 +259,10 @@ class Fixture:
         before = intent['event']
         mid, lane = before['measurement_id'], before['data']['lane']
         action = events['action']['event']['data']
+        authority = events['authority']['event']['data']
+        lease = events['lease']['event']['data']
+        snapshot = events['snapshot']['event']['data']
+        restoration = events['restoration']['event']['data']
         after = events['after']
         data = after['event']['data']
         failed = data['outcome'] == 'failed'
@@ -275,8 +279,29 @@ class Fixture:
         expected_binding = _hash(canonical({
             'synthetic': 'scripted', 'lane': mid, 'inputs': prompts,
         }))
+        # Reconstruct the synthetic receipts directly.  Looking up a supplied
+        # hash in raw storage is insufficient: another valid object in this
+        # journal could otherwise stand in for the fixture's own evidence.
+        def expected_proof(label):
+            return digest({'synthetic': label, 'lane': mid})
+
+        expected_entry = expected_proof('empty-workspace')
+        expected_setup = (
+            authority.get('proof') == expected_proof('mock-only')
+            and lease.get('proof') == expected_proof('isolated-bins')
+            and lease.get('target_id') == mid
+            and lease.get('lease_id') == mid
+            and lease.get('boot_id') == 'fixture'
+            and lease.get('fence') == 1
+            and snapshot.get('entry') == expected_entry
+            and snapshot.get('armed') == expected_proof('discard-on-exit')
+            and restoration.get('status') == 'match'
+            and restoration.get('readback') == expected_entry
+            and restoration.get('proof') == expected_proof('discarded-bins')
+        )
         if (data['outcome'] not in ('failed', 'completed') or data['origin'] != 'dry_run'
                 or data['reason'] != reason or result['readback'] != data['basis']
+                or not expected_setup
                 or canonical(result['observed']) != canonical(_TREATMENT)
                 or action.get('job_id') != mid or action.get('binding') != expected_binding
                 or canonical(action.get('resolved')) != canonical(_TREATMENT)
