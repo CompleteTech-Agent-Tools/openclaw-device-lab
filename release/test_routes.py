@@ -152,6 +152,39 @@ class Checker(unittest.TestCase):
         self.add('post/upload/visible')
         self.check()
 
+    def test_scope_and_milestone_names_do_not_shadow_action_producer(self):
+        # The route tables have independent namespaces: both selections named
+        # "upload" need the post receipt produced by action "upload".
+        self.raw['scopedGates']['upload'] = scope(['movie'], ['visible'])
+        self.raw['milestones']['upload'] = dict(gate='upload', requiredForCertificate=[])
+        for kind in ('scope', 'milestone'):
+            with self.subTest(kind=kind):
+                self.select(kind, 'upload')
+                self.tasks('movie')
+                self.held(reason='missing or unverified')
+                self.add('post/upload/visible')
+                self.check()
+
+                # A catalog-pinned receipt for a different selection is still
+                # inadmissible for this selection.
+                receipt = self.data['post/upload/visible'] | {'binding': h('other selection')}
+                self.data['post/upload/visible'] = receipt
+                self.catalog['receipts']['post/upload/visible'] = sha(encode(receipt))
+                self.held(reason='wrong branch')
+
+    def test_action_cannot_require_own_future_post_through_parent_scope(self):
+        self.raw['scopedGates']['future-parent'] = scope([], ['visible'])
+        self.raw['scopedGates']['future-child'] = scope([], [], ['future-parent'])
+        self.raw['actionGates']['upload']['scopes'] = ['future-child']
+        self.select('action', 'upload')
+        self.held(reason='circular')
+
+    def test_ambiguous_post_receipt_producers_hold(self):
+        self.raw['scopedGates']['ambiguous'] = scope([], ['visible'])
+        self.raw['actionGates']['other-upload'] = action([], [], ['visible'])
+        self.select('scope', 'ambiguous')
+        self.held(reason='circular')
+
     def phase(self, name):
         self.tasks(self.roles[name])
         self.add('decision/' + name)

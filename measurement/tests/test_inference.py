@@ -100,6 +100,54 @@ class PairTests(unittest.TestCase):
                 self.assertEqual((r['decision'], r['support']['status'], r['support']['backend']),
                                  ('prefer_candidate', status, 'cpu'))
 
+    def test_qualified_profile_order_is_irrelevant_and_fallback_is_bound(self):
+        p = fixture()
+        answer = p['contract']['cases'][0]['expected_sha256']
+        # Several valid backends share the requested batch. A separate CUDA
+        # batch ensures qualification follows the exact requested setting.
+        for backend, batch in [('rocm', 2), ('cuda', 3)]:
+            p['capability']['profiles'].append(dict(
+                backend=backend, batch=batch, target_sha256=h(backend + ' target'),
+                runtime_sha256=h(backend + ' runtime'),
+                probe_capture_sha256=h(f'{backend} {batch} capture'),
+                probe_answer_sha256=answer))
+        p = self.rebind(p, baseline_setting=('cpu', 1), candidate_setting=('cuda', 2))
+        expected = verify(p)
+        self.assertEqual(expected['support'], {'status': 'supported', 'backend': 'cuda',
+                                               'reasons': ['requested_probe_match']})
+
+        # Reorder every profile, then update capability, run, and baseline
+        # commitments with the fixture's rebind helper. Verdict stays stable.
+        p['capability']['profiles'].reverse()
+        reordered = verify(self.rebind(p, baseline_setting=('cpu', 1),
+                                       candidate_setting=('cuda', 2)))
+        self.assertEqual(reordered, expected)
+
+        # Stale run commitments distinguish an actual permutation from a
+        # correctly rebound snapshot.
+        stale = fixture()
+        stale['capability']['profiles'].reverse()
+        self.held(stale, 'baseline_context_mismatch')
+
+        # With only the requested probe invalidated, a valid CPU profile is
+        # the sole matching fallback. Put an unrelated qualified accelerator
+        # first to prove it is never selected in place of that fallback.
+        fallback = fixture(accel_probe='missing', observed='cpu')
+        fallback['capability']['profiles'].append(dict(
+            backend='rocm', batch=2, target_sha256=h('rocm target'),
+            runtime_sha256=h('rocm runtime'), probe_capture_sha256=h('rocm capture'),
+            probe_answer_sha256=fallback['contract']['cases'][0]['expected_sha256']))
+        fallback['capability']['profiles'].reverse()
+        supported = verify(self.rebind(fallback, baseline_setting=('cpu', 1),
+                                       candidate_setting=('cpu', 2)))
+        self.assertEqual(supported['support'], {'status': 'cpu_fallback', 'backend': 'cpu',
+                                                'reasons': ['requested_probe_missing', 'cpu_probe_match']})
+        self.assertEqual(supported['decision'], 'prefer_candidate')
+        fallback['candidate']['run']['result']['profile_sha256'] = next(
+            digest(row) for row in fallback['capability']['profiles']
+            if (row['backend'], row['batch']) == ('rocm', 2))
+        self.held(fallback, 'candidate_observed_profile_mismatch')
+
     def test_unknown_adapter_never_qualified_even_with_matching_bytes(self):
         p = fixture(requested='novel', accelerator='novel', observed='cpu')
         r = verify(p)

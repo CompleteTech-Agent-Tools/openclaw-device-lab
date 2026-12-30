@@ -174,6 +174,45 @@ def validate_workload(header):
                 all(engine_packages.get(v) in runtimes for v in options), 'runtime_mismatch')
 
 
+def validate_gguf_evidence(events):
+    """Reconcile successful GGUF arm identity claims across the whole search."""
+    by_variant = {}
+    digest_owners = {}
+    type_owners = {}
+    runtime_version = None
+    for event in events:
+        if event.get('kind') != 'after' or event.get('status') != 'ok':
+            continue
+        result = event.get('result')
+        config = event.get('config')
+        require(type(result) is dict and type(config) is dict, 'invalid_gguf_evidence')
+        details = result.get('details')
+        require(type(details) is dict and details.get('cpu_only') is True and
+                details.get('greedy') is True, 'invalid_gguf_evidence')
+        model_sha256 = details.get('model_sha256')
+        file_type = details.get('file_type')
+        version = details.get('runtime_version')
+        variant = config.get('variant')
+        require(type(variant) is str and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', variant) and
+                type(model_sha256) is str and re.fullmatch(r'[0-9a-f]{64}', model_sha256) and
+                type(file_type) is int and 0 <= file_type <= 100000 and
+                type(version) is str and re.fullmatch(r'[A-Za-z0-9.+_-]{1,64}', version),
+                'invalid_gguf_evidence')
+        if runtime_version is None:
+            runtime_version = version
+        require(runtime_version == version, 'runtime_mismatch')
+        identity = (model_sha256, file_type)
+        require(variant not in by_variant or by_variant[variant] == identity,
+                'variant_identity_mismatch')
+        require(model_sha256 not in digest_owners or digest_owners[model_sha256] == variant,
+                'variant_identity_reused')
+        require(file_type not in type_owners or type_owners[file_type] == variant,
+                'variant_identity_reused')
+        by_variant[variant] = identity
+        digest_owners[model_sha256] = variant
+        type_owners[file_type] = variant
+
+
 def validate_campaign_header(header):
     """Validate the exact offline metadata emitted by the current writer."""
     fields = {'schema', 'build', 'workload', 'host', 'manifest_sha256', 'binding',
@@ -263,6 +302,8 @@ def replay(stream, expected_tip):
         require(not probes, 'unexpected_probes')
     if header['schema'] == SCHEMA:
         validate_workload(header)
+        if header['workload'] == 'device-lab/gguf/1':
+            validate_gguf_evidence(events)
         require(header['plan'].get('strategy') == 'coverage', 'strategy_mismatch')
         try:
             host_trials.verify(header, events, receipts)
