@@ -234,6 +234,48 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(state['action'], 'none')
         self.assertEqual(state['restoration']['status'], 'not_activated')
 
+    def test_utc_marks_and_monotonic_counter_types(self):
+        task = wire.prepare()
+        valid = copy.deepcopy(self.record)
+        # Calendar validity is checked, but UTC ordering does not replace the
+        # separately measured monotonic duration.
+        valid['before']['utc'] = '2024-03-01T00:00:00.000000Z'
+        valid['after']['utc'] = '2024-02-29T23:59:59.000000Z'
+        self.assertEqual(wire.validate_baseline(valid, task), valid['grading'])
+        self.assertLess(valid['after']['utc'], valid['before']['utc'])
+        self.assertEqual(valid['after']['monotonic_ns'] - valid['before']['monotonic_ns'],
+                         valid['after']['result']['occupied_ns'])
+
+        invalid = (
+            (('before', 'utc'), '2024-02-30T12:00:00.000000Z'),
+            (('after', 'utc'), '2023-02-29T12:00:00.000000Z'),
+            (('before', 'utc'), '2024-02-29T12:00:00.000000'),
+            (('after', 'utc'), '2024-02-29T12:00:00.00000Z'),
+            (('before', 'utc'), None),
+            (('after', 'utc'), 20240229),
+            (('before', 'monotonic_ns'), True),
+            (('after', 'monotonic_ns'), -1),
+            (('after', 'monotonic_ns'), 2**64),
+            (('before', 'bound_at_ns'), True),
+            (('before', 'bound_at_ns'), 2**64),
+        )
+        for (mark, field), value in invalid:
+            with self.subTest(mark=mark, field=field, value=value):
+                changed = copy.deepcopy(self.record)
+                changed[mark][field] = value
+                raw = wire.seal(changed)
+                state = bench.initial_state()
+                with patch.object(nn.Index, '__init__', side_effect=AssertionError('candidate built')) as build, \
+                     patch.object(nn.Index, 'predict', side_effect=AssertionError('candidate predicted')) as predict:
+                    with self.assertRaises(core.Invalid):
+                        bench.experiment('index', BytesIO(raw), state)
+                build.assert_not_called()
+                predict.assert_not_called()
+                self.assertEqual(state['action'], 'none')
+                self.assertEqual(state['restoration']['status'], 'not_activated')
+                self.assertEqual(changed['authority'], 'none')
+                self.assertEqual(changed['confirmation'], 'not_verified')
+
     def test_only_exact_canonical_line_is_accepted(self):
         self.assertEqual(wire.seal(wire.open_wire(self.raw)), self.raw)
         for raw in (self.raw[:-1], self.raw + b' ', self.raw * 2, self.raw.replace(b'local_scan', b'local_mock'),
@@ -459,6 +501,79 @@ class CLITests(unittest.TestCase):
             self.assertNotEqual(out.returncode, 0); self.assertEqual(out.stdout, b'')
             x = json.loads(out.stderr); self.assertEqual(x['outcome'], 'denied')
             self.assertEqual((x['result'], x['grading'], x['action'], x['authority']), (None, None, 'none', 'none'))
+
+
+class InstalledSourceCommitmentTests(unittest.TestCase):
+    """The installed four-file source commitment is checked before candidate work."""
+    SOURCE_NAMES = ('bench.py', 'protocol.py', 'retrieval.py', 'core.py')
+
+    @staticmethod
+    def independently_reproduce_build(scripts):
+        parts = {name: sha256((scripts / name).read_bytes()).hexdigest()
+                 for name in InstalledSourceCommitmentTests.SOURCE_NAMES}
+        return core.digest(parts)
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory(dir=Path.cwd(), prefix='source-commitment-')
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.install = self.root / 'first place' / 'device-lab'
+        shutil.copytree(SKILL, self.install)
+        self.cwd = self.root / 'run cwd'; self.cwd.mkdir()
+        self.script = self.install / 'scripts' / 'bench.py'
+        baseline = invoke(self.script, self.cwd, 'baseline')
+        self.assertEqual((baseline.returncode, baseline.stderr, baseline.stdout.count(b'\n')), (0, b'', 1))
+        self.raw = baseline.stdout
+        self.record = wire.open_wire(self.raw)
+        self.original = {name: (self.install / 'scripts' / name).read_bytes() for name in self.SOURCE_NAMES}
+        self.assertEqual(self.record['context']['build_sha256'],
+                         self.independently_reproduce_build(self.install / 'scripts'))
+
+    def test_each_installed_source_file_is_committed_and_restoration_recovers(self):
+        for name in self.SOURCE_NAMES:
+            with self.subTest(source=name):
+                path = self.install / 'scripts' / name
+                original = self.original[name]
+                # Add only a harmless comment line; executable behavior is unchanged.
+                path.write_bytes(original + b'\n# harmless commitment probe\n')
+                self.assertNotEqual(self.independently_reproduce_build(self.install / 'scripts'),
+                                    self.record['context']['build_sha256'])
+                denied = invoke(self.script, self.cwd, 'compare', '--candidate', 'cached', data=self.raw)
+                self.assertNotEqual(denied.returncode, 0)
+                self.assertEqual(denied.stdout, b'')
+                error = json.loads(denied.stderr)
+                self.assertEqual((error['schema'], error['outcome'], error['reason']),
+                                 ('device-lab/error/1', 'denied', 'baseline_context_mismatch'))
+                self.assertEqual((error['result'], error['grading'], error['decision'],
+                                  error['action'], error['authority']),
+                                 (None, None, 'stop', 'none', 'none'))
+                self.assertEqual(error['restoration']['status'], 'not_activated')
+                self.assertEqual(error['cleanup'], 'released_no_persistence')
+                self.assertEqual(error['persistence'], 'none')
+                self.assertEqual(error['confirmation'], 'not_verified')
+                self.assertEqual(error['confirmed_frontier'], [])
+                path.write_bytes(original)
+                self.assertEqual(self.independently_reproduce_build(self.install / 'scripts'),
+                                 self.record['context']['build_sha256'])
+                for plan in ('cached', 'index'):
+                    accepted = invoke(self.script, self.cwd, 'compare', '--candidate', plan, data=self.raw)
+                    self.assertEqual((accepted.returncode, accepted.stderr, accepted.stdout.count(b'\n')),
+                                     (0, b'', 1))
+                    result = wire.open_wire(accepted.stdout)
+                    self.assertEqual(result['before']['binding']['treatment'], plan)
+                    self.assertEqual(result['context']['build_sha256'], self.record['context']['build_sha256'])
+
+    def test_source_commitment_ignores_location_and_unrelated_documentation(self):
+        moved = self.root / 'elsewhere 例' / 'device-lab'
+        moved.parent.mkdir()
+        shutil.copytree(self.install, moved)
+        (moved / 'README.md').write_bytes(b'unrelated documentation edit\n')
+        scripts = moved / 'scripts'
+        self.assertEqual(self.independently_reproduce_build(scripts), self.record['context']['build_sha256'])
+        out = invoke(scripts / 'bench.py', self.cwd, 'compare', '--candidate', 'cached', data=self.raw)
+        self.assertEqual((out.returncode, out.stderr), (0, b''))
+        self.assertEqual(wire.open_wire(out.stdout)['context']['build_sha256'],
+                         self.record['context']['build_sha256'])
 
 
 class MainWatchdogTests(unittest.TestCase):
