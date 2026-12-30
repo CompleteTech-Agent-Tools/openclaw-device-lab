@@ -428,3 +428,58 @@ class MetricTests(unittest.TestCase):
             self.assertEqual(report['family'], family)
             for lane in LANES:
                 self.assertEqual(report[lane]['family_accuracy'], {'mock': partial['family_accuracy']['mock']})
+
+    def test_encoder_requires_reduced_ratios_at_each_report_scope(self):
+        from copy import deepcopy
+        import math
+        from .metrics import encode_report
+        from .oracles import LANES
+
+        report = self._budget_report()
+        self.assertIsNone(report[LANES[0]]['refusal_accuracy'])
+        self.assertIsInstance(encode_report(report), bytes)
+
+        # These locations all use ordinary reduced ratios. Nullable ratios stay
+        # nullable; this validation does not derive or cross-check their values.
+        paths = (
+            (LANES[0], 'accuracy'),
+            (LANES[0], 'variant_accuracy', 'base', 'accuracy'),
+            (LANES[0], 'family_accuracy', 'mock', 'accuracy'),
+            (LANES[0], 'vu_per_min_ratio'),
+            (LANES[0], 'refusal_accuracy'),
+            ('comparison_history', LANES[0], 'vu_per_min_ratio'),
+        )
+        for path in paths:
+            altered = deepcopy(report)
+            obj = altered
+            for part in path[:-1]:
+                obj = obj[part]
+            obj[path[-1]] = [0, 2] if path[-1] != 'accuracy' else [2, 2]
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                encode_report(altered)
+
+        # A nullable rate is valid as null, and a tie has exactly [0, 1].
+        self.assertEqual(encode_report(report), encode_report(deepcopy(report)))
+        report['fresh_minus_direct_vu_per_min_ratio'] = [0, 1]
+        self.assertIsInstance(encode_report(report), bytes)
+        report['fresh_minus_direct_vu_per_min_ratio'] = [0, 2]
+        with self.assertRaises(ValueError):
+            encode_report(report)
+
+        # Signed differences can use wide components, provided they are reduced.
+        numerator = 2**189 - 1
+        denominator = numerator - 1
+        self.assertEqual(math.gcd(numerator, denominator), 1)
+        report['fresh_minus_direct_vu_per_min_ratio'] = [-numerator, denominator]
+        self.assertIsInstance(encode_report(report), bytes)
+        report['fresh_minus_direct_vu_per_min_ratio'] = [-2 * numerator, 2 * denominator]
+        with self.assertRaises(ValueError):
+            encode_report(report)
+        report['fresh_minus_direct_vu_per_min_ratio'] = [-numerator, denominator]
+
+        history = report['comparison_history']
+        history['fresh_minus_direct_vu_per_min_ratio'] = [-numerator, denominator]
+        self.assertIsInstance(encode_report(report), bytes)
+        history['fresh_minus_direct_vu_per_min_ratio'] = [-2 * numerator, 2 * denominator]
+        with self.assertRaises(ValueError):
+            encode_report(report)
