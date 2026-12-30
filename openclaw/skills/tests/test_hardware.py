@@ -24,12 +24,17 @@ class Fake:
         }
         self.dirs = {'/sys/bus/pci/devices': [], '/sys/class/drm': []}
         self.os = 'linux'
+        self.page_size_bytes = 4096
         self.reads = []
     def os_name(self): return self.os
     def architecture(self): return 'x86_64'
     def affinity(self): return [0, 1, 2, 3]
     def logical_count(self): return 8
     def physical_memory(self): return 999999
+    def page_size(self):
+        if isinstance(self.page_size_bytes, Exception):
+            raise self.page_size_bytes
+        return self.page_size_bytes
     def address_limit(self): return 6000000
     def read(self, path):
         self.reads.append(path)
@@ -67,6 +72,72 @@ class HardwareTests(unittest.TestCase):
         self.assertEqual(result['memory']['cgroup_status'], 'visible_only')
         self.assertIsNone(result['memory']['effective_available_bytes'])
         self.assertIsNone(result['cpu']['quota_cores'])
+
+    def test_v1_memory_sentinel_uses_source_page_size_and_preserves_finite_ancestors(self):
+        def source_for(page_size, leaf_limit, parent_limit, *, unavailable=False):
+            source = Fake()
+            source.page_size_bytes = OSError('page size unavailable') if unavailable else page_size
+            source.files['/proc/self/cgroup'] = '5:memory:/tenant/job\n'
+            source.files['/proc/self/mountinfo'] = (
+                '1 0 0:1 / /cg rw - cgroup cgroup rw,memory\n')
+            leaf_current = leaf_limit if leaf_limit != ((1 << 63) - 1) // page_size * page_size else 100
+            parent_current = parent_limit if parent_limit != ((1 << 63) - 1) // page_size * page_size else 200
+            source.files.update({
+                '/cg/tenant/job/memory.limit_in_bytes': str(leaf_limit),
+                '/cg/tenant/job/memory.usage_in_bytes': str(leaf_current),
+                '/cg/tenant/memory.limit_in_bytes': str(parent_limit),
+                '/cg/tenant/memory.usage_in_bytes': str(parent_current),
+                '/cg/memory.limit_in_bytes': str(parent_limit),
+                '/cg/memory.usage_in_bytes': '300',
+            })
+            return source
+
+        for page_size in (4096, 16384, 65536):
+            sentinel = ((1 << 63) - 1) // page_size * page_size
+            finite = sentinel - 2 * page_size
+            for leaf, parent in ((sentinel, finite), (finite, sentinel)):
+                with self.subTest(page_size=page_size, leaf_first=leaf == sentinel):
+                    inventory = hardware.probe(source_for(page_size, leaf, parent))
+                    memory = inventory['memory']
+                    self.assertEqual(memory['visible_cgroup_limit_bytes'], finite)
+                    # An exhausted finite ancestor remains visible even when
+                    # another level is unlimited.
+                    self.assertEqual(memory['visible_cgroup_headroom_bytes'], 0)
+                    self.assertIsNone(memory['effective_available_bytes'])
+                    self.assertEqual(memory['cgroup_status'], 'visible_only')
+                    self.assertIsNone(hardware.validate_inventory(inventory))
+
+            # A nearby page-aligned finite value must not be treated as the
+            # unlimited sentinel, and a value just above it is finite too.
+            for near in (sentinel - page_size, sentinel + 1):
+                with self.subTest(page_size=page_size, nearby=near):
+                    inventory = hardware.probe(source_for(page_size, near, near))
+                    self.assertEqual(inventory['memory']['visible_cgroup_limit_bytes'], near)
+                    self.assertEqual(inventory['memory']['visible_cgroup_headroom_bytes'], 0)
+                    self.assertIsNone(inventory['memory']['effective_available_bytes'])
+                    self.assertIsNone(hardware.validate_inventory(inventory))
+
+        # Without page geometry, a LONG_MAX-like value is ambiguous and must
+        # not escape as a huge finite budget.
+        sentinel_64k = ((1 << 63) - 1) // 65536 * 65536
+        unknown = hardware.probe(source_for(65536, sentinel_64k, sentinel_64k,
+                                            unavailable=True))
+        self.assertEqual(unknown['memory']['cgroup_status'], 'unknown')
+        self.assertIsNone(unknown['memory']['visible_cgroup_limit_bytes'])
+        self.assertIsNone(unknown['memory']['visible_cgroup_headroom_bytes'])
+        self.assertIsNone(unknown['memory']['effective_available_bytes'])
+        self.assertIsNone(hardware.validate_inventory(unknown))
+
+    def test_v2_memory_limits_do_not_depend_on_page_size(self):
+        source = Fake()
+        source.page_size_bytes = OSError('v2 has no v1 sentinel')
+        source.files['/cg/tenant/job/memory.max'] = '1234567'
+        source.files['/cg/tenant/memory.max'] = '2345678'
+        inventory = hardware.probe(source)
+        self.assertEqual(inventory['memory']['visible_cgroup_limit_bytes'], 1234567)
+        self.assertEqual(inventory['memory']['visible_cgroup_headroom_bytes'], 234567)
+        self.assertIsNone(inventory['memory']['effective_available_bytes'])
+        self.assertIsNone(hardware.validate_inventory(inventory))
 
     def test_cpu_fraction_minimum_is_exact_across_v1_and_v2_ancestors(self):
         def source_for(version, leaf, parent):
