@@ -566,6 +566,52 @@ class HardwareTests(unittest.TestCase):
         self.assertEqual(hardware.identity(portable_inventory),
                          '24401468dca5829b72e9e80f0004a5e6a7783cc625f2a15bdf20bfe608653679')
 
+    def test_portable_validator_requires_linux_only_memory_evidence_to_stay_null(self):
+        for os_name in ('darwin', 'unknown-os'):
+            for physical_total in (None, 8388608):
+                with self.subTest(os=os_name, physical_total=physical_total):
+                    source = Fake()
+                    source.os = os_name
+                    if physical_total is None:
+                        source.physical_memory = lambda: None
+                    else:
+                        source.physical_memory = lambda: physical_total
+                    inventory = hardware.probe(source)
+                    self.assertEqual(inventory['memory']['total_bytes'], physical_total)
+                    self.assertIsNone(inventory['memory']['available_bytes'])
+                    self.assertIsNone(inventory['memory']['address_limit_bytes'])
+                    self.assertIsNone(hardware.validate_inventory(inventory))
+
+                    original_identity = hardware.identity(inventory)
+                    mutations = [
+                        ('available_bytes', 0),
+                        ('available_bytes', 4194304),
+                        ('address_limit_bytes', 0),
+                        ('address_limit_bytes', 6000000),
+                        ('both zero', {'available_bytes': 0, 'address_limit_bytes': 0}),
+                        ('both plausible', {'available_bytes': 4194304,
+                                            'address_limit_bytes': 6000000}),
+                    ]
+                    for field, value in mutations:
+                        changed = copy.deepcopy(inventory)
+                        if isinstance(value, dict):
+                            changed['memory'].update(value)
+                        else:
+                            changed['memory'][field] = value
+                        with self.subTest(mutation=field, value=value):
+                            self.assertEqual(hardware.identity(changed), original_identity)
+                            with self.assertRaises(ValueError):
+                                hardware.validate_inventory(changed)
+
+    def test_linux_zero_available_and_finite_address_limit_are_valid(self):
+        source = Fake()
+        source.files['/proc/meminfo'] = 'MemTotal: 8192 kB\nMemAvailable: 0 kB\n'
+        source.address_limit = lambda: 6000000
+        inventory = hardware.probe(source)
+        self.assertEqual(inventory['memory']['available_bytes'], 0)
+        self.assertEqual(inventory['memory']['address_limit_bytes'], 6000000)
+        self.assertIsNone(hardware.validate_inventory(inventory))
+
     def test_validator_accepts_legitimate_unknowns_and_visible_only_observations(self):
         inventory = hardware.probe(Fake())
         self.assertIsNone(hardware.validate_inventory(inventory))

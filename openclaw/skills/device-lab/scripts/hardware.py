@@ -439,5 +439,6 @@ def validate_inventory(inventory):
     if not supported:
         require(cpu['affinity_count'] is None and features is None and ratio is None and
                 cpu['quota_cores'] is None and cpu['cgroup_status'] == 'unknown')
+        require(available is None and memory['address_limit_bytes'] is None)
         require(limit is None and headroom is None and memory['cgroup_status'] == 'unknown')
         require(all(gpu[name]['status'] == 'unknown' for name in ('pci', 'drm')))
