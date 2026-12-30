@@ -277,6 +277,13 @@ class GGUFTests(unittest.TestCase):
             self.measure()
 
     def test_score_rows_require_finite_ordered_real_scalars(self):
+        class SizedIterable:
+            def __len__(self):
+                return 4
+
+            def __iter__(self):
+                return iter((0, 1, 3, 2))
+
         malformed_rows = (
             ['0', '1', '9', '2'],       # numeric strings must not win lexicographically
             [0, 1, True, 2],            # bool is not a logit
@@ -286,6 +293,9 @@ class GGUFTests(unittest.TestCase):
             [0, 1, 3],                  # short row
             [0, 1, 3, 2, 9],            # overlong row
             {0: 0, 1: 1, 2: 3, 3: 2},  # mappings are not ordered score rows
+            {0, 1, 2, 3},              # sets have no token-index order
+            frozenset((0, 1, 2, 3)),   # frozensets have no token-index order
+            SizedIterable(),           # length and iteration do not provide positions
             [0, 1, {'score': 3}, 2],    # mappings are not scalars
             [0, 1, [3], 2],             # nested values are not scalars
         )
