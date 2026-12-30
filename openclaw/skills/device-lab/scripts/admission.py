@@ -42,11 +42,13 @@ def prepare(base, space, mode, index, *, run, emit, deadline, build, state):
                                    runtime_engine_options=space.get('engine') or [])
 
 
-def validate_route(header, records, events):
+def validate_route(header, records, events, *, legacy=False):
     route, plan = header['route'], header['plan']
-    require(type(route) is dict and set(route) == {
-        'selection', 'probes', 'device_index', 'initial_engine', 'engine_options',
-        'runtime_engine_options'},
+    fields = {'selection', 'probes', 'device_index', 'initial_engine', 'engine_options'}
+    runtime_fields = fields | {'runtime_engine_options'}
+    require(type(route) is dict and
+            (set(route) in (fields, runtime_fields) if legacy
+             else set(route) == runtime_fields),
         'routing_mismatch')
     base, space = dict(plan['base']), dict(plan['space'])
     if route['initial_engine'] is not None:

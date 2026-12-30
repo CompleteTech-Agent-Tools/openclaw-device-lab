@@ -22,8 +22,8 @@ import routing
 if sys.platform == 'linux':
     import system_tuning as system
 
-SCHEMA = 'device-lab/tuning/3'
-PRIOR = ('device-lab/tuning/1', 'device-lab/tuning/2')
+SCHEMA = 'device-lab/tuning/4'
+PRIOR = ('device-lab/tuning/1', 'device-lab/tuning/2', 'device-lab/tuning/3')
 FILES = ('core', 'search', 'model', 'kernels', 'system_tuning', 'worker', 'tune',
          'profiles', 'engines', 'gguf_adapter', 'hardware', 'routing', 'admission',
          'host_trials', 'host_bridge', 'host_controls', 'host_supervisor', 'host_service',
@@ -345,7 +345,7 @@ def replay(stream, expected_tip):
     require(canonical(report['plan']) == canonical(header['plan']) and
             search.verify_report(report, allow_legacy=True), 'replay_failed')
     if header['schema'] != PRIOR[0]:
-        admission.validate_route(header, probes, events)
+        admission.validate_route(header, probes, events, legacy=header['schema'] in PRIOR)
         if header['schema'] == SCHEMA:
             try:
                 hardware.validate_inventory(header['hardware'])

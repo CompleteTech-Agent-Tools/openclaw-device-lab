@@ -118,6 +118,26 @@ class InstalledTuning(unittest.TestCase):
         self.invoke('verify', '--tip', tip, data=evidence, code=2)
         self.invoke('verify', data=raw)
 
+    def test_tuning3_replay_accepts_five_key_route_as_historical(self):
+        records = list(map(json.loads, self.invoke('baseline').splitlines()))
+        header = records[0]['data']
+        header['schema'] = 'device-lab/tuning/3'
+        header['route'].pop('runtime_engine_options')
+        tip = '0' * 64
+        output = []
+        for line in records:
+            body = {key: line[key] for key in ('seq', 'prior', 'kind', 'data')}
+            body['prior'] = tip
+            canonical = lambda value: json.dumps(value, sort_keys=True, separators=(',', ':'),
+                                                  ensure_ascii=False).encode()
+            tip = sha256(canonical(body)).hexdigest()
+            output.append(canonical({**body, 'sha256': tip}) + b'\n')
+
+        replay = json.loads(self.invoke('verify', '--tip', tip, data=b''.join(output), code=3))
+        self.assertEqual(replay['status'], 'historical_hold')
+        self.assertEqual(replay['schema'], 'device-lab/tuning/3')
+        self.assertIsNone(replay['recommendation'])
+
     def test_campaign_header_metadata_is_checked_offline(self):
         raw = self.invoke('baseline')
         records = list(map(json.loads, raw.splitlines()))
