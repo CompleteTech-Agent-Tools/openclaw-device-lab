@@ -192,6 +192,67 @@ os._exit(73)'''
         with self.assertRaises(Hold):
             self.append('outcome', dict(id=number(8), value=outcome('missing')))
 
+    def test_failed_initial_migrations_leave_no_reusable_database(self):
+        cases = {}
+
+        late = register()
+        # The first two records replay successfully; the third fails validation.
+        late['records'][2].update(outcome('late-invalid'))
+        late['records'][2]['native']['requestCount'] = 0
+        cases['late-invalid-outcome'] = (late, 'no event')
+
+        unbound = register()
+        unbound['prerequisites'] = {'Z90': dict(review=number(1), verdict='ACCEPT', appliesTo='Z90')}
+        cases['unbound-prerequisite'] = (unbound, 'unbound prerequisite')
+
+        mismatch = register()
+        mismatch['records'][-1]['status'] = 'completed'
+        cases['projection-mismatch'] = (mismatch, 'projection mismatch')
+
+        for label, (data, reason) in cases.items():
+            with self.subTest(label=label):
+                db = self.root / ('failed-' + label)
+                original = encode(data)
+                projection = self.root / ('pin-' + label)
+                pin = save(projection, data)
+                original_projection = projection.read_bytes()
+                with self.assertRaisesRegex(Hold, reason), journal(db, create=True) as log:
+                    log.migrate(data, pin)
+                self.assertEqual(encode(data), original)
+                self.assertEqual(projection.read_bytes(), original_projection)
+
+                # A new SQLite connection sees no committed schema or journal rows.
+                independent = sqlite3.connect(db)
+                try:
+                    self.assertEqual(independent.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'").fetchall(), [])
+                finally:
+                    independent.close()
+
+                # The failed file has neither a usable checkpoint nor a pending index.
+                with self.assertRaises((Hold, sqlite3.DatabaseError)), journal(db, head=pin):
+                    pass
+                with self.assertRaises(FileExistsError):
+                    with journal(db, create=True):
+                        pass
+
+        # A separate, untouched source imports and verifies at a fresh filename.
+        valid = register()
+        valid_bytes = encode(valid)
+        valid_pin = save(self.root / 'valid-pinned-projection', valid)
+        fresh = self.root / 'valid-fresh-ledger'
+        with journal(fresh, create=True) as log:
+            log.migrate(valid, valid_pin)
+            valid_head = log.head
+        self.assertEqual(encode(valid), valid_bytes)
+        with journal(fresh, head=valid_head) as log:
+            log.compare(valid, valid_pin)
+            self.assertEqual(log.index()['entries'], [
+                dict(position=1, kind='turn', state='completed', prompt='recorded'),
+                dict(position=2, kind='turn', state='abandoned', prompt='no-gateway-event'),
+                dict(position=3, kind='turn', state='reserved', prompt='unknown'),
+            ])
+
     def test_no_event_never_becomes_prompt_and_lf_metadata_survives(self):
         with journal(self.db, head=self.head) as log:
             log.compare(self.data, self.pin)
