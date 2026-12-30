@@ -628,6 +628,147 @@ class ContractTests(unittest.TestCase):
                         engines._open('onnxruntime-cuda', b'model', 'default')
                     self.assertFalse(os.path.exists(Session.profile_dir))
 
+    def test_adapter_input_ports_are_complete_unique_and_name_driven(self):
+        class Port:
+            def __init__(self, name):
+                self.name = name
+                self.type = 'tensor(int64)'
+                self.shape = [1, None]
+                self.element_type = 'i64'
+                self.partial_shape = [1, None]
+            def get_any_name(self):
+                return self.name
+
+        class Numpy:
+            int64 = object()
+            @staticmethod
+            def asarray(value, **kwargs):
+                return value
+            @staticmethod
+            def zeros(shape, **kwargs):
+                return [[0] * shape[1] for _ in range(shape[0])]
+
+        malformed = [
+            ('duplicate in two ports', ['input_ids', 'input_ids']),
+            ('duplicate in three ports', ['input_ids', 'attention_mask', 'input_ids']),
+            ('missing required port', ['input_ids']),
+            ('extra port', ['input_ids', 'attention_mask', 'token_type_ids', 'extra']),
+        ]
+
+        for engine in ('onnxruntime', 'openvino'):
+            for names in (['attention_mask', 'input_ids'],
+                          ['token_type_ids', 'attention_mask', 'input_ids']):
+                with self.subTest(engine=engine, names=names):
+                    observed = []
+                    ports = [Port(name) for name in names]
+                    if engine == 'onnxruntime':
+                        class Options:
+                            enable_mem_pattern = False
+                            enable_cpu_mem_arena = False
+                            intra_op_num_threads = 1
+                            inter_op_num_threads = 1
+                        class Session:
+                            def get_providers(self): return ['CPUExecutionProvider']
+                            def get_session_options(self): return Options()
+                            def get_inputs(self): return ports
+                            def get_outputs(self): return [object()]
+                            def run(self, _, feed):
+                                observed.append(feed)
+                                return [Logits([[0, 1]])]
+                        ort = types.SimpleNamespace(SessionOptions=Options,
+                            InferenceSession=lambda *args, **kwargs: Session(),
+                            get_available_providers=lambda: ['CPUExecutionProvider'])
+                        with patch.dict(sys.modules, {'onnxruntime': ort, 'numpy': Numpy}):
+                            predict = engines._open(engine, b'model', 'default')
+                            predict([3, 4], [1, 1])
+                    else:
+                        class Compiled:
+                            inputs = ports
+                            outputs = [object()]
+                            def get_property(self, key):
+                                return ['CPU'] if key == 'EXECUTION_DEVICES' else '1'
+                            def __call__(self, feed):
+                                observed.append(feed)
+                                return {'scores': Logits([[0, 1]])}
+                            def output(self, index): return 'scores'
+                        class Core:
+                            def read_model(self, model): return model
+                            def compile_model(self, model, device, properties): return Compiled()
+                        with patch.dict(sys.modules, {'openvino': types.SimpleNamespace(Core=Core), 'numpy': Numpy}):
+                            predict = engines._open(engine, b'model', 'default')
+                            predict([3, 4], [1, 1])
+                    self.assertEqual(len(observed), 1)
+                    feed = observed[0]
+                    self.assertEqual(set(feed), set(names))
+                    self.assertEqual(feed['input_ids'], [[3, 4]])
+                    self.assertEqual(feed['attention_mask'], [[1, 1]])
+                    if 'token_type_ids' in names:
+                        self.assertEqual(feed['token_type_ids'], [[0, 0]])
+
+            for label, names in malformed:
+                with self.subTest(engine=engine, case=label):
+                    calls = []
+                    ports = [Port(name) for name in names]
+                    if engine == 'onnxruntime':
+                        class Options:
+                            enable_mem_pattern = False
+                            enable_cpu_mem_arena = False
+                            intra_op_num_threads = 1
+                            inter_op_num_threads = 1
+                        class Session:
+                            def get_providers(self): return ['CPUExecutionProvider']
+                            def get_session_options(self): return Options()
+                            def get_inputs(self): return ports
+                            def get_outputs(self): return [object()]
+                            def run(self, *_): calls.append('run')
+                        ort = types.SimpleNamespace(SessionOptions=Options,
+                            InferenceSession=lambda *args, **kwargs: Session(),
+                            get_available_providers=lambda: ['CPUExecutionProvider'])
+                        with patch.dict(sys.modules, {'onnxruntime': ort, 'numpy': Numpy}):
+                            with self.assertRaisesRegex(engines.EngineError, '^unsupported_model$'):
+                                engines._open(engine, b'model', 'default')
+                    else:
+                        class Compiled:
+                            inputs = ports
+                            outputs = [object()]
+                            def get_property(self, key):
+                                return ['CPU'] if key == 'EXECUTION_DEVICES' else '1'
+                            def __call__(self, *_): calls.append('run')
+                        class Core:
+                            def read_model(self, model): return model
+                            def compile_model(self, model, device, properties): return Compiled()
+                        with patch.dict(sys.modules, {'openvino': types.SimpleNamespace(Core=Core), 'numpy': Numpy}):
+                            with self.assertRaisesRegex(engines.EngineError, '^unsupported_model$'):
+                                engines._open(engine, b'model', 'default')
+                    self.assertEqual(calls, [])
+
+        # A malformed CUDA port list must also dispose of its temporary profiler directory.
+        class Options:
+            enable_mem_pattern = False
+            enable_cpu_mem_arena = False
+            intra_op_num_threads = 1
+            inter_op_num_threads = 1
+            def add_session_config_entry(self, key, value): pass
+            def get_session_config_entry(self, key): return '1'
+        class CudaSession:
+            profile_dir = None
+            def __init__(self, raw, sess_options, providers):
+                self.options = sess_options
+                CudaSession.profile_dir = os.path.dirname(sess_options.profile_file_prefix)
+            def disable_fallback(self): pass
+            def get_providers(self): return ['CUDAExecutionProvider', 'CPUExecutionProvider']
+            def get_provider_options(self): return {'CUDAExecutionProvider': {'device_id': '0'}}
+            def get_session_options(self): return self.options
+            def get_inputs(self): return [Port('input_ids'), Port('input_ids')]
+            def get_outputs(self): return [object()]
+        ort = types.SimpleNamespace(SessionOptions=Options,
+            InferenceSession=lambda *args, **kwargs: CudaSession(*args, **kwargs),
+            get_available_providers=lambda: ['CUDAExecutionProvider', 'CPUExecutionProvider'])
+        with patch.dict(sys.modules, {'onnxruntime': ort, 'numpy': Numpy}):
+            with self.assertRaisesRegex(engines.EngineError, '^unsupported_model$'):
+                engines._open('onnxruntime-cuda', b'model', 'default')
+        self.assertFalse(os.path.exists(CudaSession.profile_dir))
+
 
 if __name__ == '__main__':
     unittest.main()
