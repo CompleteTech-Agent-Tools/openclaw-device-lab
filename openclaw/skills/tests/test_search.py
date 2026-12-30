@@ -287,7 +287,7 @@ class SearchTests(unittest.TestCase):
         # keeping a second implementation or a large literal event stream.
         old = search({'x': 1}, {'x': [1, 2, 3]}, measured, strategy='coverage',
                      max_trials=2, clock=Ticks())
-        self.assertEqual(old['plan'].pop('cohort_policy'), 'run/1')
+        self.assertEqual(old['plan'].pop('cohort_policy'), 'run/2')
         reused = hashlib.sha256(b'confirm-2').hexdigest()
         old['trials'][0]['samples'][-1]['result']['case_digest'] = reused
         for event in old['events']:
@@ -539,6 +539,33 @@ class SearchTests(unittest.TestCase):
         altered = copy.deepcopy(timed_out)
         altered['coverage']['engine']['attempted'] = [1]
         self.assertFalse(verify_report(altered))
+
+    def test_run_one_and_unversioned_none_reports_keep_result_based_coverage(self):
+        base = {'engine': 0, 'memory': 0}
+        space = {'engine': [0, 1], 'memory': [0, 1]}
+
+        def measured(config, split, seed, timeout):
+            if config['engine'] == 1 and split == 'dev':
+                return None
+            return dict(elapsed_ns=100, correct=1, total=1, peak_bytes=1,
+                        effective=config,
+                        case_digest=hashlib.sha256(split.encode()).hexdigest(),
+                        restored=True, details={})
+
+        current = search(base, space, measured, strategy='coverage',
+                         seconds=1, max_trials=1, clock=Ticks())
+        for versioned in (True, False):
+            historical = copy.deepcopy(current)
+            historical['coverage']['engine']['attempted'] = []
+            historical['coverage']['engine']['deferred'] = [
+                {'value': 1, 'reason': 'quarantine'}]
+            if versioned:
+                historical['plan']['cohort_policy'] = 'run/1'
+            else:
+                historical['plan'].pop('cohort_policy')
+            self.assertTrue(verify_report(historical, allow_legacy=True))
+            if not versioned:
+                self.assertFalse(verify_report(historical))
 
     def test_deadline_after_runner_return_preserves_result_and_stops(self):
         # The final completion check can expire after the runner has already

@@ -53,7 +53,7 @@ Three matched development pairs use order AB, BA, AB with seeds 17, 29 and 43. A
 
 Within a coverage run, development pairs may repeat the same cases. Reserve a fresh group for each confirmation pair. The search records case-set digests from both arms, including failed and unmatched samples when they supply a valid digest. Reuse across development and confirmation, or across separate confirmations, rejects the candidate with `confirmation_not_fresh`. Supply disjoint cases across runs as well. Digest comparisons alone cannot detect partial overlap.
 
-Current coverage plans record `cohort_policy` as `run/1`. The verifier can reconstruct earlier unversioned coverage decisions for audit. It returns `installation_hold` and withholds any recommendation for those logs, even when a historical trial recorded a promotion.
+Current coverage plans record `cohort_policy` as `run/2`. The verifier preserves the result-based attempted rule for `run/1` and unversioned historical coverage logs, while `run/2` counts every dispatched candidate runner call, including a `None` result. The verifier can reconstruct earlier unversioned coverage decisions for audit. It returns `installation_hold` and withholds any recommendation for those logs, even when a historical trial recorded a promotion.
 
 The default run changes disposable workers only. If the operator explicitly requests system-wide trials on an enrolled, dedicated host, follow [Linux controller and recovery](HOST.md). The optional `--host-controls` path measures temporary, individually restored settings. A request to speed up inference alone does not authorize it. Never run an agent, model or skill as root or install the controller through this skill.
 
