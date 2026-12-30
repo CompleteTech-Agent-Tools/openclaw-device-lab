@@ -232,11 +232,13 @@ class Gate:
             return self.done[task]
         require(task in self.r.graph and task not in self.active, 'missing or cyclic task')
         self.active.add(task)
-        start = max((self.task(t) for t in self.r.graph[task]), default=EARLIEST)
-        rule = self.r.alias.get(task, task)
-        start = self.condition(rule, start)
-        end = self.p.need('task/' + task, 'ACCEPT', start)
-        self.active.remove(task)
+        try:
+            start = max((self.task(t) for t in self.r.graph[task]), default=EARLIEST)
+            rule = self.r.alias.get(task, task)
+            start = self.condition(rule, start)
+            end = self.p.need('task/' + task, 'ACCEPT', start)
+        finally:
+            self.active.remove(task)
         self.done[task] = end
         return end
 

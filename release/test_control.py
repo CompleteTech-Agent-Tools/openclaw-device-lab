@@ -59,6 +59,41 @@ class HistoricalIdentity(unittest.TestCase):
     def test_accepts_exact_120_seconds(self):
         self.audit(self.fixture())
 
+    def test_local_origin_evidence_must_be_printable_text(self):
+        bad_values = (
+            ['absent'], {'absent': True},
+            ['No local origin'], {'No local origin': True},
+            None, False, True, '\x00private-gitdir-sentinel',
+            '\x1fprivate-resolution-sentinel',
+            'private-gitdir-sentinel', 'private-resolution-sentinel',
+        )
+        for field in ('gitdir', 'remoteResolution'):
+            for value in bad_values:
+                fixture = self.fixture()
+                fixture[0]['local'][field] = copy.deepcopy(value)
+                with self.subTest(field=field, value=repr(value)), \
+                        self.assertRaises(Hold) as caught:
+                    self.audit(fixture)
+                self.assertNotIn('private-gitdir-sentinel', str(caught.exception))
+                self.assertNotIn('private-resolution-sentinel', str(caught.exception))
+
+            fixture = self.fixture()
+            del fixture[0]['local'][field]
+            with self.subTest(field=field, value='missing'), \
+                    self.assertRaises(Hold) as caught:
+                self.audit(fixture)
+            self.assertNotIn(field, str(caught.exception))
+
+    def test_local_origin_text_must_contain_its_existing_marker(self):
+        for field, value in (('gitdir', '/synthetic/private-gitdir-sentinel'),
+                             ('remoteResolution', 'private-resolution-sentinel')):
+            fixture = self.fixture()
+            fixture[0]['local'][field] = value
+            with self.subTest(field=field), self.assertRaises(Hold) as caught:
+                self.audit(fixture)
+            self.assertNotIn('private-gitdir-sentinel', str(caught.exception))
+            self.assertNotIn('private-resolution-sentinel', str(caught.exception))
+
     def test_rejects_equal_nonempty_or_nonlist_remote_refs_without_echoing(self):
         cases = (
             ('refs/heads/main', ['refs/heads/main']),
