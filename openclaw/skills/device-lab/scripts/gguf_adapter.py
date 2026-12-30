@@ -226,7 +226,12 @@ def measure(manifest, config, split, seed):
             try:
                 _need(len(scores) == vocab, 'unsupported_options')
                 numeric_scores = []
-                for score in scores:
+                # A logits row is meaningful only when each vocabulary token has
+                # a stable integer position.  Iteration alone is insufficient:
+                # sets (and other sized iterables) can have vocab entries but no
+                # token-index ordering.
+                for token_index in range(vocab):
+                    score = scores[token_index]
                     _need(isinstance(score, numbers.Real) and not isinstance(score, bool), 'unsupported_options')
                     value = float(score)
                     _need(math.isfinite(value), 'unsupported_options')
