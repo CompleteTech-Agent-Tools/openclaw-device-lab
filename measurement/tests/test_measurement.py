@@ -641,6 +641,61 @@ class ProjectionTests(Synthetic):
         f.complete(before={'lane': 'different'}, result=f.result(peak_bytes=700))
         self.assertEqual(f.view(f.review())['confirmed_frontier'], [2, 3, 4])
 
+    def test_optional_resources_are_projected_without_private_readings(self):
+        f = self.new('live')
+        f.complete(result=f.result(occupied_ns=2_000_000_000, peak_bytes=500))
+        omitted = (
+            ('engine_ns', None),
+            ('operator_ns', None),
+            ('peak_bytes', None),
+        )
+        for field, value in omitted:
+            resources = f.result(occupied_ns=1_000_000_000, peak_bytes=100)['result']['resources']
+            resources[field] = value
+            f.complete(result=f.result(**resources))
+
+        # Explicit zeroes are observations, and remain eligible under the same review.
+        f.complete(result=f.result(engine_ns=0, operator_ns=0, peak_bytes=0,
+                                   occupied_ns=2_000_000_000))
+        # Private counters span their integer domains without affecting the public view.
+        f.complete(result=f.result(energy_uj=2**64 - 1, energy_domain='synthetic',
+                                   temperature_mc=-(2**63), tokens=2**64 - 1))
+        f.complete(result=f.result(energy_uj=0, energy_domain='synthetic',
+                                   temperature_mc=2**63 - 1, tokens=0))
+
+        review = f.review()
+        view = f.view(review)
+        rows = view['history']
+        self.assertEqual([row['eligible'] for row in rows],
+                         [True, False, False, False, True, True, True])
+        self.assertEqual([row['peak_bytes'] for row in rows], [500, 100, 100, None, 0, 500, 500])
+        # Missing required counters on the apparently faster attempts cannot displace row 1.
+        self.assertEqual(view['confirmed_frontier'], [5])
+        for row in rows:
+            for private_field in ('energy_uj', 'energy_domain', 'temperature_mc', 'tokens',
+                                  'engine_ns', 'operator_ns'):
+                self.assertNotIn(private_field, row)
+
+        reopened = Journal(f.base, 'live')
+        self.assertEqual(reopened.project(review), f.j.project(review))
+
+        # Signed and unsigned one-past-the-limit values are rejected without moving the tip.
+        invalid = ({'temperature_mc': 2**63}, {'temperature_mc': -(2**63) - 1},
+                   {'energy_uj': 2**64}, {'tokens': 2**64}, {'peak_bytes': 2**64})
+        for change in invalid:
+            f.dispatch()
+            tip = f.j.verify()
+            resources = {'energy_uj': 0, 'energy_domain': 'synthetic'}
+            resources.update(change)
+            with self.subTest(change=change), self.assertRaises(Invalid):
+                f.send('after', f.result(**resources))
+            self.assertEqual(f.j.verify(), tip)
+            f.send('after', f.result())
+            f.restore()
+            f.send('grade', grade())
+            f.confirm()
+            f.close('retain')
+
     def test_valid_large_count_rebuilds_without_float_rounding(self):
         f = self.new()
         n = 2**63 - 1
