@@ -13,6 +13,38 @@ def _validate_index(index, requested):
             'invalid_device_index')
 
 
+def _probe_result(name, raw):
+    """Validate the complete worker envelope before recording any evidence."""
+    require(type(raw) is dict, 'probe_response')
+    require(type(raw.get('elapsed_ns')) is int and 0 < raw['elapsed_ns'] <= 2**63 - 1,
+            'probe_response')
+    outcome_keys = {'probe', 'error'} & set(raw)
+    require(len(outcome_keys) == 1, 'probe_response')
+    never_started = (raw.get('started') is False and
+                     raw.get('error') == 'unsupported_visibility' and
+                     raw.get('restored') in (None,))
+    if never_started:
+        require(set(raw) in ({'started', 'error', 'elapsed_ns'},
+                             {'started', 'error', 'elapsed_ns', 'restored'}),
+                'probe_response')
+        return {'error': 'unsupported_visibility'}, False
+
+    allowed = ({'restored', 'elapsed_ns', outcome}
+               for outcome in ('probe', 'error'))
+    allowed = tuple(allowed) + tuple(
+        {'started', 'restored', 'elapsed_ns', outcome}
+        for outcome in ('probe', 'error'))
+    require(set(raw) in allowed and raw.get('restored') is True and
+            ('started' not in raw or raw['started'] is True), 'probe_quarantine')
+    evidence = {'error': raw['error']} if 'error' in raw else raw['probe']
+    # This is the same validator routing.choose uses for replayed observations.
+    try:
+        routing._probe(name, evidence)
+    except (ValueError, TypeError, KeyError):
+        require(False, 'probe_response')
+    return evidence, True
+
+
 def prepare(base, space, mode, index, *, run, emit, deadline, build, state):
     """Planning has no runtime side effects. Only an authorized run supplies run()."""
     _, _, preview = routing.choose(base, space, mode)
@@ -26,13 +58,10 @@ def prepare(base, space, mode, index, *, run, emit, deadline, build, state):
             require(remaining > 0, 'probe_deadline')
             raw = run(dict(kind='probe', backend=name, device_index=index, build=build,
                            controls=state), min(15, remaining / 1_000_000_000))
-            never_started = (raw.get('started') is False and
-                             raw.get('error') == 'unsupported_visibility')
-            require(never_started or raw.get('restored') is True, 'probe_quarantine')
-            evidence = {'error': raw['error']} if 'error' in raw else raw['probe']
+            evidence, started = _probe_result(name, raw)
             probes[name] = evidence
             emit('probe_end', dict(backend=name, observation=evidence,
-                                  elapsed_ns=raw['elapsed_ns'], started=not never_started))
+                                  elapsed_ns=raw['elapsed_ns'], started=started))
     initial, filtered, decision = routing.choose(base, space, mode,
                                                  probes if run is not None else None)
     # Only engine alternatives are filtered. Preserve the original set for replay.

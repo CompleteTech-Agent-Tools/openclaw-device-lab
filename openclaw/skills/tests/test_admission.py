@@ -221,12 +221,80 @@ class AdmissionTests(unittest.TestCase):
                      'probe': self.good_probe('cuda')['probe']}):
             with self.subTest(raw=raw):
                 error, failed_events, failed_calls = exercise(raw)
-                self.assertEqual(error, 'probe_quarantine')
+                self.assertIn(error, {'probe_response', 'probe_quarantine'})
                 self.assertEqual(failed_events,
                                  [('probe_begin', {'backend': 'cuda', 'device_index': 1})])
                 self.assertEqual(failed_calls, [({'kind': 'probe', 'backend': 'cuda',
                                                   'device_index': 1, 'build': 'b',
                                                   'controls': {}}, 15.0)])
+
+    def test_prepare_quarantines_malformed_worker_replies_before_recording_or_dispatch(self):
+        base = {'engine': 'dense', 'batch': 1}
+        space = {'engine': ['dense', 'cuda-64', 'rocm-64'], 'batch': [1, 8]}
+        valid = {'restored': True, 'elapsed_ns': 5,
+                 'probe': self.good_probe('cuda')['probe']}
+        secret = 'untrusted-diagnostic-marker'
+        malformed = {
+            'contradictory started and refusal': dict(
+                started=True, error='unsupported_visibility', elapsed_ns=5,
+                restored=True, probe=self.good_probe('cuda')['probe']),
+            'contradictory started and restore': dict(
+                started=False, error='probe_failed', elapsed_ns=5,
+                restored=True, probe=self.good_probe('cuda')['probe']),
+            'missing elapsed': {'restored': True, 'probe': self.good_probe('cuda')['probe']},
+            'extra field': dict(valid, diagnostic=secret),
+            'mixed outcomes': dict(valid, error='probe_failed'),
+            'missing outcome': {'restored': True, 'elapsed_ns': 5},
+            'zero duration': dict(valid, elapsed_ns=0),
+            'negative duration': dict(valid, elapsed_ns=-1),
+            'boolean duration': dict(valid, elapsed_ns=True),
+            'float duration': dict(valid, elapsed_ns=5.0),
+            'invalid never started refusal': {
+                'started': False, 'error': 'unsupported_visibility', 'elapsed_ns': 5,
+                'restored': True, 'probe': self.good_probe('cuda')['probe']},
+        }
+
+        for label, reply in malformed.items():
+            with self.subTest(reply=label):
+                calls, emitted = [], []
+
+                def run(request, timeout):
+                    calls.append(copy.deepcopy(request))
+                    return copy.deepcopy(reply)
+
+                with patch.object(admission.time, 'monotonic_ns', return_value=0):
+                    with self.assertRaises(ValueError) as caught:
+                        admission.prepare(
+                            base, space, 'auto', 1, run=run,
+                            emit=lambda kind, data: emitted.append((kind, data)),
+                            deadline=10**12, build='b', state={})
+                self.assertIn(str(caught.exception), {'probe_response', 'probe_quarantine'})
+                self.assertNotIn(secret, str(caught.exception))
+                self.assertEqual([call['backend'] for call in calls], ['cuda'])
+                self.assertEqual([kind for kind, _ in emitted], ['probe_begin'])
+
+    def test_prepare_valid_probe_records_round_trip_before_next_backend(self):
+        base = {'engine': 'dense', 'batch': 1}
+        space = {'engine': ['dense', 'cuda-64', 'rocm-64'], 'batch': [1, 8]}
+        now = [100]
+        emitted, calls = [], []
+
+        def run(request, timeout):
+            calls.append(request['backend'])
+            now[0] += 1
+            return {'restored': True, 'elapsed_ns': 1,
+                    'probe': self.good_probe(request['backend'])['probe']}
+
+        with patch.object(admission.time, 'monotonic_ns', side_effect=lambda: now[0]):
+            initial, filtered, route = admission.prepare(
+                base, space, 'auto', 1, run=run,
+                emit=lambda kind, data: emitted.append((kind, data)),
+                deadline=10**12, build='b', state={})
+        self.assertEqual(calls, ['cuda', 'rocm'])
+        self.assertEqual([kind for kind, _ in emitted],
+                         ['probe_begin', 'probe_end', 'probe_begin', 'probe_end'])
+        header = {'route': route, 'plan': {'base': initial, 'space': filtered}}
+        admission.validate_route(header, emitted, [])
 
     def test_prepare_planning_does_not_consume_worker_budget(self):
         now = [123]
