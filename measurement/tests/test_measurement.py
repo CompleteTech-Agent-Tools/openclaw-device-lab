@@ -298,6 +298,82 @@ class RecoveryTests(Synthetic):
         f.action(resolved=treatment(4))
         self.assertEqual([r['stage'] for r in f.view()['history']], ['closed', 'dispatched'])
 
+    def test_history_rebuilds_global_ids_and_per_target_fences_after_reopen(self):
+        f = self.new()
+
+        def attempt(target, fence, lease_id, job_id, group):
+            f.begin(device_group=group)
+            f.request()
+            f.lease(target_id=target, fence=fence, lease_id=lease_id)
+            f.arm_snapshot()
+            f.action(job_id=job_id)
+            f.send('after', {**f.result(), 'outcome': 'failed', 'reason': 'synthetic-error'})
+            f.restore()
+            f.close('next_candidate')
+
+        attempt('target-a', 8, 'lease-a8', 'job-a8', 'group-a')
+        attempt('target-b', 2, 'lease-b2', 'job-b2', 'group-b')
+        attempt('target-max', 2**64 - 1, 'lease-max', 'job-max', 'group-max')
+        f.j = Journal(f.base, f.realm)  # Cold replay reconstructs all three indexes.
+
+        def rejected(send):
+            tip, projection = f.j.verify(), f.j.project()
+            with self.assertRaises(Invalid):
+                send()
+            self.assertEqual(f.j.verify(), tip)
+            self.assertEqual(f.j.project(), projection)
+
+        def prepare(group):
+            f.begin(device_group=group)
+            f.request()
+
+        # Equal and lower target-a fences remain invalid across changed boot,
+        # group and lease IDs; the same attempt can continue with a fresh fence.
+        prepare('group-new')
+        rejected(lambda: f.lease(target_id='target-a', fence=8, lease_id='lease-new',
+                                 boot_id='boot-new'))
+        f.lease(target_id='target-a', fence=9, lease_id='lease-a9', boot_id='boot-new')
+        f.arm_snapshot()
+        f.action(job_id='job-a9')
+        f.send('after', {**f.result(), 'outcome': 'failed', 'reason': 'synthetic-error'})
+        f.restore()
+        f.close('next_candidate')
+
+        prepare('group-other')
+        rejected(lambda: f.lease(target_id='target-a', fence=7, lease_id='lease-lower',
+                                 boot_id='boot-other'))
+        f.lease(target_id='target-a', fence=10, lease_id='lease-a10')
+        f.arm_snapshot()
+        rejected(lambda: f.action(job_id='job-a8'))
+        f.action(job_id='job-a10')
+        f.send('after', {**f.result(), 'outcome': 'failed', 'reason': 'synthetic-error'})
+        f.restore()
+        f.close('next_candidate')
+
+        # Each target has its own fence sequence, but lease and job IDs are
+        # journal-wide and cannot be recycled on target-b with a fresh fence.
+        prepare('group-b-new')
+        rejected(lambda: f.lease(target_id='target-b', fence=3, lease_id='lease-b2'))
+        f.lease(target_id='target-b', fence=3, lease_id='lease-b3')
+        f.arm_snapshot()
+        rejected(lambda: f.action(job_id='job-b2'))
+        f.action(job_id='job-b3')
+        f.send('after', {**f.result(), 'outcome': 'failed', 'reason': 'synthetic-error'})
+        f.restore()
+        f.close('next_candidate')
+
+        # U64 max is retained after replay; no larger fence can wrap and start
+        # this target again. An independent target still starts at fence one.
+        prepare('group-max-new')
+        rejected(lambda: f.lease(target_id='target-max', fence=0, lease_id='lease-max-zero'))
+        rejected(lambda: f.lease(target_id='target-max', fence=1, lease_id='lease-max-next'))
+        f.lease(target_id='target-fresh', fence=1, lease_id='lease-fresh')
+        f.arm_snapshot()
+        f.action(job_id='job-fresh')
+        f.send('after', {**f.result(), 'outcome': 'failed', 'reason': 'synthetic-error'})
+        f.restore()
+        f.close('stop')
+
 
 class ProjectionTests(Synthetic):
     def test_review_constructor_rejects_malformed_snapshots_without_changing_tip(self):
@@ -854,6 +930,61 @@ class ProjectionTests(Synthetic):
         f.complete(before={'lane': 'different'}, result=f.result(peak_bytes=700))
         self.assertEqual(f.view(f.review())['confirmed_frontier'], [2, 3, 4])
 
+    def test_optional_resources_are_projected_without_private_readings(self):
+        f = self.new('live')
+        f.complete(result=f.result(occupied_ns=2_000_000_000, peak_bytes=500))
+        omitted = (
+            ('engine_ns', None),
+            ('operator_ns', None),
+            ('peak_bytes', None),
+        )
+        for field, value in omitted:
+            resources = f.result(occupied_ns=1_000_000_000, peak_bytes=100)['result']['resources']
+            resources[field] = value
+            f.complete(result=f.result(**resources))
+
+        # Explicit zeroes are observations, and remain eligible under the same review.
+        f.complete(result=f.result(engine_ns=0, operator_ns=0, peak_bytes=0,
+                                   occupied_ns=2_000_000_000))
+        # Private counters span their integer domains without affecting the public view.
+        f.complete(result=f.result(energy_uj=2**64 - 1, energy_domain='synthetic',
+                                   temperature_mc=-(2**63), tokens=2**64 - 1))
+        f.complete(result=f.result(energy_uj=0, energy_domain='synthetic',
+                                   temperature_mc=2**63 - 1, tokens=0))
+
+        review = f.review()
+        view = f.view(review)
+        rows = view['history']
+        self.assertEqual([row['eligible'] for row in rows],
+                         [True, False, False, False, True, True, True])
+        self.assertEqual([row['peak_bytes'] for row in rows], [500, 100, 100, None, 0, 500, 500])
+        # Missing required counters on the apparently faster attempts cannot displace row 1.
+        self.assertEqual(view['confirmed_frontier'], [5])
+        for row in rows:
+            for private_field in ('energy_uj', 'energy_domain', 'temperature_mc', 'tokens',
+                                  'engine_ns', 'operator_ns'):
+                self.assertNotIn(private_field, row)
+
+        reopened = Journal(f.base, 'live')
+        self.assertEqual(reopened.project(review), f.j.project(review))
+
+        # Signed and unsigned one-past-the-limit values are rejected without moving the tip.
+        invalid = ({'temperature_mc': 2**63}, {'temperature_mc': -(2**63) - 1},
+                   {'energy_uj': 2**64}, {'tokens': 2**64}, {'peak_bytes': 2**64})
+        for change in invalid:
+            f.dispatch()
+            tip = f.j.verify()
+            resources = {'energy_uj': 0, 'energy_domain': 'synthetic'}
+            resources.update(change)
+            with self.subTest(change=change), self.assertRaises(Invalid):
+                f.send('after', f.result(**resources))
+            self.assertEqual(f.j.verify(), tip)
+            f.send('after', f.result())
+            f.restore()
+            f.send('grade', grade())
+            f.confirm()
+            f.close('retain')
+
     def test_valid_large_count_rebuilds_without_float_rounding(self):
         f = self.new()
         n = 2**63 - 1
@@ -939,3 +1070,64 @@ class ProjectionTests(Synthetic):
         reduced = replace(review, confirmations=frozenset(f.confirmations - {dominant_confirmation}))
         self.assertEqual(__import__('json').loads(reopened.project(reduced))['confirmed_frontier'], [1, 3])
         self.assertEqual((f.path / 'events.jsonl').read_bytes(), before)
+
+    def test_withdrawing_dominant_point_reprojects_one_cohort(self):
+        f = self.new('live')
+        f.j.put_raw(b'synthetic:leader-only-binding')
+
+        def complete(positive, occupied_ns, peak_bytes, *, binding=h('binding'), before=None):
+            f.begin(**(before or {}))
+            f.request()
+            f.lease()
+            f.arm_snapshot()
+            f.action(binding=binding)
+            f.send('after', f.result(occupied_ns=occupied_ns, peak_bytes=peak_bytes))
+            f.restore()
+            f.send('grade', grade(verified_positive=positive))
+            f.confirm()
+            f.close('retain')
+            return f.hashes['confirmation']
+
+        leader_confirmation = complete(10, 4_000_000_000, 100,
+                                       binding=h('leader-only-binding'))  # 150 units/minute
+        first_confirmation = complete(8, 4_000_000_000, 200)  # 120; more memory
+        second_confirmation = complete(6, 4_000_000_000, 150)  # 90; less memory
+        complete(5, 4_000_000_000, 250)  # dominated by either alternative
+        complete(1, 4_000_000_000, 500,
+                 before={'device_group': 'independent-group'})
+
+        review = f.review()
+        self.assertEqual(f.view(review)['confirmed_frontier'], [1, 5])
+        tip = f.j.verify()
+        original_bytes = (f.path / 'events.jsonl').read_bytes()
+        records = f.j.records()
+
+        # Missing approval is distinct from a revoked commitment in history.
+        without_leader_approval = replace(
+            review, confirmations=frozenset(review.confirmations - {leader_confirmation}))
+        approval_view = json.loads(f.j.project(without_leader_approval))
+        self.assertEqual(approval_view['confirmed_frontier'], [2, 3, 5])
+        self.assertEqual(approval_view['history'][0]['eligible'], False)
+        self.assertEqual(approval_view['history'][0]['revoked'], False)
+
+        leader_binding = h('leader-only-binding')
+        revoked_leader = replace(review, revoked=frozenset([leader_binding]))
+        revoked_view = json.loads(f.j.project(revoked_leader))
+        self.assertEqual(revoked_view['confirmed_frontier'], [2, 3, 5])
+        self.assertEqual(revoked_view['history'][0]['eligible'], False)
+        self.assertEqual(revoked_view['history'][0]['revoked'], True)
+
+        without_first_alternative = replace(
+            review, confirmations=frozenset(
+                review.confirmations - {leader_confirmation, first_confirmation}))
+        self.assertEqual(json.loads(f.j.project(without_first_alternative))['confirmed_frontier'], [3, 5])
+        self.assertIn(second_confirmation, review.confirmations)
+
+        reopened = Journal(f.base, 'live')
+        self.assertEqual(reopened.verify(), tip)
+        self.assertEqual(json.loads(reopened.project(without_leader_approval))['confirmed_frontier'],
+                         [2, 3, 5])
+        self.assertEqual((f.path / 'events.jsonl').read_bytes(), original_bytes)
+        self.assertEqual(reopened.records(), records)
+        self.assertEqual(json.loads(reopened.project(review))['confirmed_frontier'], [1, 5])
+        self.assertEqual((f.path / 'events.jsonl').read_bytes(), original_bytes)
