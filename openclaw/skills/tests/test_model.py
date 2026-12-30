@@ -153,6 +153,76 @@ class ModelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             model.private_measure(manifest, base, 'confirm-2', 101)
 
+    def test_private_first_highest_occurrences_and_packing(self):
+        # Rows are distinct and nonzero. Each case uses its own feature bag so
+        # the expected scores can be calculated directly from these entries.
+        weights = [[0] * model.FEATURES for _ in range(model.CLASSES)]
+        values = {
+            0: (-1, 2, -2, 2),       # tied winner: class 1 beats class 3
+            1: (0, 0, 0, 0),         # four-way tie, first index wins
+            2: (-1, -2, -3, -4),    # every score is negative; class 0 wins
+            3: (0, 3, 1, 0),        # separate case bags
+            4: (0, 0, 0, 2),
+            5: (0, 2, 0, 0),
+            6: (0, 1, 0, 3),        # repeating this token changes the winner
+            model.FEATURES - 1: (-1, 2, -2, 2),  # highest supported feature
+        }
+        for feature, column in values.items():
+            for label, value in enumerate(column):
+                weights[label][feature] = value
+        cases = [
+            {'tokens': [model.FEATURES - 1], 'label': 1},
+            {'tokens': [1], 'label': 0},
+            {'tokens': [2], 'label': 0},
+            {'tokens': [3, 4], 'label': 1},
+            {'tokens': [5, 6, 6], 'label': 3},
+        ]
+        manifest = {'schema': 'device-lab/linear/1', 'weights': weights,
+                    'cases': {'baseline': cases, 'dev': [
+                        {'tokens': [10], 'label': 0}]}}
+        base, _ = model.private_plan(manifest)
+        expected = [1, 0, 0, 1, 3]
+        # These wrong labels make the tie rules observable: selecting the
+        # later tied class or ignoring token multiplicity fails the assertions.
+        wrong = [3, 1, 2, 3, 1]
+        self.assertNotEqual(expected, wrong)
+        self.assertEqual([max(range(model.CLASSES), key=lambda c: sum(
+            weights[c][token] for token in case['tokens'])) for case in cases], expected)
+
+        reference = model.private_measure(manifest, {**base, 'batch': 32}, 'baseline', 17)
+        self.assertEqual(reference['correct'], len(expected))
+        self.assertEqual(reference['total'], len(expected))
+        deliberately_wrong = copy.deepcopy(manifest)
+        for case, label in zip(deliberately_wrong['cases']['baseline'], [0, 3, 1, 3, 1]):
+            case['label'] = label
+        wrong_result = model.private_measure(deliberately_wrong, {**base, 'batch': 32},
+                                             'baseline', 17)
+        self.assertEqual(wrong_result['correct'], 0)
+        self.assertEqual(wrong_result['total'], len(expected))
+        self.assertEqual(reference['case_digest'], model.private_measure(
+            manifest, {**base, 'engine': 'sparse', 'precision': 'int4', 'batch': 1},
+            'baseline', 101)['case_digest'])
+        for engine in ('dense', 'sparse'):
+            for precision in ('i16', 'int8', 'int4'):
+                result = model.private_measure(manifest, {**base, 'engine': engine,
+                                                          'precision': precision,
+                                                          'batch': 32}, 'baseline', 29)
+                with self.subTest(engine=engine, precision=precision):
+                    self.assertEqual(result['correct'], len(expected))
+                    self.assertEqual(result['total'], len(expected))
+                    self.assertEqual(result['case_digest'], reference['case_digest'])
+
+        # Exercise the signed representation boundaries independently of the
+        # manifest's narrower, documented weight range.
+        extremes = [[-32768] * model.FEATURES, [32767] * model.FEATURES,
+                    [-128] * model.FEATURES, [127] * model.FEATURES]
+        for precision, matrix in (('i16', extremes[:2]), ('int8', extremes[2:])):
+            padded = matrix + [[0] * model.FEATURES for _ in range(model.CLASSES - len(matrix))]
+            self.assertEqual(model._unpack(model._pack(padded, precision), precision), padded)
+        nibble = [[-8] * model.FEATURES, [7] * model.FEATURES,
+                  [0] * model.FEATURES, [1] * model.FEATURES]
+        self.assertEqual(model._unpack(model._pack(nibble, 'int4'), 'int4'), nibble)
+
     def test_operator_manifest_rejections(self):
         weights = [[0] * model.FEATURES for _ in range(4)]
         for i in range(4):
