@@ -99,6 +99,42 @@ class Checker(unittest.TestCase):
         with self.assertRaisesRegex(Hold, reason or '.'):
             self.check(stage)
 
+    def complete_survey(self, previous=None, attempt='attempt', omit_reconciled=False):
+        """Build a complete, timestamp-ordered synthetic action receipt set."""
+        self.select('action', 'survey', previous=previous,
+                    attempt=h(attempt))
+        self.tasks('ballot')
+        self.add('evidence/eligible', issued='2001-01-01T00:00:00Z')
+        self.check()
+        self.add('task/' + self.roles['certificate'], issued='2001-01-02T00:00:00Z')
+        self.add('decision/certificate', issued='2001-01-03T00:00:00Z')
+        self.check('certify')
+        self.add('task/' + self.roles['readiness'], issued='2001-01-04T00:00:00Z')
+        self.add('decision/readiness', issued='2001-01-05T00:00:00Z')
+        self.check('ready')
+        if previous is not None and not omit_reconciled:
+            self.add('previous/reconciled', issued='2001-01-06T00:00:00Z')
+        self.add('action/explicit-grant', issued='2001-01-07T00:00:00Z')
+        self.add('action/attempt', issued='2001-01-08T00:00:00Z')
+        self.add('task/' + self.roles['execution'], issued='2001-01-10T00:00:00Z')
+        self.add('decision/execution', issued='2001-01-11T00:00:00Z')
+        self.add('post/survey/filed', issued='2001-01-09T00:00:00Z')
+
+    def rebind_survey(self, old_data, stale=None, omit_reconciled=False):
+        """Re-pin all receipts to this selection, optionally retaining one old proof."""
+        self.data = {}
+        self.catalog['receipts'] = {}
+        for key, proof in old_data.items():
+            if key == 'previous/reconciled' and omit_reconciled:
+                continue
+            if key == stale:
+                self.data[key] = proof
+                self.catalog['receipts'][key] = sha(encode(proof))
+            else:
+                self.add(key, issued=proof['issued'], expires=proof['expires'],
+                         verdict=proof['verdict'], evidence=proof['evidence'],
+                         review=proof['review'])
+
     def portable(self):
         self.tasks('root', 'middle', 'portable')
         for k in ('branch', 'package', 'installation'):
@@ -247,6 +283,55 @@ class Checker(unittest.TestCase):
         self.add('task/' + self.roles['execution'], issued='2001-03-11T00:00:00Z')
         self.add('decision/execution', issued='2001-03-12T00:00:00Z')
         self.check('post')
+
+    def test_retry_selection_rebinds_every_receipt(self):
+        # A first attempt has no previous identifier and can finish normally.
+        self.complete_survey()
+        self.check('post')
+        first = copy.deepcopy(self.data)
+
+        # Changing only the previous identifier creates a retry selection.
+        self.complete_survey(previous=h('previous'), attempt='attempt')
+        self.rebind_survey(first)
+        self.add('previous/reconciled', issued='2001-01-06T00:00:00Z')
+        self.check('post')
+        retry = copy.deepcopy(self.data)
+
+        # Changing only the current identifier keeps the previous attempt.
+        self.select('action', 'survey', previous=h('previous'), attempt=h('attempt-next'))
+        self.rebind_survey(retry)
+        self.check('post')
+
+        # A retry without reconciliation remains usable through readiness.
+        self.select('action', 'survey', previous=h('previous'), attempt=h('attempt-next'))
+        self.rebind_survey(retry, omit_reconciled=True)
+        self.check('ready')
+        self.held('execute', reason='missing or unverified')
+
+        # Gate rejects a retry whose current and previous identifiers coincide.
+        self.select('action', 'survey', previous=h('same-attempt'), attempt=h('same-attempt'))
+        with self.assertRaises(Hold):
+            self.check('ready')
+
+    def test_stale_retry_receipts_are_rejected_at_their_own_stage(self):
+        self.complete_survey(previous=h('previous-old'), attempt='attempt-old')
+        old = copy.deepcopy(self.data)
+
+        for key, boundary, prior in (
+                ('previous/reconciled', 'execute', 'ready'),
+                ('action/explicit-grant', 'execute', 'ready'),
+                ('action/attempt', 'post', 'execute'),
+                ('post/survey/filed', 'post', 'execute')):
+            with self.subTest(key=key):
+                # Keep the previous identifier and change only the current one.
+                self.select('action', 'survey', previous=h('previous-old'),
+                            attempt=h('attempt-new'))
+                stale = old[key]
+                self.rebind_survey(old, stale=key)
+                self.assertEqual(self.catalog['receipts'][key], sha(encode(stale)))
+                self.assertNotEqual(stale['binding'], self.catalog['selection'])
+                self.check(prior)
+                self.held(boundary, reason='wrong branch')
 
     def test_receipt_time_boundaries(self):
         self.select('action', 'survey')
