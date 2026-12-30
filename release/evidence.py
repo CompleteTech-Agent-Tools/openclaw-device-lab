@@ -8,14 +8,16 @@ from routes import Routes, ordered
 
 
 def identity(dest, ready, intent, turn, accepted):
-    require(ready == intent['recheck'] and ready['oc'] == turn['id'] == intent['oc'] and
+    require(encode(ready) == encode(intent['recheck']) and ready['oc'] == turn['id'] == intent['oc'] and
             ready['scope'] == intent['scope'] and ready['emptyLocal'] is True)
     current, old, local = dest['current'], dest['preserved'], dest['local']
     require(encode(current) == encode(ready['destination']) and
+            type(old['id']) is int and type(ready['original']) is int and type(current['id']) is int and
             old['id'] == ready['original'] != current['id'] and
             old['full_name'] == current['full_name'] + '-2' and
             old['private'] is True and old['verifiedByNameAndId'] is True)
-    require(dest['orgID'] == intent['owner'] and type(intent['owner']) is int and
+    require(type(dest['orgID']) is int and type(intent['owner']) is int and
+            dest['orgID'] == intent['owner'] and
             current['full_name'].split('/')[0] == dest['organization'] and
             type(current['id']) is int and current['verifiedByNameAndId'] is True and
             current['private'] is True and current['visibility'] == 'private' and
@@ -27,7 +29,8 @@ def identity(dest, ready, intent, turn, accepted):
     require(current['matchingRefs'] == 'Git Repository is empty.' and
             current['clone_url'] == current['intendedFetch'] == current['intendedPush'] ==
             'https://github.com/' + current['full_name'] + '.git')
-    require(local['ownerMatches'] is True and local['existingEntries'] == 0 and
+    require(local['ownerMatches'] is True and type(local['existingEntries']) is int and
+            local['existingEntries'] == 0 and
             'absent' in local['gitdir'] and 'No local origin' in local['remoteResolution'])
     seen, started = utc(ready['observed']), utc(intent['recorded'])
     require(accepted <= utc(dest['start']) <= utc(dest['end']) <= seen <= started <= now()
