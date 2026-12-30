@@ -227,6 +227,131 @@ print(json.dumps({'received':len(payload['v']), 'private':os.getcwd()==os.enviro
         self.assertEqual(r['error'], 'unexpected_stderr')
         self.assertNotIn('private', str(r))
 
+    def test_worker_exit_deadline_uses_original_absolute_limit(self):
+        """EOF does not reset the deadline while the worker's exit is pending."""
+        class Stream:
+            def __init__(self, fd):
+                self.fd = fd
+                self.closed = False
+            def fileno(self):
+                return self.fd
+            def close(self):
+                self.closed = True
+
+        class Process:
+            pid = 424242
+            args = ['fake-worker']
+            returncode = None
+            def __init__(self):
+                self.stdin, self.stdout, self.stderr = (Stream(11), Stream(12), Stream(13))
+            def wait(self, timeout=None):
+                return 0
+
+        class Selector:
+            def __init__(self, clock):
+                self.clock = clock
+                self.map = {}
+                self.round = 0
+            def __enter__(self): return self
+            def __exit__(self, *_args): pass
+            def register(self, stream, _event, data): self.map[stream.fd] = (stream, data)
+            def unregister(self, stream): self.map.pop(stream.fd, None)
+            def get_map(self): return self.map
+            def select(self, _timeout=None):
+                self.round += 1
+                # First readiness writes stdin and supplies the response. The
+                # next read readiness reports EOF while still inside the
+                # original deadline. The pause is injected in the subsequent
+                # clock read between remaining-time calculation and polling.
+                if self.round == 1:
+                    return [(SimpleNamespace(fileobj=s, data=d), None)
+                            for s, d in tuple(self.map.values())]
+                self.clock[0] = 0.5
+                return [(SimpleNamespace(fileobj=s, data=d), None)
+                        for s, d in tuple(self.map.values()) if d in ('out', 'err')]
+
+        payload = {'backend': 'cpu'}
+        encoded = json.dumps(payload, separators=(',', ':')).encode()
+        wire = b'{"late_valid":true}'
+
+        def run(exit_poll, pause_at=1.25, cleanup_failure=False):
+            clock = [0.0]
+            ns = [0]
+            proc = Process()
+            proc.wait = lambda timeout=None: ns.__setitem__(0, ns[0] + 300)
+            selector = Selector(clock)
+            reads = {12: [wire, b''], 13: [b'']}
+            polls = [0]
+            def waitid(*_args):
+                polls[0] += 1
+                if callable(exit_poll):
+                    return exit_poll(polls[0])
+                return exit_poll
+            def mono_ns():
+                return ns[0]
+            mono_calls = [0]
+            def monotonic():
+                mono_calls[0] += 1
+                if mono_calls[0] == 4 and pause_at is not None:
+                    clock[0] = pause_at
+                return clock[0]
+            def read(fd, _size): return reads[fd].pop(0)
+            def write(_fd, data): return len(data)
+            parent_state = (patch.object(tuning, 'parent_state',
+                                         side_effect=[{'same': True}, OSError('cleanup')])
+                            if cleanup_failure else
+                            patch.object(tuning, 'parent_state', return_value={'same': True}))
+            with parent_state, \
+                 patch.object(tuning.subprocess, 'Popen', return_value=proc), \
+                 patch.object(tuning.selectors, 'DefaultSelector', return_value=selector), \
+                 patch.object(tuning.os, 'set_blocking'), \
+                 patch.object(tuning.os, 'write', side_effect=write), \
+                 patch.object(tuning.os, 'read', side_effect=read), \
+                 patch.object(tuning.os, 'waitid', side_effect=waitid), \
+                 patch.object(tuning, '_kill_group'), \
+                 patch.object(tuning, '_group_gone', return_value=True), \
+                 patch.object(tuning.time, 'monotonic_ns', side_effect=mono_ns), \
+                 patch.object(tuning.time, 'monotonic', side_effect=monotonic), \
+                 patch.object(tuning.time, 'sleep',
+                              side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay)):
+                result = self.invoke_fake('', timeout=1, payload=payload)
+            return result, polls[0]
+
+        # Even a valid JSON reply and immediately available exit are late when
+        # first observed after EOF has crossed the absolute deadline.
+        late_exit = SimpleNamespace(si_code=os.CLD_EXITED, si_status=0)
+        result, polls = run(late_exit)
+        self.assertEqual(polls, 1)
+        self.assertEqual(result['error'], 'timeout')
+        self.assertNotIn('late_valid', result)
+
+        # An exit observed before the limit may still return its response.
+        result, polls = run(late_exit, pause_at=None)
+        self.assertEqual(polls, 1)
+        self.assertTrue(result['restored'], result)
+        self.assertTrue(result['late_valid'])
+
+        # Equality is expired too; the reply cannot win a tie with deadline.
+        result, polls = run(late_exit, pause_at=1.0)
+        self.assertEqual(polls, 1)
+        self.assertEqual(result['error'], 'timeout')
+
+        # Pending exit polls remain bounded by the original deadline.
+        def pending_then_exit(count):
+            if count < 4:
+                return None
+            return late_exit
+        result, polls = run(pending_then_exit)
+        self.assertGreater(polls, 0)
+        self.assertEqual(result['error'], 'timeout')
+
+        # Cleanup failure masks the worker result, and elapsed includes the
+        # controlled time spent reaping during cleanup.
+        result, _polls = run(late_exit, pause_at=None, cleanup_failure=True)
+        self.assertEqual(result['error'], 'cleanup_unverified')
+        self.assertFalse(result['restored'])
+        self.assertGreaterEqual(result['elapsed_ns'], 300)
+
     def test_worker_rejects_ambiguous_or_out_of_contract_json(self):
         outputs = [
             # Conflicting top-level score values must not silently select one.
