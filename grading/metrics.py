@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 from fractions import Fraction
 import json
+from math import gcd
 
 from measurement import canonical
 
@@ -213,6 +214,8 @@ def encode_report(report):
             raise ValueError(f'invalid {label}')
         if -2**63 <= value[0] < 0:
             raise ValueError(f'invalid {label}')
+        if gcd(abs(value[0]), value[1]) != 1:
+            raise ValueError(f'invalid {label}')
 
     def accuracy(value, label):
         exact_keys(value, ('cases', 'correct', 'accuracy'), label)
@@ -273,7 +276,7 @@ def encode_report(report):
         # denominators fits in 190 bits. The numerator can have either sign.
         if (type(delta) is not list or len(delta) != 2
                 or not all(type(n) is int and n.bit_length() <= 190 for n in delta)
-                or delta[1] <= 0):
+                or delta[1] <= 0 or gcd(abs(delta[0]), delta[1]) != 1):
             raise ValueError('invalid rate difference')
         return fields
 
