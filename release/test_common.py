@@ -1,4 +1,6 @@
-"""Private JSON exports stay within the release reader's byte limit."""
+"""Exercise private JSON export limits and fail-closed decoding."""
+import contextlib
+import io
 import os
 import tempfile
 import unittest
@@ -56,6 +58,81 @@ class PrivateExportTests(unittest.TestCase):
         with patch.object(common, 'MAX_FILE_BYTES', len(raw) - 1):
             with self.assertRaises(common.Hold):
                 common.load(path, common.sha(raw))
+
+    def test_decoder_rejects_malformed_json_with_independent_pins(self):
+        malformed = (
+            ('duplicate root key', b'{"a":1,"a":2}', common.Hold),
+            ('escaped duplicate root key', b'{"a":1,"\\u0061":2}', common.Hold),
+            ('duplicate receipt key', b'{"receipt":{"id":1,"id":2}}', common.Hold),
+            ('escaped duplicate receipt key', b'{"receipt":{"id":1,"\\u0069d":2}}', common.Hold),
+            ('invalid UTF-8', b'{"value":"private-\xff"}', UnicodeError),
+            ('unpaired surrogate', b'{"value":"\\ud800"}', UnicodeError),
+            ('NaN', b'{"value":NaN}', common.Hold),
+            ('positive infinity', b'{"value":Infinity}', common.Hold),
+            ('negative infinity', b'{"value":-Infinity}', common.Hold),
+            ('numeric overflow', b'{"value":1e9999}', common.Hold),
+        )
+        for label, raw, exception in malformed:
+            with self.subTest(case=label):
+                path = self.root / f'{label.replace(" ", "-")}.json'
+                path.write_bytes(raw)
+                with self.assertRaises(exception):
+                    common.load(path, common.sha(raw))
+
+    def test_wrong_pin_stops_before_decoding(self):
+        path = self.root / 'wrong-pin.json'
+        raw = b'{"value":"private-\\ud800"}'
+        path.write_bytes(raw)
+        with patch.object(common, 'decode', side_effect=AssertionError('decoder was called')):
+            with self.assertRaisesRegex(common.Hold, 'external fingerprint mismatch'):
+                common.load(path, '0' * 64)
+
+    def test_whitespace_and_newline_changes_need_new_pins(self):
+        original = b'{"value":1}'
+        variants = (b'{ "value":1}', b'{"value":1}\n')
+        path = self.root / 'pin-bytes.json'
+        original_pin = common.sha(original)
+        for index, raw in enumerate(variants):
+            with self.subTest(raw=raw):
+                path.write_bytes(raw)
+                self.assertNotEqual(common.sha(raw), original_pin)
+                with self.assertRaisesRegex(common.Hold, 'external fingerprint mismatch'):
+                    common.load(path, original_pin)
+                self.assertEqual(common.load(path, common.sha(raw)), {'value': 1})
+
+    def test_valid_multilingual_escaped_text_and_finite_number(self):
+        raw = (b'{"escaped":"quote: \\\" slash: \\\\ newline: \\n tab: \\t",'
+               b'"number":1.25,"text":"caf\xc3\xa9 \xe9\x9b\xaa"}')
+        path = self.root / 'valid.json'
+        path.write_bytes(raw)
+        self.assertEqual(common.load(path, common.sha(raw)), {
+            'escaped': 'quote: " slash: \\ newline: \n tab: \t',
+            'number': 1.25,
+            'text': 'café 雪',
+        })
+
+    def test_cli_holds_on_malformed_private_data_without_disclosure(self):
+        cases = (
+            ('duplicate', b'{"secret-value":"hidden","x":1,"x":2}'),
+            ('utf8', b'{"secret-value":"hidden-\xff"}'),
+            ('surrogate', b'{"secret-value":"\\ud800"}'),
+        )
+        for label, raw in cases:
+            with self.subTest(case=label):
+                path = self.root / f'private-{label}.json'
+                path.write_bytes(raw)
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit) as raised:
+                        common.cli(lambda: common.load(path, common.sha(raw)))
+                self.assertEqual(stdout.getvalue(), '')
+                message = str(raised.exception.code)
+                self.assertTrue(message.startswith('HOLD: '), message)
+                self.assertNotIn('Traceback', message)
+                self.assertNotIn('hidden', message)
+                self.assertNotIn(str(path), message)
+                self.assertEqual(stderr.getvalue(), '')
 
 
 if __name__ == '__main__':
