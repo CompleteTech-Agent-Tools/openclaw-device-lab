@@ -111,8 +111,11 @@ retain their original sensitive-path exclusions. They cannot certify a
 published checkout or grant permission to publish.
 
 Never rerun bootstrap, import history again or initialize another repository.
-The ledger, event encoding, replay, external head and single-writer discipline
-are unchanged. For **every** acceptance the operator independently checks the
+New decision events store the checked verdict with its bound root plan, so
+replay keeps the same ancestry after later verdicts. Journals containing these
+events require this ledger version; older ledger versions do not understand
+the bound decision envelope. External head and single-writer discipline are
+unchanged. For **every** acceptance the operator independently checks the
 reviewer's actual model family against the author's, including provider aliases;
 different strings do not establish independence. No physical/device authority
 is available. Author acceptance and separate release-control review are both

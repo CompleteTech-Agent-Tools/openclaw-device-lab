@@ -470,23 +470,21 @@ os._exit(73)'''
             log.apply('decision', 2, review_decision)
             decided_head = log.head
 
-        # Preserve main's binding for a decision already recorded on this
-        # legacy writer, even though the new index keeps its reservation kind.
+        # Bind a new decision to the legacy writer's cached reservation kind,
+        # even though an earlier verdict would make the legacy inference differ.
         writer_decision = dict(target=number(3), digest=h('stable-writer:response'),
                                review=number(4), reviewDigest=h('stable-descendant-review:response'),
-                               verdict='ACCEPT', appliesTo='Z90',
+                               verdict='ACCEPT', appliesTo='Z92',
                                operatorChecks='synthetic descendant review',
                                time='2001-01-01T00:00:09Z')
         with journal(db, head=decided_head, write=True) as log:
-            # This is the exact event shape accepted by main: the earlier
-            # verdict makes the legacy writer look like a correction.
             log.append('decision', dict(id=number(4), value=writer_decision))
             reviewed_head = log.head
 
         with sqlite3.connect(db) as connection:
             stored = decode(connection.execute(
                 "SELECT body FROM events WHERE op='decision' AND ref=4").fetchone()[0].encode())
-        self.assertEqual(stored, writer_decision)
+        self.assertEqual(stored, {'decision': writer_decision, 'boundPlan': 'Z92'})
 
         with journal(db, head=reviewed_head) as log:
             self.assertEqual(log.index()['entries'][2]['kind'], 'turn')
