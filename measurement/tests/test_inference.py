@@ -118,6 +118,71 @@ class PairTests(unittest.TestCase):
                 self.assertEqual(r['support'], dict(status=status, backend=None, reasons=reasons))
         self.held(fixture(accel_probe='wrong'), 'candidate_observed_profile_mismatch')
 
+    def test_mixed_support_failures_are_insufficient_in_requested_then_cpu_order(self):
+        # Both requested and fallback profiles can fail for different reasons.
+        # Missing either probe commitment is incomplete evidence; it must win
+        # over an incompatible answer from the other profile.
+        cases = [
+            ('accelerator incompatible, CPU profile absent', 'wrong', 'absent',
+             'insufficient_evidence', ['requested_incompatible_probe', 'cpu_profile_missing']),
+            ('accelerator absent, CPU incompatible', 'absent', 'wrong',
+             'insufficient_evidence', ['requested_profile_missing', 'cpu_incompatible_probe']),
+            ('accelerator incompatible, CPU capture absent', 'wrong', 'missing',
+             'insufficient_evidence', ['requested_incompatible_probe', 'cpu_probe_missing']),
+            ('accelerator capture absent, CPU incompatible', 'missing', 'wrong',
+             'insufficient_evidence', ['requested_probe_missing', 'cpu_incompatible_probe']),
+        ]
+        for label, accelerator_probe, cpu_probe, status, reasons in cases:
+            with self.subTest(case=label):
+                p = fixture(accel_probe=accelerator_probe, cpu_probe=cpu_probe)
+                p = self.rebind(p, candidate_setting=None)
+                result = self.held(p, 'no_qualified_candidate_profile')
+                self.assertEqual(result['support'], {
+                    'status': status, 'backend': None, 'reasons': reasons})
+
+        # An absent answer is distinct from an absent capture: each remaining
+        # field stays populated and therefore identifies the same incomplete
+        # probe state without making the profile itself disappear.
+        for missing_field in ('probe_capture_sha256', 'probe_answer_sha256'):
+            with self.subTest(cpu_missing_field=missing_field):
+                p = fixture(accel_probe='wrong')
+                cpu = next(row for row in p['capability']['profiles']
+                           if (row['backend'], row['batch']) == ('cpu', 2))
+                cpu[missing_field] = None
+                self.assertIsNotNone(cpu['probe_answer_sha256' if missing_field == 'probe_capture_sha256'
+                                       else 'probe_capture_sha256'])
+                p = self.rebind(p, candidate_setting=('cpu', 2))
+                result = self.held(p, 'no_qualified_candidate_profile')
+                self.assertEqual(result['support'], {
+                    'status': 'insufficient_evidence', 'backend': None,
+                    'reasons': ['requested_incompatible_probe', 'cpu_probe_missing']})
+
+        # Unknown backends are unsupported even when a matching profile is
+        # supplied; a missing CPU probe still makes the combined result
+        # insufficient evidence and preserves the reason order.
+        p = fixture(requested='novel', accelerator='novel', accel_probe='match', cpu_probe='missing')
+        p = self.rebind(p, candidate_setting=('cpu', 2))
+        result = self.held(p, 'no_qualified_candidate_profile')
+        self.assertEqual(result['support'], {
+            'status': 'insufficient_evidence', 'backend': None,
+            'reasons': ['requested_unknown_backend', 'cpu_probe_missing']})
+
+    def test_cpu_failure_has_no_fallback_reason_and_same_batch_fallback_succeeds(self):
+        p = fixture(requested='cpu', accelerator=None, cpu_probe='missing')
+        p = self.rebind(p, candidate_setting=('cpu', 2))
+        result = self.held(p, 'no_qualified_candidate_profile')
+        self.assertEqual(result['support'], {
+            'status': 'insufficient_evidence', 'backend': None,
+            'reasons': ['requested_probe_missing']})
+
+        p = fixture(requested='cuda', accelerator=None, observed='cpu')
+        p = self.rebind(p, candidate_setting=('cpu', 2))
+        result = verify(p)
+        self.assertEqual(result['support'], {
+            'status': 'cpu_fallback', 'backend': 'cpu',
+            'reasons': ['requested_profile_missing', 'cpu_probe_match']})
+        self.assertEqual(result['decision'], 'prefer_candidate')
+
     def test_probe_answer_and_capture_are_independently_required(self):
         for missing in ('probe_answer_sha256', 'probe_capture_sha256'):
             with self.subTest(missing=missing):
