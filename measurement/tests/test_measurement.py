@@ -553,6 +553,73 @@ class ProjectionTests(Synthetic):
         self.assertEqual(f.view(f.review())['confirmed_frontier'], [1])
         self.assertEqual(Journal(f.base, 'live').verify(), f.last)
 
+    def test_historical_event_retries_do_not_replay_superseded_transitions(self):
+        f = self.new('live')
+        f.complete()
+        original = {record['event']['kind']: record
+                    for record in f.j.records() if record['event']['kind'] in
+                    ('grade', 'confirmation', 'next_decision')}
+        correction = {'reason': 'regrade', 'supersedes': original['grade']['digest'],
+                      'grade': grade(verified_positive=4, proof=h('corrected'))}
+        f.send('correction', correction)
+        replacement_grade = f.last
+        # The corrected grade is followed by a fresh confirmation and disposition.
+        f.send('confirmation', {'grade': replacement_grade, 'status': 'unconfirmed',
+                                'long_run': None, 'proof': h('confirm')})
+        f.close('stop')
+
+        # A second attempt advances the global history while the first remains closed.
+        f.begin()
+        f.send('decision', decision('abstain'))
+        f.send('after', empty('no_run'))
+        f.close()
+        journal = Journal(f.base, 'live')
+        records_before = journal.records()
+        projection_before = journal.project()
+        pinned_tip = journal.verify()
+
+        for kind in ('grade', 'confirmation', 'next_decision'):
+            with self.subTest(kind=kind):
+                old_event = original[kind]['event']
+                self.assertEqual(journal.append(old_event), original[kind]['digest'])
+        self.assertEqual(journal.records(), records_before)
+        self.assertEqual(journal.project(), projection_before)
+        self.assertEqual(journal.verify(expected_tip=pinned_tip), pinned_tip)
+
+        old_grade = original['grade']['event']
+        conflicts = (
+            {**old_grade, 'cause': h('different-cause')},
+            {**old_grade, 'producer': 'synthetic-other-grader'},
+            {**old_grade, 'data': {**old_grade['data'], 'proof': h('other-grade-proof')}},
+            {**old_grade, 'measurement_id': 'm999'},
+        )
+        for candidate in conflicts:
+            with self.subTest(conflict=next(key for key in
+                                           ('cause', 'producer', 'data', 'measurement_id')
+                                           if candidate[key] != old_grade[key])):
+                validate(candidate)
+                with self.assertRaises(Invalid):
+                    journal.append(candidate)
+                self.assertEqual(journal.records(), records_before)
+                self.assertEqual(journal.project(), projection_before)
+                self.assertEqual(journal.verify(expected_tip=pinned_tip), pinned_tip)
+
+        history = journal.records()
+        for kind in ('grade', 'confirmation', 'next_decision'):
+            event_id = original[kind]['event']['event_id']
+            self.assertEqual(sum(r['event']['event_id'] == event_id for r in history), 1)
+        current = next(row for row in json.loads(projection_before)['history']
+                       if row['ordinal'] == 1)
+        self.assertEqual(current['reported_confirmation'], 'unconfirmed')
+        self.assertEqual(current['next_decision'], 'stop')
+
+        # A new valid attempt can still append after the idempotent and refused retries.
+        f.begin()
+        f.send('decision', decision('abstain'))
+        f.send('after', empty('no_run'))
+        f.close()
+        self.assertEqual(Journal(f.base, 'live').verify(), f.last)
+
     def test_grade_and_replacement_producers_cannot_confirm(self):
         f = self.new('live')
         f.dispatch()
