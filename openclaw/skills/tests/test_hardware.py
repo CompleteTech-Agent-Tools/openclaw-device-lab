@@ -717,6 +717,7 @@ class HardwareTests(unittest.TestCase):
                     else:
                         source.physical_memory = lambda: physical_total
                     inventory = hardware.probe(source)
+                    self.assertEqual(inventory['cpu']['logical_count'], 8)
                     self.assertEqual(inventory['memory']['total_bytes'], physical_total)
                     self.assertIsNone(inventory['memory']['available_bytes'])
                     self.assertIsNone(inventory['memory']['address_limit_bytes'])
