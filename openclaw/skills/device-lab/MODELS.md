@@ -395,6 +395,9 @@ options, client protocol, revision, or live command.
       "started_at": "<synthetic-minute-a>",
       "start_precision": "<synthetic-minute-only>",
       "time_basis": "<synthetic-unknown-time-basis>",
+      "instance_evidence": null,
+      "start_evidence": null,
+      "available_service_memory_gib": 6.0,
       "busy": false
     },
     "unknown_capability": {
@@ -408,7 +411,10 @@ options, client protocol, revision, or live command.
       "version": "<synthetic-version-a>",
       "model": "<synthetic-model-a>",
       "identity": "<synthetic-service-a>",
-      "started_at": "<synthetic-time-a>",
+      "instance_evidence": "<synthetic-instance-record-a>",
+      "start_evidence": "<synthetic-start-record-a>",
+      "started_at": "<synthetic-minute-a>",
+      "available_service_memory_gib": 6.0,
       "busy": false
     },
     "busy": {
@@ -422,8 +428,45 @@ options, client protocol, revision, or live command.
       "version": "<synthetic-version-a>",
       "model": "<synthetic-model-a>",
       "identity": "<synthetic-service-a>",
-      "started_at": "<synthetic-time-a>",
+      "instance_evidence": "<synthetic-instance-record-a>",
+      "start_evidence": "<synthetic-start-record-a>",
+      "started_at": "<synthetic-minute-a>",
+      "available_service_memory_gib": 6.0,
       "busy": true
+    },
+    "below_budget": {
+      "offline": true,
+      "strict_model": true,
+      "reject_overlong_input": true,
+      "bind_scope": "loopback",
+      "text_slots": 1,
+      "drafting": false,
+      "context_tokens": 8192,
+      "version": "<synthetic-version-a>",
+      "model": "<synthetic-model-a>",
+      "identity": "<synthetic-service-a>",
+      "instance_evidence": "<synthetic-instance-record-a>",
+      "start_evidence": "<synthetic-start-record-a>",
+      "started_at": "<synthetic-minute-a>",
+      "available_service_memory_gib": 5.9,
+      "busy": false
+    },
+    "unknown_memory": {
+      "offline": true,
+      "strict_model": true,
+      "reject_overlong_input": true,
+      "bind_scope": "loopback",
+      "text_slots": 1,
+      "drafting": false,
+      "context_tokens": 8192,
+      "version": "<synthetic-version-a>",
+      "model": "<synthetic-model-a>",
+      "identity": "<synthetic-service-a>",
+      "instance_evidence": "<synthetic-instance-record-a>",
+      "start_evidence": "<synthetic-start-record-a>",
+      "started_at": "<synthetic-minute-a>",
+      "available_service_memory_gib": null,
+      "busy": false
     }
   },
   "restart_ambiguity": {
@@ -467,7 +510,9 @@ options, client protocol, revision, or live command.
     "matching": "allow only after all fields match, idle is verified, and available_service_memory_gib is at least 6.0; otherwise stop or lower the context",
     "restarted": "hold: matching displayed minute, version, and model cannot establish the same start or instance",
     "unknown_capability": "stop: reject_overlong_input is unknown",
-    "busy": "stop: service is busy; wait and recheck"
+    "busy": "stop: service is busy; wait and recheck",
+    "below_budget": "stop: 5.9 GiB is below the 6.0 GiB requirement; lower context only after a new fit check",
+    "unknown_memory": "stop: available service memory is unknown; establish capacity before proceeding"
   },
   "restart_outcomes": {
     "fully_matched_control": "allow only after the independent instance and start evidence match the pinned observation, all required controls match, idle is verified, and memory is sufficient",
@@ -482,21 +527,31 @@ identity, start time, controls, and affordable context, and records 6.0 GiB
 available to the service. It passes this worksheet's pre-prompt gate only
 when idle is independently confirmed and the recorded available memory is
 at least 6.0 GiB. If less memory is available, stop or lower the context and
-recheck affordability before proceeding. The
-restarted observation displays the same minute, version, and model as the
-original. That minute does not distinguish two starts, and the time basis is
-unknown; it does not prove either continuity or replacement. Keep the original
-observation pinned through interruption and closeout. Resolve the ambiguity
-using independent instance-scoped evidence (for example, a locally recorded
-instance identifier tied to the observed service) and independent start
-evidence with a known basis and enough precision to distinguish the candidate
-starts. Preserve the provenance of both records privately. If that evidence
-confirms a replacement, treat it as a different instance even when the label,
-displayed minute, version, and model match. Until identity is resolved, hold,
-withhold prompts, and make no claim that shutdown was verified. Unknown is not
-verified true, so stop at the missing overlong-input
-check. A busy service also stops at the gate; wait until it is idle and
-repeat the comparison. Do not send prompts for any stopped case.
+recheck affordability before proceeding. The restarted observation displays
+the same minute, version, and model as the original. That minute does not
+distinguish two starts, and the time basis is unknown; it does not prove either
+continuity or replacement. Keep the original observation pinned through
+interruption and closeout. Resolve the ambiguity using independent
+instance-scoped evidence (for example, a locally recorded instance identifier
+tied to the observed service) and independent start evidence with a known
+basis and enough precision to distinguish the candidate starts. Preserve the
+provenance of both records privately. If that evidence confirms a replacement,
+treat it as a different instance even when the label, displayed minute,
+version, and model match. Until identity is resolved, hold, withhold prompts,
+and make no claim that shutdown was verified. Unknown is not verified true,
+so stop at the missing overlong-input check. A busy service also stops at the
+gate; wait until it is idle and repeat the comparison. The below-budget
+observation changes only available memory and is below the 6.0 GiB requirement;
+the unknown-memory observation changes only that reading to unknown. Both stop
+before prompts. Do not send prompts for any stopped case.
+
+Lowering context changes the memory requirement, so the prior 6.0 GiB fit
+calculation cannot establish affordability for the new setting. Recalculate
+the required budget using the new context, verify available service memory
+against that requirement, then record a fresh matching observation for the
+lowered context with all other intended fields and the verified memory
+reading. Proceed only if that new observation passes the same identity,
+capability, idle, and affordability checks.
 
 After an authorized exercise, shut down using the operator's locally
 verified procedure. Independently confirm the recorded service identity is
@@ -523,19 +578,19 @@ for operator reconciliation.
 {
   "intended": {
     "identity": "<synthetic-service-a>",
-    "started_at": "<synthetic-time-a>"
+    "started_at": "<synthetic-minute-a>"
   },
   "cases": {
     "normal_completion": {
       "workload_complete": true,
       "idle_evidence": {
         "identity": "<synthetic-service-a>",
-        "started_at": "<synthetic-time-a>",
+        "started_at": "<synthetic-minute-a>",
         "busy": false
       },
       "stopped_evidence": {
         "identity": "<synthetic-service-a>",
-        "started_at": "<synthetic-time-a>",
+        "started_at": "<synthetic-minute-a>",
         "stopped": true
       }
     },
@@ -543,7 +598,7 @@ for operator reconciliation.
       "workload_complete": false,
       "idle_evidence": {
         "identity": "<synthetic-service-a>",
-        "started_at": "<synthetic-time-a>",
+        "started_at": "<synthetic-minute-a>",
         "busy": true
       },
       "stopped_evidence": null
@@ -551,7 +606,7 @@ for operator reconciliation.
     "apparent_replacement": {
       "idle_evidence": {
         "identity": "<synthetic-service-a>",
-        "started_at": "<synthetic-time-a>",
+        "started_at": "<synthetic-minute-a>",
         "busy": false
       },
       "observed_instance": {

@@ -92,7 +92,6 @@ class DocumentationLinkTests(unittest.TestCase):
         blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
         self.assertEqual(len(blocks), 1)
         example = json.loads(blocks[0])
-
         intended = example["intended"]
         self.assertEqual(set(intended), {"identity", "started_at"})
         self.assertTrue(intended["identity"].startswith("<synthetic-"))
@@ -147,6 +146,28 @@ class DocumentationLinkTests(unittest.TestCase):
         example = json.loads(blocks[0])
 
         intended = example["intended"]
+        self.assertEqual(set(example), {"intended", "observations", "outcomes", "restart_ambiguity", "restart_outcomes"})
+        self.assertEqual(set(intended), {
+            "offline", "strict_model", "reject_overlong_input", "bind_scope",
+            "text_slots", "drafting", "context_tokens", "version", "model",
+            "identity", "started_at", "instance_evidence", "start_evidence",
+        })
+        expected_types = {
+            "offline": bool,
+            "strict_model": bool,
+            "reject_overlong_input": bool,
+            "bind_scope": str,
+            "text_slots": int,
+            "drafting": bool,
+            "context_tokens": int,
+            "version": str,
+            "model": str,
+            "identity": str,
+            "started_at": str,
+            "instance_evidence": str,
+            "start_evidence": str,
+        }
+        self.assertEqual({key: type(value) for key, value in intended.items()}, expected_types)
         self.assertTrue(intended["offline"])
         self.assertTrue(intended["strict_model"])
         self.assertTrue(intended["reject_overlong_input"])
@@ -157,34 +178,69 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertIn("6.0 GiB available", section)
 
         observations = example["observations"]
-        expected_cases = {"matching", "restarted", "unknown_capability", "busy"}
+        expected_cases = {
+            "matching", "restarted", "unknown_capability", "busy",
+            "below_budget", "unknown_memory",
+        }
         self.assertEqual(set(observations), expected_cases)
         matching = observations["matching"]
         restarted = observations["restarted"]
-        identity_fields = ("version", "model", "identity", "context_tokens", "started_at")
-        for field, value in intended.items():
-            self.assertEqual(matching[field], value, field)
-            if field not in {"started_at", "instance_evidence", "start_evidence"}:
-                self.assertEqual(restarted[field], value, field)
-        for field in identity_fields:
-            self.assertIn(field, matching)
-            self.assertIn(field, restarted)
-        for field in identity_fields[:-1]:
-            self.assertEqual(matching[field], restarted[field], field)
-        self.assertEqual(matching["started_at"], restarted["started_at"])
+        observation_fields = set(intended) | {"instance_evidence", "start_evidence", "available_service_memory_gib", "busy"}
+        matching_expected = dict(intended)
+        matching_expected.update(instance_evidence="<synthetic-instance-record-a>",
+                                 start_evidence="<synthetic-start-record-a>",
+                                 available_service_memory_gib=6.0, busy=False)
+        self.assertEqual(set(matching), observation_fields)
+        self.assertEqual(matching, matching_expected)
+        self.assertEqual({key: type(value) for key, value in matching.items()}, {
+            **expected_types, "instance_evidence": str, "start_evidence": str,
+            "available_service_memory_gib": float, "busy": bool,
+        })
+
+        def assert_only_changes(case_name, changed_fields, replacements):
+            observation = observations[case_name]
+            self.assertEqual(set(observation), observation_fields, case_name)
+            expected_case_types = {
+                **expected_types, "instance_evidence": str, "start_evidence": str,
+                "available_service_memory_gib": float, "busy": bool,
+            }
+            expected_case_types.update({key: type(value) for key, value in replacements.items()})
+            self.assertEqual({key: type(value) for key, value in observation.items()},
+                             expected_case_types, case_name)
+            expected = dict(matching_expected)
+            expected.update(replacements)
+            self.assertEqual(observation, expected, case_name)
+            self.assertEqual(
+                {key for key in observation_fields if observation[key] != matching[key]},
+                set(changed_fields),
+                case_name,
+            )
+
+        self.assertEqual(restarted["started_at"], matching["started_at"])
         self.assertEqual(restarted["start_precision"], "<synthetic-minute-only>")
         self.assertEqual(restarted["time_basis"], "<synthetic-unknown-time-basis>")
+        self.assertIsNone(restarted["instance_evidence"])
+        self.assertIsNone(restarted["start_evidence"])
+        assert_only_changes("unknown_capability", {"reject_overlong_input"}, {
+            "reject_overlong_input": "unknown",
+        })
+        assert_only_changes("busy", {"busy"}, {"busy": True})
+        assert_only_changes("below_budget", {"available_service_memory_gib"}, {
+            "available_service_memory_gib": 5.9,
+        })
+        assert_only_changes("unknown_memory", {"available_service_memory_gib"}, {
+            "available_service_memory_gib": None,
+        })
+
+        self.assertEqual(intended["context_tokens"], 8192)
         self.assertEqual(matching["context_tokens"], intended["context_tokens"])
         for field in ("offline", "strict_model", "reject_overlong_input"):
             self.assertTrue(matching[field])
         self.assertEqual(matching["bind_scope"], intended["bind_scope"])
         self.assertEqual(matching["text_slots"], intended["text_slots"])
         self.assertFalse(matching["drafting"])
-        self.assertEqual(matching["available_service_memory_gib"], 6.0)
         self.assertFalse(matching["busy"])
         self.assertFalse(restarted["busy"])
-        self.assertEqual(observations["unknown_capability"]["reject_overlong_input"], "unknown")
-        self.assertTrue(observations["busy"]["busy"])
 
         ambiguity = example["restart_ambiguity"]
         original = ambiguity["original_observation"]
@@ -225,16 +281,21 @@ class DocumentationLinkTests(unittest.TestCase):
 
         outcomes = example["outcomes"]
         self.assertEqual(set(outcomes), expected_cases)
+        self.assertTrue(all(type(outcome) is str for outcome in outcomes.values()))
         self.assertIn("allow", outcomes["matching"].lower())
         self.assertIn("available_service_memory_gib", outcomes["matching"])
         self.assertIn("at least 6.0", outcomes["matching"])
         self.assertIn("lower the context", outcomes["matching"])
         self.assertIn("hold", outcomes["restarted"].lower())
         self.assertIn("matching displayed minute", outcomes["restarted"].lower())
+        self.assertIn("new fit check", section.lower())
+        self.assertIn("matching observation", section.lower())
         self.assertIn("stop", outcomes["unknown_capability"].lower())
         self.assertIn("unknown", outcomes["unknown_capability"].lower())
         self.assertIn("stop", outcomes["busy"].lower())
         self.assertIn("busy", outcomes["busy"].lower())
+        self.assertIn("stop", outcomes["below_budget"].lower())
+        self.assertIn("stop", outcomes["unknown_memory"].lower())
         normalized_section = " ".join(section.split())
         self.assertIn("instance-scoped evidence", normalized_section)
         self.assertIn("independent start evidence", normalized_section)
