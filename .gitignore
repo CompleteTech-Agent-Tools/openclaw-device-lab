@@ -42,10 +42,12 @@
 !/measurement/tests/
 /measurement/tests/*
 !/measurement/tests/__init__.py
+!/measurement/tests/server_record.py
 !/measurement/tests/support.py
 !/measurement/tests/test_durability.py
 !/measurement/tests/test_inference.py
 !/measurement/tests/test_measurement.py
+!/measurement/tests/test_server_record.py
 !/openclaw/
 /openclaw/*
 !/openclaw/skills/
