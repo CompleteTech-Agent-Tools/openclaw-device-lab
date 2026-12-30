@@ -179,6 +179,7 @@ class Gate:
         require(selection['source'] is None or selection['source'] in routes.sources)
         self.name = selection['name']
         self.active, self.done = set(), {}
+        self.scopes_done, self.scopes_active = set(), set()
 
     def checks(self, prefix, names, after=EARLIEST):
         return max(self.p.need(prefix + '/' + tag, after=after) for tag in names.split())
@@ -250,18 +251,26 @@ class Gate:
 
     def scope(self, scope):
         require(scope in self.r.scopes, 'unknown scope')
+        if scope in self.scopes_done:
+            return
+        require(scope not in self.scopes_active, 'missing route or cycle')
+        self.scopes_active.add(scope)
         spec = self.r.scopes[scope]
-        for parent in spec['parents']:
-            self.scope(parent)
-        for task in spec['tasks']:
-            self.task(task)
-        self.evidence(spec['evidence'])
-        if scope == self.r.production:
-            require(self.classes and self.devices, 'empty production claim')
-            for c in self.classes:
-                self.task(self.r.classes[c])
-            if len(self.devices) > 1:
-                self.task(self.r.roles['platform'])
+        try:
+            for parent in spec['parents']:
+                self.scope(parent)
+            for task in spec['tasks']:
+                self.task(task)
+            self.evidence(spec['evidence'])
+            if scope == self.r.production:
+                require(self.classes and self.devices, 'empty production claim')
+                for c in self.classes:
+                    self.task(self.r.classes[c])
+                if len(self.devices) > 1:
+                    self.task(self.r.roles['platform'])
+            self.scopes_done.add(scope)
+        finally:
+            self.scopes_active.remove(scope)
 
     def stage(self, role):
         task = self.r.roles[role]

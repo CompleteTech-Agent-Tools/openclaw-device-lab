@@ -137,6 +137,104 @@ class ContractTests(unittest.TestCase):
             with patch.dict(sys.modules, {'onnx': onnx}), self.assertRaisesRegex(engines.EngineError, '^external_data$'):
                 engines._artifact({'path': f.name, 'sha256': sha256(b'model').hexdigest()})
 
+    def test_artifact_walks_nested_messages_and_rejects_each_external_marker(self):
+        import tempfile
+
+        class Field:
+            def __init__(self, message_type=None, repeated=False):
+                self.message_type = message_type
+                self.is_repeated = repeated
+
+        class Message:
+            def __init__(self, name, **values):
+                self.DESCRIPTOR = types.SimpleNamespace(full_name='onnx.' + name)
+                self.values = values
+            def ListFields(self):
+                return [(field, value) for field, value in self.values.values()]
+
+        scalar = Field()
+        tensor_field = Field(message_type=object())
+        repeated_tensors = Field(message_type=object(), repeated=True)
+        repeated_messages = Field(message_type=object(), repeated=True)
+
+        def tensor(external_data=(), data_location=0):
+            result = Message('TensorProto', external_data=(scalar, list(external_data)),
+                             data_location=(scalar, data_location))
+            result.external_data = list(external_data)
+            result.data_location = data_location
+            return result
+
+        def install_model(model):
+            return types.SimpleNamespace(load_model_from_string=lambda _: model)
+
+        def artifact(model, expected=b'nested-model'):
+            with tempfile.NamedTemporaryFile() as f:
+                f.write(expected); f.flush()
+                with patch.dict(sys.modules, {'onnx': install_model(model)}):
+                    return engines._artifact({'path': f.name, 'sha256': sha256(expected).hexdigest()})
+
+        embedded = tensor()
+        external_data = tensor(['weight.bin'])
+        external_location = tensor(data_location=1)
+        # Scalar fields are present but must not be treated as child messages.
+        nested = Message('GraphProto',
+                         label=(scalar, 'graph'),
+                         initializer=(repeated_tensors, [embedded]),
+                         nodes=(repeated_messages, [
+                             Message('NodeProto', attributes=(repeated_messages, [
+                                 Message('AttributeProto', tensor=(tensor_field, embedded),
+                                         graphs=(repeated_messages, [
+                                             Message('GraphProto',
+                                                     initializer=(repeated_tensors, [tensor()]),
+                                                     nodes=(repeated_messages, [
+                                                         Message('NodeProto', attributes=(repeated_messages, [
+                                                             Message('AttributeProto', tensor=(tensor_field, external_data))
+                                                         ]))
+                                                     ]))
+                                         ]))
+                             ]))
+                         ]))
+        model = Message('ModelProto', graph=(tensor_field, nested), producer=(scalar, 'test'))
+        with self.assertRaisesRegex(engines.EngineError, '^external_data$'):
+            artifact(model)
+
+        # data_location is an independent refusal condition when external_data is empty.
+        graph = Message('GraphProto', nodes=(repeated_messages, [
+            Message('NodeProto', attributes=(repeated_messages, [
+                Message('AttributeProto', tensor=(tensor_field, embedded),
+                        graphs=(repeated_messages, [Message('GraphProto',
+                            initializer=(repeated_tensors, [external_location]))]))
+            ]))
+        ]))
+        with self.assertRaisesRegex(engines.EngineError, '^external_data$'):
+            artifact(Message('ModelProto', graph=(tensor_field, graph)))
+
+        safe_subgraph = Message('GraphProto',
+                                initializer=(repeated_tensors, [tensor(), tensor()]),
+                                label=(scalar, 'safe'))
+        safe_attribute = Message('AttributeProto', tensor=(tensor_field, tensor()),
+                                 graphs=(repeated_messages, [safe_subgraph]))
+        safe_node = Message('NodeProto', attributes=(repeated_messages, [safe_attribute]))
+        safe_graph = Message('GraphProto',
+                             nodes=(repeated_messages, [safe_node]),
+                             initializer=(repeated_tensors, [tensor()]),
+                             version=(scalar, 3))
+        safe = Message('ModelProto', graph=(tensor_field, safe_graph))
+        self.assertEqual(artifact(safe, b'pinned-embedded-bytes'), b'pinned-embedded-bytes')
+
+    def test_artifact_parser_failure_is_generic(self):
+        import tempfile
+        sentinel = 'sentinel-parser-private-path'
+        onnx = types.SimpleNamespace(load_model_from_string=lambda _: (_ for _ in ()).throw(
+            RuntimeError(sentinel)))
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(b'model'); f.flush()
+            with patch.dict(sys.modules, {'onnx': onnx}), \
+                    self.assertRaisesRegex(engines.EngineError, '^artifact_unavailable$') as caught:
+                engines._artifact({'path': f.name, 'sha256': sha256(b'model').hexdigest()})
+        self.assertNotIn(sentinel, str(caught.exception))
+        self.assertNotIn(f.name, str(caught.exception))
+
     def test_onnxruntime_effective_options_and_drift_after_run(self):
         class Options:
             pass

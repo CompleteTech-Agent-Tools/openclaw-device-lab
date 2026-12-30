@@ -411,6 +411,84 @@ class Checker(unittest.TestCase):
                 with self.assertRaises(Hold):
                     Routes(raw, self.bindings)
 
+    def test_shared_scope_diamond_visits_each_receipt_once(self):
+        # Two action scopes share a layered diamond. The number of paths grows
+        # with each layer, while each scope has only one evidence receipt.
+        scopes = {}
+        previous = []
+        for level in range(5):
+            current = []
+            for branch in ('a', 'b'):
+                key = f'layer-{level}-{branch}'
+                scopes[key] = scope([], [key], previous if level else ())
+                current.append(key)
+            previous = current
+        for branch in ('a', 'b'):
+            key = f'action-{branch}'
+            scopes[key] = scope([], [key], previous)
+        self.raw['scopedGates'] = self.raw['scopedGates'] | scopes
+        self.raw['actionGates']['survey']['scopes'] = ['action-a', 'action-b']
+        self.select('action', 'survey')
+        self.tasks('ballot')
+        self.add('evidence/eligible')
+        self.add(*('evidence/' + key for key in scopes))
+
+        proofs = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        calls = {}
+        need = proofs.need
+
+        def counted(key, *args, **kwargs):
+            calls[key] = calls.get(key, 0) + 1
+            return need(key, *args, **kwargs)
+
+        proofs.need = counted
+        Gate(Routes(self.raw, self.bindings), self.s, proofs).check('pre')
+        expected = {'evidence/' + key for key in scopes} | {'evidence/eligible'}
+        self.assertEqual(expected, set(k for k in calls if k.startswith('evidence/')))
+        self.assertTrue(all(calls[key] == 1 for key in expected))
+        self.assertTrue(expected <= set(proofs.used))
+
+    def test_failed_scope_visit_is_not_cached_and_selections_are_isolated(self):
+        self.raw['scopedGates'] = self.raw['scopedGates'] | {
+            'shared': scope([], ['shared']),
+            'left': scope([], ['left'], ['shared']),
+            'right': scope([], ['right'], ['shared']),
+        }
+        self.raw['actionGates']['survey']['scopes'] = ['left', 'right']
+        self.select('action', 'survey')
+        self.tasks('ballot')
+        self.add('evidence/eligible', 'evidence/left', 'evidence/right')
+        proofs = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        gate = Gate(Routes(self.raw, self.bindings), self.s, proofs)
+        with self.assertRaisesRegex(Hold, 'missing or unverified'):
+            gate.scope('left')
+        self.add('evidence/shared')
+        gate.scope('right')
+        self.assertIn('evidence/shared', proofs.used)
+        self.assertIn('evidence/right', proofs.used)
+
+        # A new selection and Gate must revalidate the same shared scope.
+        self.s['attempt'] = h('second-attempt')
+        self.catalog['selection'] = sha(encode(self.s))
+        self.data = {}
+        self.catalog['receipts'] = {}
+        self.add('evidence/shared', 'evidence/left')
+        fresh = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        fresh_gate = Gate(Routes(self.raw, self.bindings), self.s, fresh)
+        count = 0
+        need = fresh.need
+
+        def counted(key, *args, **kwargs):
+            nonlocal count
+            if key == 'evidence/shared':
+                count += 1
+            return need(key, *args, **kwargs)
+
+        fresh.need = counted
+        fresh_gate.scope('left')
+        self.assertEqual(count, 1)
+        self.assertIn('evidence/shared', fresh.used)
+
     def test_cli_cross_checks_inputs_against_separate_catalog(self):
         self.portable()
         with tempfile.TemporaryDirectory(dir=os.environ['LAB_SCRATCH'], prefix='fixture-') as tmp:
