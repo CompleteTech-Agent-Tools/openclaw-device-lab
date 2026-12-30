@@ -1102,6 +1102,83 @@ class DurabilityTests(Synthetic):
                 self.assertEqual(reopened.verify(expected_tip=head), head)
                 self.assertEqual(len(reopened.records()), 1)
 
+    def test_recovery_sync_failures_are_bound_to_each_recovery_phase(self):
+        # Each pending shape gets an isolated journal. Match the descriptor by
+        # inode and fail only after the crash fixture has finished preparing it,
+        # so setup syncs cannot accidentally satisfy the injected fault.
+        fsync = os.fsync
+        for state in ('prepared', 'partial', 'synced'):
+            for phase in ('log', 'checkpoint', 'directory'):
+                with self.subTest(state=state, phase=phase):
+                    f, event = self.crash(state)
+                    root = f.path
+                    log = root / 'events.jsonl'
+                    root_next = root / '.next'
+                    failed = 0
+
+                    # The flow fixture already seeded private proof objects;
+                    # recovery must leave all of them intact.
+                    private_before = files(root / 'raw')
+                    cold = Journal(f.base, f.realm)
+                    with self.assertRaises(Interrupted):
+                        cold.verify()
+                    pending = json.loads((root / 'tip.json').read_bytes())['body']['pending']
+                    self.assertIsNotNone(pending)
+                    expected = pending['digest']
+                    expected_line = canonical(pending) + b'\n'
+                    if state == 'synced':
+                        self.assertTrue(log.read_bytes().endswith(expected_line))
+
+                    def fail_recovery_target(fd):
+                        nonlocal failed
+                        target = {'log': log, 'checkpoint': root_next,
+                                  'directory': root}[phase]
+                        try:
+                            matched = os.path.samestat(os.fstat(fd), target.stat())
+                        except FileNotFoundError:
+                            matched = False
+                        if matched and failed == 0:
+                            failed += 1
+                            raise OSError(errno.EIO, f'synthetic recovery {phase} sync failure')
+                        fsync(fd)
+
+                    with patch.object(os, 'fsync', fail_recovery_target), self.assertRaisesRegex(
+                            OSError, f'recovery {phase} sync failure'):
+                        cold.recover()
+                    self.assertEqual(failed, 1)
+
+                    # Reopen after the failed call. Failed log/file sync leaves
+                    # the prepared tip pending; a failed directory sync follows
+                    # publication, so its pending-free tip is already visible.
+                    reopened = Journal(f.base, f.realm)
+                    visible = json.loads((root / 'tip.json').read_bytes())['body']
+                    if phase == 'directory':
+                        self.assertIsNone(visible['pending'])
+                        self.assertEqual(visible['digest'], expected)
+                        self.assertEqual(reopened.verify(expected_tip=expected), expected)
+                    else:
+                        self.assertIsNotNone(visible['pending'])
+                        self.assertEqual(visible['pending']['digest'], expected)
+                        with self.assertRaises(Interrupted):
+                            reopened.verify()
+
+                    self.assertEqual(reopened.recover(), expected)
+                    self.assertEqual(reopened.recover(), expected)
+                    self.assertEqual(reopened.append(event), expected)
+                    self.assertEqual(reopened.verify(expected_tip=expected), expected)
+                    self.assertEqual(len(reopened.records()), 6)
+                    self.assertEqual(reopened.records()[-1]['event'], event)
+                    lines = log.read_bytes().splitlines(keepends=True)
+                    self.assertEqual(lines.count(expected_line), 1)
+                    self.assertEqual(files(root / 'raw'), private_before)
+
+                    projection = reopened.project()
+                    self.assertEqual(files(root / 'raw'), private_before)
+                    further_cold = Journal(f.base, f.realm)
+                    self.assertEqual(further_cold.verify(expected_tip=expected), expected)
+                    self.assertEqual(further_cold.project(), projection)
+                    self.assertEqual(further_cold.records()[-1]['event'], event)
+
     def test_short_writes_and_lost_acknowledgement(self):
         f = self.new()
         event = f.event('before', context())
