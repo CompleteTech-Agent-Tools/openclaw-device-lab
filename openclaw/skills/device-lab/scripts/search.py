@@ -323,9 +323,18 @@ def verify_report(report, *, allow_legacy=False):
             return False
         plan = copy.deepcopy(report['plan'])
         ticks = iter(report['clock_trace'])
-        calls = iter(e for e in report['events'] if e.get('kind') == 'after' and e.get('result') is not None)
+        # A dispatched runner may legitimately return None, which _result
+        # classifies as quarantine. Budget expiry after a before event also
+        # records result=None, but its status proves that no runner was called.
+        calls = iter(e for e in report['events']
+                     if e.get('kind') == 'after' and e.get('status') != 'budget_exhausted')
+        events = iter(report['events'])
         def replay_clock():
             return next(ticks)
+        def replay_event(event):
+            expected = next(events)
+            if _wire(expected) != _wire(event):
+                raise ValueError('replay_event_mismatch')
         def replay_runner(config, split, seed, timeout_s):
             call = next(calls)
             if (call['config'], call['split'], call['seed']) != (config, split, seed):
@@ -335,7 +344,8 @@ def verify_report(report, *, allow_legacy=False):
         if legacy and not allow_legacy:
             return False
         rebuilt = _search(plan.pop('base'), plan.pop('space'), replay_runner,
-                          clock=replay_clock, legacy_coverage=legacy, **plan)
+                          clock=replay_clock, on_event=replay_event,
+                          legacy_coverage=legacy, **plan)
         return _wire(rebuilt) == _wire(report)
     except (Exception, RecursionError):
         return False

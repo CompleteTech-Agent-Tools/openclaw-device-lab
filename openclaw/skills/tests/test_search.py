@@ -398,6 +398,69 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(r['coverage']['x']['attempted'], [2])
         self.assertTrue(verify_report(r))
 
+    def test_none_runner_results_are_quarantined_and_replayed(self):
+        # A dispatched runner may return None; its after event is distinct from
+        # a before event whose deadline expired before dispatch.
+        for strategy in ('classic', 'coverage'):
+            for target in ('baseline', 'dev', 'confirm'):
+                with self.subTest(strategy=strategy, target=target):
+                    calls = []
+
+                    def measured(config, split, seed, timeout):
+                        calls.append((config['x'], split, seed))
+                        if (target == 'baseline' and split == 'baseline'
+                                or target == 'dev' and split == 'dev'
+                                or target == 'confirm' and split.startswith('confirm-')):
+                            return None
+                        return runner(config, split, seed, timeout)
+
+                    r = self.run_search(measured, strategy=strategy)
+                    self.assertEqual(r['stop'], 'quarantine')
+                    self.assertEqual(r['incumbent'], {'x': 1})
+                    self.assertEqual(r['trials'][0]['decision'] if r['trials'] else None,
+                                     'stop' if target != 'baseline' else None)
+                    self.assertEqual(len(calls), {'baseline': 1, 'dev': 2, 'confirm': 8}[target])
+                    null_afters = [e for e in r['events']
+                                   if e['kind'] == 'after' and e['result'] is None]
+                    self.assertEqual(len(null_afters), 1)
+                    self.assertEqual(null_afters[0]['status'], 'quarantine')
+                    self.assertTrue(verify_report(json.loads(json.dumps(r, sort_keys=True))))
+
+                    altered = copy.deepcopy(r)
+                    null_after = next(e for e in altered['events']
+                                      if e['kind'] == 'after' and e['result'] is None)
+                    null_after['status'] = 'runner_error'
+                    self.assertFalse(verify_report(altered))
+                    altered = copy.deepcopy(r)
+                    before = next(i for i, e in enumerate(altered['events'])
+                                  if e['kind'] == 'before')
+                    after = next(i for i, e in enumerate(altered['events'])
+                                 if e['kind'] == 'after' and e['result'] is None)
+                    altered['events'][before], altered['events'][after] = (
+                        altered['events'][after], altered['events'][before])
+                    self.assertFalse(verify_report(altered))
+                    altered = copy.deepcopy(r)
+                    # Make the pre-dispatch check land on the deadline while
+                    # the recorded event stream claims a runner was called.
+                    altered['clock_trace'][2] = 60_000_000_000
+                    self.assertFalse(verify_report(altered))
+
+    def test_budget_expiry_after_before_does_not_dispatch_none(self):
+        # Clock calls: start, pre-arm, before, pre-dispatch. The last tick
+        # reaches the deadline, so the runner is never called.
+        for strategy in ('classic', 'coverage'):
+            with self.subTest(strategy=strategy):
+                calls = []
+                r = search({'x': 1}, {'x': [1, 2]},
+                           lambda *args: calls.append(args), strategy=strategy,
+                           seconds=1, clock=Ticks(500_000_000))
+                self.assertEqual(calls, [])
+                self.assertEqual(r['stop'], 'budget_exhausted')
+                after = next(e for e in r['events'] if e['kind'] == 'after')
+                self.assertEqual(after['status'], 'budget_exhausted')
+                self.assertIsNone(after['result'])
+                self.assertTrue(verify_report(json.loads(json.dumps(r))))
+
 
 if __name__ == '__main__':
     unittest.main()
