@@ -28,6 +28,18 @@ def _integer(value, low, high):
     return type(value) is int and low <= value <= high
 
 
+def _readback_integer(value, expected):
+    """Accept an integer readback only when it is an actual integer value."""
+    return type(value) is int and value == expected
+
+
+def _readback_mmap(value, expected):
+    """llama.cpp exposes mmap as bool in some versions and 0/1 in others."""
+    if type(value) is bool:
+        return value is expected
+    return type(value) is int and value in (0, 1) and value == int(expected)
+
+
 def _config_value(key, value, variants):
     if key == 'variant':
         return type(value) is str and value in variants
@@ -191,18 +203,22 @@ def measure(manifest, config, split, seed):
         _need(type(md) is dict and all(md.get(k) == v for k, v in expected.items()), 'metadata_mismatch')
         _need(md.get('split.count', '1') == '1', 'unsupported_artifact')
         mp, cp = model.model_params, model.context_params
-        _need(model.n_ctx() == config['n_ctx'] and model.n_batch == config['n_batch']
-              and cp.n_ctx == config['n_ctx'] and cp.n_batch == config['n_batch']
-              and cp.n_threads == config['n_threads'] and cp.n_threads_batch == config['n_threads']
-              and mp.n_gpu_layers == 0 and bool(mp.use_mmap) == config['use_mmap'], 'unsupported_options')
+        _need(_readback_integer(model.n_ctx(), config['n_ctx'])
+              and _readback_integer(model.n_batch, config['n_batch'])
+              and _readback_integer(cp.n_ctx, config['n_ctx'])
+              and _readback_integer(cp.n_batch, config['n_batch'])
+              and _readback_integer(cp.n_threads, config['n_threads'])
+              and _readback_integer(cp.n_threads_batch, config['n_threads'])
+              and _readback_integer(mp.n_gpu_layers, 0)
+              and _readback_mmap(mp.use_mmap, config['use_mmap']), 'unsupported_options')
         data, vocab = _effective_cases(model, manifest['cases'], split, config['n_ctx'])
         case_digest = hashlib.sha256(json.dumps(data, separators=(',', ':')).encode('ascii')).hexdigest()
         correct = 0
         for tokens, expected_token in data:
             model.reset()
-            _need(model.n_tokens == 0, 'unsupported_options')
+            _need(_readback_integer(model.n_tokens, 0), 'unsupported_options')
             model.eval(tokens)
-            _need(model.n_tokens == len(tokens), 'unsupported_options')
+            _need(_readback_integer(model.n_tokens, len(tokens)), 'unsupported_options')
             scores = model.scores[len(tokens) - 1]
             _need(len(scores) == vocab and all(math.isfinite(float(score)) for score in scores), 'unsupported_options')
             best = max(scores)

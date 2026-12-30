@@ -324,7 +324,9 @@ class Checker(unittest.TestCase):
         self.tasks('alias', 'middle')
         self.held()
         self.tasks('root')
-        self.check()
+        used = self.check()
+        self.assertIn('task/alias', used)
+        self.assertNotIn('task/regular', used)
         self.select('task', self.roles['certificate'])
         self.phase('certificate')
         self.held(reason='named stage')
@@ -338,6 +340,43 @@ class Checker(unittest.TestCase):
                 raw['dispatch'].append(raw['dispatch'][0])
             with self.assertRaises(Hold):
                 Routes(raw, self.bindings)
+
+    def test_aliases_cannot_erase_conditional_or_stage_requirements(self):
+        # Both routes have the same graph parents, but branch's conditional
+        # evidence must not disappear by mapping it to an unconditional task.
+        for source in (self.roles['branch'], 'cold', self.roles['certificate']):
+            with self.subTest(source=source):
+                raw = copy.deepcopy(self.raw)
+                if source == 'cold':
+                    # Give the unconditional sibling the same parent as cold.
+                    next(row for row in raw['dispatch'] if row['id'] == 'other')[
+                        'requires'] = [self.roles['operation']]
+                raw['equivalentRequests'] = {source: 'other'}
+                with self.assertRaises(Hold):
+                    Routes(raw, self.bindings)
+
+    def test_plain_alias_inherits_conditional_target_requirements(self):
+        self.raw['equivalentRequests'] = {'other': self.roles['branch']}
+        self.select('task', 'other')
+        self.tasks('other')
+        self.checks(self.roles['branch'], SIMPLE['branch'])
+        used = self.check()
+        self.assertIn('task/other', used)
+        self.assertNotIn('task/' + self.roles['branch'], used)
+
+    def test_alias_ids_and_chains_are_validated_before_lookup(self):
+        mutations = (
+            {'missing': 'other'},       # missing alias source
+            {'alias': 'missing'},       # missing target
+            {'alias': None},            # malformed target
+            {'alias': 'regular', 'regular': 'root'},  # chained alias
+        )
+        for aliases in mutations:
+            with self.subTest(aliases=aliases):
+                raw = copy.deepcopy(self.raw)
+                raw['equivalentRequests'] = aliases
+                with self.assertRaises(Hold):
+                    Routes(raw, self.bindings)
 
     def test_cli_cross_checks_inputs_against_separate_catalog(self):
         self.portable()

@@ -246,6 +246,52 @@ class ContractTests(unittest.TestCase):
                         predictor.finish()
                 self.assertFalse(os.path.exists(scratch.name))
 
+    def test_cuda_profile_raw_json_must_be_unambiguous(self):
+        import tempfile
+
+        valid = (b'[{"cat":"Session","name":"model_run","ts":0.25,"dur":2.5},'
+                 b'{"cat":"Session","name":"model_run","ts":3.0,"dur":2.5},'
+                 b'{"cat":"Node","name":"a_fence_before"},'
+                 b'{"cat":"Node","name":"a_kernel_time","ts":0.5,"dur":0.25,'
+                 b'"args":{"provider":"CUDAExecutionProvider"}},'
+                 b'{"cat":"Node","name":"a_fence_after"},'
+                 b'{"cat":"Node","name":"b_kernel_time","ts":3.25,"dur":0.5,'
+                 b'"args":{"provider":"CUDAExecutionProvider"}}]')
+        invalid = [
+            ('provider cuda then cpu', b'{"cat":"Node","name":"x_kernel_time","ts":1,"dur":1,"args":{"provider":"CUDAExecutionProvider","provider":"CPUExecutionProvider"}}'),
+            ('provider cpu then cuda', b'{"cat":"Node","name":"x_kernel_time","ts":1,"dur":1,"args":{"provider":"CPUExecutionProvider","provider":"CUDAExecutionProvider"}}'),
+            ('duplicate category', b'{"cat":"Node","cat":"Session","name":"x_kernel_time","ts":1,"dur":1,"args":{"provider":"CUDAExecutionProvider"}}'),
+            ('duplicate timestamp', b'{"cat":"Node","name":"x_kernel_time","ts":1,"ts":2,"dur":1,"args":{"provider":"CUDAExecutionProvider"}}'),
+            ('duplicate run timestamp', b'[{"cat":"Session","name":"model_run","ts":0,"ts":1,"dur":2},{"cat":"Node","name":"x_kernel_time","ts":1.5,"dur":0.5,"args":{"provider":"CUDAExecutionProvider"}}]'),
+            ('duplicate run boundary', b'[{"cat":"Session","name":"model_run","ts":0,"dur":2},{"cat":"Session","name":"model_run","ts":0,"dur":2},{"cat":"Node","name":"x_kernel_time","ts":1,"dur":0.5,"args":{"provider":"CUDAExecutionProvider"}}]'),
+            ('nonfinite number', b'[{"cat":"Session","name":"model_run","ts":0,"dur":NaN}]'),
+            ('invalid utf8', b'[{"cat":"Session","name":"model_run","ts":0,"dur":1,"note":"\xff"}]'),
+        ]
+
+        def finish_bytes(raw, runs):
+            scratch = tempfile.TemporaryDirectory()
+            path = os.path.join(scratch.name, 'profile.json')
+            with open(path, 'wb') as f:
+                f.write(raw)
+            predictor = engines._CudaPredictor(
+                types.SimpleNamespace(end_profiling=lambda: path), [], None, scratch)
+            predictor.runs = runs
+            return scratch, predictor
+
+        scratch, predictor = finish_bytes(valid, 2)
+        result = predictor.finish()
+        self.assertTrue(result['dispatch_verified'])
+        self.assertEqual(result['inference_runs'], 2)
+        self.assertFalse(os.path.exists(scratch.name))
+
+        for label, raw in invalid:
+            with self.subTest(profile=label):
+                scratch, predictor = finish_bytes(raw, 2 if label == 'duplicate run boundary' else 1)
+                with self.assertRaisesRegex(engines.EngineError, '^dispatch_unverified$') as caught:
+                    predictor.finish()
+                self.assertEqual(str(caught.exception), 'dispatch_unverified')
+                self.assertFalse(os.path.exists(scratch.name))
+
     def test_non_regular_and_inert_context_refused(self):
         import os
         import tempfile

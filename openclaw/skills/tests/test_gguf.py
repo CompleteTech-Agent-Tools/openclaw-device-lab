@@ -19,6 +19,7 @@ class FakeLlama:
     metadata = {'general.architecture': 'family', 'general.version': 'v1',
                 'tokenizer.ggml.model': 'tokenizer', 'general.file_type': '2'}
     mutation = None
+    instances = []
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
@@ -28,6 +29,7 @@ class FakeLlama:
         self.scores = [[0, 1, 3, 2] for _ in range(kwargs['n_ctx'])]
         self.closed = False
         self.n_tokens = 0
+        self.instances.append(self)
         if self.mutation:
             self.mutation(self)
 
@@ -77,6 +79,7 @@ class GGUFTests(unittest.TestCase):
         self.modules.start()
         self.addCleanup(self.modules.stop)
         FakeLlama.mutation = None
+        FakeLlama.instances = []
         self.addCleanup(setattr, FakeLlama, 'mutation', None)
 
     def measure(self, config=None, split='baseline'):
@@ -108,6 +111,15 @@ class GGUFTests(unittest.TestCase):
         self.assertEqual(self.measure(split='dev')['correct'], 0)
         self.assertNotIn('secret prompt', str(first))
         self.assertNotIn(self.path, str(first))
+
+    def test_mmap_modes_have_same_scores_and_case_binding(self):
+        on = self.measure(dict(self.manifest['base'], use_mmap=True))
+        off_config = dict(self.manifest['base'], use_mmap=False)
+        off = self.measure(off_config)
+        self.assertEqual((on['correct'], on['total']), (off['correct'], off['total']))
+        self.assertEqual(on['case_digest'], off['case_digest'])
+        self.assertEqual(on['effective']['use_mmap'], True)
+        self.assertEqual(off['effective']['use_mmap'], False)
 
     def test_refuse_unpinned_shards_and_overlapping_cases(self):
         for mutate in (
@@ -169,6 +181,36 @@ class GGUFTests(unittest.TestCase):
             with self.subTest(code=code), self.assertRaisesRegex(gguf.GGUFError, '^' + code + '$'):
                 self.measure()
 
+    def test_option_readbacks_reject_wrong_types_and_out_of_range_flags(self):
+        def field(target, name, value):
+            return lambda model: setattr(getattr(model, target), name, value)
+
+        for mutate in (
+            field('model_params', 'use_mmap', 'false'),
+            field('model_params', 'use_mmap', 2),
+            field('model_params', 'use_mmap', -1),
+            field('model_params', 'n_gpu_layers', False),
+            field('model_params', 'n_gpu_layers', 1),
+            field('context_params', 'n_ctx', True),
+            field('context_params', 'n_batch', 8.0),
+            field('context_params', 'n_threads', True),
+            field('context_params', 'n_threads_batch', '2'),
+        ):
+            FakeLlama.instances = []
+            FakeLlama.mutation = staticmethod(mutate)
+            with self.subTest(mutate=mutate), self.assertRaisesRegex(gguf.GGUFError, '^unsupported_options$'):
+                self.measure()
+            self.assertEqual(len(FakeLlama.instances), 1)
+            self.assertTrue(FakeLlama.instances[0].closed)
+
+    def test_binary_integer_mmap_readbacks_are_accepted(self):
+        for configured, readback in ((True, 1), (False, 0)):
+            def mutate(model):
+                model.model_params.use_mmap = readback
+            FakeLlama.mutation = staticmethod(mutate)
+            result = self.measure(dict(self.manifest['base'], use_mmap=configured))
+            self.assertEqual(result['effective']['use_mmap'], configured)
+
     def test_refuse_context_overflow_and_unplanned_config(self):
         FakeLlama.mutation = staticmethod(lambda m: setattr(m, 'tokenize', lambda *a, **k: [1] * 16))
         with self.assertRaisesRegex(gguf.GGUFError, '^context_exceeded$'):
@@ -188,6 +230,27 @@ class GGUFTests(unittest.TestCase):
         FakeLlama.mutation = staticmethod(broken_reset)
         with self.assertRaisesRegex(gguf.GGUFError, '^unsupported_options$'):
             self.measure()
+
+    def test_reset_failure_and_post_eval_token_mismatch_close_model(self):
+        def reset_failure(model):
+            def fail():
+                raise RuntimeError('private reset detail')
+            model.reset = fail
+
+        def wrong_eval_count(model):
+            def evaluate(tokens):
+                model.n_tokens = len(tokens) + 1
+            model.eval = evaluate
+
+        for mutate, code in ((reset_failure, 'inference_failed'),
+                             (wrong_eval_count, 'unsupported_options')):
+            FakeLlama.instances = []
+            FakeLlama.mutation = staticmethod(mutate)
+            with self.subTest(mutate=mutate), self.assertRaisesRegex(gguf.GGUFError, '^' + code + '$') as caught:
+                self.measure()
+            self.assertNotIn('private', str(caught.exception))
+            self.assertEqual(len(FakeLlama.instances), 1)
+            self.assertTrue(FakeLlama.instances[0].closed)
 
     def test_oversubscription_close_and_fifo_refused(self):
         config = dict(self.manifest['base'], n_threads=2)
