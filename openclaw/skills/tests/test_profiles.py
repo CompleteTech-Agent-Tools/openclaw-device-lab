@@ -200,5 +200,74 @@ class InstalledProfiles(unittest.TestCase):
                 tune.validate_workload(dict(header, route=route))
 
 
+class WorkerMeasure(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import worker
+        cls.worker = worker
+        from core import digest
+        cls.digest = staticmethod(digest)
+
+    def payload(self):
+        profile = supplied_model()
+        state = {'affinity_cpus': [2, 4], 'scheduler_policy': 0,
+                 'nice': 0, 'address_soft_bytes': 0, 'address_hard_bytes': 0}
+        controls = {'affinity': 'inherit', 'scheduler': 'inherit',
+                    'nice_delta': 0, 'address_mib': 0}
+        config = {'engine': 'sparse', 'precision': 'i16', 'context': 64,
+                  'memory': 'stream', 'batch': 32, **controls}
+        return {'kind': 'arm', 'build': 'build-pin', 'controls': self.digest(state),
+                'backend': 'cpu', 'device_index': None, 'device_key': None,
+                'config': config, 'split': 'baseline', 'seed': 17,
+                'profile': profile, 'binding': self.digest(profile), 'runtimes': {}}, state
+
+    def test_early_admission_refusals_do_not_apply_controls_or_infer(self):
+        worker = self.worker
+        failures = (
+            ('installed build', 'build_changed', lambda p, s: p.update(build='wrong')),
+            ('parent snapshot', 'control_drift', lambda p, s: p.update(controls=self.digest({'changed': True}))),
+            ('profile contents', 'manifest_drift', lambda p, s: p['profile'].update(extra='changed')),
+            ('runtime map', 'runtime_drift', lambda p, s: p.update(runtimes={'unexpected': '1'})),
+            ('CPU device selection', 'invalid_device_selection', lambda p, s: p.update(device_index=0)),
+        )
+        for label, refusal, change in failures:
+            with self.subTest(label=label):
+                payload, state = self.payload()
+                change(payload, state)
+                with patch('resource.getrusage') as getrusage, \
+                     patch.object(worker.system, 'parent_state', return_value=state), \
+                     patch.object(worker.system, 'control_space', return_value=(dict(affinity='inherit', scheduler='inherit', nice_delta=0, address_mib=0), {})), \
+                     patch.object(worker.system, 'apply_controls') as apply, \
+                     patch.object(profiles, 'versions', return_value={}), \
+                     patch.object(profiles, 'measure') as measure, \
+                     patch.object(tune, 'build_digest', return_value='build-pin'):
+                    with self.assertRaisesRegex(ValueError, refusal):
+                        worker.measure(payload)
+                    apply.assert_not_called()
+                    measure.assert_not_called()
+                    getrusage.assert_not_called()
+
+    def test_valid_arm_measures_and_detects_parent_drift_after_evaluation(self):
+        worker = self.worker
+        payload, state = self.payload()
+        profile = payload['profile']
+        result = {'details': {}, 'effective': {}, 'total': 4, 'peak_bytes': 0}
+        settings = {k: payload['config'][k] for k in ('affinity', 'scheduler', 'nice_delta', 'address_mib')}
+        with patch.object(worker.system, 'parent_state', side_effect=[state, {**state, 'nice': 1}]), \
+             patch.object(worker.system, 'control_space', return_value=(dict(affinity='inherit', scheduler='inherit', nice_delta=0, address_mib=0), {})), \
+             patch.object(worker.system, 'apply_controls', return_value={**settings, **state}) as apply, \
+             patch.object(profiles, 'versions', return_value={}), \
+             patch.object(profiles, 'measure', return_value=result) as measure, \
+             patch.object(tune, 'build_digest', return_value='build-pin'), \
+             patch('resource.getrusage', return_value=type('Usage', (), {'ru_maxrss': 1})()):
+            with self.assertRaisesRegex(ValueError, 'control_drift'):
+                worker.measure(payload)
+        apply.assert_called_once_with({'affinity': 'inherit', 'scheduler': 'inherit',
+                                       'nice_delta': 0, 'address_mib': 0})
+        measure.assert_called_once_with(profile, {k: v for k, v in payload['config'].items()
+                                                  if k not in {'affinity', 'scheduler', 'nice_delta', 'address_mib'}},
+                                        'baseline', 17)
+
+
 if __name__ == '__main__':
     unittest.main()
