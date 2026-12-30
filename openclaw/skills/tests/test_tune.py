@@ -105,7 +105,7 @@ class InstalledTuning(unittest.TestCase):
         # may only be replayed for history. Unknown policies fail closed.
         def without_policy(lines):
             for line in (lines[0], lines[-1]):
-                self.assertEqual(line['data']['plan'].pop('cohort_policy'), 'run/1')
+                self.assertEqual(line['data']['plan'].pop('cohort_policy'), 'run/2')
         evidence, tip = rechained(without_policy)
         archived = json.loads(self.invoke('verify', '--tip', tip, data=evidence, code=3))
         self.assertEqual(archived['status'], 'installation_hold')
