@@ -548,6 +548,65 @@ class ContractTests(unittest.TestCase):
                 self.assertEqual(str(caught.exception), 'dispatch_unverified')
                 self.assertFalse(os.path.exists(scratch.name))
 
+    def test_cuda_profile_raw_json_preserves_interval_precision(self):
+        import tempfile
+
+        def finish_bytes(raw):
+            scratch = tempfile.TemporaryDirectory()
+            path = os.path.join(scratch.name, 'profile.json')
+            with open(path, 'wb') as f:
+                f.write(raw)
+            predictor = engines._CudaPredictor(
+                types.SimpleNamespace(end_profiling=lambda: path), [], None, scratch)
+            predictor.runs = 2
+            return scratch, predictor
+
+        def event(category, name, ts, dur, node=False):
+            args = b',"args":{"provider":"CUDAExecutionProvider"}' if node else b''
+            return (b'{"cat":"' + category + b'","name":"' + name +
+                    b'","ts":' + ts + b',"dur":' + dur + args + b'}')
+
+        run = lambda ts, dur: event(b'Session', b'model_run', ts, dur)
+        node = lambda ts, dur: event(b'Node', b'x_kernel_time', ts, dur, True)
+        cases = [
+            ('overlapping large integer runs appear adjacent as floats',
+             b'[' + run(b'9007199254740991', b'1') + b',' +
+             run(b'9007199254740991.5', b'2') + b',' +
+             node(b'9007199254740991', b'0.5') + b',' +
+             node(b'9007199254740992.5', b'0.5') + b']', False),
+            ('node decimal overrun rounds onto run boundary',
+             b'[' + run(b'0', b'1') + b',' + run(b'2', b'1') + b',' +
+             node(b'0.5', b'0.5000000000000001') + b',' +
+             node(b'2.25', b'0.25') + b']', False),
+            ('fractional gap is accepted',
+             b'[' + run(b'0', b'1') + b',' +
+             run(b'1.0000000000000001', b'1') + b',' +
+             node(b'0.25', b'0.25') + b',' + node(b'1.5', b'0.25') + b']', True),
+            ('exactly touching runs are accepted',
+             b'[' + run(b'0', b'1') + b',' + run(b'1', b'1') + b',' +
+             node(b'0.25', b'0.25') + b',' + node(b'1.25', b'0.25') + b']', True),
+            ('extreme exponent is refused within bounded parsing',
+             b'[' + run(b'0', b'1e999999999999999999') + b',' +
+             run(b'2', b'1') + b',' + node(b'0.25', b'0.25') + b',' +
+             node(b'2.25', b'0.25') + b']', False),
+        ]
+        for label, raw, valid in cases:
+            with self.subTest(profile=label):
+                scratch, predictor = finish_bytes(raw)
+                if valid:
+                    self.assertEqual(predictor.finish(), {
+                        'dispatch_verified': True,
+                        'backend': 'CUDAExecutionProvider',
+                        'cuda_node_events': 2,
+                        'inference_runs': 2,
+                        'instrumented': True,
+                    })
+                else:
+                    with self.assertRaisesRegex(engines.EngineError, '^dispatch_unverified$') as caught:
+                        predictor.finish()
+                    self.assertEqual(caught.exception.args, ('dispatch_unverified',))
+                self.assertFalse(os.path.exists(scratch.name))
+
     def test_non_regular_and_inert_context_refused(self):
         import os
         import tempfile
