@@ -34,6 +34,25 @@ def observed(case, faults=False):
     return clock, evaluate(case, **observation)
 
 
+def simple_paths(data):
+    """Enumerate paths directly from the supplied edges, without the oracle solver."""
+    outgoing = {}
+    for source, target, cost in data['edges']:
+        outgoing.setdefault(source, []).append((target, cost))
+    found = []
+
+    def visit(node, path, cost):
+        if node == data['goal']:
+            found.append((tuple(path), cost))
+            return
+        for target, edge_cost in outgoing.get(node, ()):
+            if target not in path:
+                visit(target, path + [target], cost + edge_cost)
+
+    visit(data['start'], [data['start']], 0)
+    return found
+
+
 class OracleTests(unittest.TestCase):
     def test_disjoint_packets_and_equivalent_lanes(self):
         seen = set()
@@ -66,12 +85,40 @@ class OracleTests(unittest.TestCase):
             self.assertFalse(evaluate(case, canonical({'answer': tokens})).correct)
 
     def test_reasoning_checks_edges_and_optimality_accepts_ties(self):
-        case = select('reasoning')
-        for path in ('ABD', 'ABCD'):
-            self.assertTrue(evaluate(case, canonical({'answer': list(path)})).correct)
-        for path in (list('AD'), list('ACBD'), list('ABCDAB'), ['A', 'missing', 'D'],
-                     ['A', {}, 'D'], [], False):
-            self.assertFalse(evaluate(case, canonical({'answer': path})).correct)
+        for split in ('development', 'confirmation'):
+            for variant in ('base', 'perturbed'):
+                case = next(c for c in cases(split)
+                            if (c.skill, c.variant, c.positive)
+                            == ('reasoning', variant, True))
+                data = json.loads(case.data)
+                paths = simple_paths(data)
+                minimum = min(cost for _, cost in paths)
+                expected = {path for path, cost in paths if cost == minimum}
+                accepted = {path for path, _ in paths
+                            if evaluate(case, canonical({'answer': list(path)}), (),
+                                        (0, 0, 0)).correct}
+                self.assertEqual(accepted, expected)
+                for invalid in (['D', 'A'], ['A', 'B', 'A', 'D'],
+                                ['A', 'B', 'D', 'missing'], ['A', 7, 'D']):
+                    with self.subTest(split=split, variant=variant, answer=invalid):
+                        self.assertFalse(evaluate(
+                            case, canonical({'answer': invalid}), (), (0, 0, 0)).correct)
+
+    def test_reasoning_order_independent_tied_optima_and_later_relaxation(self):
+        edges = [['S', 'A', 5], ['A', 'G', 1], ['S', 'B', 1], ['B', 'A', 1],
+                 ['S', 'C', 1], ['C', 'G', 2], ['G', 'S', 0]]
+        expected = {('S', 'B', 'A', 'G'), ('S', 'C', 'G')}
+        for ordered_edges in (edges, list(reversed(edges)),
+                              edges[2:] + edges[:2]):
+            case = Case('reasoning', 'hand-built', True,
+                        canonical({'start': 'S', 'goal': 'G', 'edges': ordered_edges}))
+            paths = simple_paths(json.loads(case.data))
+            minimum = min(cost for _, cost in paths)
+            enumerated = {path for path, cost in paths if cost == minimum}
+            self.assertEqual(enumerated, expected)
+            accepted = {path for path, _ in paths if evaluate(
+                case, canonical({'answer': list(path)}), (), (0, 0, 0)).correct}
+            self.assertEqual(accepted, expected)
 
     def test_retrieval_requires_joint_fact_and_citation(self):
         case = select('retrieval')
