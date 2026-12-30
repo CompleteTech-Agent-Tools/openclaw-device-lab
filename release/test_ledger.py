@@ -115,6 +115,72 @@ os._exit(73)'''
             self.assertEqual((row['state'], row['prompt']), ('interrupted', 'unknown'))
             self.assertNotIn('native', log.records[number(4)])
 
+    def test_interruption_reconciles_without_reusing_or_rewriting_evidence(self):
+        interruption = dict(utc=WHEN, evidence_sha256=h('synthetic-interruption'))
+        failed = outcome('reconciled-failed')
+        failed['native']['terminalStop'] = 'fixture failure'
+        cases = (
+            ('completed', outcome('reconciled-complete'), 'completed', 'recorded'),
+            ('failed', failed, 'failed', 'recorded'),
+            ('no-event', outcome('reconciled-no-event', empty=True), 'abandoned', 'no-gateway-event'),
+        )
+
+        for offset, (label, native_outcome, state, prompt) in enumerate(cases):
+            with self.subTest(label=label):
+                position = 4 + offset * 2
+                allocation = number(position)
+                allocated = self.append('reserve', request('interrupted-' + label))
+                self.assertEqual(allocated, allocation)
+                with journal(self.db, head=self.head) as log:
+                    self.assertEqual(log.index()['entries'][-1],
+                                     dict(position=position, kind='turn', state='reserved', prompt='unknown'))
+
+                stale_head = self.head
+                self.append('interrupt', dict(id=allocated, value=interruption))
+                interrupted_head = self.head
+                with journal(self.db, head=interrupted_head) as log:
+                    self.assertEqual(log.records[allocated]['interruption'], interruption)
+                    self.assertEqual(log.index()['entries'][-1],
+                                     dict(position=position, kind='turn', state='interrupted', prompt='unknown'))
+                with self.assertRaises(Hold), journal(self.db, head=stale_head, write=True):
+                    pass
+                self.assertEqual(self.head, interrupted_head)
+
+                # Refused duplicate interruptions do not move the durable head.
+                with self.assertRaises(Hold):
+                    self.append('interrupt', dict(id=allocated, value=interruption))
+                self.assertEqual(self.head, interrupted_head)
+                with journal(self.db, head=interrupted_head) as log:
+                    self.assertEqual(log.head, interrupted_head)
+                    self.assertEqual(log.index()['entries'][-1]['prompt'], 'unknown')
+
+                self.append('outcome', dict(id=allocated, value=native_outcome))
+                reconciled_head = self.head
+                with journal(self.db, head=reconciled_head) as log:
+                    record = log.records[allocated]
+                    self.assertEqual(record['interruption'], interruption)
+                    self.assertEqual(log.index()['entries'][-1],
+                                     dict(position=position, kind='turn', state=state, prompt=prompt))
+                    log.compare(self.data, self.pin)
+                    public = encode(log.index())
+                    for secret in (b'reconciled-', b'synthetic-interruption', b'session_key', b'privateReference'):
+                        self.assertNotIn(secret, public)
+
+                with self.assertRaises(Hold):
+                    self.append('outcome', dict(id=allocated, value=outcome('duplicate-' + label)))
+                with self.assertRaises(Hold):
+                    self.append('interrupt', dict(id=allocated, value=interruption))
+                self.assertEqual(self.head, reconciled_head)
+                with journal(self.db, head=reconciled_head) as log:
+                    self.assertEqual(log.head, reconciled_head)
+                    log.compare(self.data, self.pin)
+
+                # The interrupted reservation remains consumed after reconciliation.
+                self.assertEqual(self.append('reserve', request('after-' + label)), number(position + 1))
+                with journal(self.db, head=self.head) as log:
+                    self.assertEqual([entry['position'] for entry in log.index()['entries']],
+                                     list(range(1, position + 2)))
+
     def test_missing_record_rejected_and_missing_outcome_unknown(self):
         self.data['records'].pop(1)
         with self.assertRaises(Hold), journal(self.root / 'gap', create=True) as log:
