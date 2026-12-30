@@ -97,6 +97,16 @@ def validate_dispatch(config, details, total):
         batch = config.get('batch')
         variant = name.rsplit('-', 1)
         block = int(variant[1]) if len(variant) == 2 and variant[1].isdigit() else None
+        counters = ('kernel_dispatches', 'kernel_elapsed_ns',
+                    'kernel_free_bytes_before', 'kernel_total_bytes',
+                    'kernel_workspace_bytes', 'kernel_reserve_bytes')
+        accounting = all(type(details.get(key)) is int and details[key] >= 0
+                         for key in counters)
+        if accounting:
+            free = details['kernel_free_bytes_before']
+            total_bytes = details['kernel_total_bytes']
+            workspace = details['kernel_workspace_bytes']
+            reserve = details['kernel_reserve_bytes']
         require(type(total) is int and total > 0 and type(batch) is int and batch > 0 and
                 type(details.get('batch')) is int and details['batch'] == batch and
                 details['kernel_backend'] == engine(config) and
@@ -106,4 +116,7 @@ def validate_dispatch(config, details, total):
                 type(details.get('kernel_dispatches')) is int and
                 details['kernel_dispatches'] == (total + batch - 1) // batch and
                 details['kernel_synchronized'] is True and
-                details['kernel_parity_verified'] is True, 'missing_dispatch')
+                details['kernel_parity_verified'] is True and accounting and
+                reserve >= 768 * 1024 * 1024 and free >= reserve and
+                total_bytes >= free and workspace <= total_bytes - reserve,
+                'missing_dispatch')
