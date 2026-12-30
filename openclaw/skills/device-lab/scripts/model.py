@@ -71,16 +71,22 @@ def _pack(weights, precision):
 
 def _unpack(data, precision):
     if precision == 'i16':
+        expected_size = CLASSES * FEATURES * 2
+    elif precision == 'int8':
+        expected_size = CLASSES * FEATURES
+    elif precision == 'int4':
+        expected_size = CLASSES * FEATURES // 2
+    else:
+        raise ValueError('invalid precision')
+    if len(data) != expected_size:
+        raise ValueError('invalid packed size')
+    if precision == 'i16':
         flat = [int.from_bytes(data[i:i + 2], 'little', signed=True)
                 for i in range(0, len(data), 2)]
     elif precision == 'int8':
         flat = [v if v < 128 else v - 256 for v in data]
     elif precision == 'int4':
         flat = [n if n < 8 else n - 16 for v in data for n in (v & 15, v >> 4)]
-    else:
-        raise ValueError('invalid precision')
-    if len(flat) != CLASSES * FEATURES:
-        raise ValueError('invalid packed size')
     return [flat[i:i + FEATURES] for i in range(0, len(flat), FEATURES)]
 
 
