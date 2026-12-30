@@ -347,14 +347,17 @@ def run_worker(payload, timeout_s):
                     error = 'timeout'
                 else:
                     try:
-                        end = time.monotonic() + remaining
                         while True:
                             info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                            observed = time.monotonic()
+                            # The drain and exit checks share the same absolute
+                            # deadline. A ready child observed at the limit is
+                            # late, even when waitid can already report it.
+                            if observed >= deadline:
+                                raise subprocess.TimeoutExpired(proc.args, timeout_s)
                             if info is not None:
                                 break
-                            if time.monotonic() >= end:
-                                raise subprocess.TimeoutExpired(proc.args, timeout_s)
-                            time.sleep(min(0.01, max(0, end - time.monotonic())))
+                            time.sleep(min(0.01, max(0, deadline - observed)))
                         code = info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
                         if sent != len(raw):
                             error = 'input_incomplete'
