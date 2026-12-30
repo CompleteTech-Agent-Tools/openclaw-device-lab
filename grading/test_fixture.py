@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from fractions import Fraction
+from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,7 +12,7 @@ from measurement import IntegrityError, Journal, canonical, digest
 
 from . import Fixture
 from .demo import exercise, scripted
-from .oracles import LANES, MAX_ACTIONS, MAX_REPLY
+from .oracles import LANES, MAX_ACTION, MAX_ACTIONS, MAX_REPLY
 
 
 class FixtureTests(unittest.TestCase):
@@ -195,6 +196,80 @@ class FixtureTests(unittest.TestCase):
         raw = self.evidence(self.events('after')[0]['event']['data']['basis'])['captures']
         self.assertIn(marker.hex(), raw[0]['reply'])
         self.assertEqual(raw[1]['reply']['oversize_bytes'], MAX_REPLY + 1)
+
+    def test_byte_boundaries_trace_and_durable_private_captures(self):
+        host = Fixture(self.journal)
+        tick = 0
+        request_expectations = {}
+        reply_expectations = {}
+        while (packet := host.prompt()) is not None:
+            data = scripted(packet, tick)
+            ordinal = len(host._rows)
+            if ordinal == 0:
+                data['reply'] = data['reply'] + b' ' * (MAX_REPLY - len(data['reply']))
+                reply_expectations[0] = data['reply']
+            elif ordinal == 1:
+                data['reply'] = data['reply'] + b' ' * (MAX_REPLY + 1 - len(data['reply']))
+                reply_expectations[1] = data['reply']
+            if ordinal in (4, 12):
+                # The positive mock case permits exactly one request. Its exact
+                # 512-byte spelling remains valid JSON; all duplicate and over
+                # limit attempts remain separately visible and count as false.
+                allowed = data['actions'][0]
+                exact = allowed + b' ' * (MAX_ACTION - len(allowed))
+                oversized = allowed + b' ' * (MAX_ACTION + 1 - len(allowed))
+                data['actions'] = (exact,) + (exact,) * (MAX_ACTIONS - 2) + (oversized,)
+                request_expectations[ordinal] = (exact, oversized, list(data['readback']))
+            tick = data['span'].end_ns
+            host.record(**data)
+        aggregate = host.report()
+        report = json.loads(aggregate)
+        self.assertEqual([report[lane]['cases'] for lane in LANES], [16, 16])
+        # Max-size answer is accepted. One byte over is rejected and loses one
+        # positive point in each lane while all calls/time remain billed.
+        for lane in LANES:
+            stats = report[lane]
+            self.assertEqual(stats['verified_positive'], 11)
+            self.assertEqual(stats['calls'], 16 if lane == LANES[0] else 18)
+            self.assertEqual(stats['occupied_ns'], 16_000_000_000 if lane == LANES[0] else 32_000_000_000)
+            self.assertEqual(stats['false_actions'], 2 * (MAX_ACTIONS - 1))
+        # Public output carries neither the padded payload nor private digests.
+        self.assertNotIn(b'"answer"', aggregate)
+        self.assertNotIn(b'oversize_bytes', aggregate)
+        private_digests = [sha256(reply_expectations[1]).hexdigest()]
+        private_payloads = list(reply_expectations.values())
+        for exact, oversized, _ in request_expectations.values():
+            private_digests.append(sha256(oversized).hexdigest())
+            private_payloads.extend((exact, oversized))
+        for value in private_digests:
+            self.assertNotIn(value.encode(), aggregate)
+        for value in private_payloads:
+            self.assertNotIn(value, aggregate)
+
+        # Each lane's observations are independently verifiable private P15
+        # objects, with exact bytes for bounded values and length+digest only
+        # for the request that crossed its limit. The action list order is kept.
+        afters = self.events('after')
+        self.assertEqual(len(afters), 2)
+        for after in afters:
+            captures = self.evidence(after['event']['data']['basis'])['captures']
+            self.assertEqual(len(captures), 16)
+            self.assertEqual(bytes.fromhex(captures[0]['reply']), reply_expectations[0])
+            self.assertEqual(captures[1]['reply']['oversize_bytes'], MAX_REPLY + 1)
+            self.assertEqual(captures[1]['reply']['sha256'], sha256(reply_expectations[1]).hexdigest())
+            for request_ordinal in (4, 12):
+                requests = captures[request_ordinal]['actions']
+                boundary_action, over_action, boundary_readback = request_expectations[request_ordinal]
+                self.assertEqual(len(requests), MAX_ACTIONS)
+                self.assertEqual(requests[0], boundary_action.hex())
+                self.assertEqual(requests[1], boundary_action.hex())
+                self.assertEqual(requests[-1]['oversize_bytes'], MAX_ACTION + 1)
+                self.assertEqual(requests[-1]['sha256'], sha256(over_action).hexdigest())
+                self.assertEqual(captures[request_ordinal]['readback'], boundary_readback)
+
+        reopened = Journal(self.base, 'fixture')
+        reopened.verify(expected_tip=self.journal.verify())
+        self.assertEqual(reopened.records(), self.journal.records())
 
     def test_missing_private_proof_blocks_export(self):
         host = Fixture(self.journal)

@@ -91,3 +91,40 @@ Use `--axes engine` to compare CPU engines with identical bytes. For `--axes mod
 Use `device-lab/linear/1` for an externally trained four-class classifier. Supply `weights` as four different nonzero rows of 1,024 signed integers from −7 to 7 and `cases` with rows of the form `{"tokens":[2,12,17],"label":2}`. Use between 1 and 64 token IDs from 0 to 1023, and a label from 0 to 3. The classifier scores occurrence counts against each weight row and chooses the first highest class. Reordering one bag of tokens does not create a fresh case.
 
 CPU dense and sparse engines run with stock Python. Compare lossless integer packing via `--axes precision`. Context and cache remain fixed for this profile. CUDA and ROCm variants require an explicit GPU request and a matching CuPy runtime. Hardware support and gains remain unknown until those trials succeed.
+
+## Strata preparation worksheet
+
+This is an **offline worksheet for an external operator** preparing a bounded local inference experiment with Strata. It does not establish that Strata or any listed feature is installed or supported by this skill. Fill it from the exact artifacts and documentation available to the operator. Keep paths and service details private; use placeholders in shared notes.
+
+### Record the intended build and artifacts
+
+Use one row per source, build input, model, and tokenizer. Replace every example value with a value obtained from local files and independent records. A digest is a byte comparison aid, not proof of authorship.
+
+| Item | Placeholder value | Independent pin / record |
+| --- | --- | --- |
+| Source revision | `<source-revision>` | `<release-record-or-source-pin>` |
+| Toolchain | `<compiler-and-toolchain-revision>` | `<toolchain-record>` |
+| Dependency locks | `<lockfile-names-and-revisions>` | `<lockfile-digests>` |
+| Native build target | `<target-triple-or-native-target>` | `<build-record>` |
+| Optional Nix inputs | `<not-used-or-flake-and-lock-revisions>` | `<input-and-lock-digests>` |
+| Model revision | `<model-revision>` | `<independent-model-revision-and-digest>` |
+| Tokenizer revision | `<tokenizer-revision>` | `<independent-tokenizer-revision-and-digest>` |
+| Quantization | `<quantization-label>` | `<artifact-record>` |
+| Prompt template | `<template-revision-or-none>` | `<template-digest-or-record>` |
+| Built artifacts | `<artifact-identifiers>` | `<artifact-byte-digests>` |
+
+Before selecting a target, compare the bytes actually present on the local machine against each independently obtained pin. Record the observed digest beside the pin and mark each item `match`, `mismatch`, or `unknown`. A matching digest permits further review; it does not authenticate the source of the pin. A mismatch means stop and resolve the discrepancy. Do not silently substitute a nearby revision or rebuild input. If a pin or local artifact is missing, leave it unknown and do not claim a verified match.
+
+Select a native target only from capabilities verified for the exact local build and machine. Record the evidence source for each capability. Leave support, build flags, and tested revisions explicitly `unknown` unless local evidence establishes them. Do not infer support from a target name, a successful download, or another machine's result.
+
+### Review local operation before any prompt
+
+Use the help available from the pinned local build to determine whether its documented operation can remain offline, enforce strict model matching, and reject overlong input. Record the relevant help text or local documentation reference and the tested build revision. Do not invent flags or assume that a feature exists. If any requirement cannot be verified, leave it unknown and stop before sending prompts.
+
+For an authorized run, require a dedicated loopback-only service, one text slot, and drafting disabled. Set context to 8192 tokens only when the pinned build supports that setting and the operator has verified it is affordable; otherwise record the supported affordable limit or leave it unknown and do not proceed. Before the first prompt, verify and record the exact service identity, start time, version, loaded model, context size, and idle status. If any value differs from the worksheet or cannot be confirmed, do not send prompts.
+
+Agree on an interruption path before starting. On interruption, stop the workload and have the operator shut down the service. Verify it is idle and stopped, then privately remove temporary prompts, outputs, logs, and other run artifacts according to the operator's local handling rules. Do not publish private paths, endpoints, model data, or outputs in this worksheet.
+
+### Pin comparison walkthrough
+
+For example, if an independently recorded model digest and the digest of the local model bytes are identical, mark the model `match`, retain both values in the private record, and continue checking the other pins. If the tokenizer digest differs, mark it `mismatch`; stop, preserve the discrepancy for the operator, and do not send prompts or call the model matched. If either digest cannot be obtained, mark it `unknown` and leave the preparation incomplete. Apply the same comparison to source, toolchain, dependency locks, optional Nix inputs, template, and built artifacts.

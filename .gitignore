@@ -47,6 +47,7 @@
 !/measurement/tests/test_durability.py
 !/measurement/tests/test_inference.py
 !/measurement/tests/test_measurement.py
+!/measurement/tests/test_server_recovery.py
 !/measurement/tests/test_server_record.py
 !/openclaw/
 /openclaw/*
@@ -64,6 +65,7 @@
 !/openclaw/skills/tests/
 /openclaw/skills/tests/*
 !/openclaw/skills/tests/test_cpu.py
+!/openclaw/skills/tests/test_docs.py
 !/openclaw/skills/device-lab/scripts/search.py
 !/openclaw/skills/device-lab/scripts/system_tuning.py
 !/openclaw/skills/device-lab/scripts/kernels.py

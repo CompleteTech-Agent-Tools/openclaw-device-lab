@@ -29,6 +29,7 @@
 /measurement/tests/test_durability.py -export-ignore
 /measurement/tests/test_inference.py -export-ignore
 /measurement/tests/test_measurement.py -export-ignore
+/measurement/tests/test_server_recovery.py -export-ignore
 /measurement/tests/test_server_record.py -export-ignore
 /openclaw -export-ignore
 /openclaw/skills -export-ignore
@@ -64,6 +65,7 @@
 /openclaw/skills/tests -export-ignore
 /openclaw/skills/tests/test_admission.py -export-ignore
 /openclaw/skills/tests/test_cpu.py -export-ignore
+/openclaw/skills/tests/test_docs.py -export-ignore
 /openclaw/skills/tests/test_engines.py -export-ignore
 /openclaw/skills/tests/test_gguf.py -export-ignore
 /openclaw/skills/tests/test_hardware.py -export-ignore
