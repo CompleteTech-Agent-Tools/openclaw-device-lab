@@ -28,6 +28,7 @@
 /measurement/tests/support.py -export-ignore
 /measurement/tests/test_durability.py -export-ignore
 /measurement/tests/test_inference.py -export-ignore
+/measurement/tests/test_portable_grading.py -export-ignore
 /measurement/tests/test_measurement.py -export-ignore
 /measurement/tests/test_server_recovery.py -export-ignore
 /measurement/tests/test_server_record.py -export-ignore

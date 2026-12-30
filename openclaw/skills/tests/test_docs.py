@@ -1,4 +1,5 @@
 import json
+import copy
 import pathlib
 import re
 import subprocess
@@ -12,6 +13,74 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(SKILL_DIR / "scripts"))
 from test_hardware import Fake
 import hardware
+
+
+REQUIRED_X86_STRATA_PATHS = (
+        ("platform", "os"), ("platform", "architecture"), ("platform", "supported"),
+        ("cpu", "logical_count"), ("cpu", "affinity_count"), ("cpu", "features"),
+        ("cpu", "visible_quota_cores"), ("cpu", "quota_cores"), ("cpu", "cgroup_status"),
+        ("memory", "total_bytes"), ("memory", "available_bytes"),
+        ("memory", "visible_cgroup_limit_bytes"), ("memory", "visible_cgroup_headroom_bytes"),
+        ("memory", "effective_available_bytes"), ("memory", "address_limit_bytes"),
+        ("memory", "cgroup_status"), ("gpu", "pci", "status"), ("gpu", "pci", "counts"),
+        ("gpu", "drm", "status"), ("gpu", "drm", "counts"), ("gpu", "backend_status"),
+)
+REQUIRED_ARM_STRATA_PATHS = (
+        ("platform", "os"), ("platform", "architecture"), ("platform", "supported"),
+        ("cpu", "affinity_count"), ("cpu", "features"),
+        ("memory", "total_bytes"), ("memory", "available_bytes"),
+        ("memory", "visible_cgroup_limit_bytes"), ("memory", "visible_cgroup_headroom_bytes"),
+        ("memory", "effective_available_bytes"), ("memory", "cgroup_status"),
+        ("gpu", "pci", "status"), ("gpu", "pci", "counts", "nvidia"),
+        ("gpu", "pci", "counts", "amd"), ("gpu", "pci", "counts", "intel"),
+        ("gpu", "pci", "counts", "other"), ("gpu", "drm", "status"),
+        ("gpu", "drm", "counts", "nvidia"), ("gpu", "drm", "counts", "amd"),
+        ("gpu", "drm", "counts", "intel"), ("gpu", "drm", "counts", "other"),
+        ("gpu", "backend_status"),
+)
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON member: {key}")
+        result[key] = value
+    return result
+
+
+def _path_value(document, path):
+    value = document
+    for part in path:
+        if not isinstance(value, dict) or part not in value:
+            raise AssertionError(f"missing published field path: {'.'.join(path)}")
+        value = value[part]
+    return value
+
+
+def _assert_exact_json(expected, actual, path="inventory"):
+    if isinstance(expected, dict):
+        if not isinstance(actual, dict):
+            raise AssertionError(f"{path}: expected object")
+        for key, value in expected.items():
+            if key not in actual:
+                raise AssertionError(f"{path}.{key}: missing")
+            _assert_exact_json(value, actual[key], f"{path}.{key}")
+    elif isinstance(expected, list):
+        if type(actual) is not list:
+            raise AssertionError(f"{path}: expected array")
+        if len(expected) != len(actual):
+            raise AssertionError(f"{path}: array length differs")
+        for index, (left, right) in enumerate(zip(expected, actual)):
+            _assert_exact_json(left, right, f"{path}[{index}]")
+    elif type(expected) is not type(actual) or expected != actual:
+        raise AssertionError(f"{path}: expected {expected!r}, got {actual!r}")
+
+
+def _assert_published_inventory(expected, actual, required_paths):
+    for path in required_paths:
+        _path_value(expected, path)
+    _assert_exact_json(expected, actual)
 
 
 class DocumentationLinkTests(unittest.TestCase):
@@ -93,7 +162,7 @@ class DocumentationLinkTests(unittest.TestCase):
         dry_run = dry_run.split("\n### ", 1)[0]
         blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", dry_run)
         self.assertEqual(len(blocks), 2)
-        published = [json.loads(block) for block in blocks]
+        published = [json.loads(block, object_pairs_hook=_unique_object) for block in blocks]
 
         intel = Fake()
         intel.files["/proc/cpuinfo"] = "\n\n".join(
@@ -118,18 +187,32 @@ class DocumentationLinkTests(unittest.TestCase):
 
         observed = [hardware.probe(intel), hardware.probe(arm)]
 
-        def published_fields_match(expected, actual):
-            if isinstance(expected, dict):
-                return (isinstance(actual, dict) and
-                        all(key in actual and published_fields_match(value, actual[key])
-                            for key, value in expected.items()))
-            return expected == actual
-
-        for index, (documented, inventory) in enumerate(zip(published, observed), 1):
+        required_paths = (REQUIRED_X86_STRATA_PATHS, REQUIRED_ARM_STRATA_PATHS)
+        for index, (documented, inventory) in enumerate(zip(published, observed)):
             with self.subTest(example=index):
-                self.assertTrue(published_fields_match(documented, inventory))
+                _assert_published_inventory(documented, inventory, required_paths[index])
                 self.assertIsNone(inventory["memory"]["effective_available_bytes"])
                 self.assertEqual(inventory["gpu"]["backend_status"], "not_checked")
+
+        arm_documented = published[1]
+        arm_inventory = observed[1]
+        negative = copy.deepcopy(arm_inventory)
+        del negative["memory"]["effective_available_bytes"]
+        with self.assertRaises(AssertionError):
+            _assert_published_inventory(arm_documented, negative, REQUIRED_ARM_STRATA_PATHS)
+
+        negative = copy.deepcopy(arm_inventory)
+        negative["gpu"] = {}
+        with self.assertRaises(AssertionError):
+            _assert_published_inventory(arm_documented, negative, REQUIRED_ARM_STRATA_PATHS)
+
+        negative = copy.deepcopy(arm_inventory)
+        negative["gpu"]["pci"]["counts"]["intel"] = True
+        with self.assertRaises(AssertionError):
+            _assert_published_inventory(arm_documented, negative, REQUIRED_ARM_STRATA_PATHS)
+
+        with self.assertRaises(ValueError):
+            json.loads('{"gpu":{"pci":1,"pci":2}}', object_pairs_hook=_unique_object)
 
     def test_strata_synthetic_artifact_byte_comparison(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
