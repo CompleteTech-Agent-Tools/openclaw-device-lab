@@ -68,6 +68,73 @@ class HardwareTests(unittest.TestCase):
         self.assertIsNone(result['memory']['effective_available_bytes'])
         self.assertIsNone(result['cpu']['quota_cores'])
 
+    def test_hierarchy_rejects_competing_and_prefix_only_mounts(self):
+        cases = [
+            ('two roots for one controller',
+             '5:memory:/tenant/job\n4:cpu,cpuacct:/tenant/job\n',
+             '1 0 0:1 /tenant /first rw - cgroup cgroup rw,memory\n'
+             '2 0 0:2 /tenant /second rw - cgroup cgroup rw,memory\n'
+             '3 0 0:3 /tenant /cpu rw - cgroup cgroup rw,cpu,cpuacct\n',
+             ['/first/job/memory.limit_in_bytes', '/second/job/memory.limit_in_bytes']),
+            ('hybrid candidates',
+             '5:memory:/tenant/job\n0::/tenant/job\n4:cpu,cpuacct:/tenant/job\n',
+             '1 0 0:1 /tenant /legacy rw - cgroup cgroup rw,memory\n'
+             '2 0 0:2 / /unified rw - cgroup2 cgroup rw\n'
+             '3 0 0:3 /tenant /cpu rw - cgroup cgroup rw,cpu,cpuacct\n',
+             ['/legacy/job/memory.limit_in_bytes', '/unified/tenant/job/memory.max']),
+            ('textual prefix only',
+             '5:memory:/tenantish/job\n4:cpu,cpuacct:/tenant/job\n',
+             '1 0 0:1 /tenant /prefix rw - cgroup cgroup rw,memory\n'
+             '2 0 0:2 /tenant /cpu rw - cgroup cgroup rw,cpu,cpuacct\n',
+             ['/prefix/ish/job/memory.limit_in_bytes']),
+        ]
+        for label, memberships, mountinfo, candidate_reads in cases:
+            with self.subTest(label=label):
+                f = Fake()
+                f.files['/proc/self/cgroup'] = memberships
+                f.files['/proc/self/mountinfo'] = mountinfo
+                f.files.update({
+                    '/first/job/memory.limit_in_bytes': '100',
+                    '/first/job/memory.usage_in_bytes': '10',
+                    '/second/job/memory.limit_in_bytes': '200',
+                    '/second/job/memory.usage_in_bytes': '20',
+                    '/legacy/job/memory.limit_in_bytes': '300',
+                    '/legacy/job/memory.usage_in_bytes': '30',
+                    '/unified/tenant/job/memory.max': '400',
+                    '/unified/tenant/job/memory.current': '40',
+                })
+                result = hardware.probe(f)
+                self.assertIsNone(hardware.validate_inventory(result))
+                self.assertEqual(result['memory']['cgroup_status'], 'unknown')
+                self.assertIsNone(result['memory']['visible_cgroup_limit_bytes'])
+                self.assertIsNone(result['memory']['visible_cgroup_headroom_bytes'])
+                self.assertIsNone(result['memory']['effective_available_bytes'])
+                self.assertEqual(result['memory']['total_bytes'], 8388608)
+                self.assertEqual(result['cpu']['logical_count'], 8)
+                self.assertTrue(set(candidate_reads).isdisjoint(f.reads))
+
+    def test_unique_v1_mapping_reads_visible_parent_and_leaf_only(self):
+        f = Fake()
+        f.files['/proc/self/cgroup'] = '5:memory:/tenant/job\n4:cpu,cpuacct:/tenant/job\n'
+        f.files['/proc/self/mountinfo'] = (
+            '1 0 0:1 /tenant /mem rw - cgroup cgroup rw,memory\n'
+            '2 0 0:2 /tenant /cpu rw - cgroup cgroup rw,cpu,cpuacct\n')
+        f.files.update({
+            '/mem/job/memory.limit_in_bytes': '4000000',
+            '/mem/job/memory.usage_in_bytes': '1000000',
+            '/mem/memory.limit_in_bytes': '2500000',
+            '/mem/memory.usage_in_bytes': '1500000',
+        })
+        result = hardware.probe(f)
+        self.assertIsNone(hardware.validate_inventory(result))
+        self.assertEqual(result['memory']['visible_cgroup_limit_bytes'], 2500000)
+        self.assertEqual(result['memory']['visible_cgroup_headroom_bytes'], 1000000)
+        self.assertIsNone(result['memory']['effective_available_bytes'])
+        self.assertEqual(result['memory']['cgroup_status'], 'visible_only')
+        self.assertTrue({'/mem/job/memory.limit_in_bytes', '/mem/job/memory.usage_in_bytes',
+                         '/mem/memory.limit_in_bytes', '/mem/memory.usage_in_bytes'}.issubset(f.reads))
+        self.assertFalse(any(path.startswith('/tenant') for path in f.reads))
+
     def test_namespace_root_cannot_attest_effective_limits(self):
         f = Fake()
         f.files['/proc/self/cgroup'] = '0::/\n'
