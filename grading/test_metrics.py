@@ -160,7 +160,10 @@ class MetricTests(unittest.TestCase):
                     (fresh, 32_000_000_000, 14)])
                 delta = Fraction(840_000_000_000, b) - Fraction(840_000_000_000, a)
                 self.assertGreater(delta.denominator, 2**128)
-                history = json.loads(encode_report(report))['comparison_history']
+                encoded = encode_report(report)
+                self.assertEqual(encoded, json.dumps(
+                    report, sort_keys=True, separators=(',', ':')).encode('ascii'))
+                history = json.loads(encoded)['comparison_history']
                 self.assertEqual(history['fresh_minus_direct_vu_per_min_ratio'],
                                  [delta.numerator, delta.denominator])
 
@@ -246,7 +249,10 @@ class MetricTests(unittest.TestCase):
                 # Wire boundaries, not rates inferred from the sample rows.
                 section[field] = [sign * (limit - 1), limit - 2]
                 with self.subTest(scope=scope, sign=sign):
-                    self.assertEqual(json.loads(encode_report(report)), report)
+                    encoded = encode_report(report)
+                    self.assertEqual(encoded, json.dumps(
+                        report, sort_keys=True, separators=(',', ':')).encode('ascii'))
+                    self.assertEqual(json.loads(encoded), report)
                     with self.assertRaises(Invalid):
                         canonical(report)
             for bad in (None, (1, 2), [1, True], [False, 1], [1.0, 1], [1, 0], [1, -1],
@@ -255,7 +261,10 @@ class MetricTests(unittest.TestCase):
                 with self.subTest(scope=scope, delta=bad), self.assertRaises(ValueError):
                     encode_report(report)
             section[field] = [1, limit - 1]
-            self.assertEqual(json.loads(encode_report(report)), report)
+            encoded = encode_report(report)
+            self.assertEqual(encoded, json.dumps(
+                report, sort_keys=True, separators=(',', ':')).encode('ascii'))
+            self.assertEqual(json.loads(encoded), report)
             for value in (-(2**63) - 1, 2**128):
                 section['direct_tool']['vu_per_min_ratio'] = [value, 1]
                 with self.subTest(scope=scope, value=value), self.assertRaises(Invalid):
