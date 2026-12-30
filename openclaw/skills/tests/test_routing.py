@@ -141,6 +141,71 @@ class RoutingTests(unittest.TestCase):
             with self.assertRaisesRegex(routing.RoutingError, '^invalid_probe$'):
                 routing.choose(self.base, self.space, 'cuda', {'cuda': {'error': code}})
 
+    def test_signed_63_bit_probe_limits(self):
+        maximum = 2**63 - 1
+        at_limit = {'backend': 'cuda', 'device_key': 'a' * 64,
+                    'free_bytes': maximum, 'total_bytes': maximum,
+                    'reserve_bytes': maximum}
+        below_reserve = {**at_limit, 'free_bytes': maximum - 1}
+
+        _, space, decision = routing.choose(
+            self.base, self.space, 'auto-cuda', {'cuda': at_limit})
+        self.assertIn('cuda-64', space['engine'])
+        self.assertEqual(decision['reasons'], {'cuda': 'eligible'})
+        _, space, decision = routing.choose(
+            self.base, self.space, 'auto-cuda', {'cuda': below_reserve})
+        self.assertEqual(space['engine'], ['dense', 'sparse'])
+        self.assertEqual(decision['reasons'], {'cuda': 'insufficient_memory'})
+
+    def test_probe_numeric_fields_reject_out_of_range_and_non_integer_values(self):
+        maximum = 2**63 - 1
+        valid = {'backend': 'cuda', 'device_key': 'a' * 64,
+                 'free_bytes': R, 'total_bytes': 4 * R, 'reserve_bytes': R}
+        for field in ('free_bytes', 'total_bytes', 'reserve_bytes'):
+            for invalid in (maximum + 1, -1, True, 1.0):
+                malformed = {**valid, field: invalid}
+                with self.subTest(field=field, value=invalid):
+                    with self.assertRaisesRegex(routing.RoutingError, '^invalid_probe$'):
+                        routing.choose(self.base, self.space, 'auto-cuda',
+                                       {'cuda': malformed})
+
+    def test_error_code_boundaries(self):
+        longest = 'a' + 'b' * 63
+        for code in (longest,):
+            _, _, decision = routing.choose(
+                self.base, self.space, 'auto-cuda', {'cuda': {'error': code}})
+            self.assertEqual(decision['reasons'], {'cuda': code})
+        for code in (longest + 'b', 'device_busy\n', 'eligible', 'planned'):
+            with self.subTest(code=code), self.assertRaisesRegex(
+                    routing.RoutingError, '^invalid_probe$'):
+                routing.choose(self.base, self.space, 'auto-cuda',
+                               {'cuda': {'error': code}})
+
+    def test_valid_probe_failure_excludes_auto_and_stops_pin_without_mutation(self):
+        base = {'engine': 'dense', 'batch': 1}
+        space = {'engine': ['dense', 'cuda-64', 'sparse'], 'batch': [1, 32]}
+        probes = {'cuda': {'error': 'device_busy'}}
+        before = copy.deepcopy((base, space, probes))
+
+        _, filtered, decision = routing.choose(base, space, 'auto-cuda', probes)
+        self.assertEqual(filtered['engine'], ['dense', 'sparse'])
+        self.assertEqual(decision['reasons'], {'cuda': 'device_busy'})
+        self.assertEqual((base, space, probes), before)
+        with self.assertRaisesRegex(routing.RoutingError, '^device_busy$'):
+            routing.choose(base, space, 'cuda', probes)
+        self.assertEqual((base, space, probes), before)
+
+    def test_malformed_auto_probe_does_not_mutate_inputs(self):
+        base = {'engine': 'dense', 'batch': 1}
+        space = {'engine': ['dense', 'cuda-64', 'sparse'], 'batch': [1, 32]}
+        probes = {'cuda': {'backend': 'cuda', 'device_key': 'a' * 64,
+                          'free_bytes': True, 'total_bytes': 4 * R,
+                          'reserve_bytes': R}}
+        before = copy.deepcopy((base, space, probes))
+        with self.assertRaisesRegex(routing.RoutingError, '^invalid_probe$'):
+            routing.choose(base, space, 'auto-cuda', probes)
+        self.assertEqual((base, space, probes), before)
+
     def test_pinned_baseline_and_failure(self):
         base, space, sel = routing.choose(self.base, self.space, 'rocm', {'rocm': probe('rocm')})
         self.assertEqual(base['engine'], 'rocm-64')
