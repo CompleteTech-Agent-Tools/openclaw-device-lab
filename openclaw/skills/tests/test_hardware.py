@@ -282,6 +282,68 @@ class HardwareTests(unittest.TestCase):
                          '/mem/memory.limit_in_bytes', '/mem/memory.usage_in_bytes'}.issubset(f.reads))
         self.assertFalse(any(path.startswith('/tenant') for path in f.reads))
 
+    def test_v1_membership_requires_positive_decimal_id_and_unambiguous_controllers(self):
+        invalid_memberships = {
+            'nonnumeric hierarchy id': 'bad:memory:/tenant/job\n',
+            'signed hierarchy id': '+5:memory:/tenant/job\n',
+            'zero hierarchy with controllers': '0:memory:/tenant/job\n',
+            'empty controller token': '5:memory,:/tenant/job\n',
+            'repeated controller token': '5:memory,memory:/tenant/job\n',
+        }
+        for label, membership in invalid_memberships.items():
+            with self.subTest(case=label):
+                f = Fake()
+                f.files['/proc/self/cgroup'] = membership + '4:cpu,cpuacct:/tenant/job\n'
+                f.files['/proc/self/mountinfo'] = (
+                    '1 0 0:1 /tenant /legacy rw - cgroup cgroup rw,memory\n'
+                    '2 0 0:2 /tenant /cpu rw - cgroup cgroup rw,cpu,cpuacct\n')
+                f.files.update({
+                    '/legacy/job/memory.limit_in_bytes': '3000000',
+                    '/legacy/job/memory.usage_in_bytes': '1000000',
+                    '/legacy/memory.limit_in_bytes': '2500000',
+                    '/legacy/memory.usage_in_bytes': '1500000',
+                    '/cpu/job/cpu.cfs_quota_us': '200000',
+                    '/cpu/job/cpu.cfs_period_us': '100000',
+                    '/cpu/cpu.cfs_quota_us': '-1',
+                    '/cpu/cpu.cfs_period_us': '100000',
+                })
+                inventory = hardware.probe(f)
+                self.assertEqual(inventory['memory']['cgroup_status'], 'unknown')
+                self.assertIsNone(inventory['memory']['visible_cgroup_limit_bytes'])
+                self.assertIsNone(inventory['memory']['visible_cgroup_headroom_bytes'])
+                self.assertEqual(inventory['memory']['total_bytes'], 8388608)
+                self.assertEqual(inventory['cpu']['logical_count'], 8)
+                self.assertEqual(inventory['cpu']['visible_quota_cores'], [2, 1])
+                self.assertFalse(any(path.startswith('/legacy/') and
+                                     ('memory.limit_in_bytes' in path or
+                                      'memory.usage_in_bytes' in path)
+                                     for path in f.reads))
+                self.assertIsNone(hardware.validate_inventory(inventory))
+
+    def test_v1_positive_named_hierarchy_and_combined_controller_list(self):
+        f = Fake()
+        f.files['/proc/self/cgroup'] = (
+            '12:memory:/tenant/job\n7:cpu,cpuacct:/tenant/job\n')
+        f.files['/proc/self/mountinfo'] = (
+            '1 0 0:1 /tenant /mem rw - cgroup cgroup rw,memory\n'
+            '2 0 0:2 /tenant /cpu rw - cgroup cgroup rw,cpu,cpuacct\n')
+        f.files.update({
+            '/mem/job/memory.limit_in_bytes': '4000000',
+            '/mem/job/memory.usage_in_bytes': '1000000',
+            '/mem/memory.limit_in_bytes': '2500000',
+            '/mem/memory.usage_in_bytes': '1500000',
+            '/cpu/job/cpu.cfs_quota_us': '200000',
+            '/cpu/job/cpu.cfs_period_us': '100000',
+            '/cpu/cpu.cfs_quota_us': '-1',
+            '/cpu/cpu.cfs_period_us': '100000',
+        })
+        inventory = hardware.probe(f)
+        self.assertEqual(inventory['memory']['visible_cgroup_limit_bytes'], 2500000)
+        self.assertEqual(inventory['cpu']['visible_quota_cores'], [2, 1])
+        self.assertEqual(inventory['memory']['cgroup_status'], 'visible_only')
+        self.assertEqual(inventory['cpu']['cgroup_status'], 'visible_only')
+        self.assertIsNone(hardware.validate_inventory(inventory))
+
     def test_namespace_root_cannot_attest_effective_limits(self):
         f = Fake()
         f.files['/proc/self/cgroup'] = '0::/\n'
