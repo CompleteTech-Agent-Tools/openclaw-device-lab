@@ -10,6 +10,8 @@ from unittest.mock import patch
 from measurement import (IntegrityError, Interrupted, Invalid, Journal, SCHEMA_DIGEST,
                          canonical, digest)
 from measurement import journal as storage
+from measurement import schema
+from measurement.schema import MAX_EVENT
 from .support import Synthetic, context, decision, empty, grade, h, treatment
 
 
@@ -85,6 +87,101 @@ def files(path):
 
 
 class DurabilityTests(Synthetic):
+    def test_maximum_canonical_event_and_wrapped_recovery(self):
+        f = self.new()
+
+        def bounded_before():
+            # Full maps with distinct, legal identifiers, all within the 128
+            # character wire bound.
+            width = 100
+            seeds = {f'seed-{i:03d}-' + 's' * (width - 9): i for i in range(128)}
+            inputs = {f'input-{i:03d}-' + 'i' * (width - 10): h('input')
+                      for i in range(128)}
+            params = {f'treat-{i:03d}-' + 't' * (width - 10): 'v' * width
+                      for i in range(128)}
+            data = {
+                'request_id': 'r' * 128, 'session_id': 's' * 128,
+                'transaction_id': 't' * 128, 'plan_id': 'P99',
+                'plan_digest': h('plan'), 'registry_id': h('registry'),
+                'build_id': h('candidate'), 'release_id': h('release'),
+                'lane': 'l' * 128, 'controller_id': 'synthetic-controller',
+                'controller_sha256': h('controller'), 'device_group': 'g' * 128,
+                'seeds': seeds, 'inputs': inputs,
+                'environment_sha256': h('environment'),
+                'model': {'route': 'm' * 128, 'revision': h('revision')},
+                'requested': {'profile': 'p' * 128, 'parameters': params},
+                'budget': {'occupied_ns': 5_000_000_000, 'peak_bytes': 1024},
+            }
+            event = f.event('before', data)
+            remaining = MAX_EVENT - len(canonical(event))
+            self.assertGreater(remaining, 0)
+            # Grow treatment map key/value identifiers; canonical JSON adds
+            # exactly one byte for each ASCII identifier byte.
+            for i in range(128):
+                if not remaining:
+                    break
+                key = next(k for k in params if k.startswith(f'treat-{i:03d}-'))
+                # Leave one character of headroom for the legal +1-byte
+                # sibling below.
+                add = min(remaining, 127 - len(key))
+                if add:
+                    del params[key]
+                    params[key + 'k' * add] = 'v' * width
+                    remaining -= add
+                if not remaining:
+                    break
+                key = next(k for k in params if k.startswith(f'treat-{i:03d}-'))
+                value = params[key]
+                add = min(remaining, 128 - len(value))
+                if add:
+                    params[key] = value + 'v' * add
+                    remaining -= add
+            self.assertEqual(remaining, 0)
+            return f.event('before', data)
+
+        event = bounded_before()
+        self.assertEqual(len(canonical(event)), MAX_EVENT)
+        larger = json.loads(canonical(event))
+        first_key = next(iter(larger['data']['requested']['parameters']))
+        value = larger['data']['requested']['parameters'].pop(first_key)
+        if len(value) < 128:
+            larger['data']['requested']['parameters'][first_key] = value + 'v'
+        else:
+            larger['data']['requested']['parameters'][first_key + 'k'] = value
+        self.assertEqual(len(canonical(larger)), MAX_EVENT + 1)
+        with patch.object(schema, 'MAX_EVENT', MAX_EVENT + 1):
+            schema.validate(larger)
+
+        before = files(f.path)
+        with self.assertRaisesRegex(Invalid, 'oversize event'):
+            f.j.append(larger)
+        self.assertEqual(files(f.path), before)
+
+        head = f.j.append(event)
+        self.assertEqual(len(f.j.records()), 1)
+        snapshot = files(f.path)
+        cold = Journal(f.base, f.realm)
+        self.assertEqual(cold.verify(), head)
+        self.assertEqual(cold.append(event), head)
+        self.assertEqual(files(f.path), snapshot)
+
+        # The record wraps the event in chain metadata, making the prepared tip
+        # larger than MAX_EVENT. Recovery must consume it exactly once.
+        interrupted = self.new()
+        pending_event = interrupted.event('before', event['data'])
+        self.child(_CRASH, interrupted.base, 'prepared', stdin=canonical(pending_event),
+                   expected=73)
+        wrapped_tip = (interrupted.path / 'tip.json').read_bytes()
+        self.assertGreater(len(wrapped_tip), MAX_EVENT)
+        j = Journal(interrupted.base, interrupted.realm)
+        with self.assertRaises(Interrupted):
+            j.verify()
+        recovered = j.recover()
+        self.assertEqual(j.append(pending_event), recovered)
+        self.assertEqual(len(j.records()), 1)
+        self.assertEqual(j.verify(), recovered)
+        self.assertEqual(self.child(_REBUILD, interrupted.base, recovered), j.project())
+
     def test_deterministic_two_pass_and_clean_interpreters(self):
         rebuilt = []
         for _ in range(2):
