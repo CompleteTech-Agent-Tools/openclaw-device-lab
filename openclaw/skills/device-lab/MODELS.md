@@ -359,7 +359,9 @@ options, client protocol, revision, or live command.
     "version": "<synthetic-version-a>",
     "model": "<synthetic-model-a>",
     "identity": "<synthetic-service-a>",
-    "started_at": "<synthetic-time-a>"
+    "started_at": "<synthetic-minute-a>",
+    "instance_evidence": "<synthetic-instance-record-a>",
+    "start_evidence": "<synthetic-start-record-a>"
   },
   "observations": {
     "matching": {
@@ -373,7 +375,9 @@ options, client protocol, revision, or live command.
       "version": "<synthetic-version-a>",
       "model": "<synthetic-model-a>",
       "identity": "<synthetic-service-a>",
-      "started_at": "<synthetic-time-a>",
+      "started_at": "<synthetic-minute-a>",
+      "instance_evidence": "<synthetic-instance-record-a>",
+      "start_evidence": "<synthetic-start-record-a>",
       "available_service_memory_gib": 6.0,
       "busy": false
     },
@@ -388,7 +392,9 @@ options, client protocol, revision, or live command.
       "version": "<synthetic-version-a>",
       "model": "<synthetic-model-a>",
       "identity": "<synthetic-service-a>",
-      "started_at": "<synthetic-time-b>",
+      "started_at": "<synthetic-minute-a>",
+      "start_precision": "<synthetic-minute-only>",
+      "time_basis": "<synthetic-unknown-time-basis>",
       "busy": false
     },
     "unknown_capability": {
@@ -420,11 +426,53 @@ options, client protocol, revision, or live command.
       "busy": true
     }
   },
+  "restart_ambiguity": {
+    "original_observation": {
+      "version": "<synthetic-version-a>",
+      "model": "<synthetic-model-a>",
+      "identity_label": "<synthetic-service-a>",
+      "displayed_start": "<synthetic-minute-a>",
+      "available_precision": "<synthetic-minute-only>",
+      "time_basis": "<synthetic-unknown-time-basis>"
+    },
+    "second_observation": {
+      "version": "<synthetic-version-a>",
+      "model": "<synthetic-model-a>",
+      "identity_label": "<synthetic-service-a>",
+      "displayed_start": "<synthetic-minute-a>",
+      "available_precision": "<synthetic-minute-only>",
+      "time_basis": "<synthetic-unknown-time-basis>"
+    },
+    "independent_instance_evidence": null,
+    "independent_start_evidence": null,
+    "confirmed_replacement": {
+      "identity_evidence": "<synthetic-distinct-instance-record>",
+      "start_evidence": "<synthetic-distinct-start-record>",
+      "time_basis": "<synthetic-verified-time-basis>"
+    },
+    "interruption": {
+      "pinned_observation": "original_observation",
+      "service_busy": true,
+      "decision": "hold; do not send prompts, infer shutdown, or transfer evidence to the second observation"
+    },
+    "closeout": {
+      "pinned_observation": "original_observation",
+      "identity_resolved": false,
+      "idle_evidence": null,
+      "stopped_evidence": null,
+      "decision": "hold; do not claim verified shutdown or close out until identity is resolved"
+    }
+  },
   "outcomes": {
     "matching": "allow only after all fields match, idle is verified, and available_service_memory_gib is at least 6.0; otherwise stop or lower the context",
-    "restarted": "stop: started_at differs; recheck the new instance",
+    "restarted": "hold: matching displayed minute, version, and model cannot establish the same start or instance",
     "unknown_capability": "stop: reject_overlong_input is unknown",
     "busy": "stop: service is busy; wait and recheck"
+  },
+  "restart_outcomes": {
+    "fully_matched_control": "allow only after the independent instance and start evidence match the pinned observation, all required controls match, idle is verified, and memory is sufficient",
+    "unresolved_same_minute": "hold; the displayed minute has insufficient precision and the time basis is unknown",
+    "confirmed_replacement": "hold and reconcile the replacement; do not send prompts or treat it as the pinned instance"
   }
 }
 ```
@@ -435,9 +483,18 @@ available to the service. It passes this worksheet's pre-prompt gate only
 when idle is independently confirmed and the recorded available memory is
 at least 6.0 GiB. If less memory is available, stop or lower the context and
 recheck affordability before proceeding. The
-restarted observation has otherwise identical fields but a new start time;
-stop because it is a different service instance and compare its evidence
-again. Unknown is not verified true, so stop at the missing overlong-input
+restarted observation displays the same minute, version, and model as the
+original. That minute does not distinguish two starts, and the time basis is
+unknown; it does not prove either continuity or replacement. Keep the original
+observation pinned through interruption and closeout. Resolve the ambiguity
+using independent instance-scoped evidence (for example, a locally recorded
+instance identifier tied to the observed service) and independent start
+evidence with a known basis and enough precision to distinguish the candidate
+starts. Preserve the provenance of both records privately. If that evidence
+confirms a replacement, treat it as a different instance even when the label,
+displayed minute, version, and model match. Until identity is resolved, hold,
+withhold prompts, and make no claim that shutdown was verified. Unknown is not
+verified true, so stop at the missing overlong-input
 check. A busy service also stops at the gate; wait until it is idle and
 repeat the comparison. Do not send prompts for any stopped case.
 

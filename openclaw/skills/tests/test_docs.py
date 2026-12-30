@@ -164,14 +164,16 @@ class DocumentationLinkTests(unittest.TestCase):
         identity_fields = ("version", "model", "identity", "context_tokens", "started_at")
         for field, value in intended.items():
             self.assertEqual(matching[field], value, field)
-            if field != "started_at":
+            if field not in {"started_at", "instance_evidence", "start_evidence"}:
                 self.assertEqual(restarted[field], value, field)
         for field in identity_fields:
             self.assertIn(field, matching)
             self.assertIn(field, restarted)
         for field in identity_fields[:-1]:
             self.assertEqual(matching[field], restarted[field], field)
-        self.assertNotEqual(matching["started_at"], restarted["started_at"])
+        self.assertEqual(matching["started_at"], restarted["started_at"])
+        self.assertEqual(restarted["start_precision"], "<synthetic-minute-only>")
+        self.assertEqual(restarted["time_basis"], "<synthetic-unknown-time-basis>")
         self.assertEqual(matching["context_tokens"], intended["context_tokens"])
         for field in ("offline", "strict_model", "reject_overlong_input"):
             self.assertTrue(matching[field])
@@ -184,18 +186,62 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertEqual(observations["unknown_capability"]["reject_overlong_input"], "unknown")
         self.assertTrue(observations["busy"]["busy"])
 
+        ambiguity = example["restart_ambiguity"]
+        original = ambiguity["original_observation"]
+        second = ambiguity["second_observation"]
+        for field in ("version", "model", "identity_label", "displayed_start", "available_precision", "time_basis"):
+            self.assertEqual(original[field], second[field], field)
+        self.assertEqual(original["displayed_start"], "<synthetic-minute-a>")
+        self.assertEqual(original["available_precision"], "<synthetic-minute-only>")
+        self.assertEqual(original["time_basis"], "<synthetic-unknown-time-basis>")
+        self.assertIsNone(ambiguity["independent_instance_evidence"])
+        self.assertIsNone(ambiguity["independent_start_evidence"])
+
+        replacement = ambiguity["confirmed_replacement"]
+        self.assertTrue(replacement["identity_evidence"].startswith("<synthetic-"))
+        self.assertTrue(replacement["start_evidence"].startswith("<synthetic-"))
+        self.assertNotEqual(replacement["identity_evidence"], matching["instance_evidence"])
+        self.assertNotEqual(replacement["start_evidence"], matching["start_evidence"])
+        self.assertTrue(replacement["time_basis"].startswith("<synthetic-verified"))
+
+        interruption = ambiguity["interruption"]
+        closeout = ambiguity["closeout"]
+        self.assertEqual(interruption["pinned_observation"], "original_observation")
+        self.assertEqual(closeout["pinned_observation"], "original_observation")
+        self.assertTrue(interruption["service_busy"])
+        self.assertFalse(closeout["identity_resolved"])
+        self.assertIsNone(closeout["idle_evidence"])
+        self.assertIsNone(closeout["stopped_evidence"])
+        self.assertIn("do not send prompts", interruption["decision"])
+        self.assertIn("infer shutdown", interruption["decision"])
+        self.assertIn("do not claim verified shutdown", closeout["decision"])
+
+        restart_outcomes = example["restart_outcomes"]
+        self.assertIn("independent instance and start evidence", restart_outcomes["fully_matched_control"])
+        self.assertIn("hold", restart_outcomes["unresolved_same_minute"])
+        self.assertIn("unknown", restart_outcomes["unresolved_same_minute"])
+        self.assertIn("do not send prompts", restart_outcomes["confirmed_replacement"])
+        self.assertIn("pinned instance", restart_outcomes["confirmed_replacement"])
+
         outcomes = example["outcomes"]
         self.assertEqual(set(outcomes), expected_cases)
         self.assertIn("allow", outcomes["matching"].lower())
         self.assertIn("available_service_memory_gib", outcomes["matching"])
         self.assertIn("at least 6.0", outcomes["matching"])
         self.assertIn("lower the context", outcomes["matching"])
-        self.assertIn("stop", outcomes["restarted"].lower())
-        self.assertIn("start", outcomes["restarted"].lower())
+        self.assertIn("hold", outcomes["restarted"].lower())
+        self.assertIn("matching displayed minute", outcomes["restarted"].lower())
         self.assertIn("stop", outcomes["unknown_capability"].lower())
         self.assertIn("unknown", outcomes["unknown_capability"].lower())
         self.assertIn("stop", outcomes["busy"].lower())
         self.assertIn("busy", outcomes["busy"].lower())
+        normalized_section = " ".join(section.split())
+        self.assertIn("instance-scoped evidence", normalized_section)
+        self.assertIn("independent start evidence", normalized_section)
+        self.assertIn("known basis", normalized_section)
+        self.assertIn("provenance", normalized_section)
+        self.assertIn("withhold prompts", normalized_section)
+        self.assertIn("make no claim that shutdown was verified", normalized_section)
         self.assertIn("shutdown", section.lower())
         self.assertIn("cleanup", section.lower())
 
