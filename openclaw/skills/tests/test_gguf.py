@@ -20,6 +20,7 @@ class FakeLlama:
     metadata = {'general.architecture': 'family', 'general.version': 'v1',
                 'tokenizer.ggml.model': 'tokenizer', 'general.file_type': '2'}
     mutation = None
+    phase_mutations = {}
     instances = []
     evaluated = []
 
@@ -43,14 +44,24 @@ class FakeLlama:
 
     def tokenize(self, prompt, add_bos, special):
         assert add_bos and not special
-        return [0, {b'a': 1, b'dev': 2, b'confirm': 3}[prompt.split()[0]]]
+        tokens = [0, {b'a': 1, b'dev': 2, b'confirm': 3}[prompt.split()[0]]]
+        callback = type(self).phase_mutations.get('tokenize')
+        if callback:
+            callback(self, prompt)
+        return tokens
 
     def reset(self):
         self.n_tokens = 0
+        callback = type(self).phase_mutations.get('reset')
+        if callback:
+            callback(self)
 
     def eval(self, tokens):
         type(self).evaluated.append(tuple(tokens))
         self.n_tokens += len(tokens)
+        callback = type(self).phase_mutations.get('eval')
+        if callback:
+            callback(self, len(type(self).evaluated))
 
     def close(self):
         self.closed = True
@@ -82,9 +93,11 @@ class GGUFTests(unittest.TestCase):
         self.modules.start()
         self.addCleanup(self.modules.stop)
         FakeLlama.mutation = None
+        FakeLlama.phase_mutations = {}
         FakeLlama.instances = []
         FakeLlama.evaluated = []
         self.addCleanup(setattr, FakeLlama, 'mutation', None)
+        self.addCleanup(setattr, FakeLlama, 'phase_mutations', {})
 
     def measure(self, config=None, split='baseline'):
         return gguf.measure(self.manifest, config or self.manifest['base'], split, 42)
@@ -294,6 +307,86 @@ class GGUFTests(unittest.TestCase):
         self.assertEqual(len(FakeLlama.instances), 1)
         self.assertTrue(FakeLlama.instances[0].closed)
         self.assertEqual(len(FakeLlama.evaluated), 1)
+
+    def test_multi_case_control_keeps_digest_stable(self):
+        original = self.manifest['cases']
+        self.manifest['cases'] = {
+            'baseline': [{'prompt': 'first baseline', 'expected_token': 2},
+                         {'prompt': 'second baseline', 'expected_token': 1}],
+            'dev': [{'prompt': 'dev only', 'expected_token': 3}],
+            'confirm-1': [{'prompt': 'confirm only', 'expected_token': 0}],
+        }
+        tokens = {b'first baseline': [0, 1], b'second baseline': [0, 2],
+                  b'dev only': [0, 3], b'confirm only': [1, 0]}
+        try:
+            digests = []
+            for config, seed in ((self.manifest['base'], 1),
+                                 (dict(self.manifest['base'], n_threads=1,
+                                       use_mmap=False), 99)):
+                FakeLlama.evaluated = []
+                with mock.patch.object(FakeLlama, 'tokenize', autospec=True,
+                                       side_effect=lambda model, raw, **kw: list(tokens[raw])):
+                    result = gguf.measure(self.manifest, config, 'baseline', seed)
+                digests.append(result['case_digest'])
+                self.assertEqual(result['total'], 2)
+                self.assertEqual(len(FakeLlama.evaluated), 2)
+                self.assertTrue(FakeLlama.instances[-1].closed)
+            self.assertEqual(digests[0], digests[1])
+        finally:
+            self.manifest['cases'] = original
+
+    def test_config_mutations_during_tokenization_and_reset_stop_before_eval(self):
+        mutations = (
+            ('tokenize', lambda model, prompt: setattr(
+                model, 'context_params', types.SimpleNamespace(
+                    n_ctx=15, n_batch=8, n_threads=2, n_threads_batch=2))),
+            ('reset', lambda model: setattr(
+                model, 'model_params', types.SimpleNamespace(n_gpu_layers=0, use_mmap=False))),
+        )
+        for phase, callback in mutations:
+            with self.subTest(phase=phase):
+                FakeLlama.instances = []
+                FakeLlama.evaluated = []
+                FakeLlama.phase_mutations = {phase: callback}
+                with self.assertRaisesRegex(gguf.GGUFError, '^unsupported_options$'):
+                    self.measure()
+                self.assertEqual(FakeLlama.evaluated, [])
+                self.assertEqual(len(FakeLlama.instances), 1)
+                self.assertTrue(FakeLlama.instances[0].closed)
+
+    def test_last_eval_config_mutation_is_checked_before_result(self):
+        original = self.manifest['cases']
+        self.manifest['cases'] = {
+            'baseline': [{'prompt': 'first baseline', 'expected_token': 2},
+                         {'prompt': 'second baseline', 'expected_token': 1}],
+            'dev': [{'prompt': 'dev only', 'expected_token': 3}],
+            'confirm-1': [{'prompt': 'confirm only', 'expected_token': 0}],
+        }
+        tokens = {b'first baseline': [0, 1], b'second baseline': [0, 2],
+                  b'dev only': [0, 3], b'confirm only': [1, 0]}
+
+        class Unscorable:
+            def __getitem__(self, index):
+                raise AssertionError('score row was accessed after config drift')
+
+        def alter_context_readback(model, eval_count):
+            if eval_count == 2:
+                model.n_ctx = lambda: 17
+                model.scores = Unscorable()
+
+        try:
+            FakeLlama.instances = []
+            FakeLlama.evaluated = []
+            FakeLlama.phase_mutations = {'eval': alter_context_readback}
+            with mock.patch.object(FakeLlama, 'tokenize', autospec=True,
+                                   side_effect=lambda model, raw, **kw: list(tokens[raw])):
+                with self.assertRaisesRegex(gguf.GGUFError, '^unsupported_options$'):
+                    self.measure()
+            self.assertEqual(FakeLlama.evaluated, [(0, 1), (0, 2)])
+            self.assertEqual(len(FakeLlama.instances), 1)
+            self.assertTrue(FakeLlama.instances[0].closed)
+        finally:
+            self.manifest['cases'] = original
 
     def test_artifact_identity_rechecked_after_runtime_construction(self):
         original = os.stat(self.path, follow_symlinks=False)
