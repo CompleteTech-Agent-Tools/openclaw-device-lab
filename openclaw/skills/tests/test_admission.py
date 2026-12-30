@@ -218,7 +218,11 @@ class AdmissionTests(unittest.TestCase):
                 details = {'kernel_backend': backend, 'kernel_variant': variant,
                            'batch': batch, 'kernel_dispatches': launches,
                            'kernel_block_size': 64, 'kernel_synchronized': True,
-                           'kernel_parity_verified': True}
+                           'kernel_parity_verified': True, 'kernel_elapsed_ns': 7,
+                           'kernel_free_bytes_before': 900 * 1024**2,
+                           'kernel_total_bytes': 1200 * 1024**2,
+                           'kernel_workspace_bytes': 100 * 1024**2,
+                           'kernel_reserve_bytes': 768 * 1024**2}
                 with self.subTest(backend=backend, total=total, batch=batch):
                     admission.validate_dispatch({'engine': variant, 'batch': batch}, details, total)
                     for bad_count in (launches - 1, launches + 1):
@@ -237,6 +241,60 @@ class AdmissionTests(unittest.TestCase):
             with self.subTest(total=total, batch=batch, launches=launches), self.assertRaises(ValueError):
                 admission.validate_dispatch({'engine': 'cuda-64', 'batch': batch}, details, total)
 
+    @staticmethod
+    def linear_proof(total=5, batch=3, free=900 * 1024**2,
+                     capacity=1200 * 1024**2, reserve=768 * 1024**2,
+                     workspace=100 * 1024**2, elapsed=7):
+        variant = 'cuda-64'
+        return {'kernel_backend': 'cuda', 'kernel_variant': variant,
+                'batch': batch, 'kernel_dispatches': (total + batch - 1) // batch,
+                'kernel_block_size': 64, 'kernel_synchronized': True,
+                'kernel_parity_verified': True, 'kernel_elapsed_ns': elapsed,
+                'kernel_free_bytes_before': free, 'kernel_total_bytes': capacity,
+                'kernel_workspace_bytes': workspace, 'kernel_reserve_bytes': reserve}
+
+    def test_linear_dispatch_validates_memory_proof_and_exact_fit(self):
+        config = {'engine': 'cuda-64', 'batch': 3}
+        proof = self.linear_proof(free=1200 * 1024**2, workspace=432 * 1024**2)
+        admission.validate_dispatch(config, proof, 5)
+        # One batch can provide min(free) while another provides max(workspace).
+        # Each call is feasible, and the aggregate retains enough total capacity
+        # even though min(free) is not reserve + max(workspace).
+        extrema = self.linear_proof(free=768 * 1024**2, workspace=200 * 1024**2)
+        admission.validate_dispatch(config, extrema, 5)
+
+    def test_linear_dispatch_rejects_each_missing_or_invalid_memory_counter(self):
+        config = {'engine': 'cuda-64', 'batch': 3}
+        counters = ('kernel_dispatches', 'kernel_elapsed_ns', 'kernel_free_bytes_before',
+                    'kernel_total_bytes', 'kernel_workspace_bytes',
+                    'kernel_reserve_bytes')
+        valid = self.linear_proof()
+        for field in counters:
+            missing = dict(valid)
+            del missing[field]
+            with self.subTest(field=field, mutation='missing'), self.assertRaises(ValueError):
+                admission.validate_dispatch(config, missing, 5)
+            for bad in (-1, True):
+                changed = dict(valid, **{field: bad})
+                with self.subTest(field=field, value=bad), self.assertRaises(ValueError):
+                    admission.validate_dispatch(config, changed, 5)
+
+    def test_linear_dispatch_rejects_impossible_capacity_and_reserve(self):
+        config = {'engine': 'cuda-64', 'batch': 3}
+        valid = self.linear_proof()
+        for field, value in (('kernel_free_bytes_before', 1201 * 1024**2),
+                             ('kernel_total_bytes', 899 * 1024**2),
+                             ('kernel_reserve_bytes', 767 * 1024**2),
+                             ('kernel_workspace_bytes', 433 * 1024**2)):
+            bad = dict(valid, **{field: value})
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                admission.validate_dispatch(config, bad, 5)
+        one_dispatch = self.linear_proof(total=3, batch=3,
+                                         free=768 * 1024**2,
+                                         workspace=200 * 1024**2)
+        with self.assertRaises(ValueError):
+            admission.validate_dispatch(config, one_dispatch, 3)
+
     def test_route_rejects_wrong_positive_kernel_count(self):
         trace = self.invoke('baseline', '--backend', 'cuda', '--device-index', '1')
         events = [json.loads(line) for line in trace.splitlines()]
@@ -248,6 +306,23 @@ class AdmissionTests(unittest.TestCase):
             admission.validate_route(events[2]['data'],
                                      [(e['kind'], e['data']) for e in events[:2]],
                                      [e['data'] for e in changed if e['kind'] == 'event'])
+
+    def test_replay_rejects_mutated_memory_proof_after_mocked_arm(self):
+        trace = self.invoke('baseline', '--backend', 'cuda', '--device-index', '1')
+        events = [json.loads(line) for line in trace.splitlines()]
+        # The fixture's mocked arm produced a successful proof and replay accepts it.
+        self.assertEqual(json.loads(self.invoke('verify', raw=trace))['selected_backend'], 'cuda')
+        for field, value in (('kernel_elapsed_ns', True),
+                             ('kernel_free_bytes_before', 2**31 + 1),
+                             ('kernel_workspace_bytes', -1),
+                             ('kernel_reserve_bytes', 1)):
+            changed = copy.deepcopy(events)
+            changed_after = next(e['data'] for e in changed if e['kind'] == 'event'
+                                 and e['data']['kind'] == 'after' and e['data']['status'] == 'ok')
+            changed_after['result']['details'][field] = value
+            changed[-1]['data']['baseline']['details'][field] = value
+            with self.subTest(field=field, value=value):
+                self.invoke('verify', raw=rechain(changed), code=2)
 
     def test_auto_fallback_and_explicit_refusals(self):
         trace = self.invoke('run', '--backend', 'auto', '--device-index', '9',
