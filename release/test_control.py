@@ -451,13 +451,17 @@ class HistoricalBootstrap(unittest.TestCase):
         with self.assertRaises(Hold):
             evidence.bootstrap(routes, data, intent)
 
-    def test_rejects_shared_reviewer_model_and_overlapping_native_work(self):
+    def test_rejects_shared_reviewer_model(self):
         routes, data, intent = self.fixture()
         data['records'][1]['model'] = 'writer-model'
+        data['records'][3]['model'] = 'writer-model'
         with self.assertRaises(Hold):
             evidence.bootstrap(routes, data, intent)
+
+    def test_rejects_overlapping_native_work(self):
         routes, data, intent = self.fixture()
-        data['records'][2]['utc'] = '2001-01-01T00:00:30Z'
+        data['records'][1]['native']['end'] = '2001-01-01T00:04:00Z'
+        data['records'][2]['utc'] = '2001-01-01T00:03:30Z'
         with self.assertRaises(Hold):
             evidence.bootstrap(routes, data, intent)
 
