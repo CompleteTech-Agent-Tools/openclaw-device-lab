@@ -466,6 +466,23 @@ class PairTests(unittest.TestCase):
                 v = verify(received, pins=host)
                 self.assertEqual((v['benchmark_admissibility'], v['decision'], v['confirmation']),
                                  ('independently_pinned_measurement', 'prefer_candidate', 'not_verified'))
+                self.assertEqual((v['action'], v['device_authority'], v['restoration']),
+                                 ('none', 'none', 'not_verified'))
+
+                def reverse_keys(value):
+                    if type(value) is dict:
+                        return {key: reverse_keys(item) for key, item in reversed(list(value.items()))}
+                    if type(value) is list:
+                        return [reverse_keys(item) for item in value]
+                    return value
+
+                reordered = reverse_keys(received)
+                self.assertEqual(verify(reordered, pins=host), v)
+
+                changed = deepcopy(received)
+                changed['candidate']['run']['result']['peak_bytes'] += 1
+                self.held(changed, 'independent_pins_mismatch', pins=host)
+
                 received['candidate']['run']['result']['peak_bytes'] += 1
                 self.held(received, 'independent_pins_mismatch', pins=host)
                 received['baseline']['result']['occupied_ns'] += 1
@@ -474,6 +491,51 @@ class PairTests(unittest.TestCase):
                           pins=MeasurementPins(origin, prior_seal, digest(received)))
                 other = 'measured_here' if origin == 'measured_elsewhere' else 'measured_elsewhere'
                 self.held(original, 'independent_pins_mismatch', pins=MeasurementPins(other, prior_seal, digest(original)))
+
+    def test_measurement_pins_constructor_rejects_malformed_trust_values(self):
+        good = h('independently saved synthetic pair')
+        for origin in ('dry_run', 'estimated', 'source_verified', 'unknown', 'unrecognized'):
+            with self.subTest(origin=origin), self.assertRaisesRegex(Invalid, 'invalid_pin_origin'):
+                MeasurementPins(origin, good, good)
+
+        for field in ('baseline', 'pair'):
+            for value in ('a' * 63, 'a' * 65, 'A' * 64, 'a' * 63 + ' ',
+                          7, None, 'g' * 64):
+                with self.subTest(field=field, value=repr(value)):
+                    commitments = {'baseline': good, 'pair': good}
+                    commitments[field] = value
+                    with self.assertRaises(Invalid):
+                        MeasurementPins('measured_here', commitments['baseline'], commitments['pair'])
+
+    def test_verify_rejects_pin_lookalikes_and_subclasses(self):
+        packet = fixture(realm='live', origin='measured_here')
+        baseline = digest(packet['baseline'])
+        pair = digest(packet)
+        valid = MeasurementPins('measured_here', baseline, pair)
+
+        class Lookalike:
+            def __init__(self, pins):
+                self.origin = pins.origin
+                self.baseline_sha256 = pins.baseline_sha256
+                self.pair_sha256 = pins.pair_sha256
+
+        class PinSubclass(MeasurementPins):
+            pass
+
+        impostors = ({'origin': valid.origin, 'baseline_sha256': baseline, 'pair_sha256': pair},
+                     Lookalike(valid), PinSubclass(valid.origin, baseline, pair))
+        for pins in impostors:
+            with self.subTest(type=type(pins).__name__), self.assertRaisesRegex(Invalid, 'invalid_trust_input'):
+                verify(packet, pins=pins)
+
+    def test_live_pins_do_not_upgrade_fixture_evidence(self):
+        for origin in ('measured_here', 'measured_elsewhere'):
+            with self.subTest(origin=origin):
+                pins = MeasurementPins(origin, h('synthetic baseline pin'), h('synthetic pair pin'))
+                result = verify(fixture(), pins=pins)
+                self.assertEqual((result['benchmark_admissibility'], result['action'],
+                                  result['device_authority'], result['restoration'], result['confirmation']),
+                                 ('fixture_only', 'none', 'none', 'not_verified', 'not_verified'))
 
     def test_incomplete_runs_hold_each_lane_before_comparison(self):
         # Denial and no-run are explicit unknown-origin observations in either lane.

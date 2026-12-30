@@ -478,6 +478,68 @@ class SearchTests(unittest.TestCase):
                 self.assertIsNone(after['result'])
                 self.assertTrue(verify_report(json.loads(json.dumps(r))))
 
+    def test_deadline_after_runner_return_preserves_result_and_stops(self):
+        # The final completion check can expire after the runner has already
+        # returned. Cover the first candidate and the last incumbent in the
+        # reversed confirmation pair, where another arm must not be dispatched.
+        for target, runner_count, completion_tick in (('candidate', 3, 9),
+                                                       ('last_incumbent', 9, 27)):
+            for offset in (-1, 0, 1):
+                with self.subTest(target=target, offset=offset):
+                    ticks = list(range(29))
+                    ticks[completion_tick] = 1_000_000_000 + offset
+                    for index in range(completion_tick + 1, len(ticks)):
+                        ticks[index] = (1_000_000_000 - 1 if offset < 0
+                                        else 1_000_000_000 + offset + index - completion_tick)
+                    clock = SequenceClock(ticks)
+                    calls = []
+                    def measured(config, split, seed, timeout):
+                        calls.append((config['x'], split, seed))
+                        result = runner(config, split, seed, timeout)
+                        if target == 'last_incumbent' and split.startswith('confirm-') and config['x'] == 1:
+                            result['restored'] = False
+                        return result
+
+                    # Use a three-value space for the coverage deferred case;
+                    # the selected candidate is still x=2.
+                    strategy = 'coverage' if target == 'candidate' else 'classic'
+                    space = {'x': [1, 2, 3]} if strategy == 'coverage' else {'x': [1, 2]}
+                    r = search({'x': 1}, space, measured, strategy=strategy,
+                               max_trials=1, seconds=1, clock=clock)
+                    if target == 'candidate' and offset == -1:
+                        self.assertEqual(r['stop'], 'trial_limit')
+                        self.assertEqual(r['trials'][0]['decision'], 'promote')
+                        self.assertEqual(r['incumbent'], {'x': 2})
+                        self.assertEqual(r['coverage']['x']['attempted'], [2])
+                        self.assertEqual(r['coverage']['x']['deferred'],
+                                         [{'value': 3, 'reason': 'trial_limit'}])
+                        self.assertTrue(verify_report(json.loads(json.dumps(r, sort_keys=True))))
+                        continue
+                    self.assertEqual(r['stop'], 'quarantine' if target == 'last_incumbent'
+                                     else 'budget_exhausted')
+                    trial = r['trials'][0]
+                    self.assertEqual(r['incumbent'], {'x': 1})
+                    self.assertEqual(trial['decision'], 'stop' if target == 'last_incumbent' else 'stop')
+                    self.assertEqual(len(calls), runner_count)
+                    result = trial['samples'][-1]['result']
+                    self.assertIsNotNone(result)
+                    after = [e for e in r['events'] if e['kind'] == 'after'][-1]
+                    self.assertEqual(after['result'], result)
+                    self.assertEqual(after['status'], 'quarantine' if result['restored'] is False else 'ok')
+                    if target == 'candidate':
+                        self.assertEqual(r['coverage']['x']['attempted'], [2])
+                        self.assertEqual(r['coverage']['x']['deferred'],
+                                         [{'value': 3, 'reason': 'budget_exhausted'}])
+                    self.assertTrue(verify_report(json.loads(json.dumps(r, sort_keys=True))))
+                    altered = copy.deepcopy(r)
+                    completed_arm = [event for event in altered['events']
+                                     if event['kind'] == 'after'][-1]
+                    completed_arm['status'] = 'budget_exhausted'
+                    self.assertFalse(verify_report(altered))
+                    altered = copy.deepcopy(r)
+                    altered['clock_trace'][completion_tick] = 1
+                    self.assertFalse(verify_report(altered))
+
     def test_clock_rejects_invalid_initial_values_without_dispatch(self):
         for invalid in (-1, True, 1.5, '1', None):
             with self.subTest(tick=invalid):
