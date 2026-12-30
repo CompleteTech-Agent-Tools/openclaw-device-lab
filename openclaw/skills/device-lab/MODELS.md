@@ -336,3 +336,114 @@ Agree on an interruption path before starting. On interruption, stop the workloa
 ### Pin comparison walkthrough
 
 For example, if an independently recorded model digest and the digest of the local model bytes are identical, mark the model `match`, retain both values in the private record, and continue checking the other pins. If the tokenizer digest differs, mark it `mismatch`; stop, preserve the discrepancy for the operator, and do not send prompts or call the model matched. If either digest cannot be obtained, mark it `unknown` and leave the preparation incomplete. Apply the same comparison to source, toolchain, dependency locks, optional Nix inputs, template, and built artifacts.
+
+### Worked offline service comparison
+
+This synthetic worksheet compares a private intended service record with
+offline observations. Values are invented placeholders; use actual evidence
+only in the private operator record. The 8192-token context is affordable
+under the hypothetical budget above only after the operator verifies at
+least 6.0 GiB available to the service. This example defines no service
+options, client protocol, revision, or live command.
+
+```json
+{
+  "intended": {
+    "offline": true,
+    "strict_model": true,
+    "reject_overlong_input": true,
+    "bind_scope": "loopback",
+    "text_slots": 1,
+    "drafting": false,
+    "context_tokens": 8192,
+    "version": "<synthetic-version-a>",
+    "model": "<synthetic-model-a>",
+    "identity": "<synthetic-service-a>",
+    "started_at": "<synthetic-time-a>"
+  },
+  "observations": {
+    "matching": {
+      "offline": true,
+      "strict_model": true,
+      "reject_overlong_input": true,
+      "bind_scope": "loopback",
+      "text_slots": 1,
+      "drafting": false,
+      "context_tokens": 8192,
+      "version": "<synthetic-version-a>",
+      "model": "<synthetic-model-a>",
+      "identity": "<synthetic-service-a>",
+      "started_at": "<synthetic-time-a>",
+      "available_service_memory_gib": 6.0,
+      "busy": false
+    },
+    "restarted": {
+      "offline": true,
+      "strict_model": true,
+      "reject_overlong_input": true,
+      "bind_scope": "loopback",
+      "text_slots": 1,
+      "drafting": false,
+      "context_tokens": 8192,
+      "version": "<synthetic-version-a>",
+      "model": "<synthetic-model-a>",
+      "identity": "<synthetic-service-a>",
+      "started_at": "<synthetic-time-b>",
+      "busy": false
+    },
+    "unknown_capability": {
+      "offline": true,
+      "strict_model": true,
+      "reject_overlong_input": "unknown",
+      "bind_scope": "loopback",
+      "text_slots": 1,
+      "drafting": false,
+      "context_tokens": 8192,
+      "version": "<synthetic-version-a>",
+      "model": "<synthetic-model-a>",
+      "identity": "<synthetic-service-a>",
+      "started_at": "<synthetic-time-a>",
+      "busy": false
+    },
+    "busy": {
+      "offline": true,
+      "strict_model": true,
+      "reject_overlong_input": true,
+      "bind_scope": "loopback",
+      "text_slots": 1,
+      "drafting": false,
+      "context_tokens": 8192,
+      "version": "<synthetic-version-a>",
+      "model": "<synthetic-model-a>",
+      "identity": "<synthetic-service-a>",
+      "started_at": "<synthetic-time-a>",
+      "busy": true
+    }
+  },
+  "outcomes": {
+    "matching": "allow only after all fields match, idle is verified, and available_service_memory_gib is at least 6.0; otherwise stop or lower the context",
+    "restarted": "stop: started_at differs; recheck the new instance",
+    "unknown_capability": "stop: reject_overlong_input is unknown",
+    "busy": "stop: service is busy; wait and recheck"
+  }
+}
+```
+
+The matching observation carries the intended version, model, service
+identity, start time, controls, and affordable context, and records 6.0 GiB
+available to the service. It passes this worksheet's pre-prompt gate only
+when idle is independently confirmed and the recorded available memory is
+at least 6.0 GiB. If less memory is available, stop or lower the context and
+recheck affordability before proceeding. The
+restarted observation has otherwise identical fields but a new start time;
+stop because it is a different service instance and compare its evidence
+again. Unknown is not verified true, so stop at the missing overlong-input
+check. A busy service also stops at the gate; wait until it is idle and
+repeat the comparison. Do not send prompts for any stopped case.
+
+After an authorized exercise, shut down using the operator's locally
+verified procedure. Independently confirm the recorded service identity is
+stopped and no longer busy. Remove temporary prompts, outputs, logs, and
+other run artifacts under local handling rules, then verify the private
+scratch area is empty. Record shutdown and cleanup observations privately;
+do not put paths or live commands in this worksheet.

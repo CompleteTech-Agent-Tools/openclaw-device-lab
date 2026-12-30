@@ -211,6 +211,72 @@ class GGUFTests(unittest.TestCase):
         with self.assertRaisesRegex(gguf.GGUFError, '^invalid_artifact$'):
             self.measure()
 
+    def test_stable_artifact_identity_control(self):
+        result = self.measure()
+        self.assertEqual((result['correct'], result['total']), (1, 1))
+        self.assertEqual(len(FakeLlama.instances), 1)
+        self.assertTrue(FakeLlama.instances[0].closed)
+        self.assertEqual(len(FakeLlama.evaluated), 1)
+
+    def test_artifact_identity_rechecked_after_runtime_construction(self):
+        original = os.stat(self.path, follow_symlinks=False)
+
+        def replace_with_identical_file(model):
+            replacement = self.path + '.replacement'
+            with open(replacement, 'wb') as target:
+                target.write(b'operator artifact')
+            os.replace(replacement, self.path)
+
+        FakeLlama.mutation = staticmethod(replace_with_identical_file)
+        with self.assertRaisesRegex(gguf.GGUFError, '^artifact_changed$') as caught:
+            self.measure()
+        replaced = os.stat(self.path, follow_symlinks=False)
+        self.assertNotEqual((original.st_dev, original.st_ino), (replaced.st_dev, replaced.st_ino))
+        self.assertNotIn(self.path, str(caught.exception))
+        self.assertNotIn('secret prompt', str(caught.exception))
+        self.assertEqual(len(FakeLlama.instances), 1)
+        self.assertTrue(FakeLlama.instances[0].closed)
+        self.assertEqual(FakeLlama.evaluated, [])
+
+        FakeLlama.instances = []
+        FakeLlama.evaluated = []
+
+        def grow_file_in_place(model):
+            with open(self.path, 'ab') as target:
+                target.write(b'changed')
+
+        FakeLlama.mutation = staticmethod(grow_file_in_place)
+        with self.assertRaisesRegex(gguf.GGUFError, '^artifact_changed$') as caught:
+            self.measure()
+        self.assertNotIn(self.path, str(caught.exception))
+        self.assertNotIn('secret prompt', str(caught.exception))
+        self.assertEqual(len(FakeLlama.instances), 1)
+        self.assertTrue(FakeLlama.instances[0].closed)
+        self.assertEqual(FakeLlama.evaluated, [])
+
+    def test_artifact_identity_checked_during_verification_before_runtime(self):
+        real_stat = os.stat
+        replaced = False
+
+        def replace_before_path_stat(path, *args, **kwargs):
+            nonlocal replaced
+            if path == self.path and not replaced:
+                replaced = True
+                replacement = self.path + '.replacement'
+                with open(replacement, 'wb') as target:
+                    target.write(b'operator artifact')
+                os.replace(replacement, self.path)
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch.object(gguf.os, 'stat', side_effect=replace_before_path_stat):
+            with self.assertRaisesRegex(gguf.GGUFError, '^artifact_changed$') as caught:
+                self.measure()
+        self.assertTrue(replaced)
+        self.assertNotIn(self.path, str(caught.exception))
+        self.assertNotIn('secret prompt', str(caught.exception))
+        self.assertEqual(FakeLlama.instances, [])
+        self.assertEqual(FakeLlama.evaluated, [])
+
     def test_missing_library_and_no_fallback(self):
         with mock.patch.dict(sys.modules, {'llama_cpp': None}):
             with self.assertRaisesRegex(gguf.GGUFError, '^llama_cpp_unavailable$'):

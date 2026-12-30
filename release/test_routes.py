@@ -1,5 +1,6 @@
 """Fictional graph, receipts and operator pins. No deployment or authority."""
 import copy
+import json
 import os
 import subprocess
 import sys
@@ -493,14 +494,85 @@ class Checker(unittest.TestCase):
         self.portable()
         with tempfile.TemporaryDirectory(dir=os.environ['LAB_SCRATCH'], prefix='fixture-') as tmp:
             directory = Path(tmp)
-            self.catalog['routes'] = save(directory / 'graph', self.raw)
-            self.catalog['bindings'] = save(directory / 'adapter', self.bindings)
+            graph = directory / 'graph'
+            adapter = directory / 'adapter'
+            catalog_path = directory / 'catalog'
+            bundle_path = directory / 'bundle'
+            # The catalog is saved independently and remains the trust root for
+            # every invocation below. It pins the exact route and binding bytes.
+            self.catalog['routes'] = save(graph, self.raw)
+            self.catalog['bindings'] = save(adapter, self.bindings)
             pin = save(directory / 'catalog', self.catalog)
-            save(directory / 'bundle', dict(selection=self.s, receipts=self.data))
             command = [sys.executable, '-BEs', Path(__file__).with_name('routes.py'),
-                       '--routes', directory / 'graph', '--bindings', directory / 'adapter',
-                       '--catalog', directory / 'catalog', '--bundle', directory / 'bundle',
+                       '--routes', graph, '--bindings', adapter,
+                       '--catalog', catalog_path, '--bundle', bundle_path,
                        '--stage', 'pre', '--pin', pin]
-            self.assertEqual(decode(subprocess.check_output(command))['authority'], 'NONE')
-            command[-1] = h('untrusted')
-            self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+
+            def run(selection=None, receipts=None):
+                bundle_path.write_bytes(encode(dict(selection=selection or self.s,
+                                                    receipts=self.data if receipts is None else receipts)) + b'\n')
+                return subprocess.run(command, capture_output=True)
+
+            marker = 'PRIVATE_ROUTE_MARKER_9b31'
+
+            def refused(result):
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b'')
+                self.assertNotIn(marker.encode(), result.stderr)
+
+            result = run()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(decode(result.stdout),
+                             dict(stage='pre', matched=len(self.check()), authority='NONE'))
+
+            graph_bytes = graph.read_bytes()
+            adapter_bytes = adapter.read_bytes()
+
+            # Equivalent JSON with different bytes does not match the catalog's
+            # raw-file pin. Change one input at a time and require a quiet hold.
+            graph.write_text(json.dumps(self.raw, indent=2) + '\n', encoding='utf-8')
+            refused(subprocess.run(command, capture_output=True))
+            graph.write_bytes(graph_bytes)
+            adapter.write_text(json.dumps(self.bindings, indent=1) + '\n', encoding='utf-8')
+            refused(subprocess.run(command, capture_output=True))
+            adapter.write_bytes(adapter_bytes)
+
+            # Bundle proof checks are canonical, so equivalent formatting keeps
+            # the receipt pins valid and the result explicitly has no authority.
+            bundle_path.write_text(json.dumps(dict(selection=self.s, receipts=self.data), indent=3) + '\n',
+                                   encoding='utf-8')
+            result = subprocess.run(command, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(decode(result.stdout)['authority'], 'NONE')
+
+            changed = copy.deepcopy(self.s)
+            changed['attempt'] = h('changed-selection')
+            selected_catalog = copy.deepcopy(self.catalog)
+            selected_catalog['selection'] = sha(encode(changed))
+            selected_pin = save(directory / 'catalog-new-selection', selected_catalog)
+            command[command.index('--catalog') + 1] = directory / 'catalog-new-selection'
+            command[-1] = selected_pin
+            result = run(selection=changed)
+            refused(result)
+            self.assertIn(b'wrong branch or non-passing decision', result.stderr)
+            command[command.index('--catalog') + 1] = catalog_path
+            command[-1] = pin
+
+            # Present the proof but omit its required active catalog pin.
+            root = 'task/root'
+            reduced = copy.deepcopy(self.catalog)
+            del reduced['receipts'][root]
+            reduced_pin = save(directory / 'catalog-without-root-pin', reduced)
+            command[command.index('--catalog') + 1] = directory / 'catalog-without-root-pin'
+            command[-1] = reduced_pin
+            result = run()
+            refused(result)
+            self.assertIn(b'missing or unverified receipt', result.stderr)
+
+            # Restore the original independently saved catalog, then change
+            # proof bytes while preserving its receipt pin.
+            command[command.index('--catalog') + 1] = catalog_path
+            command[-1] = pin
+            tampered = copy.deepcopy(self.data)
+            tampered[root]['evidence'] = marker
+            refused(run(receipts=tampered))
