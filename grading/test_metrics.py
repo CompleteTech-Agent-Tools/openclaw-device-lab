@@ -319,6 +319,63 @@ class MetricTests(unittest.TestCase):
             with self.subTest(lane=f'history {lane}'), self.assertRaises(ValueError):
                 encode_report(altered)
 
+    def test_report_accuracy_is_exact_for_both_lanes_and_breakdowns(self):
+        from copy import deepcopy
+        from .metrics import encode_report
+        from .oracles import LANES
+
+        lane = summarize([sample()])
+        report = comparison('development', lane, lane)
+        # A partial synthetic report may leave registered variants unused and
+        # include only the families present in the observed rows.
+        self.assertEqual(set(lane['family_accuracy']), {'mock'})
+        self.assertIsNone(lane['variant_accuracy']['perturbed']['accuracy'])
+        self.assertEqual(encode_report(report), encode_report(deepcopy(report)))
+
+        for lane_name in LANES:
+            for breakdown_name, group_name in (
+                    (None, None), ('variant_accuracy', 'base'),
+                    ('family_accuracy', 'mock')):
+                with self.subTest(lane=lane_name, breakdown=breakdown_name):
+                    def set_accuracy(value, cases, correct, accuracy):
+                        dst = value[lane_name] if breakdown_name is None else value[lane_name][breakdown_name][group_name]
+                        dst.update(cases=cases, correct=correct, accuracy=accuracy)
+                        if breakdown_name is None:
+                            dst['occupied_latency']['samples'] = cases
+                            dst['visible_ttft']['samples'] = min(dst['visible_ttft']['samples'], cases)
+                            if cases == 0:
+                                dst['occupied_latency']['p50_ns'] = None
+                                dst['occupied_latency']['p95_ns'] = None
+                                dst['visible_ttft']['p50_ns'] = None
+                                dst['visible_ttft']['p95_ns'] = None
+                    # Full success and zero success use exact reduced fractions.
+                    correct = deepcopy(report)
+                    set_accuracy(correct, 3, 3, [1, 1])
+                    encode_report(correct)
+                    wrong = deepcopy(report)
+                    set_accuracy(wrong, 3, 0, [0, 1])
+                    encode_report(wrong)
+
+                    for bad in (
+                            {'cases': 3, 'correct': 4, 'accuracy': [4, 3]},
+                            {'cases': 0, 'correct': -2**70, 'accuracy': None},
+                            {'cases': 3, 'correct': 2, 'accuracy': [3, 2]},
+                            {'cases': 3, 'correct': 1, 'accuracy': [1, 2]},
+                            {'cases': 0, 'correct': 0, 'accuracy': [0, 1]},
+                            {'cases': 1, 'correct': 0},
+                            {'cases': 1, 'correct': 0, 'accuracy': None},
+                    ):
+                        altered = deepcopy(report)
+                        set_accuracy(altered, bad['cases'], bad['correct'], bad.get('accuracy'))
+                        if 'accuracy' not in bad:
+                            del (altered[lane_name] if breakdown_name is None else altered[lane_name][breakdown_name][group_name])['accuracy']
+                        with self.subTest(value=bad), self.assertRaises(ValueError):
+                            encode_report(altered)
+
+                empty = deepcopy(report)
+                set_accuracy(empty, 0, 0, None)
+                encode_report(empty)
+
     def test_report_latency_nullability_counts_and_order(self):
         from copy import deepcopy
         from measurement import canonical
