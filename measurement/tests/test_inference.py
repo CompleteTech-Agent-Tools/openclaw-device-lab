@@ -13,6 +13,7 @@ from measurement.tests.support import Synthetic, h
 
 
 SECOND = 1_000_000_000
+U64_MAX = 2**64 - 1
 
 
 def fixture(*, requested='cuda', accelerator='cuda', observed='cuda', accel_probe='match',
@@ -361,6 +362,79 @@ class PairTests(unittest.TestCase):
         self.assertEqual(result['decision'], 'prefer_candidate')
         self.assertEqual(result['benchmark_admissibility'], 'fixture_only')
         self.assertEqual((result['action'], result['device_authority']), ('none', 'none'))
+
+    def test_unsigned_counter_maximum_is_checked_without_wrapping(self):
+        # All seals are rebuilt for each fixture mutation. These Fraction values
+        # are computed from the source counters, independently of verifier output.
+        p = fixture(occupied_limit=U64_MAX)
+        base = p['baseline']['result']
+        cand = p['candidate']['run']['result']
+        base.update(occupied_ns=U64_MAX - 1, time_error_ns=1)
+        cand.update(occupied_ns=U64_MAX - 2, time_error_ns=1)
+        self.rebind(p)
+
+        result = verify(p)
+        self.assertEqual((result['decision'], result['reasons']),
+                         ('keep_incumbent', ['gain_within_uncertainty']))
+        self.assertEqual(result['benchmark_admissibility'], 'fixture_only')
+        self.assertEqual(Fraction(*result['metrics']['baseline']['rate_lower']),
+                         Fraction(60 * SECOND, U64_MAX))
+        self.assertEqual(Fraction(*result['metrics']['baseline']['rate_upper']),
+                         Fraction(60 * SECOND, U64_MAX - 2))
+        self.assertEqual(Fraction(*result['metrics']['candidate']['rate_lower']),
+                         Fraction(60 * SECOND, U64_MAX - 1))
+        self.assertEqual(Fraction(*result['metrics']['candidate']['rate_upper']),
+                         Fraction(60 * SECOND, U64_MAX - 3))
+        self.assertEqual((result['action'], result['device_authority'], result['restoration'],
+                          result['confirmation']), ('none', 'none', 'not_verified', 'not_verified'))
+
+        # A baseline's worst case one tick above the cap holds the comparison.
+        p = fixture(occupied_limit=U64_MAX)
+        p['baseline']['result'].update(occupied_ns=U64_MAX, time_error_ns=1)
+        self.rebind(p)
+        result = verify(p)
+        self.assertEqual((result['decision'], result['reasons']), ('hold', ['baseline_resource_limit']))
+        self.assertIsNotNone(result['metrics'])
+
+        # The corresponding candidate violation rejects it, with no usable metrics.
+        p = fixture(occupied_limit=U64_MAX)
+        p['candidate']['run']['result'].update(occupied_ns=U64_MAX, time_error_ns=1)
+        self.rebind(p)
+        result = verify(p)
+        self.assertEqual((result['decision'], result['reasons']),
+                         ('reject_candidate', ['candidate_resource_limit']))
+        self.assertIsNotNone(result['metrics'])
+
+    def test_counter_accounting_edges_and_inadmissible_spans(self):
+        # Latency error is included in the cap comparison, and latency totals
+        # must fit in occupied time even when the counter itself is in range.
+        p = fixture()
+        p['candidate']['run']['result'].update(occupied_ns=2 * SECOND, time_error_ns=1)
+        p['candidate']['run']['result']['samples'][0]['latency_ns'] = SECOND
+        self.rebind(p)
+        result = verify(p)
+        self.assertEqual((result['decision'], result['reasons']),
+                         ('reject_candidate', ['candidate_latency_limit']))
+        self.assertIsNotNone(result['metrics'])
+
+        p = fixture()
+        p['candidate']['run']['result'].update(occupied_ns=SECOND - 1, time_error_ns=0)
+        p['candidate']['run']['result']['samples'] = [
+            dict(row, latency_ns=SECOND // 2) for row in p['candidate']['run']['result']['samples']]
+        self.rebind(p)
+        result = verify(p)
+        self.assertEqual((result['decision'], result['reasons']),
+                         ('hold', ['candidate_unreconciled_time']))
+        self.assertIsNone(result['metrics'])
+
+        # Uncertainty equal to occupancy is unreconciled, not a zero-rate metric.
+        p = fixture()
+        p['candidate']['run']['result'].update(occupied_ns=SECOND, time_error_ns=SECOND)
+        self.rebind(p)
+        result = verify(p)
+        self.assertEqual((result['decision'], result['reasons']),
+                         ('hold', ['candidate_unreconciled_time']))
+        self.assertIsNone(result['metrics'])
 
     def test_impossible_accounting_does_not_produce_a_rate(self):
         for change in ({'occupied_ns': 1}, {'time_error_ns': SECOND}):
