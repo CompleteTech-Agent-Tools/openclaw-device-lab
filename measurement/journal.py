@@ -229,6 +229,9 @@ class Journal:
             old = history.by_id.get(event['event_id'])
             if old is not None:
                 require(old['event'] == event, 'conflicting retry')
+                # The prior final-tip rename may have succeeded even when its
+                # directory fsync failed. Re-sync before acknowledging the retry.
+                _sync_dir(root)
                 return old['digest']
             record = _record(tip, event)
             history.add(record)
@@ -251,6 +254,9 @@ class Journal:
             if remaining is not None:
                 _append_bytes(root, remaining)  # fsync even when the whole line survived
                 _store_tip(root, tip)
+            else:
+                # A visible pending-free tip may follow an unacknowledged rename.
+                _sync_dir(root)
             return tip['digest']
 
     def verify(self, expected_tip=None):
