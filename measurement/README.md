@@ -216,6 +216,22 @@ missing required reading or any supplied limit breach yields a specific hold rea
 Limits and record values are synthetic inputs; no server use is inferred from worker
 RSS.
 
+## Complete synthetic server record and limits
+
+This closed fixture has distinct cold and steady readings, an unknown cold storage
+write, observed zero steady storage, and a configured/observed placement disagreement.
+
+```json
+{"record":{"schema":"lab/server-record/1.0.0","fixture_id":"synthetic-candidate","placement":{"configured":"full","observed":"cpu"},"cold_start":{"duration_ms":1500,"server_ram_bytes":8000000000,"accelerator_memory_bytes":6000000000,"available_headroom_bytes":2000000000,"storage_read_bytes":90000000,"storage_write_bytes":null,"throttling":false},"steady_state":{"server_ram_bytes":7500000000,"accelerator_memory_bytes":5500000000,"available_headroom_bytes":2500000000,"storage_read_bytes":0,"storage_write_bytes":0,"throttling":false}},"limits":{"max_cold_start_ms":2000,"max_cold_server_ram_bytes":10000000000,"max_cold_accelerator_memory_bytes":8000000000,"min_cold_headroom_bytes":1000000000,"max_cold_storage_read_bytes":100000000,"max_cold_storage_write_bytes":2000000,"max_steady_server_ram_bytes":9000000000,"max_steady_accelerator_memory_bytes":7000000000,"min_steady_headroom_bytes":1000000000,"max_steady_storage_read_bytes":10000000,"max_steady_storage_write_bytes":10000000,"allow_throttling":false,"required_placement":"accelerator"}}
+```
+
+`compare(record, limits)` returns these exact hold reasons, in order:
+`missing_cold_start_storage_write_bytes`, `contradictory_placement`,
+`required_placement_mismatch`. Set `cold_start.storage_write_bytes` to an observed
+value within its limit (for example `0`) and `placement.observed` to `accelerator`;
+the result is then `ready` with no reasons. Readiness supplies no benchmark or
+dispatch permission.
+
 ## Offline inference comparison
 
 `measurement.inference.verify(packet, *, pins=None)` returns a verdict; malformed input
