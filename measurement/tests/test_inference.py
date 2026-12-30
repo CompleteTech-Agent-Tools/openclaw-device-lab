@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 from measurement import Invalid, canonical, digest
 from measurement.inference import LIMIT, PAIR, VERDICT, MeasurementPins, verify
@@ -76,6 +77,96 @@ class PairTests(unittest.TestCase):
             run['result']['profile_sha256'] = digest(profile)
         p['candidate']['baseline_sha256'] = digest(p['baseline'])
         return p
+
+    def verify_then_mutate(self, packet, mutate, *, pins=None):
+        """Mutate caller-owned nested data just after verify serializes it."""
+        original_canonical = canonical
+        calls = []
+
+        def snapshot(value):
+            wire = original_canonical(value)
+            calls.append(None)
+            if len(calls) == 1:
+                mutate()
+            return wire
+
+        with patch('measurement.inference.canonical', side_effect=snapshot):
+            verdict = verify(packet, pins=pins)
+        self.assertEqual(len(calls), 1)
+        return verdict
+
+    def test_verify_uses_private_packet_snapshot_after_canonicalization(self):
+        cases = []
+
+        p = fixture()
+        control = verify(deepcopy(p))
+        cases.append((p, lambda packet=p: packet['contract']['cases'][0].update(expected_sha256=h('late answer')),
+                      control, 'capability_contract_mismatch'))
+
+        p = fixture()
+        control = verify(deepcopy(p))
+        cases.append((p, lambda packet=p: packet['capability']['profiles'][-1].update(
+            probe_answer_sha256=h('late profile readback')), control, 'baseline_context_mismatch'))
+
+        p = fixture()
+        control = verify(deepcopy(p))
+        cases.append((p, lambda packet=p: packet['candidate'].update(batch=3), control,
+                      'no_qualified_candidate_profile'))
+
+        p = fixture()
+        control = verify(deepcopy(p))
+        cases.append((p, lambda packet=p: packet['baseline']['result'].update(occupied_ns=3 * SECOND), control,
+                      'baseline_seal_mismatch'))
+
+        p = fixture()
+        control = verify(deepcopy(p))
+        cases.append((p, lambda packet=p: packet['candidate']['run']['result'].update(occupied_ns=3 * SECOND), control,
+                      'no_useful_rate_gain'))
+
+        for packet, mutate, control, altered_reason in cases:
+            with self.subTest(altered_reason=altered_reason):
+                saved = deepcopy(packet)
+                self.assertEqual(self.verify_then_mutate(packet, mutate), control)
+                self.assertNotEqual(packet, saved)
+                altered = verify(packet)
+                self.assertEqual((altered['decision'], altered['reasons']),
+                                 (('hold', [altered_reason]) if altered_reason != 'no_useful_rate_gain'
+                                  else ('keep_incumbent', [altered_reason])))
+
+    def test_snapshot_protects_pinned_pair_and_late_fixture_repair(self):
+        p = fixture(realm='live', origin='measured_here')
+        pins = MeasurementPins('measured_here', digest(p['baseline']), digest(p))
+        control = verify(deepcopy(p), pins=pins)
+        self.assertEqual(self.verify_then_mutate(
+            p, lambda: p['candidate']['run']['result'].update(peak_bytes=8192), pins=pins), control)
+        self.assertEqual(verify(p, pins=pins)['reasons'], ['independent_pins_mismatch'])
+
+        held = fixture(accel_probe='missing')
+        held_control = verify(deepcopy(held))
+        self.assertEqual(held_control['decision'], 'hold')
+
+        def late_repair():
+            profile = next(row for row in held['capability']['profiles']
+                           if (row['backend'], row['batch']) == ('cuda', 2))
+            profile['probe_capture_sha256'] = h('late matching capture')
+            held['capability']['profiles'] = [
+                row for row in held['capability']['profiles']
+                if (row['backend'], row['batch']) != ('cuda', 2)]
+            held['capability']['profiles'].append(profile)
+            self.rebind(held, candidate_setting=('cuda', 2))
+
+        self.assertEqual(self.verify_then_mutate(held, late_repair), held_control)
+        self.assertEqual(verify(held)['decision'], 'prefer_candidate')
+
+    def test_mutating_verdict_does_not_change_packet_or_later_verdict(self):
+        packet = fixture()
+        saved_packet = deepcopy(packet)
+        expected = verify(packet)
+        returned = verify(packet)
+        returned['metrics']['candidate']['vu_per_min_ratio'][0] += 1
+        returned['support']['reasons'].append('caller mutation')
+        self.assertEqual(packet, saved_packet)
+        self.assertEqual(verify(packet), expected)
 
     def test_known_answer_accelerator_and_exact_useful_work(self):
         p = fixture(); saved = deepcopy(p)
