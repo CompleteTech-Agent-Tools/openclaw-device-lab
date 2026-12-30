@@ -403,7 +403,8 @@ class ServerRecoveryTests(unittest.TestCase):
 
     def test_shared_fit_control_hold_prevents_candidate_dispatch(self):
         control = ScriptedService(deadline=15, ticks=(10, 10, 20))
-        candidate = ScriptedService()
+        candidate = ScriptedService(
+            record=server_record(fixture_id='synthetic-candidate'))
         choice = choose_baseline_only(control, candidate, 20_000_000_000)
         self.assertEqual(choice, {
             'history': [('control', {'status': 'held_completion_deadline'})],
@@ -436,7 +437,8 @@ class ServerRecoveryTests(unittest.TestCase):
 
     def test_dispatch_expiry_holds_control_without_candidate_or_retry(self):
         control = ScriptedService(deadline=25, ticks=(10, 30, 40))
-        candidate = ScriptedService()
+        candidate = ScriptedService(
+            record=server_record(fixture_id='synthetic-candidate'))
         choice = choose_baseline_only(control, candidate, 20_000_000_000)
         self.assertEqual(choice['history'], [('control', {'status': 'hold', 'reason': 'deadline'})])
         self.assertEqual(choice['decision'], 'hold')
@@ -448,7 +450,8 @@ class ServerRecoveryTests(unittest.TestCase):
 
     def test_interruption_through_chooser_holds_without_candidate_dispatch(self):
         control = ScriptedService()
-        candidate = ScriptedService()
+        candidate = ScriptedService(
+            record=server_record(fixture_id='synthetic-candidate'))
         choice = choose_baseline_only(control, candidate, 20_000_000_000,
                                       control_interrupt=True)
         self.assertEqual(choice['history'], [('control', {'status': 'held_interrupted'})])
@@ -466,7 +469,8 @@ class ServerRecoveryTests(unittest.TestCase):
              ScriptedService(state=None), 20_000_000_000),
             ('combined memory over budget',
              ScriptedService(deadline=25, ticks=(10, 30, 40)),
-             ScriptedService(), 12_000_000_000),
+             ScriptedService(record=server_record(
+                 fixture_id='synthetic-candidate')), 12_000_000_000),
         )
         for label, control, candidate, budget in cases:
             with self.subTest(label=label):
