@@ -298,6 +298,82 @@ class RecoveryTests(Synthetic):
         f.action(resolved=treatment(4))
         self.assertEqual([r['stage'] for r in f.view()['history']], ['closed', 'dispatched'])
 
+    def test_history_rebuilds_global_ids_and_per_target_fences_after_reopen(self):
+        f = self.new()
+
+        def attempt(target, fence, lease_id, job_id, group):
+            f.begin(device_group=group)
+            f.request()
+            f.lease(target_id=target, fence=fence, lease_id=lease_id)
+            f.arm_snapshot()
+            f.action(job_id=job_id)
+            f.send('after', {**f.result(), 'outcome': 'failed', 'reason': 'synthetic-error'})
+            f.restore()
+            f.close('next_candidate')
+
+        attempt('target-a', 8, 'lease-a8', 'job-a8', 'group-a')
+        attempt('target-b', 2, 'lease-b2', 'job-b2', 'group-b')
+        attempt('target-max', 2**64 - 1, 'lease-max', 'job-max', 'group-max')
+        f.j = Journal(f.base, f.realm)  # Cold replay reconstructs all three indexes.
+
+        def rejected(send):
+            tip, projection = f.j.verify(), f.j.project()
+            with self.assertRaises(Invalid):
+                send()
+            self.assertEqual(f.j.verify(), tip)
+            self.assertEqual(f.j.project(), projection)
+
+        def prepare(group):
+            f.begin(device_group=group)
+            f.request()
+
+        # Equal and lower target-a fences remain invalid across changed boot,
+        # group and lease IDs; the same attempt can continue with a fresh fence.
+        prepare('group-new')
+        rejected(lambda: f.lease(target_id='target-a', fence=8, lease_id='lease-new',
+                                 boot_id='boot-new'))
+        f.lease(target_id='target-a', fence=9, lease_id='lease-a9', boot_id='boot-new')
+        f.arm_snapshot()
+        f.action(job_id='job-a9')
+        f.send('after', {**f.result(), 'outcome': 'failed', 'reason': 'synthetic-error'})
+        f.restore()
+        f.close('next_candidate')
+
+        prepare('group-other')
+        rejected(lambda: f.lease(target_id='target-a', fence=7, lease_id='lease-lower',
+                                 boot_id='boot-other'))
+        f.lease(target_id='target-a', fence=10, lease_id='lease-a10')
+        f.arm_snapshot()
+        rejected(lambda: f.action(job_id='job-a8'))
+        f.action(job_id='job-a10')
+        f.send('after', {**f.result(), 'outcome': 'failed', 'reason': 'synthetic-error'})
+        f.restore()
+        f.close('next_candidate')
+
+        # Each target has its own fence sequence, but lease and job IDs are
+        # journal-wide and cannot be recycled on target-b with a fresh fence.
+        prepare('group-b-new')
+        rejected(lambda: f.lease(target_id='target-b', fence=3, lease_id='lease-b2'))
+        f.lease(target_id='target-b', fence=3, lease_id='lease-b3')
+        f.arm_snapshot()
+        rejected(lambda: f.action(job_id='job-b2'))
+        f.action(job_id='job-b3')
+        f.send('after', {**f.result(), 'outcome': 'failed', 'reason': 'synthetic-error'})
+        f.restore()
+        f.close('next_candidate')
+
+        # U64 max is retained after replay; no larger fence can wrap and start
+        # this target again. An independent target still starts at fence one.
+        prepare('group-max-new')
+        rejected(lambda: f.lease(target_id='target-max', fence=0, lease_id='lease-max-zero'))
+        rejected(lambda: f.lease(target_id='target-max', fence=1, lease_id='lease-max-next'))
+        f.lease(target_id='target-fresh', fence=1, lease_id='lease-fresh')
+        f.arm_snapshot()
+        f.action(job_id='job-fresh')
+        f.send('after', {**f.result(), 'outcome': 'failed', 'reason': 'synthetic-error'})
+        f.restore()
+        f.close('stop')
+
 
 class ProjectionTests(Synthetic):
     def test_review_constructor_rejects_malformed_snapshots_without_changing_tip(self):
