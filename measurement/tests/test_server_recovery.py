@@ -5,6 +5,9 @@ import unittest
 from measurement.tests.server_record import compare
 
 
+MAX_COUNTER = 2**64 - 1
+
+
 def server_record(*, memory=8_000_000_000, headroom=2_000_000_000,
                   fixture_id='synthetic-control'):
     """Synthetic record used only to supply operator limits to the script."""
@@ -140,10 +143,16 @@ class ScriptedService:
 def choose_baseline_only(control, candidate, budget, *, control_interrupt=False,
                          candidate_interrupt=False):
     """Run an in-memory capacity decision using synthetic server records only."""
+    if type(budget) is not int or not 0 <= budget <= MAX_COUNTER:
+        return {'history': [], 'decision': 'hold', 'reason': 'invalid_shared_ram_budget',
+                'paired_result': None}
     control_ready = control.preflight()
     if control_ready:
         return {'history': [], 'decision': 'hold',
                 'reason': f'control_not_ready:{control_ready}', 'paired_result': None}
+    if control.record['fixture_id'] != 'synthetic-control':
+        return {'history': [], 'decision': 'hold', 'reason': 'control_fixture_id_mismatch',
+                'paired_result': None}
     control_ram = control.record['steady_state']['server_ram_bytes']
     if type(control_ram) is not int:
         return {'history': [], 'decision': 'hold', 'reason': 'missing_shared_ram_reading',
@@ -166,6 +175,9 @@ def choose_baseline_only(control, candidate, budget, *, control_interrupt=False,
 
     if candidate_ready:
         return run_control('baseline_only', f'candidate_not_ready:{candidate_ready}')
+
+    if candidate.record['fixture_id'] != 'synthetic-candidate':
+        return run_control('baseline_only', 'candidate_not_ready:candidate_fixture_id_mismatch')
 
     # Both records describe the same synthetic RAM domain while resident together.
     candidate_ram = candidate.record['steady_state']['server_ram_bytes']
@@ -405,7 +417,9 @@ class ServerRecoveryTests(unittest.TestCase):
     def test_candidate_hold_after_complete_control_preserves_both_lanes(self):
         control = ScriptedService()
         changed = dict(ScriptedService.EXPECTED, identity='changed-service')
-        candidate = ScriptedService(completion_observation=changed)
+        candidate = ScriptedService(
+            completion_observation=changed,
+            record=server_record(fixture_id='synthetic-candidate'))
         ticks = (10, 10, 10, 10, 10, 10)
         control.clock = Clock(ticks)
         candidate.clock = Clock(ticks)
@@ -516,6 +530,70 @@ class ServerRecoveryTests(unittest.TestCase):
                                                          fixture_id='synthetic-candidate'))
         result = control.request(interrupt=True)
         self.assertEqual(result['status'], 'held_interrupted')
+        self.assertEqual(control.history, ['dispatch'])
+        self.assertEqual(candidate.history, [])
+
+    def test_chooser_requires_role_specific_fixture_ids_before_capacity_use(self):
+        cases = (
+            ('reversed control', 'synthetic-candidate', 'synthetic-control',
+             'control_fixture_id_mismatch'),
+            ('repeated control', 'synthetic-control', 'synthetic-control',
+             'candidate_not_ready:candidate_fixture_id_mismatch'),
+            ('repeated candidate', 'synthetic-candidate', 'synthetic-candidate',
+             'control_fixture_id_mismatch'),
+        )
+        for label, control_id, candidate_id, expected_reason in cases:
+            with self.subTest(label=label):
+                control = ScriptedService(
+                    record=server_record(fixture_id=control_id))
+                candidate = ScriptedService(
+                    record=server_record(fixture_id=candidate_id))
+                choice = choose_baseline_only(control, candidate, MAX_COUNTER)
+                self.assertEqual(choice['reason'], expected_reason)
+                self.assertEqual(choice['decision'],
+                                 'hold' if expected_reason.startswith('control_') else 'baseline_only')
+                self.assertEqual(candidate.history, [])
+                if expected_reason.startswith('control_'):
+                    self.assertEqual(control.history, [])
+                else:
+                    self.assertEqual(control.history, ['dispatch'])
+
+    def test_shared_budget_requires_nonnegative_integer_counter(self):
+        for budget in (-1, MAX_COUNTER + 1, True, False, 0.0, 1.5, '10', None):
+            with self.subTest(budget=budget):
+                control = ScriptedService(record=server_record(
+                    fixture_id='synthetic-control'))
+                candidate = ScriptedService(record=server_record(
+                    fixture_id='synthetic-candidate'))
+                choice = choose_baseline_only(control, candidate, budget)
+                self.assertEqual(choice, {
+                    'history': [], 'decision': 'hold',
+                    'reason': 'invalid_shared_ram_budget', 'paired_result': None,
+                })
+                self.assertEqual((control.history, candidate.history), ([], []))
+
+    def test_zero_and_maximum_shared_budgets_are_valid_counters(self):
+        control = ScriptedService(record=server_record(
+            memory=0, fixture_id='synthetic-control'))
+        candidate = ScriptedService(record=server_record(
+            memory=0, fixture_id='synthetic-candidate'))
+        choice = choose_baseline_only(control, candidate, 0)
+        self.assertEqual(choice['decision'], 'paired')
+        self.assertEqual(choice['paired_result'], ('complete', 'complete'))
+
+        control = ScriptedService(record=server_record(fixture_id='synthetic-control'))
+        candidate = ScriptedService(record=server_record(fixture_id='synthetic-candidate'))
+        choice = choose_baseline_only(control, candidate, MAX_COUNTER)
+        self.assertEqual(choice['decision'], 'paired')
+        self.assertEqual(choice['paired_result'], ('complete', 'complete'))
+
+    def test_missing_candidate_record_preserves_control_only_fallback(self):
+        control = ScriptedService(record=server_record(fixture_id='synthetic-control'))
+        candidate = ScriptedService(record=None)
+        choice = choose_baseline_only(control, candidate, MAX_COUNTER)
+        self.assertEqual(choice['decision'], 'baseline_only')
+        self.assertEqual(choice['reason'], 'candidate_not_ready:server_record_missing')
+        self.assertEqual(choice['history'], [('control', {'status': 'complete'})])
         self.assertEqual(control.history, ['dispatch'])
         self.assertEqual(candidate.history, [])
 
