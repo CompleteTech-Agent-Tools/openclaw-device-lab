@@ -2,14 +2,15 @@
 import argparse
 from pathlib import Path
 
-from common import cli, encode, fields, load, now, require, utc
+from common import cli, encode, fields, load, now, require, text, utc
 from ledger import complete, journal, kind
 from routes import Routes, ordered
 
 
 def identity(dest, ready, intent, turn, accepted):
     require(encode(ready) == encode(intent['recheck']) and ready['oc'] == turn['id'] == intent['oc'] and
-            ready['scope'] == intent['scope'] and ready['emptyLocal'] is True and
+            text(ready.get('scope')) and text(intent.get('scope')) and text(turn.get('scope')) and
+            ready['scope'] == intent['scope'] == turn['scope'] and ready['emptyLocal'] is True and
             type(ready.get('remoteRefs')) is list and ready['remoteRefs'] == [])
     current, old, local = dest['current'], dest['preserved'], dest['local']
     require(encode(current) == encode(ready['destination']) and

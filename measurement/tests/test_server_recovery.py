@@ -140,12 +140,17 @@ class ScriptedService:
         return observation_matches(observation, self.EXPECTED)
 
 
-def choose_baseline_only(control, candidate, budget, *, control_interrupt=False,
-                         candidate_interrupt=False):
+def choose_baseline_only(control, candidate, budget, *, shared_accelerator_budget=None,
+                         control_interrupt=False, candidate_interrupt=False):
     """Run an in-memory capacity decision using synthetic server records only."""
     if type(budget) is not int or not 0 <= budget <= MAX_COUNTER:
         return {'history': [], 'decision': 'hold', 'reason': 'invalid_shared_ram_budget',
                 'paired_result': None}
+    if (shared_accelerator_budget is not None and
+            (type(shared_accelerator_budget) is not int or
+             not 0 <= shared_accelerator_budget <= MAX_COUNTER)):
+        return {'history': [], 'decision': 'hold',
+                'reason': 'invalid_shared_accelerator_budget', 'paired_result': None}
     control_ready = control.preflight()
     if control_ready:
         return {'history': [], 'decision': 'hold',
@@ -160,6 +165,16 @@ def choose_baseline_only(control, candidate, budget, *, control_interrupt=False,
     if control_ram > budget:
         return {'history': [], 'decision': 'hold',
                 'reason': 'control_shared_ram_exceeds_budget', 'paired_result': None}
+
+    control_accelerator = None
+    if shared_accelerator_budget is not None:
+        control_accelerator = control.record['steady_state']['accelerator_memory_bytes']
+        if type(control_accelerator) is not int:
+            return {'history': [], 'decision': 'hold',
+                    'reason': 'missing_shared_accelerator_reading', 'paired_result': None}
+        if control_accelerator > shared_accelerator_budget:
+            return {'history': [], 'decision': 'hold',
+                    'reason': 'control_shared_accelerator_exceeds_budget', 'paired_result': None}
 
     candidate_ready = candidate.preflight()
 
@@ -186,6 +201,14 @@ def choose_baseline_only(control, candidate, budget, *, control_interrupt=False,
                            'candidate_not_ready:missing_steady_state_server_ram_bytes')
     if control_ram + candidate_ram > budget:
         return run_control('baseline_only', 'combined_shared_ram_exceeds_budget')
+
+    if shared_accelerator_budget is not None:
+        candidate_accelerator = candidate.record['steady_state']['accelerator_memory_bytes']
+        if type(candidate_accelerator) is not int:
+            return run_control('baseline_only',
+                               'candidate_not_ready:missing_steady_state_accelerator_memory_bytes')
+        if control_accelerator + candidate_accelerator > shared_accelerator_budget:
+            return run_control('baseline_only', 'combined_shared_accelerator_exceeds_budget')
 
     control_result = control.request(interrupt=control_interrupt)
     history = [('control', control_result)]
@@ -600,6 +623,99 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertEqual(choice['history'], [('control', {'status': 'complete'})])
         self.assertEqual(control.history, ['dispatch'])
         self.assertEqual(candidate.history, [])
+
+    def test_exact_shared_accelerator_fit_is_independent_of_system_ram(self):
+        control_record = server_record(memory=1_000_000_000,
+                                       fixture_id='synthetic-control')
+        candidate_record = server_record(memory=1_000_000_000,
+                                         fixture_id='synthetic-candidate')
+        control_record['steady_state']['accelerator_memory_bytes'] = 6_000_000_000
+        candidate_record['steady_state']['accelerator_memory_bytes'] = 6_000_000_000
+        control = ScriptedService(record=control_record)
+        candidate = ScriptedService(record=candidate_record)
+        choice = choose_baseline_only(control, candidate, 20_000_000_000,
+                                      shared_accelerator_budget=12_000_000_000)
+        self.assertEqual(choice['decision'], 'paired')
+        self.assertEqual((control.history, candidate.history), (['dispatch'], ['dispatch']))
+        self.assertEqual(choice['paired_result'], ('complete', 'complete'))
+
+    def test_one_byte_over_shared_accelerator_budget_runs_control_only(self):
+        control_record = server_record(memory=1_000_000_000,
+                                       fixture_id='synthetic-control')
+        candidate_record = server_record(memory=1_000_000_000,
+                                         fixture_id='synthetic-candidate')
+        control_record['steady_state']['accelerator_memory_bytes'] = 6_000_000_000
+        candidate_record['steady_state']['accelerator_memory_bytes'] = 6_000_000_001
+        control = ScriptedService(record=control_record)
+        candidate = ScriptedService(record=candidate_record)
+        choice = choose_baseline_only(control, candidate, 20_000_000_000,
+                                      shared_accelerator_budget=12_000_000_000)
+        self.assertEqual(choice['decision'], 'baseline_only')
+        self.assertEqual(choice['reason'], 'combined_shared_accelerator_exceeds_budget')
+        self.assertEqual(choice['history'], [('control', {'status': 'complete'})])
+        self.assertEqual((control.history, candidate.history), (['dispatch'], []))
+        self.assertEqual(choice['paired_result'], None)
+
+    def test_control_alone_over_shared_accelerator_budget_holds_without_dispatch(self):
+        control_record = server_record(fixture_id='synthetic-control')
+        control_record['steady_state']['accelerator_memory_bytes'] = 8
+        control = ScriptedService(record=control_record)
+        candidate = ScriptedService(record=server_record(fixture_id='synthetic-candidate'))
+        choice = choose_baseline_only(control, candidate, 20_000_000_000,
+                                      shared_accelerator_budget=7)
+        self.assertEqual(choice['decision'], 'hold')
+        self.assertEqual(choice['reason'], 'control_shared_accelerator_exceeds_budget')
+        self.assertEqual((control.history, candidate.history), ([], []))
+
+    def test_unknown_shared_accelerator_usage_holds_or_falls_back_safely(self):
+        unknown_control = server_record(fixture_id='synthetic-control')
+        unknown_control['steady_state']['accelerator_memory_bytes'] = None
+        control = ScriptedService(record=unknown_control)
+        candidate = ScriptedService(record=server_record(fixture_id='synthetic-candidate'))
+        choice = choose_baseline_only(control, candidate, 20_000_000_000,
+                                      shared_accelerator_budget=10)
+        self.assertEqual(choice['reason'],
+                         'control_not_ready:missing_steady_state_accelerator_memory_bytes')
+        self.assertEqual((control.history, candidate.history), ([], []))
+
+        control = ScriptedService(record=server_record(fixture_id='synthetic-control'))
+        unknown_candidate = server_record(fixture_id='synthetic-candidate')
+        unknown_candidate['steady_state']['accelerator_memory_bytes'] = None
+        candidate = ScriptedService(record=unknown_candidate)
+        choice = choose_baseline_only(control, candidate, 20_000_000_000,
+                                      shared_accelerator_budget=20_000_000_000)
+        self.assertEqual(choice['decision'], 'baseline_only')
+        self.assertEqual(choice['reason'],
+                         'candidate_not_ready:missing_steady_state_accelerator_memory_bytes')
+        self.assertEqual((control.history, candidate.history), (['dispatch'], []))
+        self.assertIsNone(choice['paired_result'])
+
+    def test_zero_accelerator_usage_fits_zero_budget(self):
+        control_record = server_record(memory=0, fixture_id='synthetic-control')
+        candidate_record = server_record(memory=0, fixture_id='synthetic-candidate')
+        control_record['steady_state']['accelerator_memory_bytes'] = 0
+        candidate_record['steady_state']['accelerator_memory_bytes'] = 0
+        control = ScriptedService(record=control_record)
+        candidate = ScriptedService(record=candidate_record)
+        choice = choose_baseline_only(control, candidate, 0,
+                                      shared_accelerator_budget=0)
+        self.assertEqual(choice['decision'], 'paired')
+        self.assertEqual(choice['paired_result'], ('complete', 'complete'))
+
+    def test_invalid_shared_accelerator_budget_has_no_dispatch(self):
+        for budget in (-1, MAX_COUNTER + 1, True, 0.0, '10', None):
+            if budget is None:
+                continue
+            with self.subTest(budget=budget):
+                control = ScriptedService(record=server_record(
+                    fixture_id='synthetic-control'))
+                candidate = ScriptedService(record=server_record(
+                    fixture_id='synthetic-candidate'))
+                choice = choose_baseline_only(
+                    control, candidate, MAX_COUNTER,
+                    shared_accelerator_budget=budget)
+                self.assertEqual(choice['reason'], 'invalid_shared_accelerator_budget')
+                self.assertEqual((control.history, candidate.history), ([], []))
 
 
 if __name__ == '__main__':

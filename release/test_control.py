@@ -48,7 +48,7 @@ class HistoricalIdentity(unittest.TestCase):
             local=dict(ownerMatches=True, existingEntries=0,
                        gitdir='/synthetic/absent/gitdir', remoteResolution='No local origin'))
         dest['orgID'] = 303
-        turn = {'id': 7}
+        turn = {'id': 7, 'scope': 'bootstrap'}
         dest['organization'] = 'synthetic-example'
         return dest, ready, intent, turn
 
@@ -103,6 +103,36 @@ class HistoricalIdentity(unittest.TestCase):
                 with self.assertRaises(Hold):
                     self.audit(fixture)
 
+    def test_scope_must_match_reserved_turn_on_both_sides(self):
+        # Keep each ready/intent pair internally consistent to exercise the
+        # ledger binding rather than only the recheck equality condition.
+        fixture = self.fixture()
+        fixture[1]['scope'] = fixture[2]['scope'] = 'different'
+        fixture[2]['recheck']['scope'] = 'different'
+        with self.assertRaises(Hold):
+            self.audit(fixture)
+
+        for side in ('ready', 'intent'):
+            fixture = self.fixture()
+            if side == 'ready':
+                fixture[1]['scope'] = 'different'
+                fixture[2]['recheck']['scope'] = 'different'
+            else:
+                fixture[2]['scope'] = 'different'
+                fixture[2]['recheck']['scope'] = 'different'
+            with self.subTest(side=side), self.assertRaises(Hold):
+                self.audit(fixture)
+
+    def test_scope_evidence_must_be_nonempty_text(self):
+        for side in ('ready', 'intent'):
+            for value in (None, '', 7, [], {}):
+                fixture = self.fixture()
+                fixture[1]['scope'] = value
+                fixture[2]['scope'] = value
+                fixture[2]['recheck']['scope'] = value
+                with self.subTest(side=side, value=type(value).__name__), self.assertRaises(Hold):
+                    self.audit(fixture)
+
     def test_rejects_equal_valued_non_integer_ids_and_count(self):
         edits = (
             lambda f: f[0].__setitem__('orgID', 303.0),
@@ -155,13 +185,18 @@ class HistoricalOpenReservation(unittest.TestCase):
 
         hashes = {'register.json': pin, 'routes.json': sha(b'routes'),
                   'destination.json': sha(b'destination')}
-        intent = {'metadata': sha(b'metadata'), 'ready': sha(b'ready'), 'inputs': hashes}
-        ready = {'synthetic': True}
+        dest, ready, identity_intent, _turn = HistoricalIdentity().fixture()
+        ready['oc'] = number(1)
+        identity_intent['oc'] = number(1)
+        identity_intent['recheck']['oc'] = number(1)
+        intent = identity_intent | {'metadata': sha(b'metadata'), 'ready': sha(b'ready'),
+                                    'inputs': hashes, 'plan': 'Z90', 'parent': None,
+                                    'model': 'synthetic'}
         files = {str(root / 'intent.json'): intent,
                  str(root / 'metadata-hashes.json'): hashes,
                  str(root / 'register.json'): data,
                  str(root / 'routes.json'): {},
-                 str(root / 'destination.json'): {},
+                 str(root / 'destination.json'): dest,
                  str(root / 'ready.json'): ready,
                  'checks.json': {}}
 
@@ -177,7 +212,7 @@ class HistoricalOpenReservation(unittest.TestCase):
             data['prerequisites'] = {}
 
             def bootstrap_fixture(_routes, register, _intent):
-                register['prerequisites']['identity'] = {'time': '2001-01-01T00:00:00Z'}
+                register['prerequisites']['identity'] = {'time': '1999-01-01T00:00:00Z'}
                 return 0
 
             with patch.object(sys, 'argv', argv), \
@@ -185,10 +220,18 @@ class HistoricalOpenReservation(unittest.TestCase):
                     patch.object(evidence, 'Routes', return_value=type('RoutesFixture', (), {
                         'roles': {'identity': 'identity'}, 'graph': {}, 'conditions': {}})()), \
                     patch.object(evidence, 'bootstrap', side_effect=bootstrap_fixture), \
-                    patch.object(evidence, 'identity'):
+                    patch.object(evidence, 'now', return_value=datetime(2001, 1, 1, 0, 3, tzinfo=UTC)):
                 return evidence.main()
 
         self.assertEqual(run(open_head)['current'], 'reserved')
+        ready['scope'] = intent['scope'] = intent['recheck']['scope'] = 'other-scope'
+        with self.assertRaises(Hold):
+            run(open_head)
+        data['prerequisites'] = {}
+        with journal(db, head=open_head) as log:
+            self.assertEqual(log.head, open_head)
+            log.compare(data, pin)
+        ready['scope'] = intent['scope'] = intent['recheck']['scope'] = 'bootstrap'
         with journal(db, head=open_head, write=True) as log:
             log.append('interrupt', dict(id=number(1), value=dict(
                 utc='2001-01-01T00:01:00Z', evidence_sha256=sha(b'private-interruption'))))

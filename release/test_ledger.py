@@ -442,6 +442,57 @@ os._exit(73)'''
         with self.assertRaises(Hold):
             self.append('outcome', dict(id=number(3), value=outcome('again')))
 
+    def test_invalid_native_outcomes_leave_reserved_checkpoint_untouched(self):
+        checkpoint = self.head
+        invalid = []
+        for key, value in (('requestCount', -1), ('requestCount', 1.5), ('requestCount', True),
+                           ('tools', -1), ('tools', 1.5), ('tools', True),
+                           ('finalLFomitted', None), ('finalLFomitted', 1),
+                           ('finalLFomitted', 'true')):
+            body = outcome('invalid-' + key + '-' + str(value))
+            target = body['native'] if key in body['native'] else body
+            target[key] = value
+            invalid.append((key + '-' + str(value), body))
+
+        changed_effort = outcome('invalid-effort')
+        changed_effort['native']['effort'] = 'different'
+        invalid.append(('changed-effort', changed_effort))
+        missing_response = outcome('invalid-missing-response')
+        missing_response['native']['response_sha256'] = None
+        invalid.append(('successful-stop-without-response', missing_response))
+        reversed_times = outcome('invalid-reversed-time')
+        reversed_times['native']['start'] = '2001-01-01T00:00:02Z'
+        reversed_times['native']['end'] = '2001-01-01T00:00:01Z'
+        invalid.append(('reversed-timestamps', reversed_times))
+        zero_with_response = outcome('invalid-zero-response', empty=True)
+        zero_with_response['native']['response_sha256'] = h('unexpected-response')
+        invalid.append(('zero-request-with-response', zero_with_response))
+
+        reserved = dict(position=3, kind='turn', state='reserved', prompt='unknown')
+        for label, body in invalid:
+            with self.subTest(label=label):
+                with self.assertRaises(Hold):
+                    with journal(self.db, head=checkpoint, write=True) as log:
+                        log.append('outcome', dict(id=number(3), value=body))
+                with journal(self.db, head=checkpoint) as log:
+                    self.assertEqual(log.head, checkpoint)
+                    self.assertNotIn('native', log.records[number(3)])
+                    self.assertEqual(log.index()['entries'][-1], reserved)
+
+    def test_failed_nonempty_request_differs_from_zero_event_after_reopen(self):
+        failed = outcome('legitimate-failure')
+        failed['native']['terminalStop'] = 'fixture failure'
+        failed['native']['response_sha256'] = None
+        self.append('outcome', dict(id=number(3), value=failed))
+        allocation = self.append('reserve', request('legitimate-no-event'))
+        self.assertEqual(allocation, number(4))
+        self.append('outcome', dict(id=allocation, value=outcome('legitimate-no-event', empty=True)))
+        with journal(self.db, head=self.head) as log:
+            entries = log.index()['entries']
+            self.assertEqual((entries[2]['state'], entries[2]['prompt']), ('failed', 'recorded'))
+            self.assertEqual((entries[3]['state'], entries[3]['prompt']),
+                             ('abandoned', 'no-gateway-event'))
+
     def test_checkpoint_and_append_only_guards(self):
         with journal(self.db, head=self.head, write=True) as log:
             for sql in ('UPDATE events SET body=body', 'DELETE FROM events'):

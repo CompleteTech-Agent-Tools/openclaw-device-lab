@@ -77,6 +77,94 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(result['details']['kernel_elapsed_ns'], sum(range(1, 9)))
         self.assertEqual(result['details']['kernel_free_bytes_before'], 1024 * 1024 * 1024 - 8)
         self.assertEqual(result['details']['kernel_workspace_bytes'], 32)
+        kernel_fields = {'backend', 'variant', 'dispatches', 'synchronized', 'block_size',
+                         'elapsed_ns', 'free_bytes_before', 'total_bytes', 'workspace_bytes',
+                         'reserve_bytes', 'parity_verified'}
+        self.assertEqual({key.removeprefix('kernel_') for key in result['details']
+                          if key.startswith('kernel_')}, kernel_fields)
+
+    def test_kernel_details_reject_extra_fields_on_every_batch(self):
+        sentinel = 'private-kernel-sentinel-7f31'
+        weights = [[0] * model.FEATURES for _ in range(model.CLASSES)]
+        for i, row in enumerate(weights):
+            row[i] = 1
+        operator_manifest = {
+            'schema': 'device-lab/linear/1', 'weights': weights,
+            'cases': {'baseline': [{'tokens': [i], 'label': 0} for i in range(65)],
+                      'dev': [{'tokens': [100], 'label': 0}]}}
+        base, _ = model.plan()
+        private_base, _ = model.private_plan(operator_manifest, cuda=True)
+
+        def run_with_extra(input_kind, bad_batch):
+            calls = []
+
+            def score(score_weights, rows, variant):
+                calls.append(len(calls) + 1)
+                result = [[sum(a * b for a, b in zip(row, weight))
+                           for weight in score_weights] for row in rows]
+                backend, block = variant.split('-')
+                proof = {'backend': backend, 'variant': variant, 'dispatches': 1,
+                         'synchronized': True, 'block_size': int(block), 'elapsed_ns': 1,
+                         'free_bytes_before': 1024 * 1024 * 1024,
+                         'total_bytes': 2 * 1024 * 1024 * 1024,
+                         'workspace_bytes': len(rows), 'reserve_bytes': 768 * 1024 * 1024,
+                         'parity_verified': True}
+                if calls[-1] == bad_batch:
+                    extra = {1: ('note', sentinel), 2: ('unexpected_count', 9),
+                             3: ('unexpected_flag', True)}[bad_batch]
+                    proof[extra[0]] = extra[1]
+                return result, proof
+
+            with patch.dict(sys.modules, {'kernels': SimpleNamespace(score=score)}):
+                if input_kind == 'generated':
+                    model.measure({**base, 'engine': 'cuda-64', 'batch': 32}, 'dev', 17)
+                else:
+                    model.private_measure(operator_manifest,
+                                          {**private_base, 'engine': 'cuda-64', 'batch': 32},
+                                          'baseline', 17)
+
+        for input_kind in ('generated', 'operator'):
+            for bad_batch in (1, 2, 3):
+                with self.subTest(input_kind=input_kind, bad_batch=bad_batch):
+                    with self.assertRaises(ValueError) as raised:
+                        run_with_extra(input_kind, bad_batch)
+                    self.assertNotIn(sentinel, str(raised.exception))
+
+    def test_operator_cuda_batches_export_only_expected_details(self):
+        weights = [[0] * model.FEATURES for _ in range(model.CLASSES)]
+        for i, row in enumerate(weights):
+            row[i] = 1
+        manifest = {'schema': 'device-lab/linear/1', 'weights': weights,
+                    'cases': {'baseline': [{'tokens': [i], 'label': 0}
+                                           for i in range(65)],
+                              'dev': [{'tokens': [100], 'label': 0}]}}
+        calls = []
+
+        def score(score_weights, rows, variant):
+            calls.append(len(rows))
+            backend, block = variant.split('-')
+            return ([[0] * model.CLASSES for _ in rows],
+                    {'backend': backend, 'variant': variant, 'dispatches': 1,
+                     'synchronized': True, 'block_size': int(block), 'elapsed_ns': len(calls),
+                     'free_bytes_before': 1024 * 1024 * 1024,
+                     'total_bytes': 2 * 1024 * 1024 * 1024,
+                     'workspace_bytes': len(rows), 'reserve_bytes': 768 * 1024 * 1024,
+                     'parity_verified': True})
+
+        base, _ = model.private_plan(manifest, cuda=True)
+        with patch.dict(sys.modules, {'kernels': SimpleNamespace(score=score)}):
+            result = model.private_measure(manifest, {**base, 'engine': 'cuda-64', 'batch': 32},
+                                           'baseline', 17)
+        self.assertEqual(calls, [32, 32, 1])
+        self.assertEqual(result['details']['kernel_dispatches'], 3)
+        self.assertEqual(result['details']['kernel_elapsed_ns'], 6)
+        self.assertEqual(result['details']['kernel_workspace_bytes'], 32)
+        expected = {'kernel_backend', 'kernel_variant', 'kernel_dispatches',
+                    'kernel_synchronized', 'kernel_block_size', 'kernel_elapsed_ns',
+                    'kernel_free_bytes_before', 'kernel_total_bytes',
+                    'kernel_workspace_bytes', 'kernel_reserve_bytes',
+                    'kernel_parity_verified'}
+        self.assertEqual({key for key in result['details'] if key.startswith('kernel_')}, expected)
 
     def test_fake_rocm_and_mismatched_proof(self):
         calls = []
