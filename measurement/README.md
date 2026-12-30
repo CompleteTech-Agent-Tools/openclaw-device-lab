@@ -184,6 +184,38 @@ snapshot, not a real grant, observation or confirmation. Foreground `-I -B` chil
 exercise cold rebuilds and abrupt process exits. Fault injection tests filesystem
 protocol behavior, not real storage power loss, controller restart or device safety.
 
+## Synthetic server resource fixture
+
+`measurement/tests/server_record.py` is an optional, standalone fixture for comparing
+operator-supplied server resource limits. It is not part of the inference packet,
+journal schema or installed skill. It collects no measurements and supports no
+performance conclusion. Call `compare(record, limits)`; a missing optional record is
+represented by `None` and produces a hold for missing server evidence. The record is
+closed and versioned as `lab/server-record/1.0.0`:
+
+| Field | Closed values / members | Units and meaning |
+|---|---|---|
+| `schema` | `lab/server-record/1.0.0` | Fixture format version. |
+| `fixture_id` | `synthetic-control`, `synthetic-candidate` | Synthetic identifier only. |
+| `placement` | `configured`: offload setting `none`, `partial` or `full`; `observed`: `cpu`, `accelerator`, `mixed` or null | Configured offload and independent placement observation are separate. A contradiction is preserved and held. |
+| `cold_start` | `duration_ms`, `server_ram_bytes`, `accelerator_memory_bytes`, `available_headroom_bytes`, `storage_read_bytes`, `storage_write_bytes`, `throttling` | Startup duration and resource readings during cold startup. |
+| `steady_state` | `server_ram_bytes`, `accelerator_memory_bytes`, `available_headroom_bytes`, `storage_read_bytes`, `storage_write_bytes`, `throttling` | Resource readings during steady state, kept separate from startup. |
+
+Each numeric reading is a bounded nonnegative integer or explicit `null`; `throttling`
+is a boolean or `null`. Null means evidence is missing, while zero is an observed zero.
+Limits are a closed object with required `max_cold_start_ms`,
+`max_cold_server_ram_bytes`, `max_cold_accelerator_memory_bytes`,
+`min_cold_headroom_bytes`, `max_cold_storage_read_bytes`,
+`max_cold_storage_write_bytes`, `max_steady_server_ram_bytes`,
+`max_steady_accelerator_memory_bytes`, `min_steady_headroom_bytes`,
+`max_steady_storage_read_bytes`, `max_steady_storage_write_bytes`,
+`allow_throttling` (boolean), and `required_placement` (`cpu`, `accelerator`,
+`mixed` or null). Resource limits are bytes, the startup duration limit is milliseconds,
+and storage limits count bytes read or written during the corresponding phase. A
+missing required reading or any supplied limit breach yields a specific hold reason.
+Limits and record values are synthetic inputs; no server use is inferred from worker
+RSS.
+
 ## Offline inference comparison
 
 `measurement.inference.verify(packet, *, pins=None)` returns a verdict; malformed input
