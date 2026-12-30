@@ -342,6 +342,141 @@ class ContractTests(unittest.TestCase):
         with patch.dict(sys.modules, {'onnxruntime': ort, 'numpy': types.SimpleNamespace()}), self.assertRaisesRegex(engines.EngineError, '^provider_drift$'):
             engines._open('onnxruntime', b'model', 'optimized')
 
+    def test_onnxruntime_option_readback_is_strict_for_both_memory_modes(self):
+        class Options:
+            def __init__(self):
+                self.enable_mem_pattern = False
+                self.enable_cpu_mem_arena = False
+                self.intra_op_num_threads = 1
+                self.inter_op_num_threads = 1
+
+        class Session:
+            mutate = None
+            def __init__(self, raw, sess_options, providers):
+                self.options = sess_options
+            def get_providers(self):
+                return ['CPUExecutionProvider']
+            def get_session_options(self):
+                if Session.mutate:
+                    name, value = Session.mutate
+                    setattr(self.options, name, value)
+                return self.options
+            def get_inputs(self):
+                return [types.SimpleNamespace(name=name, type='tensor(int64)', shape=[1, None])
+                        for name in ('input_ids', 'attention_mask')]
+            def get_outputs(self):
+                return [object()]
+
+        ort = types.SimpleNamespace(SessionOptions=Options, InferenceSession=Session,
+                                    get_available_providers=lambda: ['CPUExecutionProvider'])
+        numpy = types.SimpleNamespace()
+        with patch.dict(sys.modules, {'onnxruntime': ort, 'numpy': numpy}):
+            for memory in ('default', 'optimized'):
+                Session.mutate = None
+                engines._open('onnxruntime', b'model', memory)
+                expected = memory == 'optimized'
+                for name in ('enable_mem_pattern', 'enable_cpu_mem_arena'):
+                    for invalid in (1, 0):
+                        with self.subTest(memory=memory, option=name, value=invalid):
+                            Session.mutate = (name, invalid)
+                            with self.assertRaisesRegex(engines.EngineError, '^profile_mismatch$'):
+                                engines._open('onnxruntime', b'model', memory)
+                    Session.mutate = None
+                for name in ('intra_op_num_threads', 'inter_op_num_threads'):
+                    for invalid in (True, 1.0, 1.5):
+                        with self.subTest(memory=memory, option=name, value=invalid):
+                            Session.mutate = (name, invalid)
+                            with self.assertRaisesRegex(engines.EngineError, '^profile_mismatch$'):
+                                engines._open('onnxruntime', b'model', memory)
+                Session.mutate = None
+
+    def test_openvino_thread_readback_is_unambiguous_and_cpu_inference_runs(self):
+        class Port:
+            element_type = 'i64'
+            partial_shape = [1, None]
+            def __init__(self, name):
+                self.name = name
+            def get_any_name(self):
+                return self.name
+
+        class Compiled:
+            threads = '1'
+            calls = 0
+            inputs = [Port('input_ids'), Port('attention_mask')]
+            outputs = [object()]
+            def get_property(self, name):
+                return ['CPU'] if name == 'EXECUTION_DEVICES' else self.threads
+            def __call__(self, feed):
+                Compiled.calls += 1
+                return {'scores': Logits([[0, 1]])}
+            def output(self, index):
+                return 'scores'
+
+        class Core:
+            def read_model(self, model):
+                return model
+            def compile_model(self, model, device, properties):
+                self.device, self.properties = device, properties
+                return Compiled()
+
+        ov = types.SimpleNamespace(Core=Core)
+        numpy = types.SimpleNamespace(asarray=lambda x, **_: x, int64=object())
+        with patch.dict(sys.modules, {'openvino': ov, 'numpy': numpy}):
+            for valid in ('1', 1):
+                Compiled.threads = valid
+                Compiled.calls = 0
+                predictor = engines._open('openvino', b'model', 'default')
+                self.assertEqual(predictor([1, 2], [1, 1]).rows, [[0, 1]])
+                self.assertEqual(Compiled.calls, 1)
+            for invalid in (True, 1.0, 1.5, '01', '1.0'):
+                with self.subTest(threads=invalid):
+                    Compiled.threads = invalid
+                    Compiled.calls = 0
+                    with self.assertRaisesRegex(engines.EngineError, '^profile_mismatch$'):
+                        engines._open('openvino', b'model', 'default')
+                    self.assertEqual(Compiled.calls, 0)
+
+    def test_invalid_ort_profiling_readback_refuses_and_cleans_scratch(self):
+        class Options:
+            enable_mem_pattern = False
+            enable_cpu_mem_arena = False
+            intra_op_num_threads = 1
+            inter_op_num_threads = 1
+            enable_profiling = False
+            profile_file_prefix = None
+            def add_session_config_entry(self, key, value):
+                pass
+            def get_session_config_entry(self, key):
+                return '1'
+
+        class Session:
+            options = None
+            profile_dir = None
+            profile_value = True
+            def __init__(self, raw, sess_options, providers):
+                self.options = sess_options
+                Session.profile_dir = os.path.dirname(sess_options.profile_file_prefix)
+            def disable_fallback(self):
+                pass
+            def get_providers(self):
+                return ['CUDAExecutionProvider', 'CPUExecutionProvider']
+            def get_provider_options(self):
+                return {'CUDAExecutionProvider': {'device_id': '0'}}
+            def get_session_options(self):
+                self.options.enable_profiling = Session.profile_value
+                return self.options
+
+        ort = types.SimpleNamespace(SessionOptions=Options, InferenceSession=Session,
+                                    get_available_providers=lambda: ['CUDAExecutionProvider', 'CPUExecutionProvider'])
+        numpy = types.SimpleNamespace()
+        with patch.dict(sys.modules, {'onnxruntime': ort, 'numpy': numpy}):
+            for invalid in (False, 1, 0, 'true'):
+                with self.subTest(enable_profiling=invalid):
+                    Session.profile_value = invalid
+                    with self.assertRaisesRegex(engines.EngineError, '^profile_mismatch$'):
+                        engines._open('onnxruntime-cuda', b'model', 'default')
+                    self.assertFalse(os.path.exists(Session.profile_dir))
+
 
 if __name__ == '__main__':
     unittest.main()
