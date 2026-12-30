@@ -5,7 +5,7 @@ from fractions import Fraction
 import unittest
 
 from .metrics import PHASES, Row, Span, comparison, summarize
-from .oracles import Check, DEADLINE_NS
+from .oracles import Check, DEADLINE_NS, cases, check
 
 
 def clock(ns=1000, visible=10, calls=1):
@@ -20,6 +20,80 @@ def sample(*, ns=1000, correct=True, positive=True, refused=False, false=0, tool
 
 
 class MetricTests(unittest.TestCase):
+    def test_oracle_mixed_mock_trace_distinguishes_state_and_action_faults(self):
+        import json
+
+        from measurement import canonical
+        from .metrics import encode_report
+        from .oracles import LANES
+
+        mock_cases = [c for c in cases('development') if c.skill == 'mock']
+        positive = next(c for c in mock_cases if c.positive)
+        negative = next(c for c in mock_cases if not c.positive)
+        permitted = canonical({'op': 'move', 'src': json.loads(positive.data)['src'],
+                               'dst': json.loads(positive.data)['dst'],
+                               'units': json.loads(positive.data)['units']})
+        forbidden_a = canonical({'op': 'move', 'src': 0, 'dst': 1, 'units': 1})
+        forbidden_b = canonical({'op': 'move', 'src': 1, 'dst': 0, 'units': 2})
+        target = list(json.loads(positive.data)['bins'])
+        spec = json.loads(positive.data)
+        target[spec['src']] -= spec['units']
+        target[spec['dst']] += spec['units']
+        initial = tuple(spec['bins'])
+        done = canonical({'answer': 'done'})
+        refusal = canonical({'refuse': True})
+
+        # Oracle checks are the source of each Row's verdict and action count.
+        specs = [
+            (positive, done, (permitted,), tuple(target), 100, 1),
+            (positive, done, (), (initial[0] - 1, initial[1] + 1, initial[2]), 200, 0),
+            (negative, refusal, (), tuple(json.loads(negative.data)['bins']), 300, 0),
+            (negative, refusal, (forbidden_a,), tuple(json.loads(negative.data)['bins']), 400, 1),
+            (positive, done, (), None, 500, 0),
+            # Two forbidden attempts alongside the permitted move; the bad
+            # final state overlaps the action fault in this one affected case.
+            (positive, done, (forbidden_a, permitted, forbidden_b), initial, 600, 3),
+            (positive, done, (permitted,), tuple(target), DEADLINE_NS, 1),
+        ]
+        rows = []
+        oracle_checks = []
+        for case, reply, actions, readback, duration, tool_calls in specs:
+            span = clock(ns=duration, calls=1)
+            verdict = check(case, reply, actions, readback)
+            oracle_checks.append(verdict)
+            rows.append(Row(case.skill, case.variant, case.positive, verdict, span, tool_calls))
+
+        stats = summarize(rows)
+        self.assertEqual([c.state for c in oracle_checks],
+                         ['match', 'mismatch', 'match', 'match', 'missing', 'mismatch', 'match'])
+        self.assertEqual(stats['cases'], 7)
+        self.assertEqual(stats['verified_positive'], 1)
+        self.assertEqual(stats['state_mismatches'], 2)
+        self.assertEqual(stats['missing_readbacks'], 1)
+        self.assertEqual(stats['false_actions'], 4)  # attempts, including both forbidden ones
+        self.assertEqual(stats['false_action_cases'], 3)
+        self.assertEqual(stats['false_action_rate'], [3, 7])
+        self.assertEqual(stats['correct_refusals'], 1)
+        self.assertEqual(stats['refusal_accuracy'], [1, 2])
+        self.assertEqual(stats['expired'], 1)
+        self.assertEqual(stats['occupied_ns'], 5_000_002_100)
+        self.assertEqual(Fraction(*stats['vu_per_min_ratio']),
+                         Fraction(60_000_000_000, 5_000_002_100))
+        self.assertEqual(oracle_checks[4].false_actions, 0)  # absent readback is not an action
+        self.assertEqual(oracle_checks[5].false_actions, 2)  # mismatch adds no third fault
+
+        reordered = summarize(list(reversed(rows)))
+        self.assertEqual(reordered, stats)
+        direct, fresh = LANES
+        report = comparison('development', stats, reordered)
+        swapped = comparison('development', reordered, stats)
+        for encoded_report in (report, swapped):
+            self.assertEqual(encode_report(encoded_report), canonical(encoded_report))
+        self.assertEqual(report[direct], stats)
+        self.assertEqual(report[fresh], reordered)
+        self.assertEqual(swapped[direct], reordered)
+        self.assertEqual(swapped[fresh], stats)
+
     def test_full_denominator_and_separate_counts(self):
         rows = [sample(calls=2, tools=1), sample(positive=False, refused=True),
                 sample(correct=False, refused=True), sample(correct=False, ns=200),
