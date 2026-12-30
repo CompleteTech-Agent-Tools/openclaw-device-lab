@@ -243,6 +243,80 @@ class RecoveryTests(Synthetic):
         self.assertEqual(row['stage'], 'closed')
         self.assertEqual(json.loads(reopened.project())['confirmed_frontier'], [])
 
+    def test_failed_dispatch_rejections_leave_head_unchanged(self):
+        cases = ('missing_reason', 'missing_basis', 'pre_dispatch', 'cross_clock')
+        for case in cases:
+            f = self.new()
+            f.begin()
+            if case == 'pre_dispatch':
+                f.send('decision', decision('measure_once'))
+                invalid = {**f.result(), 'outcome': 'failed', 'reason': 'synthetic-error'}
+            else:
+                f.request()
+                f.lease()
+                f.arm_snapshot()
+                f.action()
+                invalid = {**f.result(), 'outcome': 'failed', 'reason': 'synthetic-error'}
+                if case == 'missing_reason':
+                    invalid['reason'] = None
+                elif case == 'missing_basis':
+                    invalid['basis'] = None
+            tip = f.j.verify()
+            with self.subTest(case=case), self.assertRaises(Invalid):
+                if case == 'cross_clock':
+                    f.send('after', invalid, clock_id='synthetic-rebooted-clock',
+                           monotonic_ns=0)
+                else:
+                    f.send('after', invalid)
+            self.assertEqual(f.j.verify(), tip)
+
+    def test_failed_results_preserve_costs_require_restoration_and_never_enter_frontier(self):
+        f = self.new('live')
+        f.dispatch()
+        failed = f.result(occupied_ns=1_000_000_000, peak_bytes=300)
+        f.send('after', {**failed, 'outcome': 'failed', 'reason': 'synthetic-error'})
+        tip = f.j.verify()
+        with self.assertRaises(Invalid):
+            f.close('stop')
+        self.assertEqual(f.j.verify(), tip)
+        f.restore()
+        f.send('grade', grade())
+        f.confirm()
+        f.close('retain')
+
+        # Unknown origin records a failure without inventing a result or costs.
+        f.begin()
+        f.request()
+        f.lease()
+        f.arm_snapshot()
+        f.action()
+        f.send('after', {**empty('failed'), 'reason': 'synthetic-unknown-failure'})
+        f.restore()
+        f.close('stop')
+
+        # A completed point with the same cohort is the only eligible frontier point.
+        f.complete()
+        tip = f.j.verify()
+        review = f.review()
+        reopened = Journal(f.base, 'live')
+        self.assertEqual(reopened.verify(), tip)
+        projection = json.loads(reopened.project(review))
+        failed_row, unknown_row, completed_row = projection['history']
+        self.assertEqual((failed_row['outcome'], failed_row['grade'], failed_row['eligible']),
+                         ('failed', 'pass', False))
+        self.assertEqual((failed_row['occupied_ns'], failed_row['peak_bytes'],
+                          failed_row['vu_per_min_ratio']),
+                         (1_000_000_000, 300, [420, 1]))
+        self.assertEqual((unknown_row['outcome'], unknown_row['occupied_ns'],
+                          unknown_row['peak_bytes'], unknown_row['vu_per_min_ratio']),
+                         ('failed', None, None, None))
+        self.assertEqual((completed_row['outcome'], completed_row['eligible']),
+                         ('completed', True))
+        self.assertEqual((completed_row['occupied_ns'], completed_row['peak_bytes'],
+                          completed_row['vu_per_min_ratio']),
+                         (2_000_000_000, 500, [210, 1]))
+        self.assertEqual(projection['confirmed_frontier'], [3])
+
     def test_missing_restoration_quarantines_and_blocks_reuse(self):
         f = self.new()
         f.dispatch()
