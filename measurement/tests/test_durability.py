@@ -87,6 +87,97 @@ def files(path):
 
 
 class DurabilityTests(Synthetic):
+    def test_create_failure_boundaries_leave_uninitialized_realms(self):
+        # Each initialization gets its own base. Faults are matched by inode so
+        # unrelated file and directory syncs cannot accidentally trigger them.
+        fsync = os.fsync
+        for boundary in ('parent', 'log', 'tip_file'):
+            with self.subTest(boundary=boundary):
+                base = self.area / f'create-{boundary}'
+                base.mkdir(mode=0o700)
+                root = base / 'fixture'
+                log = root / 'events.jsonl'
+                next_tip = root / '.next'
+                calls = 0
+
+                def fail_target(fd):
+                    nonlocal calls
+                    target = {'parent': base, 'log': log, 'tip_file': next_tip}[boundary]
+                    try:
+                        matched = os.path.samestat(os.fstat(fd), target.stat())
+                    except FileNotFoundError:
+                        matched = False
+                    if matched:
+                        calls += 1
+                        raise OSError(errno.EIO, f'synthetic {boundary} sync failure')
+                    fsync(fd)
+
+                with patch.object(os, 'fsync', fail_target), self.assertRaisesRegex(
+                        OSError, f'{boundary} sync failure'):
+                    Journal.create(base, 'fixture')
+                self.assertEqual(calls, 1)
+                self.assertTrue(root.exists())
+                if boundary == 'parent':
+                    self.assertFalse(log.exists())
+                    self.assertFalse((root / 'tip.json').exists())
+                    self.assertFalse((root / 'raw').exists())
+                elif boundary == 'log':
+                    self.assertEqual(log.read_bytes(), b'')
+                    self.assertFalse((root / 'tip.json').exists())
+                else:
+                    self.assertEqual(log.read_bytes(), b'')
+                    self.assertFalse((root / 'tip.json').exists())
+                    self.assertTrue(next_tip.exists())
+
+                # A partial realm is never treated as a new empty history and
+                # exclusive initialization cannot overwrite it.
+                with self.assertRaises(FileExistsError):
+                    Journal.create(base, 'fixture')
+                cold = Journal(base, 'fixture')
+                with self.assertRaises((IntegrityError, FileNotFoundError)):
+                    cold.verify()
+
+                # The parent failure happened before locking; later failures
+                # happened under the realm lock, which must be released.
+                if boundary != 'parent':
+                    with cold._locked():
+                        pass
+
+    def test_create_visible_genesis_rename_sync_failure_is_recoverable(self):
+        base = self.area / 'create-visible-genesis'
+        base.mkdir(mode=0o700)
+        root = base / 'fixture'
+        fsync = os.fsync
+        root_syncs = 0
+
+        def fail_after_genesis_rename(fd):
+            nonlocal root_syncs
+            if root.exists() and os.path.samestat(os.fstat(fd), root.stat()):
+                root_syncs += 1
+                # First root sync is the genesis tip rename's directory sync.
+                raise OSError(errno.EIO, 'synthetic genesis directory sync failure')
+            fsync(fd)
+
+        with patch.object(os, 'fsync', fail_after_genesis_rename), self.assertRaisesRegex(
+                OSError, 'genesis directory sync failure'):
+            Journal.create(base, 'fixture')
+        self.assertEqual(root_syncs, 1)
+        self.assertTrue((root / 'events.jsonl').is_file())
+        self.assertTrue((root / 'tip.json').is_file())
+        self.assertFalse(any((root / 'raw').iterdir()))
+
+        cold = Journal(base, 'fixture')
+        original = cold.verify()
+        self.assertEqual(cold.records(), ())
+        self.assertEqual(cold.recover(), original)
+        self.assertEqual(cold.verify(expected_tip=original), original)
+        self.assertEqual(cold.records(), ())
+        with self.assertRaises(FileExistsError):
+            Journal.create(base, 'fixture')
+        # Reopening and recovery both release their directory locks.
+        with cold._locked():
+            pass
+
     def test_maximum_canonical_event_and_wrapped_recovery(self):
         f = self.new()
 
