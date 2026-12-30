@@ -33,6 +33,7 @@ def identity(dest, ready, intent, turn, accepted):
             'https://github.com/' + current['full_name'] + '.git')
     require(local['ownerMatches'] is True and type(local['existingEntries']) is int and
             local['existingEntries'] == 0 and
+            text(local.get('gitdir')) and text(local.get('remoteResolution')) and
             'absent' in local['gitdir'] and 'No local origin' in local['remoteResolution'])
     seen, started = utc(ready['observed']), utc(intent['recorded'])
     require(accepted <= utc(dest['start']) <= utc(dest['end']) <= seen <= started <= now()

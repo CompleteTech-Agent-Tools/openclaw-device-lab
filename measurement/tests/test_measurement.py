@@ -2,9 +2,10 @@
 
 from copy import deepcopy
 from dataclasses import replace
+import json
 from math import gcd
 
-from measurement import IntegrityError, Invalid, Journal, canonical, validate
+from measurement import IntegrityError, Invalid, Journal, Review, canonical, validate
 from measurement.schema import ORIGINS
 from .support import Synthetic, context, decision, empty, grade, h, treatment
 
@@ -195,6 +196,53 @@ class RecoveryTests(Synthetic):
         self.assertEqual(f.row()['restoration'], 'unchanged')
         self.assertEqual(f.view()['confirmed_frontier'], [])
 
+    def test_interrupted_dispatch_preserves_known_costs_and_rejects_bad_receipts(self):
+        for field in ('reason', 'basis', 'occupancy'):
+            f = self.new()
+            f.dispatch()
+            data = {**f.result(), 'outcome': 'interrupted', 'reason': 'synthetic-interrupt'}
+            if field == 'reason':
+                data['reason'] = None
+            elif field == 'basis':
+                data['basis'] = None
+            else:
+                data['result']['resources']['occupied_ns'] = 9_000_000_000
+            tip = f.j.verify()
+            with self.subTest(field=field), self.assertRaises(Invalid):
+                f.send('after', data)
+            self.assertEqual(f.j.verify(), tip)
+            # A rejected receipt must not consume its event ID or advance the attempt.
+            f.send('after', f.result() | {'outcome': 'interrupted', 'reason': 'synthetic-interrupt'})
+            f.restore()
+            f.close('hold')
+            reopened = Journal(f.base, f.realm)
+            row = json.loads(reopened.project())['history'][0]
+            self.assertEqual((row['occupied_ns'], row['peak_bytes']), (2_000_000_000, 500))
+            self.assertEqual(row['stage'], 'closed')
+            self.assertEqual(json.loads(reopened.project())['confirmed_frontier'], [])
+
+        f = self.new()
+        f.dispatch()
+        payload = {**f.result(), 'outcome': 'interrupted', 'reason': 'synthetic-interrupt'}
+        tip = f.j.verify()
+        with self.assertRaises(Invalid):
+            f.send('after', payload, clock_id='synthetic-new-epoch')
+        self.assertEqual(f.j.verify(), tip)
+
+    def test_interrupted_dispatch_unknown_costs_and_cross_epoch_time_stay_unknown(self):
+        f = self.new()
+        f.dispatch()
+        f.send('after', empty(), clock_id='synthetic-new-epoch')
+        f.restore()
+        f.close('hold')
+        reopened = Journal(f.base, f.realm)
+        row = json.loads(reopened.project())['history'][0]
+        self.assertIsNone(row['attempt_ns'])
+        self.assertIsNone(row['occupied_ns'])
+        self.assertIsNone(row['peak_bytes'])
+        self.assertEqual(row['stage'], 'closed')
+        self.assertEqual(json.loads(reopened.project())['confirmed_frontier'], [])
+
     def test_missing_restoration_quarantines_and_blocks_reuse(self):
         f = self.new()
         f.dispatch()
@@ -252,6 +300,54 @@ class RecoveryTests(Synthetic):
 
 
 class ProjectionTests(Synthetic):
+    def test_review_constructor_rejects_malformed_snapshots_without_changing_tip(self):
+        f = self.new('live')
+        f.complete()
+        review = f.review()
+        tip = f.j.verify()
+        fields = Review.__dataclass_fields__
+        original = {name: getattr(review, name) for name in fields}
+
+        # Each commitment field is checked directly by Review, independent of projection.
+        for field in ('tip', 'release_id', 'build_id', 'plan_digest', 'registry_id'):
+            for malformed in (None, 17, 'g' * 64, 'short'):
+                values = dict(original)
+                values[field] = malformed
+                with self.subTest(field=field, malformed=malformed), self.assertRaises(Invalid):
+                    Review(**values)
+
+        for field in ('confirmations', 'revoked'):
+            for malformed in (set(), [], frozenset([h('valid'), 'bad'])):
+                values = dict(original)
+                values[field] = malformed
+                with self.subTest(field=field, malformed=malformed), self.assertRaises(Invalid):
+                    Review(**values)
+
+        values = dict(original)
+        values['release_id'] = review.build_id
+        with self.assertRaises(Invalid):
+            Review(**values)
+        for plan_id in ('', 'p99', 'P9', 'P00000', 'P99ZZ', None, 99):
+            values = dict(original)
+            values['plan_id'] = plan_id
+            with self.subTest(plan_id=plan_id), self.assertRaises(Invalid):
+                Review(**values)
+
+        # The supported lower and upper plan forms remain accepted.
+        for plan_id in ('P00', 'P9999', 'P00A', 'P9999Z'):
+            values = dict(original)
+            values['plan_id'] = plan_id
+            self.assertEqual(Review(**values).plan_id, plan_id)
+
+        # Empty confirmations and a well-formed stale tip are valid snapshots, but
+        # neither can admit a point. The current matching snapshot preserves it.
+        no_confirmations = replace(review, confirmations=frozenset())
+        stale_tip = replace(review, tip=h('well-formed-stale-tip'))
+        self.assertEqual(f.view(no_confirmations)['confirmed_frontier'], [])
+        self.assertEqual(f.view(stale_tip)['confirmed_frontier'], [])
+        self.assertEqual(f.view(review)['confirmed_frontier'], [1])
+        self.assertEqual(f.j.verify(), tip)
+
     def test_empty_and_allowlist(self):
         f = self.new()
         self.assertEqual(f.view()['history'], [])

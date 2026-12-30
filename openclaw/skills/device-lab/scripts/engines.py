@@ -33,6 +33,12 @@ def _integer(value, low, high):
     return type(value) is int and low <= value <= high
 
 
+def _single_ort_output(result):
+    """Accept only ORT's ordered one-output result list."""
+    _need(type(result) is list and len(result) == 1, 'invalid_output')
+    return result[0]
+
+
 def plan(manifest):
     """Validate the closed manifest structurally, without opening files or imports."""
     _need(type(manifest) is dict and set(manifest) == {'schema', 'models', 'cases', 'space', 'baseline', 'pad_id'}, 'invalid_manifest')
@@ -158,8 +164,9 @@ class _CudaPredictor:
         self._check()
         result = self.session.run(None, feed)
         self._check()
+        output = _single_ort_output(result)
         self.runs += 1
-        return result[0]
+        return output
 
     def finish(self, verify=True):
         try:
@@ -284,7 +291,7 @@ def _open(engine, raw, memory):
                 _need(session.get_providers() == ['CPUExecutionProvider'], 'provider_drift')
                 result = session.run(None, feed)
                 _need(session.get_providers() == ['CPUExecutionProvider'], 'provider_drift')
-                return result[0]
+                return _single_ort_output(result)
             return predict
         _need(memory == 'default', 'unsupported_profile')
         import openvino as ov

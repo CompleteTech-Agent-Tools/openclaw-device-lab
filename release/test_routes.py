@@ -152,6 +152,39 @@ class Checker(unittest.TestCase):
         self.add('post/upload/visible')
         self.check()
 
+    def test_scope_and_milestone_names_do_not_shadow_action_producer(self):
+        # The route tables have independent namespaces: both selections named
+        # "upload" need the post receipt produced by action "upload".
+        self.raw['scopedGates']['upload'] = scope(['movie'], ['visible'])
+        self.raw['milestones']['upload'] = dict(gate='upload', requiredForCertificate=[])
+        for kind in ('scope', 'milestone'):
+            with self.subTest(kind=kind):
+                self.select(kind, 'upload')
+                self.tasks('movie')
+                self.held(reason='missing or unverified')
+                self.add('post/upload/visible')
+                self.check()
+
+                # A catalog-pinned receipt for a different selection is still
+                # inadmissible for this selection.
+                receipt = self.data['post/upload/visible'] | {'binding': h('other selection')}
+                self.data['post/upload/visible'] = receipt
+                self.catalog['receipts']['post/upload/visible'] = sha(encode(receipt))
+                self.held(reason='wrong branch')
+
+    def test_action_cannot_require_own_future_post_through_parent_scope(self):
+        self.raw['scopedGates']['future-parent'] = scope([], ['visible'])
+        self.raw['scopedGates']['future-child'] = scope([], [], ['future-parent'])
+        self.raw['actionGates']['upload']['scopes'] = ['future-child']
+        self.select('action', 'upload')
+        self.held(reason='circular')
+
+    def test_ambiguous_post_receipt_producers_hold(self):
+        self.raw['scopedGates']['ambiguous'] = scope([], ['visible'])
+        self.raw['actionGates']['other-upload'] = action([], [], ['visible'])
+        self.select('scope', 'ambiguous')
+        self.held(reason='circular')
+
     def phase(self, name):
         self.tasks(self.roles[name])
         self.add('decision/' + name)
@@ -489,6 +522,54 @@ class Checker(unittest.TestCase):
         fresh_gate.scope('left')
         self.assertEqual(count, 1)
         self.assertIn('evidence/shared', fresh.used)
+
+    def test_shared_scope_task_failure_can_retry_through_sibling(self):
+        # The shared scope reaches a task whose dependency receipt is absent.
+        # Retrying the diamond's sibling on the same Gate must unwind both the
+        # failed task and scope, then match a clean successful traversal.
+        self.raw['dispatch'].extend((dict(id='scope-parent', requires=[]),
+                                     dict(id='scope-child', requires=['scope-parent'])))
+        self.raw['scopedGates'] = self.raw['scopedGates'] | {
+            'shared-task': scope(['scope-child'], ['shared']),
+            'left-task': scope([], ['left'], ['shared-task']),
+            'right-task': scope([], ['right'], ['shared-task']),
+        }
+        self.raw['actionGates']['survey']['scopes'] = ['left-task', 'right-task']
+        self.select('action', 'survey')
+        self.tasks('ballot', 'scope-child')
+        self.add('evidence/eligible', 'evidence/shared', 'evidence/left', 'evidence/right')
+
+        routes = Routes(self.raw, self.bindings)
+        proofs = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        gate = Gate(routes, self.s, proofs)
+        with self.assertRaisesRegex(Hold, 'missing or unverified'):
+            gate.scope('left-task')
+        self.tasks('scope-parent')
+        gate.scope('right-task')
+
+        fresh = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        Gate(routes, self.s, fresh).scope('right-task')
+        self.assertEqual(proofs.used, fresh.used)
+        self.assertEqual({'task/scope-parent', 'task/scope-child', 'evidence/shared',
+                          'evidence/right'}, set(proofs.used))
+
+    def test_failed_task_condition_unwinds_and_cycle_is_rejected(self):
+        task = self.roles['branch']
+        self.select('task', task)
+        self.tasks(task, *self.raw['dispatch'][0].get('requires', []))
+        gate = Gate(Routes(self.raw, self.bindings), self.s,
+                    Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z')))
+        with self.assertRaisesRegex(Hold, 'missing or unverified'):
+            gate.task(task)
+        self.checks(task, SIMPLE['branch'])
+        gate.task(task)
+        self.assertIn('task/' + task, gate.p.used)
+
+        raw = copy.deepcopy(self.raw)
+        raw['dispatch'].append(dict(id='cycle-a', requires=['cycle-b']))
+        raw['dispatch'].append(dict(id='cycle-b', requires=['cycle-a']))
+        with self.assertRaisesRegex(Hold, 'cycle'):
+            Routes(raw, self.bindings)
 
     def test_cli_cross_checks_inputs_against_separate_catalog(self):
         self.portable()

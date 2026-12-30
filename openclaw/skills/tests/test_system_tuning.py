@@ -1,19 +1,83 @@
 import json
+import io
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'device-lab' / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
 import system_tuning as tuning
+import worker
 
 
 @unittest.skipUnless(sys.platform == 'linux', 'Linux controls')
 class Controls(unittest.TestCase):
+    def invoke_worker_main(self, raw, measure):
+        stdin = SimpleNamespace(buffer=io.BytesIO(raw))
+        stdout_buffer = io.BytesIO()
+        stdout = SimpleNamespace(buffer=stdout_buffer)
+        fake_sys = SimpleNamespace(platform='linux',
+                                   flags=SimpleNamespace(isolated=1, dont_write_bytecode=1),
+                                   argv=['worker.py'], stdin=stdin, stdout=stdout)
+        with patch.object(worker.os, 'geteuid', return_value=1000), \
+             patch.object(worker, 'sys', fake_sys), \
+             patch.object(worker.system, 'guard_parent') as guard, \
+             patch.object(worker, 'measure', side_effect=measure) as measured:
+            code = worker.main()
+        return code, stdout_buffer.getvalue(), guard, measured
+
+    def test_worker_main_uses_strict_request_decoder(self):
+        invalid = [
+            b'{"score":1,"score":2,"private":"private-marker"}',
+            b'{"outer":{"name":1,"name":2,"private":"private-marker"}}',
+            b'{"outer":{"name":1,"na\\u006de":2,"private":"private-marker"}}',
+            b'{"value":1.25,"private":"private-marker"}',
+            b'{"value":NaN,"private":"private-marker"}',
+            b'{"value":Infinity,"private":"private-marker"}',
+            b'{"value":-Infinity,"private":"private-marker"}',
+            b'{"value":"\xff","private":"private-marker"}',
+            b'{"value":' + b'[' * (tuning._MAX_JSON_DEPTH + 2) + b'0' + b']' * (tuning._MAX_JSON_DEPTH + 2) + b'}',
+            b'{"value":-9223372036854775809,"private":"private-marker"}',
+            b'{"value":340282366920938463463374607431768211456,"private":"private-marker"}',
+        ]
+        for raw in invalid:
+            with self.subTest(raw=raw[:80]):
+                code, output, guard, measured = self.invoke_worker_main(
+                    raw, lambda _payload: self.fail('measure called'))
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(output), {'error': 'measurement_failed'})
+                self.assertNotIn(b'private-marker', output)
+                guard.assert_called_once_with()
+                measured.assert_not_called()
+
+    def test_worker_main_passes_valid_nested_request_unchanged(self):
+        payload = {
+            'build': 'build-id', 'controls': 'controls-id', 'backend': 'cpu',
+            'device_index': None, 'kind': 'arm',
+            'config': {'affinity': 'inherit', 'scheduler': 'inherit',
+                       'nice_delta': 0, 'address_mib': 0, 'batch': 8},
+            'split': {'train': [0, 2], 'validation': [1]}, 'seed': 17,
+            'device_key': None,
+            'profile': {'format': 'operator', 'manifest': {'model': 'local.gguf',
+                        'parameters': {'context': 128, 'threads': 2}}},
+            'binding': 'binding-id', 'runtimes': {'runtime': '1.2.3'},
+        }
+        calls = []
+        def record(value):
+            calls.append(value)
+            return {'ok': True}
+        code, output, guard, measured = self.invoke_worker_main(json.dumps(payload).encode(), record)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output), {'ok': True})
+        self.assertEqual(calls, [payload])
+        guard.assert_called_once_with()
+        measured.assert_called_once_with(payload)
+
     def test_real_child_applies_and_verifies_available_controls(self):
         before = tuning.parent_state()
         base, choices = tuning.control_space()
@@ -65,6 +129,91 @@ print(json.dumps({'received':len(payload['v']), 'private':os.getcwd()==os.enviro
         self.assertEqual((r['received'], r['private'], r['secret'], r['parent']), (524288, True, None, True))
         self.assertGreater(r['elapsed_ns'], 0)
         self.assertEqual(tuning.parent_state(), before)
+
+    def test_worker_requires_complete_input_before_accepting_reply(self):
+        """A convincing response cannot make a failed request transmission succeed."""
+        code = "import json; print(json.dumps({'candidate': 'must-not-escape'}))"
+        real_popen = subprocess.Popen
+        real_write = os.write
+
+        for mode in ('broken_pipe_after_prefix', 'zero_progress'):
+            with self.subTest(mode=mode):
+                created = []
+                input_fds = set()
+                write_counts = {}
+                def spawn(*args, **kwargs):
+                    proc = real_popen(*args, **kwargs)
+                    created.append(proc)
+                    input_fds.add(proc.stdin.fileno())
+                    return proc
+
+                def injected_write(fd, data):
+                    if fd not in input_fds:
+                        return real_write(fd, data)
+                    count = write_counts.get(fd, 0)
+                    write_counts[fd] = count + 1
+                    if mode == 'zero_progress':
+                        return 0
+                    if count == 0:
+                        return real_write(fd, data[:1])
+                    raise BrokenPipeError('private pipe detail')
+
+                before = tuning.parent_state()
+                with patch.object(tuning.subprocess, 'Popen', side_effect=spawn), \
+                     patch.object(tuning.os, 'write', side_effect=injected_write):
+                    result = self.invoke_fake(code, payload={'request': 'complete me'})
+                self.assertTrue(result['restored'], result)
+                self.assertNotIn('candidate', result)
+                self.assertEqual(result['error'], 'input_incomplete')
+                self.assertNotIn('private pipe detail', str(result))
+                self.assertEqual(tuning.parent_state(), before)
+                self.assertEqual(len(created), 1)
+                self.assertIsNotNone(created[0].returncode)
+                with self.assertRaises(ProcessLookupError):
+                    os.killpg(created[0].pid, 0)
+
+    def test_worker_retries_backpressure_and_short_writes(self):
+        code = "import json,sys; payload=json.load(sys.stdin); print(json.dumps({'received': payload['request']}))"
+        real_popen = subprocess.Popen
+        real_write = os.write
+        created = []
+        input_fds = set()
+        calls = {}
+        transmitted = bytearray()
+
+        def spawn(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            created.append(proc)
+            input_fds.add(proc.stdin.fileno())
+            return proc
+
+        def injected_write(fd, data):
+            if fd not in input_fds:
+                return real_write(fd, data)
+            count = calls.get(fd, 0)
+            calls[fd] = count + 1
+            if count == 0:
+                raise BlockingIOError()
+            amount = min(3, len(data))
+            written = real_write(fd, data[:amount])
+            transmitted.extend(data[:written])
+            return written
+
+        payload = {'request': 'short writes must preserve offsets'}
+        expected_input = json.dumps(payload, separators=(',', ':')).encode()
+        before = tuning.parent_state()
+        with patch.object(tuning.subprocess, 'Popen', side_effect=spawn), \
+             patch.object(tuning.os, 'write', side_effect=injected_write):
+            result = self.invoke_fake(code, payload=payload)
+        self.assertTrue(result['restored'], result)
+        self.assertEqual(result['received'], payload['request'])
+        self.assertEqual(bytes(transmitted), expected_input)
+        self.assertGreater(calls[next(iter(input_fds))], 2)
+        self.assertEqual(tuning.parent_state(), before)
+        self.assertEqual(len(created), 1)
+        self.assertIsNotNone(created[0].returncode)
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(created[0].pid, 0)
 
     def test_timeout_and_malformed_output(self):
         r = self.invoke_fake('import time; time.sleep(10)', timeout=0.15)

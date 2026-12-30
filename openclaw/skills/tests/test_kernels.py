@@ -49,6 +49,83 @@ class KernelTests(unittest.TestCase):
                                           ([[1], [-1], [0]], [[3], [-4]], [[3, -3, 0], [-4, 4, 0]])]:
             self.assertEqual(kernels.score(weights, inputs, 'cuda-64', backend=Fake())[0], expected)
 
+    def test_intermediate_int64_bound_allows_near_limit_and_rejects_cancellation(self):
+        # Exact products: 2**62, -(2**62 - 2**31), -(2**31 - 1).
+        # Their absolute sum is 2**63 - 1 and their signed sum is 1.
+        near_weights = [[-(2**31), 2**31 - 1, 2**31 - 1]]
+        near_inputs = [[-(2**31), -(2**31), -1]]
+        # Exact products: 2**62, -(2**62 - 2**31), -2**31; sum is zero,
+        # while absolute products sum to exactly 2**63.
+        zero_weights = [[-(2**31), 2**31 - 1, 1]]
+        zero_inputs = [[-(2**31), -(2**31), -(2**31)]]
+        # Add a final product of +1 to the same cancellation: score 1,
+        # absolute-product sum 2**63 + 1.
+        small_weights = [[-(2**31), 2**31 - 1, 1, 1]]
+        small_inputs = [[-(2**31), -(2**31), -(2**31), 1]]
+
+        with patch.object(kernels, '_CuPyBackend', side_effect=AssertionError('default adapter reached')):
+            admitted = Fake()
+            result, details = kernels.score(near_weights, near_inputs, 'cuda-64', backend=admitted)
+            self.assertEqual(result, [[1]])
+            self.assertEqual((len(admitted.calls), details['dispatches']), (1, 1))
+
+            for weights, inputs, absolute_sum, result_value in [
+                    (zero_weights, zero_inputs, 2**63, 0),
+                    (small_weights, small_inputs, 2**63 + 1, 1)]:
+                self.assertGreaterEqual(absolute_sum, 2**63)
+                self.assertEqual(sum(a * b for a, b in zip(inputs[0], weights[0])), result_value)
+                backend = Fake()
+                with self.subTest(absolute_sum=absolute_sum):
+                    with self.assertRaisesRegex(kernels.KernelError, '^int32_overflow$'):
+                        kernels.score(weights, inputs, 'cuda-64', backend=backend)
+                    self.assertEqual(backend.calls, [])
+
+    def test_final_int32_endpoints_and_adjacent_values(self):
+        cases = [
+            # 1 * -2**31 reaches the inclusive lower endpoint.
+            ([[-(2**31)]], [[1]], -(2**31), True),
+            # 1 * (2**31 - 1) reaches the inclusive upper endpoint.
+            ([[2**31 - 1]], [[1]], 2**31 - 1, True),
+            # (-2**31) * 1 + (-1) * 1 is one below the lower endpoint.
+            ([[1, 1]], [[-(2**31), -1]], -(2**31) - 1, False),
+            # 2 * 2**30 is one above the upper endpoint.
+            ([[2**30]], [[2]], 2**31, False),
+        ]
+        with patch.object(kernels, '_CuPyBackend', side_effect=AssertionError('default adapter reached')):
+            for weights, inputs, expected, allowed in cases:
+                backend = Fake()
+                with self.subTest(expected=expected):
+                    if allowed:
+                        result, details = kernels.score(weights, inputs, 'cuda-64', backend=backend)
+                        self.assertEqual(result, [[expected]])
+                        self.assertEqual((len(backend.calls), details['dispatches']), (1, 1))
+                    else:
+                        with self.assertRaisesRegex(kernels.KernelError, '^int32_overflow$'):
+                            kernels.score(weights, inputs, 'cuda-64', backend=backend)
+                        self.assertEqual(backend.calls, [])
+
+    def test_late_bad_cell_refused_before_any_backend_query(self):
+        class CountingFake(Fake):
+            def __init__(self):
+                super().__init__()
+                self.memory_queries = 0
+
+            def memory_info(self):
+                self.memory_queries += 1
+                return super().memory_info()
+
+        # Row zero is admissible. The final cell in row one has products
+        # [2**62, 2**62, -(2**62 - 2**31)], so its abs sum exceeds int64
+        # even though every input and weight individually fits int32.
+        weights = [[-(2**31), -(2**31), 2**31 - 1]]
+        inputs = [[1, 0, 0], [-(2**31), -(2**31), -(2**31)]]
+        with patch.object(kernels, '_CuPyBackend', side_effect=AssertionError('default adapter reached')):
+            backend = CountingFake()
+            with self.assertRaisesRegex(kernels.KernelError, '^int32_overflow$'):
+                kernels.score(weights, inputs, 'cuda-64', backend=backend)
+            self.assertEqual(backend.memory_queries, 0)
+            self.assertEqual(backend.calls, [])
+
     def test_bad_input_denied_without_backend_work(self):
         for weights, inputs, variant in [([], [[1]], 'cuda-64'), ([[1]], [], 'cuda-64'),
                                          ([[1], [1, 2]], [[1]], 'cuda-64'),
@@ -117,14 +194,17 @@ class FakeCuPy:
         def tolist(self):
             return self.data
 
-    def __init__(self, *, low_after_sync=False, fail_at=None, hip=False, arch=b'gfx90a:sramecc+:xnack-'):
+    def __init__(self, *, low_after_sync=False, fail_at=None, hip=False, arch=b'gfx90a:sramecc+:xnack-',
+                 ordinal=0, memory_values=None):
         self.events = []
         self.launch = None
         self.low_after_sync = low_after_sync
         self.fail_at = fail_at
         self.synced = False
+        self.ordinal = ordinal
+        self.memory_values = list(memory_values) if memory_values is not None else None
         self.int32 = self.Int32
-        runtime = SimpleNamespace(is_hip=hip, getDeviceCount=lambda: 1, getDevice=lambda: 0,
+        runtime = SimpleNamespace(is_hip=hip, getDeviceCount=lambda: 1, getDevice=lambda: self.ordinal,
                                   getDeviceProperties=lambda device: {'major': 8, 'minor': 0,
                                                                          'name': b'Fake GPU', 'gcnArchName': arch},
                                   runtimeGetVersion=lambda: 12000, memGetInfo=self.memory_info)
@@ -139,6 +219,8 @@ class FakeCuPy:
 
     def memory_info(self):
         self.event('memory')
+        if self.memory_values is not None:
+            return self.memory_values.pop(0)
         free = kernels.RESERVE_BYTES - 1 if self.low_after_sync and self.synced else 2 * kernels.RESERVE_BYTES
         return free, 2 * kernels.RESERVE_BYTES
 
@@ -265,6 +347,53 @@ class BackendProbeTests(unittest.TestCase):
         self.assertEqual(b.calls, [])
         b.name = 'rocm'
         self.assertEqual(kernels.score([[1]], [[1]], 'rocm-64', backend=b)[1]['backend'], 'rocm')
+
+    def test_invalid_current_ordinal_is_refused_for_both_backend_names(self):
+        for name, hip in [('cuda', False), ('rocm', True)]:
+            for ordinal in (False, 0.0):
+                fake = FakeCuPy(hip=hip, ordinal=ordinal)
+                with self.subTest(backend=name, ordinal=ordinal), patch.dict(sys.modules, {'cupy': fake}):
+                    with self.assertRaisesRegex(kernels.KernelError, '^unverified_device$'):
+                        kernels.probe(name)
+                    with self.assertRaisesRegex(kernels.KernelError, '^unverified_device$'):
+                        kernels.score([[1]], [[1]], name + '-64')
+                self.assertNotIn('pool', fake.events)
+
+    def test_maximum_legal_memory_totals_probe_and_score_for_both_backends(self):
+        maximum = 2**63 - 1
+        for name, hip in [('cuda', False), ('rocm', True)]:
+            fake = FakeCuPy(hip=hip, memory_values=[(maximum, maximum)] * 8)
+            with self.subTest(backend=name), patch.dict(sys.modules, {'cupy': fake}):
+                info = kernels.probe(name)
+                result, details = kernels.score([[1]], [[1]], name + '-64')
+            self.assertEqual(info['total_bytes'], maximum)
+            self.assertEqual(details['total_bytes'], maximum)
+            self.assertEqual(result, [[1]])
+
+    def test_overrange_free_memory_is_refused_before_allocation(self):
+        maximum = 2**63 - 1
+        for name, hip in [('cuda', False), ('rocm', True)]:
+            fake = FakeCuPy(hip=hip, memory_values=[(maximum + 1, maximum + 1)] * 2)
+            with self.subTest(backend=name), patch.dict(sys.modules, {'cupy': fake}):
+                with self.assertRaisesRegex(kernels.KernelError, '^invalid_memory_info$'):
+                    kernels.probe(name)
+                with self.assertRaisesRegex(kernels.KernelError, '^invalid_memory_info$'):
+                    kernels.score([[1]], [[1]], name + '-64')
+            self.assertNotIn('pool', fake.events)
+
+    def test_late_invalid_memory_read_refuses_scores_and_releases_pool(self):
+        maximum = 2**63 - 1
+        for name, hip in [('cuda', False), ('rocm', True)]:
+            # Initial admission and the pre-allocation recheck succeed. The next
+            # read rejects an over-range total after weights were allocated.
+            fake = FakeCuPy(hip=hip, memory_values=[(maximum, maximum), (maximum, maximum),
+                                                    (maximum, maximum + 1)])
+            with self.subTest(backend=name), patch.dict(sys.modules, {'cupy': fake}):
+                with self.assertRaisesRegex(kernels.KernelError, '^invalid_memory_info$'):
+                    kernels.score([[1]], [[1]], name + '-64')
+            self.assertEqual(fake.events[-3:], ['memory', 'exit_allocator', 'free_pool'])
+            self.assertEqual(fake.events.count('asarray'), 1)
+            self.assertNotIn('get', fake.events)
 
     def test_arch_device_runtime_and_memory_refusals(self):
         for arch in (b'gfx', b'gfx90z', b'notgfx90a', b'', b'gfx90a' + b'x' * 130):

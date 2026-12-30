@@ -61,7 +61,6 @@ def main():
             or not sys.flags.dont_write_bytecode or len(sys.argv) != 1):
         return 2
     system.guard_parent()
-    import json
     from core import canonical, Invalid
     from kernels import KernelError
     from engines import EngineError
@@ -71,7 +70,7 @@ def main():
         raw = sys.stdin.buffer.read(1048577)
         if len(raw) > 1048576:
             return 2
-        result = measure(json.loads(raw))
+        result = measure(system._worker_json(raw))
     except (KernelError, EngineError, GGUFError, Invalid) as exc:
         result = {'error': str(exc)}
     except MemoryError:

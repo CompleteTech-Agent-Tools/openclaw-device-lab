@@ -1,7 +1,9 @@
 """In-memory scripted service recovery cases; no service or host measurements."""
 
 import unittest
+from unittest.mock import patch
 
+from measurement.schema import Invalid
 from measurement.tests.server_record import compare
 
 
@@ -45,9 +47,19 @@ def limits():
 class Clock:
     def __init__(self, ticks=(10, 20, 30, 40, 50, 60, 70, 80)):
         self.ticks = iter(ticks)
+        self.previous = None
 
     def now(self):
-        return next(self.ticks)
+        try:
+            tick = next(self.ticks)
+        except (StopIteration, TypeError):
+            return None
+        if type(tick) is not int or tick < 0:
+            return None
+        if self.previous is not None and tick < self.previous:
+            return None
+        self.previous = tick
+        return tick
 
 
 def observation_matches(observation, expected):
@@ -109,10 +121,18 @@ class ScriptedService:
             return 'missing_status'
         if not observation_matches(obs, self.EXPECTED):
             return 'state_mismatch'
-        resource_check = compare(self.record, self.operator_limits)
+        try:
+            resource_check = compare(self.record, self.operator_limits)
+        except Invalid:
+            return 'server_evidence_invalid'
         if resource_check['status'] != 'ready':
             return resource_check['hold_reasons'][0]
-        if self.clock.now() >= self.deadline:
+        if type(self.deadline) is not int or self.deadline < 0:
+            return 'invalid_timing'
+        tick = self.clock.now()
+        if tick is None:
+            return 'invalid_timing'
+        if tick >= self.deadline:
             return 'deadline'
         return None
 
@@ -128,7 +148,10 @@ class ScriptedService:
             if self.state is not None:
                 self.state['idle'] = False
             return {'status': 'held_interrupted'}
-        if self.clock.now() >= self.deadline:
+        tick = self.clock.now()
+        if tick is None or type(self.deadline) is not int or self.deadline < 0:
+            return {'status': 'held_completion_timing'}
+        if tick >= self.deadline:
             return {'status': 'held_completion_deadline'}
         after = self.observe('completion')
         if not observation_matches(after, self.EXPECTED):
@@ -365,6 +388,73 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertEqual(service.requests, 1)
         self.assertEqual(service.history, ['dispatch'])
 
+    def test_invalid_or_absent_first_tick_holds_without_dispatch(self):
+        for ticks in ((), (-1,), (True,), (1.5,), ('10',)):
+            with self.subTest(ticks=ticks):
+                service = ScriptedService(ticks=ticks)
+                self.assertEqual(service.request(), {
+                    'status': 'hold', 'reason': 'invalid_timing'})
+                self.assertEqual((service.requests, service.history), (0, []))
+
+    def test_invalid_deadlines_hold_without_dispatch(self):
+        for deadline in (None, True, -1, 1.5):
+            with self.subTest(deadline=deadline):
+                service = ScriptedService(deadline=deadline)
+                self.assertEqual(service.request(), {
+                    'status': 'hold', 'reason': 'invalid_timing'})
+                self.assertEqual((service.requests, service.history), (0, []))
+
+    def test_missing_or_invalid_completion_tick_holds_after_one_dispatch(self):
+        for ticks in ((10,), (10, True), (10, -1)):
+            with self.subTest(ticks=ticks):
+                service = ScriptedService(ticks=ticks)
+                self.assertEqual(service.request(), {'status': 'held_completion_timing'})
+                self.assertEqual(service.requests, 1)
+                self.assertEqual(service.history, ['dispatch'])
+
+    def test_regressing_completion_tick_holds_after_one_dispatch(self):
+        service = ScriptedService(ticks=(10, 9))
+        self.assertEqual(service.request(), {'status': 'held_completion_timing'})
+        self.assertEqual(service.requests, 1)
+        self.assertEqual(service.history, ['dispatch'])
+
+    def test_repeated_ticks_are_valid_and_exact_deadline_holds(self):
+        service = ScriptedService(ticks=(10, 10))
+        self.assertEqual(service.request(), {'status': 'complete'})
+        self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+        service = ScriptedService(deadline=10, ticks=(10, 10))
+        self.assertEqual(service.request(), {'status': 'hold', 'reason': 'deadline'})
+        self.assertEqual((service.requests, service.history), (0, []))
+
+    def test_exact_completion_deadline_holds_after_one_dispatch(self):
+        service = ScriptedService(deadline=15, ticks=(10, 15))
+        self.assertEqual(service.request(), {'status': 'held_completion_deadline'})
+        self.assertEqual(service.requests, 1)
+        self.assertEqual(service.history, ['dispatch'])
+
+    def test_regressing_tick_between_pair_preflights_holds_without_dispatch(self):
+        control = ScriptedService(ticks=(10, 9))
+        candidate = ScriptedService(
+            record=server_record(fixture_id='synthetic-candidate'))
+        choice = choose_baseline_only(control, candidate, 20_000_000_000)
+        self.assertEqual(choice['decision'], 'hold')
+        self.assertEqual(choice['reason'], 'control_request_held:hold')
+        self.assertIsNone(choice['paired_result'])
+        self.assertEqual((control.requests, candidate.requests), (0, 0))
+        self.assertEqual((control.history, candidate.history), ([], []))
+
+    def test_candidate_timing_failure_keeps_independently_valid_control(self):
+        control = ScriptedService(ticks=(10, 20, 30))
+        candidate = ScriptedService(
+            record=server_record(fixture_id='synthetic-candidate'), ticks=(10, 9))
+        choice = choose_baseline_only(control, candidate, 20_000_000_000)
+        self.assertEqual(choice['decision'], 'hold')
+        self.assertEqual(choice['reason'],
+                         'candidate_request_held:hold')
+        self.assertIsNone(choice['paired_result'])
+        self.assertEqual((control.requests, candidate.requests), (1, 0))
+        self.assertEqual((control.history, candidate.history), (['dispatch'], []))
+
     def test_insufficient_memory_holds_without_dispatch(self):
         self.failed_preflight(
             ScriptedService(memory=10_000_000_000),
@@ -383,6 +473,82 @@ class ServerRecoveryTests(unittest.TestCase):
         storage['cold_start']['storage_read_bytes'] = 1001
         self.failed_preflight(
             ScriptedService(record=storage), 'insufficient_cold_start_storage_read_bytes')
+
+    def test_malformed_server_evidence_is_sanitized_at_preflight(self):
+        malformed = []
+        bad_schema = server_record()
+        bad_schema['schema'] = 'private-schema-supplied-by-operator'
+        malformed.append(('bad schema', bad_schema, limits()))
+        private_field = server_record()
+        private_field['operator_note'] = 'private-field-supplied-by-operator'
+        malformed.append(('unexpected field', private_field, limits()))
+        invalid_placement = server_record()
+        invalid_placement['placement']['observed'] = 'private-placement-supplied-by-operator'
+        malformed.append(('invalid placement', invalid_placement, limits()))
+        bad_limits = limits()
+        bad_limits['allow_throttling'] = True  # valid boolean; make numeric limit boolean below
+        bad_limits['max_cold_start_ms'] = True
+        malformed.append(('boolean limit', server_record(), bad_limits))
+
+        for label, record, operator_limits in malformed:
+            with self.subTest(label=label):
+                service = ScriptedService(record=record, operator_limits=operator_limits)
+                result = service.request()
+                self.assertEqual(result, {'status': 'hold', 'reason': 'server_evidence_invalid'})
+                self.assertEqual((service.requests, service.history), (0, []))
+                self.assertNotIn('private-', repr(result))
+
+    def test_unrelated_compare_exception_is_not_swallowed(self):
+        service = ScriptedService()
+        with patch('measurement.tests.test_server_recovery.compare',
+                   side_effect=RuntimeError('unexpected comparator failure')):
+            with self.assertRaisesRegex(RuntimeError, 'unexpected comparator failure'):
+                service.request()
+        self.assertEqual((service.requests, service.history), (0, []))
+
+    def test_malformed_evidence_on_each_capacity_side_has_no_pair_or_retry(self):
+        malformed = []
+        bad_schema = server_record(fixture_id='synthetic-control')
+        bad_schema['schema'] = 'private-schema-supplied-by-operator'
+        malformed.append(('bad schema', bad_schema, limits()))
+        private_field = server_record(fixture_id='synthetic-control')
+        private_field['private_note'] = 'private-field-supplied-by-operator'
+        malformed.append(('unexpected field', private_field, limits()))
+        invalid_placement = server_record(fixture_id='synthetic-control')
+        invalid_placement['placement']['observed'] = 'private-placement-supplied-by-operator'
+        malformed.append(('invalid placement', invalid_placement, limits()))
+        bad_limits = limits()
+        bad_limits['max_cold_start_ms'] = True
+        malformed.append(('boolean limit', server_record(fixture_id='synthetic-control'),
+                          bad_limits))
+
+        for label, invalid_record, invalid_limits in malformed:
+            with self.subTest(label=label, side='control'):
+                control = ScriptedService(record=invalid_record,
+                                          operator_limits=invalid_limits)
+                candidate = ScriptedService(record=server_record(
+                    fixture_id='synthetic-candidate'))
+                choice = choose_baseline_only(control, candidate, MAX_COUNTER)
+                self.assertEqual(choice['decision'], 'hold')
+                self.assertEqual(choice['reason'], 'control_not_ready:server_evidence_invalid')
+                self.assertIsNone(choice['paired_result'])
+                self.assertEqual((control.requests, candidate.requests), (0, 0))
+                self.assertEqual((control.history, candidate.history), ([], []))
+                self.assertNotIn('private-', repr(choice))
+
+            with self.subTest(label=label, side='candidate'):
+                control = ScriptedService(record=server_record(
+                    fixture_id='synthetic-control'))
+                candidate = ScriptedService(record=dict(invalid_record,
+                    fixture_id='synthetic-candidate'), operator_limits=invalid_limits)
+                choice = choose_baseline_only(control, candidate, MAX_COUNTER)
+                self.assertEqual(choice['decision'], 'baseline_only')
+                self.assertEqual(choice['reason'],
+                                 'candidate_not_ready:server_evidence_invalid')
+                self.assertIsNone(choice['paired_result'])
+                self.assertEqual((control.requests, candidate.requests), (1, 0))
+                self.assertEqual((control.history, candidate.history), (['dispatch'], []))
+                self.assertNotIn('private-', repr(choice))
 
     def test_stricter_operator_limit_holds_same_record(self):
         sample = server_record()

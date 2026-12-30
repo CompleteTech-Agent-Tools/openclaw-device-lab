@@ -15,6 +15,7 @@
 !/release/test_ledger.py
 !/release/test_routes.py
 !/release/test_control.py
+!/release/test_common.py
 !/release/hooks/
 /release/hooks/*
 !/release/hooks/pre-commit
@@ -47,6 +48,7 @@
 !/measurement/tests/test_durability.py
 !/measurement/tests/test_inference.py
 !/measurement/tests/test_measurement.py
+!/measurement/tests/test_portable_grading.py
 !/measurement/tests/test_server_recovery.py
 !/measurement/tests/test_server_record.py
 !/openclaw/

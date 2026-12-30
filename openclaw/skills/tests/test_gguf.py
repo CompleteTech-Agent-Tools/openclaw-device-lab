@@ -20,6 +20,7 @@ class FakeLlama:
     metadata = {'general.architecture': 'family', 'general.version': 'v1',
                 'tokenizer.ggml.model': 'tokenizer', 'general.file_type': '2'}
     mutation = None
+    phase_mutations = {}
     instances = []
     evaluated = []
 
@@ -43,14 +44,24 @@ class FakeLlama:
 
     def tokenize(self, prompt, add_bos, special):
         assert add_bos and not special
-        return [0, {b'a': 1, b'dev': 2, b'confirm': 3}[prompt.split()[0]]]
+        tokens = [0, {b'a': 1, b'dev': 2, b'confirm': 3}[prompt.split()[0]]]
+        callback = type(self).phase_mutations.get('tokenize')
+        if callback:
+            callback(self, prompt)
+        return tokens
 
     def reset(self):
         self.n_tokens = 0
+        callback = type(self).phase_mutations.get('reset')
+        if callback:
+            callback(self)
 
     def eval(self, tokens):
         type(self).evaluated.append(tuple(tokens))
         self.n_tokens += len(tokens)
+        callback = type(self).phase_mutations.get('eval')
+        if callback:
+            callback(self, len(type(self).evaluated))
 
     def close(self):
         self.closed = True
@@ -82,9 +93,11 @@ class GGUFTests(unittest.TestCase):
         self.modules.start()
         self.addCleanup(self.modules.stop)
         FakeLlama.mutation = None
+        FakeLlama.phase_mutations = {}
         FakeLlama.instances = []
         FakeLlama.evaluated = []
         self.addCleanup(setattr, FakeLlama, 'mutation', None)
+        self.addCleanup(setattr, FakeLlama, 'phase_mutations', {})
 
     def measure(self, config=None, split='baseline'):
         return gguf.measure(self.manifest, config or self.manifest['base'], split, 42)
@@ -202,6 +215,83 @@ class GGUFTests(unittest.TestCase):
                                side_effect=lambda self, raw, **kw: [1, raw[0] % 4]):
             self.assertNotEqual(self.measure()['case_digest'], before)
 
+    def test_effective_case_validation_rejects_bad_vocab_and_tokens_before_scoring(self):
+        bad_cases = (
+            ('invalid vocabulary', lambda model: setattr(model, 'n_vocab', lambda: 0),
+             lambda raw: [0], 'invalid_vocabulary'),
+            ('boolean vocabulary', lambda model: setattr(model, 'n_vocab', lambda: True),
+             lambda raw: [0], 'invalid_vocabulary'),
+            ('negative vocabulary', lambda model: setattr(model, 'n_vocab', lambda: -1),
+             lambda raw: [0], 'invalid_vocabulary'),
+            ('boolean token', None, lambda raw: [0, True], 'invalid_case'),
+            ('negative token', None, lambda raw: [0, -1], 'invalid_case'),
+            ('token equals vocabulary', None, lambda raw: [0, 4], 'invalid_case'),
+            ('empty tokens', None, lambda raw: [], 'context_exceeded'),
+            ('tuple tokens', None, lambda raw: (0, 1), 'context_exceeded'),
+            ('bytes tokens', None, lambda raw: b'\x00\x01', 'context_exceeded'),
+        )
+        for label, mutate, tokenize, code in bad_cases:
+            FakeLlama.instances = []
+            FakeLlama.evaluated = []
+            FakeLlama.mutation = staticmethod(mutate) if mutate else None
+            with self.subTest(case=label), mock.patch.object(
+                    FakeLlama, 'tokenize', autospec=True,
+                    side_effect=lambda model, raw, add_bos, special, f=tokenize: f(raw)):
+                with self.assertRaisesRegex(gguf.GGUFError, '^' + code + '$'):
+                    self.measure()
+            self.assertEqual(FakeLlama.evaluated, [])
+            self.assertEqual(len(FakeLlama.instances), 1)
+            self.assertTrue(FakeLlama.instances[0].closed)
+
+    def test_effective_cases_validate_all_groups_before_any_scoring(self):
+        # A baseline measurement must still validate the confirmation group's
+        # expected token before evaluating the selected baseline case.
+        self.manifest['cases']['confirm-1'][0]['expected_token'] = 4
+        FakeLlama.instances = []
+        FakeLlama.evaluated = []
+        with self.assertRaisesRegex(gguf.GGUFError, '^invalid_case$'):
+            self.measure(split='baseline')
+        self.assertEqual(FakeLlama.evaluated, [])
+        self.assertEqual(len(FakeLlama.instances), 1)
+        self.assertTrue(FakeLlama.instances[0].closed)
+
+        # An invalid prompt token in an unselected group also blocks scoring.
+        self.manifest['cases']['confirm-1'][0]['expected_token'] = 2
+        FakeLlama.instances = []
+        FakeLlama.evaluated = []
+        with mock.patch.object(FakeLlama, 'tokenize', autospec=True,
+                               side_effect=lambda model, raw, **kw:
+                               ([0, 4] if raw.startswith(b'confirm') else
+                                [0, 2] if raw.startswith(b'dev') else [0, 1])):
+            with self.assertRaisesRegex(gguf.GGUFError, '^invalid_case$'):
+                self.measure(split='baseline')
+        self.assertEqual(FakeLlama.evaluated, [])
+        self.assertEqual(len(FakeLlama.instances), 1)
+        self.assertTrue(FakeLlama.instances[0].closed)
+
+    def test_zero_and_last_valid_effective_tokens_can_win(self):
+        for expected in (0, 3):
+            with self.subTest(expected=expected):
+                FakeLlama.instances = []
+                FakeLlama.evaluated = []
+                self.manifest['cases']['baseline'][0]['expected_token'] = expected
+
+                def score_expected(model, target=expected):
+                    model.scores = [[-5, -4, -3, -2] for _ in range(16)]
+                    model.scores = [list(row) for row in model.scores]
+                    model.scores[1][target] = 1
+
+                FakeLlama.mutation = staticmethod(score_expected)
+                with mock.patch.object(FakeLlama, 'tokenize', autospec=True,
+                                       side_effect=lambda model, raw, **kw:
+                                       ([0, 1] if raw.startswith(b'a') else
+                                        [0, 2] if raw.startswith(b'dev') else [0, 3])):
+                    result = self.measure()
+                self.assertEqual((result['correct'], result['total']), (1, 1))
+                self.assertEqual(FakeLlama.evaluated, [(0, 1)])
+                self.assertTrue(FakeLlama.instances[0].closed)
+        self.manifest['cases']['baseline'][0]['expected_token'] = 2
+
     def test_digest_mismatch_and_missing_artifact(self):
         with open(self.path, 'ab') as f:
             f.write(b'changed')
@@ -217,6 +307,86 @@ class GGUFTests(unittest.TestCase):
         self.assertEqual(len(FakeLlama.instances), 1)
         self.assertTrue(FakeLlama.instances[0].closed)
         self.assertEqual(len(FakeLlama.evaluated), 1)
+
+    def test_multi_case_control_keeps_digest_stable(self):
+        original = self.manifest['cases']
+        self.manifest['cases'] = {
+            'baseline': [{'prompt': 'first baseline', 'expected_token': 2},
+                         {'prompt': 'second baseline', 'expected_token': 1}],
+            'dev': [{'prompt': 'dev only', 'expected_token': 3}],
+            'confirm-1': [{'prompt': 'confirm only', 'expected_token': 0}],
+        }
+        tokens = {b'first baseline': [0, 1], b'second baseline': [0, 2],
+                  b'dev only': [0, 3], b'confirm only': [1, 0]}
+        try:
+            digests = []
+            for config, seed in ((self.manifest['base'], 1),
+                                 (dict(self.manifest['base'], n_threads=1,
+                                       use_mmap=False), 99)):
+                FakeLlama.evaluated = []
+                with mock.patch.object(FakeLlama, 'tokenize', autospec=True,
+                                       side_effect=lambda model, raw, **kw: list(tokens[raw])):
+                    result = gguf.measure(self.manifest, config, 'baseline', seed)
+                digests.append(result['case_digest'])
+                self.assertEqual(result['total'], 2)
+                self.assertEqual(len(FakeLlama.evaluated), 2)
+                self.assertTrue(FakeLlama.instances[-1].closed)
+            self.assertEqual(digests[0], digests[1])
+        finally:
+            self.manifest['cases'] = original
+
+    def test_config_mutations_during_tokenization_and_reset_stop_before_eval(self):
+        mutations = (
+            ('tokenize', lambda model, prompt: setattr(
+                model, 'context_params', types.SimpleNamespace(
+                    n_ctx=15, n_batch=8, n_threads=2, n_threads_batch=2))),
+            ('reset', lambda model: setattr(
+                model, 'model_params', types.SimpleNamespace(n_gpu_layers=0, use_mmap=False))),
+        )
+        for phase, callback in mutations:
+            with self.subTest(phase=phase):
+                FakeLlama.instances = []
+                FakeLlama.evaluated = []
+                FakeLlama.phase_mutations = {phase: callback}
+                with self.assertRaisesRegex(gguf.GGUFError, '^unsupported_options$'):
+                    self.measure()
+                self.assertEqual(FakeLlama.evaluated, [])
+                self.assertEqual(len(FakeLlama.instances), 1)
+                self.assertTrue(FakeLlama.instances[0].closed)
+
+    def test_last_eval_config_mutation_is_checked_before_result(self):
+        original = self.manifest['cases']
+        self.manifest['cases'] = {
+            'baseline': [{'prompt': 'first baseline', 'expected_token': 2},
+                         {'prompt': 'second baseline', 'expected_token': 1}],
+            'dev': [{'prompt': 'dev only', 'expected_token': 3}],
+            'confirm-1': [{'prompt': 'confirm only', 'expected_token': 0}],
+        }
+        tokens = {b'first baseline': [0, 1], b'second baseline': [0, 2],
+                  b'dev only': [0, 3], b'confirm only': [1, 0]}
+
+        class Unscorable:
+            def __getitem__(self, index):
+                raise AssertionError('score row was accessed after config drift')
+
+        def alter_context_readback(model, eval_count):
+            if eval_count == 2:
+                model.n_ctx = lambda: 17
+                model.scores = Unscorable()
+
+        try:
+            FakeLlama.instances = []
+            FakeLlama.evaluated = []
+            FakeLlama.phase_mutations = {'eval': alter_context_readback}
+            with mock.patch.object(FakeLlama, 'tokenize', autospec=True,
+                                   side_effect=lambda model, raw, **kw: list(tokens[raw])):
+                with self.assertRaisesRegex(gguf.GGUFError, '^unsupported_options$'):
+                    self.measure()
+            self.assertEqual(FakeLlama.evaluated, [(0, 1), (0, 2)])
+            self.assertEqual(len(FakeLlama.instances), 1)
+            self.assertTrue(FakeLlama.instances[0].closed)
+        finally:
+            self.manifest['cases'] = original
 
     def test_artifact_identity_rechecked_after_runtime_construction(self):
         original = os.stat(self.path, follow_symlinks=False)

@@ -312,10 +312,17 @@ def run_worker(payload, timeout_s):
                     if label == 'in':
                         try:
                             n = os.write(stream.fileno(), raw[sent:]) if sent < len(raw) else 0
+                        except BlockingIOError:
+                            # Retry the same suffix after writable readiness. The
+                            # selector loop keeps using the original deadline.
+                            continue
                         except BrokenPipeError:
                             n = 0
-                        sent += n
-                        if sent == len(raw) or not n:
+                        if n > 0:
+                            sent += n
+                        elif sent < len(raw):
+                            error = 'input_incomplete'
+                        if sent == len(raw) or error == 'input_incomplete':
                             sel.unregister(stream)
                             stream.close()
                     else:
@@ -349,7 +356,9 @@ def run_worker(payload, timeout_s):
                                 raise subprocess.TimeoutExpired(proc.args, timeout_s)
                             time.sleep(min(0.01, max(0, end - time.monotonic())))
                         code = info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
-                        if code == 0 and not stderr:
+                        if sent != len(raw):
+                            error = 'input_incomplete'
+                        elif code == 0 and not stderr:
                             decoded = _worker_json(bytes(output))
                             if type(decoded) is dict and 'restored' not in decoded and 'elapsed_ns' not in decoded:
                                 result = decoded

@@ -232,11 +232,13 @@ class Gate:
             return self.done[task]
         require(task in self.r.graph and task not in self.active, 'missing or cyclic task')
         self.active.add(task)
-        start = max((self.task(t) for t in self.r.graph[task]), default=EARLIEST)
-        rule = self.r.alias.get(task, task)
-        start = self.condition(rule, start)
-        end = self.p.need('task/' + task, 'ACCEPT', start)
-        self.active.remove(task)
+        try:
+            start = max((self.task(t) for t in self.r.graph[task]), default=EARLIEST)
+            rule = self.r.alias.get(task, task)
+            start = self.condition(rule, start)
+            end = self.p.need('task/' + task, 'ACCEPT', start)
+        finally:
+            self.active.remove(task)
         self.done[task] = end
         return end
 
@@ -244,7 +246,9 @@ class Gate:
         for tag in tags:
             producers = self.r.producer.get(tag, set())
             if producers:
-                require(len(producers) == 1 and self.name not in producers, 'circular postcondition')
+                require(len(producers) == 1 and
+                        not (self.s['kind'] == 'action' and self.name in producers),
+                        'circular postcondition')
                 self.p.need('post/' + next(iter(producers)) + '/' + tag)
             else:
                 self.p.need('evidence/' + tag)

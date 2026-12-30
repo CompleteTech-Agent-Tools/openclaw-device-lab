@@ -5,6 +5,10 @@ import errno
 from hashlib import sha256
 import json
 import os
+import select
+import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import patch
 
 from measurement import (IntegrityError, Interrupted, Invalid, Journal, SCHEMA_DIGEST,
@@ -68,6 +72,16 @@ assert synced == [True]
 sys.stdout.write(key)
 '''
 
+_HOLD_LOCK = '''
+import sys
+from measurement import Journal
+j = Journal(sys.argv[2], 'fixture')
+with j._locked():
+    print('READY', flush=True)
+    if sys.stdin.buffer.read(1) != b'x':
+        raise SystemExit('release signal missing')
+'''
+
 _REBUILD_REVIEWED = '''
 import json
 from measurement import Journal, Review
@@ -87,6 +101,97 @@ def files(path):
 
 
 class DurabilityTests(Synthetic):
+    def test_create_failure_boundaries_leave_uninitialized_realms(self):
+        # Each initialization gets its own base. Faults are matched by inode so
+        # unrelated file and directory syncs cannot accidentally trigger them.
+        fsync = os.fsync
+        for boundary in ('parent', 'log', 'tip_file'):
+            with self.subTest(boundary=boundary):
+                base = self.area / f'create-{boundary}'
+                base.mkdir(mode=0o700)
+                root = base / 'fixture'
+                log = root / 'events.jsonl'
+                next_tip = root / '.next'
+                calls = 0
+
+                def fail_target(fd):
+                    nonlocal calls
+                    target = {'parent': base, 'log': log, 'tip_file': next_tip}[boundary]
+                    try:
+                        matched = os.path.samestat(os.fstat(fd), target.stat())
+                    except FileNotFoundError:
+                        matched = False
+                    if matched:
+                        calls += 1
+                        raise OSError(errno.EIO, f'synthetic {boundary} sync failure')
+                    fsync(fd)
+
+                with patch.object(os, 'fsync', fail_target), self.assertRaisesRegex(
+                        OSError, f'{boundary} sync failure'):
+                    Journal.create(base, 'fixture')
+                self.assertEqual(calls, 1)
+                self.assertTrue(root.exists())
+                if boundary == 'parent':
+                    self.assertFalse(log.exists())
+                    self.assertFalse((root / 'tip.json').exists())
+                    self.assertFalse((root / 'raw').exists())
+                elif boundary == 'log':
+                    self.assertEqual(log.read_bytes(), b'')
+                    self.assertFalse((root / 'tip.json').exists())
+                else:
+                    self.assertEqual(log.read_bytes(), b'')
+                    self.assertFalse((root / 'tip.json').exists())
+                    self.assertTrue(next_tip.exists())
+
+                # A partial realm is never treated as a new empty history and
+                # exclusive initialization cannot overwrite it.
+                with self.assertRaises(FileExistsError):
+                    Journal.create(base, 'fixture')
+                cold = Journal(base, 'fixture')
+                with self.assertRaises((IntegrityError, FileNotFoundError)):
+                    cold.verify()
+
+                # The parent failure happened before locking; later failures
+                # happened under the realm lock, which must be released.
+                if boundary != 'parent':
+                    with cold._locked():
+                        pass
+
+    def test_create_visible_genesis_rename_sync_failure_is_recoverable(self):
+        base = self.area / 'create-visible-genesis'
+        base.mkdir(mode=0o700)
+        root = base / 'fixture'
+        fsync = os.fsync
+        root_syncs = 0
+
+        def fail_after_genesis_rename(fd):
+            nonlocal root_syncs
+            if root.exists() and os.path.samestat(os.fstat(fd), root.stat()):
+                root_syncs += 1
+                # First root sync is the genesis tip rename's directory sync.
+                raise OSError(errno.EIO, 'synthetic genesis directory sync failure')
+            fsync(fd)
+
+        with patch.object(os, 'fsync', fail_after_genesis_rename), self.assertRaisesRegex(
+                OSError, 'genesis directory sync failure'):
+            Journal.create(base, 'fixture')
+        self.assertEqual(root_syncs, 1)
+        self.assertTrue((root / 'events.jsonl').is_file())
+        self.assertTrue((root / 'tip.json').is_file())
+        self.assertFalse(any((root / 'raw').iterdir()))
+
+        cold = Journal(base, 'fixture')
+        original = cold.verify()
+        self.assertEqual(cold.records(), ())
+        self.assertEqual(cold.recover(), original)
+        self.assertEqual(cold.verify(expected_tip=original), original)
+        self.assertEqual(cold.records(), ())
+        with self.assertRaises(FileExistsError):
+            Journal.create(base, 'fixture')
+        # Reopening and recovery both release their directory locks.
+        with cold._locked():
+            pass
+
     def test_maximum_canonical_event_and_wrapped_recovery(self):
         f = self.new()
 
@@ -479,6 +584,54 @@ class DurabilityTests(Synthetic):
         self.assertEqual(f.j.records(), ())
         f.begin()
         self.assertEqual(f.j.verify(), f.last)
+
+    def test_busy_lock_rejects_all_storage_operations_without_side_effects(self):
+        f, action = self.crash('prepared')
+        j = Journal(f.base, 'fixture')
+        before = files(f.path)
+        holder = subprocess.Popen(
+            [sys.executable, '-I', '-B', '-c',
+             'import sys; sys.path.insert(0, sys.argv[1])\n' + _HOLD_LOCK,
+             str(Path(__file__).resolve().parents[2]), str(f.base)],
+            cwd=Path(__file__).resolve().parents[2],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            ready, _, _ = select.select([holder.stdout], [], [], 5)
+            self.assertTrue(ready, 'lock holder did not signal readiness')
+            self.assertEqual(holder.stdout.readline(), b'READY\n')
+
+            for operation in (
+                    lambda: j.put_raw(b'busy-lock-must-not-create-this-object'),
+                    j.verify, j.project, j.records, j.recover):
+                with self.assertRaises(BlockingIOError):
+                    operation()
+            self.assertEqual(files(f.path), before)
+
+            # A distinct synthetic realm has an independent directory lock.
+            other = Journal.create(f.base, 'live')
+            self.assertEqual(other.records(), ())
+            self.assertEqual(other.verify(), other.recover())
+        finally:
+            if holder.poll() is None:
+                holder.stdin.write(b'x')
+                holder.stdin.flush()
+            try:
+                holder.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                holder.kill()
+                holder.wait(timeout=5)
+            holder.stdin.close()
+            holder.stdout.close()
+            holder.stderr.close()
+
+        self.assertEqual(holder.returncode, 0)
+        recovered = j.recover()
+        self.assertEqual(j.verify(expected_tip=recovered), recovered)
+        records = j.records()
+        self.assertEqual(len(records), 6)
+        self.assertEqual(records[-1]['event'], action)
+        self.assertEqual(j.recover(), recovered)
+        self.assertEqual(j.records(), records)
 
     def crash(self, stage):
         f = self.new()

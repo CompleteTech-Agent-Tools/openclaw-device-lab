@@ -11,6 +11,8 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+MAX_FILE_BYTES = 32 << 20
+
 
 class Hold(ValueError):
     pass
@@ -88,7 +90,7 @@ def private(path, *, write=False):
 def raw_file(path):
     p = Path(path)
     st = p.lstat()
-    require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size <= 32 << 20,
+    require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size <= MAX_FILE_BYTES,
             'unsafe file')
     return p.read_bytes()
 
@@ -101,6 +103,7 @@ def load(path, pin):
 
 def save(path, value):
     data = encode(value) + b'\n'
+    require(len(data) <= MAX_FILE_BYTES, 'unsafe file')
     p = private(path, write=True)
     with os.fdopen(os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600), 'wb') as f:
         f.write(data)
