@@ -553,6 +553,103 @@ class ProjectionTests(Synthetic):
         self.assertEqual(f.view(f.review())['confirmed_frontier'], [1])
         self.assertEqual(Journal(f.base, 'live').verify(), f.last)
 
+    def test_missing_private_evidence_across_grade_corrections_is_recoverable(self):
+        f = self.new('live')
+
+        # Give every historical grade and confirmation its own private object so
+        # each missing-object case can be isolated without changing the journal.
+        proof_bytes = {
+            'original_grade': b'synthetic:original-grade-proof',
+            'superseded_confirmation': b'synthetic:superseded-confirmation-proof',
+            'intermediate_correction': b'synthetic:intermediate-correction-proof',
+            'current_grade': b'synthetic:current-grade-proof',
+            'current_confirmation': b'synthetic:current-confirmation-proof',
+        }
+        proofs = {name: f.j.put_raw(blob) for name, blob in proof_bytes.items()}
+        f.dispatch()
+        f.send('after', f.result())
+        f.restore()
+        original_grade = f.send('grade', grade(proof=proofs['original_grade']))
+        superseded_confirmation = f.send('confirmation', {
+            'grade': original_grade, 'status': 'confirmed', 'long_run': h('long_run'),
+            'proof': proofs['superseded_confirmation']})
+        f.confirmations.add(superseded_confirmation)
+        first_grade = f.send('correction', {
+            'reason': 'regrade-one', 'supersedes': original_grade,
+            'grade': grade(verdict='fail', verified_positive=0,
+                           proof=proofs['intermediate_correction'])})
+        second_grade = f.send('correction', {
+            'reason': 'regrade-two', 'supersedes': first_grade,
+            'grade': grade(proof=proofs['current_grade'])})
+        current_grade = second_grade
+        # The second correction is the current grade. Confirm it with a separate
+        # proof, then close the attempt and add an independent eligible control.
+        current_confirmation = f.send('confirmation', {
+            'grade': current_grade, 'status': 'confirmed', 'long_run': h('long_run'),
+            'proof': proofs['current_confirmation']})
+        f.confirmations.add(current_confirmation)
+        f.close('retain')
+
+        # Keep the second eligible attempt independent of every raw object used
+        # by the corrected attempt, so losing one proof affects only its history.
+        for tag in ('unrelated-grant', 'unrelated-lease', 'unrelated-entry',
+                    'unrelated-armed', 'unrelated-binding', 'unrelated-basis',
+                    'unrelated-readback', 'unrelated-restoration', 'unrelated-grade',
+                    'unrelated-long-run', 'unrelated-confirmation'):
+            f.j.put_raw(('synthetic:' + tag).encode())
+        f.begin()
+        f.send('decision', decision('measure_once', f.last))
+        f.send('authority', {'status': 'granted', 'proof': h('unrelated-grant')})
+        f.lease(proof=h('unrelated-lease'))
+        f.send('snapshot', {'entry': h('unrelated-entry'), 'armed': h('unrelated-armed')})
+        f.action(binding=h('unrelated-binding'))
+        result = f.result()
+        result['basis'] = h('unrelated-basis')
+        result['result']['readback'] = h('unrelated-readback')
+        f.send('after', result)
+        f.send('restoration', {'status': 'match', 'readback': h('unrelated-entry'),
+                               'proof': h('unrelated-restoration')})
+        f.send('grade', grade(proof=h('unrelated-grade')))
+        unrelated_confirmation = f.send('confirmation', {
+            'grade': f.last, 'status': 'confirmed', 'long_run': h('unrelated-long-run'),
+            'proof': h('unrelated-confirmation')})
+        f.confirmations.add(unrelated_confirmation)
+        f.close('retain')
+
+        review = f.review()
+        baseline = f.j.project(review)
+        baseline_view = json.loads(baseline)
+        self.assertEqual(baseline_view['confirmed_frontier'], [1, 2])
+        self.assertTrue(all(row['eligible'] for row in baseline_view['history']))
+        log = (f.path / 'events.jsonl').read_bytes()
+        tip = (f.path / 'tip.json').read_bytes()
+        expected_tip = f.j.verify()
+
+        cases = ('original_grade', 'intermediate_correction', 'superseded_confirmation',
+                 'current_grade', 'current_confirmation')
+        for name in cases:
+            with self.subTest(missing=name):
+                raw_path = f.path / 'raw' / proofs[name]
+                raw_path.unlink()
+                reopened = Journal(f.base, 'live')
+                with self.assertRaises(IntegrityError):
+                    reopened.verify(expected_tip=expected_tip)
+                projection = json.loads(reopened.project(review))
+                damaged, control = projection['history']
+                self.assertTrue(damaged['missing_raw'])
+                self.assertFalse(damaged['eligible'])
+                self.assertEqual(damaged['occupied_ns'], 2_000_000_000)
+                self.assertEqual(damaged['vu_per_min_ratio'], [210, 1])
+                self.assertFalse(control['missing_raw'])
+                self.assertTrue(control['eligible'])
+                self.assertEqual(projection['confirmed_frontier'], [2])
+
+                self.assertEqual(reopened.put_raw(proof_bytes[name]), proofs[name])
+                self.assertEqual(reopened.verify(expected_tip=expected_tip), expected_tip)
+                self.assertEqual(reopened.project(review), baseline)
+                self.assertEqual((f.path / 'events.jsonl').read_bytes(), log)
+                self.assertEqual((f.path / 'tip.json').read_bytes(), tip)
+
     def test_grade_and_replacement_producers_cannot_confirm(self):
         f = self.new('live')
         f.dispatch()
