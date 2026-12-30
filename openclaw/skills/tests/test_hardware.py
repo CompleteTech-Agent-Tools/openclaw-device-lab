@@ -354,6 +354,85 @@ class HardwareTests(unittest.TestCase):
         f = Fake(); f.files['/proc/meminfo'] = 'MemTotal: 10 kB\nMemAvailable: 11 kB\n'
         self.assertIsNone(hardware.probe(f)['memory']['total_bytes'])
 
+    def test_meminfo_is_bounded_and_accepts_exact_read_ceiling(self):
+        prefix = b'MemTotal: 8192 kB\nMemAvailable: 4096 kB\n'
+        # Unknown keys are permitted, so pad a valid document to the precise
+        # maximum without changing either required observation.
+        padding = b'Other: ' + b'x' * (hardware._MAX_READ - len(prefix) - len(b'Other: \n')) + b'\n'
+        raw = prefix + padding
+        self.assertEqual(len(raw), hardware._MAX_READ)
+        with patch('builtins.open', return_value=io.BytesIO(raw)):
+            self.assertEqual(hardware._meminfo(hardware.Source()), (8388608, 4194304))
+        with patch('builtins.open', return_value=io.BytesIO(raw + b'\n')):
+            with self.assertRaises(ValueError):
+                hardware._meminfo(hardware.Source())
+
+    def test_meminfo_rejects_invalid_or_incomplete_required_observations(self):
+        invalid = {
+            'invalid ascii': b'MemTotal: 8192 kB\nMemAvailable: \xff kB\n',
+            'duplicate total': b'MemTotal: 8192 kB\nMemTotal: 8192 kB\nMemAvailable: 4096 kB\n',
+            'duplicate available': b'MemTotal: 8192 kB\nMemAvailable: 4096 kB\nMemAvailable: 2048 kB\n',
+            'missing available': b'MemTotal: 8192 kB\n',
+            'missing total': b'MemAvailable: 4096 kB\n',
+            'wrong unit': b'MemTotal: 8192 MB\nMemAvailable: 4096 kB\n',
+            'wrong available unit': b'MemTotal: 8192 kB\nMemAvailable: 4096 bytes\n',
+            'malformed total': b'MemTotal: 8_192 kB\nMemAvailable: 4096 kB\n',
+            'malformed available': b'MemTotal: 8192 kB\nMemAvailable: 4.096 kB\n',
+            'zero total': b'MemTotal: 0 kB\nMemAvailable: 0 kB\n',
+            'available exceeds total': b'MemTotal: 1 kB\nMemAvailable: 2 kB\n',
+        }
+        for label, raw in invalid.items():
+            with self.subTest(case=label):
+                with patch('builtins.open', return_value=io.BytesIO(raw)):
+                    with self.assertRaises((KeyError, ValueError, UnicodeDecodeError)):
+                        hardware._meminfo(hardware.Source())
+
+    def test_meminfo_reordered_unknown_keys_and_zero_available(self):
+        f = Fake()
+        f.files['/proc/meminfo'] = (
+            'UnrelatedCounter: 12 pages\n'
+            'MemAvailable: 0 kB\n'
+            'AnotherKey: anything at all\n'
+            'MemTotal: 8192 kB\n')
+        inventory = hardware.probe(f)
+        self.assertEqual(inventory['memory']['total_bytes'], 8388608)
+        self.assertEqual(inventory['memory']['available_bytes'], 0)
+        self.assertEqual(inventory['memory']['visible_cgroup_limit_bytes'], 2500000)
+        self.assertEqual(inventory['memory']['visible_cgroup_headroom_bytes'], 1000000)
+        self.assertEqual(inventory['cpu']['logical_count'], 8)
+        self.assertEqual(inventory['cpu']['visible_quota_cores'], [3, 2])
+        self.assertIsNone(inventory['memory']['effective_available_bytes'])
+        self.assertIsNone(hardware.validate_inventory(inventory))
+
+    def test_meminfo_parse_error_discards_both_totals_but_keeps_other_facts(self):
+        f = Fake()
+        # The first required field parses, then a duplicate makes the source
+        # invalid. Neither partial value may escape into the inventory.
+        f.files['/proc/meminfo'] = (
+            'MemTotal: 8192 kB\nMemTotal: 4096 kB\nMemAvailable: 1024 kB\n')
+        inventory = hardware.probe(f)
+        self.assertIsNone(inventory['memory']['total_bytes'])
+        self.assertIsNone(inventory['memory']['available_bytes'])
+        self.assertEqual(inventory['memory']['visible_cgroup_limit_bytes'], 2500000)
+        self.assertEqual(inventory['memory']['visible_cgroup_headroom_bytes'], 1000000)
+        self.assertEqual(inventory['memory']['cgroup_status'], 'visible_only')
+        self.assertEqual(inventory['cpu']['logical_count'], 8)
+        self.assertEqual(inventory['cpu']['visible_quota_cores'], [3, 2])
+        self.assertIsNone(inventory['memory']['effective_available_bytes'])
+        self.assertIsNone(hardware.validate_inventory(inventory))
+
+    def test_memory_total_changes_identity_but_availability_does_not(self):
+        baseline = hardware.probe(Fake())
+        changed_availability = copy.deepcopy(baseline)
+        changed_availability['memory']['available_bytes'] = 1234
+        self.assertIsNone(hardware.validate_inventory(changed_availability))
+        self.assertEqual(hardware.identity(baseline), hardware.identity(changed_availability))
+
+        changed_total = copy.deepcopy(baseline)
+        changed_total['memory']['total_bytes'] += 1024
+        self.assertIsNone(hardware.validate_inventory(changed_total))
+        self.assertNotEqual(hardware.identity(baseline), hardware.identity(changed_total))
+
     def test_no_linux_reads_on_other_os(self):
         f = Fake(); f.os = 'darwin'
         r = hardware.probe(f)
