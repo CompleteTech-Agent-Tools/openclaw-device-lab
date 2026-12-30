@@ -930,6 +930,57 @@ class ProjectionTests(Synthetic):
         f.complete(before={'lane': 'different'}, result=f.result(peak_bytes=700))
         self.assertEqual(f.view(f.review())['confirmed_frontier'], [2, 3, 4])
 
+    def test_budget_edges_are_inclusive_and_projection_is_read_only_after_reopen(self):
+        f = self.new('live')
+
+        def complete(positive, occupied_ns, peak_bytes):
+            f.dispatch()
+            result = f.result(occupied_ns=occupied_ns, peak_bytes=peak_bytes)
+            # The normal synthetic attempt interval is six seconds, enough for both edges.
+            f.send('after', result)
+            f.restore()
+            f.send('grade', grade(verified_positive=positive))
+            f.confirm()
+            f.close('retain')
+
+        points = (
+            (1, 5_000_000_000, 1024),       # equality on both budget dimensions
+            (20, 5_000_000_001, 1024),      # one nanosecond over occupied time
+            (30, 5_000_000_000, 1025),      # one byte over peak memory
+            (40, 5_000_000_001, 1025),      # both dimensions over budget
+        )
+        for positive, occupied_ns, peak_bytes in points:
+            complete(positive, occupied_ns, peak_bytes)
+
+        review = f.review()
+        view = f.view(review)
+        rows = view['history']
+        self.assertEqual([row['eligible'] for row in rows], [True, False, False, False])
+        self.assertEqual([row['occupied_ns'] for row in rows], [p[1] for p in points])
+        self.assertEqual([row['peak_bytes'] for row in rows], [p[2] for p in points])
+        expected_rates = []
+        for positive, occupied_ns, _ in points:
+            numerator = positive * 60_000_000_000
+            divisor = gcd(numerator, occupied_ns)
+            expected_rates.append([numerator // divisor, occupied_ns // divisor])
+        self.assertEqual([row['vu_per_min_ratio'] for row in rows], expected_rates)
+        # Point 2 would dominate point 1 if the occupied-time boundary admitted it.
+        self.assertEqual(view['confirmed_frontier'], [1])
+
+        tip = f.j.verify()
+        before = (f.path / 'events.jsonl').read_bytes()
+        reopened = Journal(f.base, 'live')
+        self.assertEqual(reopened.verify(), tip)
+        self.assertEqual(json.loads(reopened.project(review)), view)
+        self.assertEqual((f.path / 'events.jsonl').read_bytes(), before)
+        self.assertEqual(reopened.verify(), tip)
+
+        fixture = self.new('fixture')
+        fixture.complete(result=fixture.result(occupied_ns=5_000_000_000, peak_bytes=1024))
+        fixture_row = fixture.row(fixture.review())
+        self.assertFalse(fixture_row['eligible'])
+        self.assertEqual(fixture.view(fixture.review())['confirmed_frontier'], [])
+
     def test_optional_resources_are_projected_without_private_readings(self):
         f = self.new('live')
         f.complete(result=f.result(occupied_ns=2_000_000_000, peak_bytes=500))

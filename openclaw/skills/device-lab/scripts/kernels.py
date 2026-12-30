@@ -207,8 +207,13 @@ def score(weights, inputs, variant, *, backend=None):
             _fail('unverified_device')
         free, total = _memory(adapter, workspace)
         start = time.monotonic_ns()
+        if type(start) is not int or start < 0:
+            _fail('invalid_clock')
         actual, proof = adapter.execute(weights, inputs, block, workspace)
-        elapsed = time.monotonic_ns() - start
+        finish = time.monotonic_ns()
+        if type(finish) is not int or finish < start:
+            _fail('invalid_clock')
+        elapsed = finish - start
         if (type(proof) is not dict or set(proof) != {'dispatches', 'synchronized', 'block_size'}
                 or type(proof['dispatches']) is not int or proof['dispatches'] != 1
                 or proof['synchronized'] is not True or type(proof['block_size']) is not int

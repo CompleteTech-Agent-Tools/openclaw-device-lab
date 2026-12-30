@@ -275,6 +275,68 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(r['incumbent'], {'x': 1})
         self.assertTrue(verify_report(r))
 
+    def test_total_count_cohort_mismatch_stops_and_replays(self):
+        # Exercise both arm orders and each point at which a classic search
+        # can compare a cohort. The digest deliberately matches: only totals
+        # distinguish these individually successful measurements.
+        scenarios = (
+            ('early_dev_incumbent_fewer', 'dev', 17, 'incumbent', 3),
+            ('middle_dev_incumbent_fewer_reversed', 'dev', 29, 'incumbent', 3),
+            ('late_dev_candidate_fewer', 'dev', 43, 'candidate', 3),
+            ('reversed_confirm_candidate_fewer', 'confirm-1', 101, 'candidate', 3),
+        )
+        for name, split, seed, fewer_lane, fewer_total in scenarios:
+            with self.subTest(name=name):
+                def measured(c, s, trial_seed, timeout):
+                    result = runner(c, s, trial_seed, timeout)
+                    # Make the candidate look like an overwhelming speed win,
+                    # so a rejected comparison cannot be attributed to timing.
+                    result['elapsed_ns'] = 1 if c['x'] == 2 else 100
+                    if s == split and trial_seed == seed and c['x'] == (1 if fewer_lane == 'incumbent' else 2):
+                        result['total'] = fewer_total
+                        result['correct'] = fewer_total
+                    return result
+
+                report = self.run_search(measured, strategy='classic')
+                trial = report['trials'][0]
+                self.assertEqual(trial['reason'], 'cohort_mismatch')
+                self.assertEqual(trial['decision'], 'reject')
+                self.assertEqual(trial['after'], {'x': 1})
+                self.assertEqual(report['incumbent'], {'x': 1})
+                # The mismatching pair is retained as two successful samples.
+                pair = [sample for sample in trial['samples']
+                        if sample['split'] == split and sample['seed'] == seed]
+                self.assertEqual([sample['lane'] for sample in pair],
+                                 ['candidate', 'incumbent'] if split.startswith('confirm-')
+                                 else (['candidate', 'incumbent'] if seed == 29
+                                       else ['incumbent', 'candidate']))
+                self.assertEqual([sample['status'] for sample in pair], ['ok', 'ok'])
+                by_lane = {sample['lane']: sample['result'] for sample in pair}
+                self.assertEqual(by_lane['incumbent']['case_digest'], by_lane['candidate']['case_digest'])
+                self.assertNotEqual(by_lane['incumbent']['total'], by_lane['candidate']['total'])
+                self.assertEqual(by_lane[fewer_lane]['total'], fewer_total)
+                self.assertEqual(len(trial['samples']), 8 if split.startswith('confirm-') else
+                                 (2 if seed == 17 else 4 if seed == 29 else 6))
+                self.assertTrue(verify_report(json.loads(json.dumps(report))))
+
+                promoted = copy.deepcopy(report)
+                promoted['trials'][0]['decision'] = 'promote'
+                self.assertFalse(verify_report(promoted))
+
+    def test_total_count_matching_control_classic_and_coverage(self):
+        def same_cohort(c, s, seed, timeout):
+            result = runner(c, s, seed, timeout)
+            result['elapsed_ns'] = 80 if c['x'] == 2 else 100
+            result['total'] = result['correct'] = 4
+            return result
+
+        for strategy in ('classic', 'coverage'):
+            with self.subTest(strategy=strategy):
+                report = self.run_search(same_cohort, strategy=strategy)
+                self.assertEqual(report['incumbent'], {'x': 2})
+                self.assertEqual(report['trials'][0]['reason'], 'confirmed_gain')
+                self.assertTrue(verify_report(json.loads(json.dumps(report))))
+
     def test_pre_policy_coverage_win_is_archival_only(self):
         def measured(c, s, seed, timeout):
             result = runner(c, s, seed, timeout)

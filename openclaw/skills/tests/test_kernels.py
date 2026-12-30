@@ -226,6 +226,45 @@ class KernelTests(unittest.TestCase):
             with self.assertRaises(kernels.KernelError):
                 kernels.score([[1]], [[1]], 'cuda-64', backend=b)
 
+    def test_clock_readings_gate_dispatch_and_report_exact_elapsed_time(self):
+        weights, inputs = [[2]], [[3]]
+        variants = [('cuda-64', 'cuda', 64), ('cuda-128', 'cuda', 128),
+                    ('rocm-64', 'rocm', 64), ('rocm-128', 'rocm', 128)]
+
+        class NamedFake(Fake):
+            def __init__(self, name):
+                super().__init__()
+                self.name = name
+
+        for variant, name, block in variants:
+            with self.subTest(variant=variant, clock='bad start'):
+                for bad_start in (True, -1, 1.5):
+                    backend = NamedFake(name)
+                    with patch.object(kernels.time, 'monotonic_ns', return_value=bad_start):
+                        with self.assertRaisesRegex(kernels.KernelError, '^invalid_clock$'):
+                            kernels.score(weights, inputs, variant, backend=backend)
+                    self.assertEqual(backend.calls, [])
+
+            for bad_finish in (True, -1, 1.5, 9):
+                with self.subTest(variant=variant, clock='bad finish', finish=bad_finish):
+                    backend = NamedFake(name)
+                    with patch.object(kernels.time, 'monotonic_ns', side_effect=[10, bad_finish]):
+                        with self.assertRaisesRegex(kernels.KernelError, '^invalid_clock$'):
+                            kernels.score(weights, inputs, variant, backend=backend)
+                    self.assertEqual(len(backend.calls), 1)
+                    self.assertEqual(backend.calls[0][2], block)
+
+            for start, finish, elapsed in [(10, 10, 0), (2**60, 2**60 + 1, 1)]:
+                with self.subTest(variant=variant, clock='valid', start=start):
+                    backend = NamedFake(name)
+                    with patch.object(kernels.time, 'monotonic_ns', side_effect=[start, finish]):
+                        result, details = kernels.score(weights, inputs, variant, backend=backend)
+                    self.assertEqual(result, [[6]])
+                    self.assertEqual(len(backend.calls), 1)
+                    self.assertEqual(details['elapsed_ns'], elapsed)
+                    self.assertEqual(details['dispatches'], 1)
+                    self.assertIs(details['parity_verified'], True)
+
 
 class FakeCuPy:
     """A CuPy-shaped recorder; never imports CuPy or communicates with a device."""
@@ -386,6 +425,18 @@ class CuPyAdapterTests(unittest.TestCase):
                 self.assertEqual(fake.events, expected)
                 self.assertNotIn('get', fake.events)
                 self.assertEqual(fake.events[-2:], ['exit_allocator', 'free_pool'])
+    def test_bad_finish_clock_releases_fake_runtime_without_returning_scores(self):
+        for backend, hip in [('cuda', False), ('rocm', True)]:
+            for width in (64, 128):
+                fake = FakeCuPy(hip=hip)
+                with self.subTest(backend=backend, width=width), \
+                        patch.dict(sys.modules, {'cupy': fake}), \
+                        patch.object(kernels.time, 'monotonic_ns', side_effect=[100, 99]), \
+                        self.assertRaisesRegex(kernels.KernelError, '^invalid_clock$'):
+                    kernels.score([[1]], [[1]], backend + '-' + str(width))
+                self.assertIn('launch', fake.events)
+                self.assertEqual(fake.events.count('get'), 1)
+                self.assertEqual(fake.events[-3:], ['get', 'exit_allocator', 'free_pool'])
 
     def test_remaining_workspace_at_each_allocation_and_launch_boundary(self):
         # Distinct dimensions make the three allocation sizes distinguishable:
