@@ -346,6 +346,85 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(state['cleanup'], 'released_no_persistence')
             self.assertFalse(tracemalloc.is_tracing())
 
+    def run_with_prediction_clock(self, adjustment):
+        """Run an experiment with a deterministic clock and one altered prediction interval."""
+        tick = wire.prepare().context['environment']['tick_ns']
+
+        class TickClock:
+            def __init__(self):
+                self.value = -tick
+                self.next_delta = tick
+
+            def __call__(self):
+                self.value += self.next_delta
+                self.next_delta = tick
+                return self.value
+
+            def alter_next(self):
+                self.next_delta = adjustment * tick
+
+        clock = TickClock()
+        original = nn.Index.predict
+        predictions = []
+
+        def predict(obj, query):
+            predictions.append(query)
+            if len(predictions) == 1:
+                clock.alter_next()
+            return original(obj, query)
+
+        state = bench.initial_state()
+        with patch.object(bench, 'clock', clock), patch.object(nn.Index, 'predict', predict):
+            if adjustment == 1:
+                record = bench.experiment('index', BytesIO(self.raw), state)
+                return record, state, predictions, tick
+            with patch.object(bench, 'decision', side_effect=AssertionError('selection reached')) as decision, \
+                 self.assertRaises(core.Invalid):
+                bench.experiment('index', BytesIO(self.raw), state)
+            decision.assert_not_called()
+        return None, state, predictions, tick
+
+    def test_equal_prediction_ticks_reject_after_restoration_and_release_tracing(self):
+        record, state, predictions, _ = self.run_with_prediction_clock(0)
+        self.assertIsNone(record)
+        self.assertEqual(len(predictions), len(wire.prepare().queries))
+        self.assertEqual(state['action'], 'local_index')
+        self.assertEqual(state['restoration']['status'], 'match')
+        self.assertEqual(state['restoration']['entry_sha256'], state['restoration']['readback_sha256'])
+        self.assertEqual(state['cleanup'], 'released_no_persistence')
+        self.assertFalse(tracemalloc.is_tracing())
+
+    def test_regressing_prediction_interval_cannot_be_masked_by_other_durations(self):
+        record, state, predictions, _ = self.run_with_prediction_clock(-1)
+        self.assertIsNone(record)
+        self.assertEqual(len(predictions), len(wire.prepare().queries))
+        self.assertEqual(state['action'], 'local_index')
+        self.assertEqual(state['restoration']['status'], 'match')
+        self.assertEqual(state['cleanup'], 'released_no_persistence')
+        self.assertFalse(tracemalloc.is_tracing())
+
+    def test_one_tick_prediction_is_a_valid_timing_boundary(self):
+        record, state, predictions, tick = self.run_with_prediction_clock(1)
+        self.assertEqual(len(predictions), len(wire.prepare().queries))
+        self.assertEqual(record['after']['result']['samples'][0]['latency_ns'], tick)
+        self.assertEqual(record['after']['result']['phases_ns']['inference'],
+                         sum(row['latency_ns'] for row in record['after']['result']['samples']))
+        self.assertEqual(sum(record['after']['result']['phases_ns'].values()),
+                         record['after']['result']['occupied_ns'])
+        self.assertEqual(state['restoration']['status'], 'match')
+        self.assertEqual(state['cleanup'], 'released_no_persistence')
+        self.assertFalse(tracemalloc.is_tracing())
+
+    def test_quality_rejection_remains_a_completed_report(self):
+        wrong = {'ids': [], 'label': None}
+        with patch.object(nn.Index, 'predict', return_value=wrong):
+            record = bench.experiment('index', BytesIO(self.raw), bench.initial_state())
+        self.assertEqual(record['after']['outcome'], 'completed')
+        self.assertIn('quality_failed', record['grading']['issues'])
+        self.assertEqual(record['decision'], {'choice': 'reject_candidate', 'reason': 'quality_failed'})
+        self.assertEqual(record['restoration']['status'], 'match')
+        self.assertFalse(tracemalloc.is_tracing())
+
     def test_mismatching_restoration_fails_closed(self):
         entry = wire.expected_control(self.record['context']); state = bench.initial_state()
         with patch.object(bench.Control, 'readback', side_effect=[entry, core.digest('not the control')]), self.assertRaises(core.Invalid):
