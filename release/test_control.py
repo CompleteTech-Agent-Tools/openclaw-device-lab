@@ -402,6 +402,7 @@ class HistoricalBootstrap(unittest.TestCase):
         data['records'][-1:] = [review, turn]
         data['current'] = turn['id']
         intent['oc'] = turn['id']
+        intent['recorded'] = '2001-01-01T00:10:00Z'
         with self.assertRaises(Hold):
             evidence.bootstrap(routes, data, intent)
 
