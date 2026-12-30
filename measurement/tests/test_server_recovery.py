@@ -9,7 +9,7 @@ def server_record(*, memory=8_000_000_000, headroom=2_000_000_000):
     """Synthetic record used only to supply operator limits to the script."""
     return {
         'schema': 'lab/server-record/1.0.0',
-        'fixture_id': 'synthetic-candidate',
+        'fixture_id': 'synthetic-control',
         'placement': {'configured': 'full', 'observed': 'accelerator'},
         'cold_start': {'duration_ms': 100, 'server_ram_bytes': memory,
                        'accelerator_memory_bytes': memory,
@@ -66,7 +66,8 @@ class ScriptedService:
 
     def __init__(self, *, state=MISSING, preflight_observation=MISSING,
                  completion_observation=MISSING, operator_observation=MISSING,
-                 memory=8_000_000_000, deadline=100,
+                 record=MISSING, operator_limits=MISSING, memory=8_000_000_000,
+                 deadline=100,
                  ticks=(10, 20, 30, 40, 50, 60, 70, 80)):
         self.state = dict(self.EXPECTED) if state is self.MISSING else state
         self.observations = {
@@ -75,6 +76,9 @@ class ScriptedService:
             'operator': operator_observation,
         }
         self.memory = memory
+        self.record = (server_record(memory=memory) if record is self.MISSING
+                       else record)
+        self.operator_limits = limits() if operator_limits is self.MISSING else operator_limits
         self.deadline = deadline
         self.clock = Clock(ticks)
         self.requests = 0
@@ -96,9 +100,9 @@ class ScriptedService:
             return 'missing_status'
         if not observation_matches(obs, self.EXPECTED):
             return 'state_mismatch'
-        record = compare(server_record(memory=self.memory), limits())
-        if record['status'] != 'ready':
-            return 'insufficient_memory'
+        resource_check = compare(self.record, self.operator_limits)
+        if resource_check['status'] != 'ready':
+            return resource_check['hold_reasons'][0]
         if self.clock.now() >= self.deadline:
             return 'deadline'
         return None
@@ -125,6 +129,18 @@ class ScriptedService:
     def operator_recheck(self):
         observation = self.observe('operator')
         return observation_matches(observation, self.EXPECTED)
+
+
+def choose_baseline_only(control, candidate, budget):
+    """Dispatch the control alone when both variants exceed fixture budget."""
+    paired = control.memory + candidate.memory <= budget
+    history = []
+    if paired:
+        history.append(('control', control.request()))
+        history.append(('candidate', candidate.request()))
+    else:
+        history.append(('control', control.request()))
+    return {'history': history, 'paired_winner': None}
 
 
 class ServerRecoveryTests(unittest.TestCase):
@@ -218,17 +234,43 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertEqual(service.history, ['dispatch'])
 
     def test_insufficient_memory_holds_without_dispatch(self):
-        self.failed_preflight(ScriptedService(memory=10_000_000_000), 'insufficient_memory')
+        self.failed_preflight(
+            ScriptedService(memory=10_000_000_000),
+            'insufficient_cold_start_server_ram_bytes')
+
+    def test_supplied_record_reasons_are_preserved(self):
+        self.failed_preflight(ScriptedService(record=None), 'server_record_missing')
+        unknown = server_record()
+        unknown['steady_state']['available_headroom_bytes'] = None
+        self.failed_preflight(
+            ScriptedService(record=unknown), 'missing_steady_state_available_headroom_bytes')
+        misplaced = server_record()
+        misplaced['placement']['observed'] = 'cpu'
+        self.failed_preflight(ScriptedService(record=misplaced), 'contradictory_placement')
+        storage = server_record()
+        storage['cold_start']['storage_read_bytes'] = 1001
+        self.failed_preflight(
+            ScriptedService(record=storage), 'insufficient_cold_start_storage_read_bytes')
+
+    def test_stricter_operator_limit_holds_same_record(self):
+        sample = server_record()
+        service = ScriptedService(record=sample)
+        self.assertEqual(service.request(), {'status': 'complete'})
+        stricter = limits()
+        stricter['max_cold_server_ram_bytes'] = 7_000_000_000
+        self.failed_preflight(
+            ScriptedService(record=sample, operator_limits=stricter),
+            'insufficient_cold_start_server_ram_bytes')
 
     def test_baseline_only_when_two_variants_cannot_fit(self):
         memory_budget = 12_000_000_000
-        baseline = 7_000_000_000
-        candidate = 7_000_000_000
-        self.assertLessEqual(baseline, memory_budget)
-        self.assertGreater(baseline + candidate, memory_budget)
-        service = ScriptedService(memory=baseline)
-        self.assertEqual(service.request(), {'status': 'complete'})
-        self.assertEqual(service.requests, 1)
+        control = ScriptedService(memory=7_000_000_000)
+        candidate = ScriptedService(memory=7_000_000_000)
+        choice = choose_baseline_only(control, candidate, memory_budget)
+        self.assertEqual(choice['history'], [('control', {'status': 'complete'})])
+        self.assertEqual(control.history, ['dispatch'])
+        self.assertEqual(candidate.history, [])
+        self.assertIsNone(choice['paired_winner'])
 
 
 if __name__ == '__main__':
