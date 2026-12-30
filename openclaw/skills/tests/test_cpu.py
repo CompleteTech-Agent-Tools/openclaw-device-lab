@@ -461,5 +461,117 @@ class CLITests(unittest.TestCase):
             self.assertEqual((x['result'], x['grading'], x['action'], x['authority']), (None, None, 'none', 'none'))
 
 
+class MainWatchdogTests(unittest.TestCase):
+    """Exercise main's watchdog and error envelope without process alarms."""
+    def run_main(self, args, stdin, stdout, *, prediction=False, prediction_exception=None):
+        stderr = BytesIO()
+        old_handler = object()
+        calls = []
+        def signal_call(which, handler):
+            calls.append(('signal', which, handler))
+            return old_handler
+        def timer_call(which, seconds):
+            calls.append(('timer', which, seconds))
+            return (0, 0)
+        flags = type('Flags', (), {'isolated': 1, 'dont_write_bytecode': 1, 'optimize': 0})()
+        with patch.object(bench.sys, 'platform', 'linux'), patch.object(bench.sys, 'flags', flags), \
+             patch.object(bench.signal, 'signal', side_effect=signal_call), \
+             patch.object(bench.signal, 'setitimer', side_effect=timer_call), \
+             patch.object(bench.sys, 'stdin', type('Input', (), {'buffer': stdin})()), \
+             patch.object(bench.sys, 'stdout', type('Output', (), {'buffer': stdout})()), \
+             patch.object(bench.sys, 'stderr', type('Error', (), {'buffer': stderr})()):
+            if prediction:
+                failure = prediction_exception or bench.deadline
+                with patch.object(nn.Index, 'predict', side_effect=failure):
+                    code = bench.main(args)
+            else:
+                code = bench.main(args)
+        return code, stdout.getvalue(), stderr.getvalue(), calls, old_handler
+
+    def assert_watchdog_restored(self, calls, old_handler):
+        self.assertEqual(calls, [('signal', bench.signal.SIGALRM, bench.deadline),
+                                 ('timer', bench.signal.ITIMER_REAL, bench.LIMITS['wall_seconds']),
+                                 ('timer', bench.signal.ITIMER_REAL, 0),
+                                 ('signal', bench.signal.SIGALRM, old_handler)])
+
+    def test_deadline_during_input_is_redacted_and_restored(self):
+        class Input:
+            def read(self, *_):
+                bench.deadline()
+        out = BytesIO()
+        code, raw, err, calls, old = self.run_main(['compare', '--candidate', 'index'], Input(), out)
+        self.assertEqual((code, raw), (1, b''))
+        e = json.loads(err)
+        self.assertEqual((e['outcome'], e['reason'], e['action'], e['result'], e['grading']),
+                         ('interrupted', 'budget_or_stop', 'none', None, None))
+        self.assertEqual((e['authority'], e['decision'], e['cleanup'], e['restoration']['status']),
+                         ('none', 'stop', 'released_no_persistence', 'not_activated'))
+        self.assert_watchdog_restored(calls, old)
+
+    def test_deadline_during_candidate_cleans_up_without_grade(self):
+        source = BytesIO(CLITests.raw)
+        out = BytesIO()
+        code, raw, err, calls, old = self.run_main(['compare', '--candidate', 'index'], source, out,
+                                                   prediction=True)
+        self.assertEqual((code, raw), (1, b''))
+        self.assertNotIn(b'invocation_deadline', err)
+        e = json.loads(err)
+        self.assertEqual((e['outcome'], e['reason'], e['action']),
+                         ('interrupted', 'budget_or_stop', 'local_index'))
+        self.assertIsNone(e['grading']); self.assertIsNone(e['result'])
+        self.assertEqual((e['authority'], e['cleanup'], e['restoration']['status']),
+                         ('none', 'released_no_persistence', 'match'))
+        self.assert_watchdog_restored(calls, old)
+
+    def test_deadline_during_output_and_keyboard_interrupt_restore_handler(self):
+        class Output:
+            def write(self, _):
+                bench.deadline()
+            def flush(self):
+                pass
+            def getvalue(self):
+                return b''
+        out = Output()
+        # Reuse a valid synthetic record and seal it, so the callback is reached only in output.
+        record = bench.experiment('scan', BytesIO(), bench.initial_state())
+        def completed_baseline(plan, stream, state):
+            state.update(action='local_scan',
+                         restoration={'status': 'match', 'entry_sha256': 'entry', 'readback_sha256': 'entry'},
+                         cleanup='released_no_persistence')
+            return record
+        with patch.object(bench, 'experiment', side_effect=completed_baseline):
+            code, _, err, calls, old = self.run_main(['baseline'], BytesIO(), out)
+        self.assertEqual(code, 1)
+        self.assertNotIn(b'invocation_deadline', err)
+        e = json.loads(err)
+        self.assertEqual((e['outcome'], e['reason'], e['action']),
+                         ('interrupted', 'budget_or_stop', 'local_scan'))
+        self.assertIsNone(e['grading']); self.assertIsNone(e['result'])
+        self.assertEqual((e['authority'], e['cleanup'], e['restoration']['status']),
+                         ('none', 'released_no_persistence', 'match'))
+        self.assert_watchdog_restored(calls, old)
+
+        code, raw, err, calls, old = self.run_main(
+            ['compare', '--candidate', 'index'], BytesIO(CLITests.raw), BytesIO(), prediction=True,
+            prediction_exception=KeyboardInterrupt('private sentinel'))
+        self.assertEqual((code, raw), (130, b''))
+        self.assertNotIn(b'private sentinel', err)
+        e = json.loads(err)
+        self.assertEqual((e['outcome'], e['reason'], e['action'], e['grading'], e['result']),
+                         ('interrupted', 'budget_or_stop', 'local_index', None, None))
+        self.assertEqual((e['authority'], e['cleanup'], e['restoration']['status']),
+                         ('none', 'released_no_persistence', 'match'))
+        self.assert_watchdog_restored(calls, old)
+
+    def test_success_arms_disarms_restores_and_writes_record(self):
+        record = bench.experiment('scan', BytesIO(), bench.initial_state())
+        output = BytesIO()
+        with patch.object(bench, 'experiment', return_value=record):
+            code, raw, err, calls, old = self.run_main(['baseline'], BytesIO(), output)
+        self.assertEqual((code, err), (0, b''))
+        self.assertEqual(wire.open_wire(raw), record)
+        self.assert_watchdog_restored(calls, old)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
