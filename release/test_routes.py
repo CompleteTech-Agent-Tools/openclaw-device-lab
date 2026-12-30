@@ -490,6 +490,54 @@ class Checker(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertIn('evidence/shared', fresh.used)
 
+    def test_shared_scope_task_failure_can_retry_through_sibling(self):
+        # The shared scope reaches a task whose dependency receipt is absent.
+        # Retrying the diamond's sibling on the same Gate must unwind both the
+        # failed task and scope, then match a clean successful traversal.
+        self.raw['dispatch'].extend((dict(id='scope-parent', requires=[]),
+                                     dict(id='scope-child', requires=['scope-parent'])))
+        self.raw['scopedGates'] = self.raw['scopedGates'] | {
+            'shared-task': scope(['scope-child'], ['shared']),
+            'left-task': scope([], ['left'], ['shared-task']),
+            'right-task': scope([], ['right'], ['shared-task']),
+        }
+        self.raw['actionGates']['survey']['scopes'] = ['left-task', 'right-task']
+        self.select('action', 'survey')
+        self.tasks('ballot', 'scope-child')
+        self.add('evidence/eligible', 'evidence/shared', 'evidence/left', 'evidence/right')
+
+        routes = Routes(self.raw, self.bindings)
+        proofs = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        gate = Gate(routes, self.s, proofs)
+        with self.assertRaisesRegex(Hold, 'missing or unverified'):
+            gate.scope('left-task')
+        self.tasks('scope-parent')
+        gate.scope('right-task')
+
+        fresh = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        Gate(routes, self.s, fresh).scope('right-task')
+        self.assertEqual(proofs.used, fresh.used)
+        self.assertEqual({'task/scope-parent', 'task/scope-child', 'evidence/shared',
+                          'evidence/right'}, set(proofs.used))
+
+    def test_failed_task_condition_unwinds_and_cycle_is_rejected(self):
+        task = self.roles['branch']
+        self.select('task', task)
+        self.tasks(task, *self.raw['dispatch'][0].get('requires', []))
+        gate = Gate(Routes(self.raw, self.bindings), self.s,
+                    Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z')))
+        with self.assertRaisesRegex(Hold, 'missing or unverified'):
+            gate.task(task)
+        self.checks(task, SIMPLE['branch'])
+        gate.task(task)
+        self.assertIn('task/' + task, gate.p.used)
+
+        raw = copy.deepcopy(self.raw)
+        raw['dispatch'].append(dict(id='cycle-a', requires=['cycle-b']))
+        raw['dispatch'].append(dict(id='cycle-b', requires=['cycle-a']))
+        with self.assertRaisesRegex(Hold, 'cycle'):
+            Routes(raw, self.bindings)
+
     def test_cli_cross_checks_inputs_against_separate_catalog(self):
         self.portable()
         with tempfile.TemporaryDirectory(dir=os.environ['LAB_SCRATCH'], prefix='fixture-') as tmp:
