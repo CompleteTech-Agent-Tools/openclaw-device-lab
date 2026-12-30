@@ -414,10 +414,16 @@ class WorkerMeasure(unittest.TestCase):
 
     @staticmethod
     def accelerator_result():
+        mib = 1024 * 1024
         return {'details': {'batch': 32, 'kernel_backend': 'cuda',
                             'kernel_variant': 'cuda-64', 'kernel_block_size': 64,
                             'kernel_dispatches': 1, 'kernel_synchronized': True,
-                            'kernel_parity_verified': True},
+                            'kernel_parity_verified': True,
+                            'kernel_elapsed_ns': 1,
+                            'kernel_free_bytes_before': 900 * mib,
+                            'kernel_total_bytes': 2 * 1024 * mib,
+                            'kernel_workspace_bytes': 100 * mib,
+                            'kernel_reserve_bytes': 768 * mib},
                 'effective': {}, 'total': 4, 'peak_bytes': 0}
 
     def accelerator_probe(self, key='device-a', free=900):
@@ -438,6 +444,24 @@ class WorkerMeasure(unittest.TestCase):
                 worker.measure(payload)
         measure.assert_not_called()
         probe.assert_called_once_with('cuda')
+
+    def test_accelerator_dispatch_failure_still_checks_final_device(self):
+        worker = self.worker
+        payload, state = self.accelerator_payload()
+        result = self.accelerator_result()
+        result['details']['kernel_dispatches'] = 0
+        observations = [self.accelerator_probe(), self.accelerator_probe(key='other-device')]
+        with patch.object(worker.system, 'parent_state', return_value=state), \
+             patch.object(worker.system, 'control_space', return_value=(dict(affinity='inherit', scheduler='inherit', nice_delta=0, address_mib=0), {})), \
+             patch.object(worker.system, 'apply_controls', return_value={**payload['config'], **state}), \
+             patch.object(profiles, 'versions', return_value={}), \
+             patch.object(profiles, 'measure', return_value=result) as measure, \
+             patch('kernels.probe', side_effect=observations) as probe, \
+             patch.object(tune, 'build_digest', return_value='build-pin'):
+            with self.assertRaisesRegex(ValueError, 'device_changed'):
+                worker.measure(payload)
+        measure.assert_called_once()
+        self.assertEqual(probe.call_count, 2)
 
     def test_accelerator_final_device_change_prevents_returning_result(self):
         worker = self.worker
@@ -470,7 +494,7 @@ class WorkerMeasure(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'missing_dispatch'):
                 worker.measure(payload)
         measure.assert_called_once()
-        probe.assert_called_once_with('cuda')
+        self.assertEqual(probe.call_count, 2)
 
     def test_accelerator_matching_devices_report_observations_and_call_order(self):
         worker = self.worker
