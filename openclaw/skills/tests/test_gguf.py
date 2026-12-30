@@ -21,6 +21,7 @@ class FakeLlama:
                 'tokenizer.ggml.model': 'tokenizer', 'general.file_type': '2'}
     mutation = None
     instances = []
+    evaluated = []
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
@@ -48,6 +49,7 @@ class FakeLlama:
         self.n_tokens = 0
 
     def eval(self, tokens):
+        type(self).evaluated.append(tuple(tokens))
         self.n_tokens += len(tokens)
 
     def close(self):
@@ -81,6 +83,7 @@ class GGUFTests(unittest.TestCase):
         self.addCleanup(self.modules.stop)
         FakeLlama.mutation = None
         FakeLlama.instances = []
+        FakeLlama.evaluated = []
         self.addCleanup(setattr, FakeLlama, 'mutation', None)
 
     def measure(self, config=None, split='baseline'):
@@ -143,12 +146,53 @@ class GGUFTests(unittest.TestCase):
             rows = self.manifest['cases'][split]
             rows.append({'prompt': 'dev alias', 'expected_token': 2})
             try:
+                FakeLlama.instances = []
                 with self.subTest(split=split), mock.patch.object(FakeLlama, 'eval') as evaluate:
                     with self.assertRaisesRegex(gguf.GGUFError, '^duplicate_token_sequence$'):
                         self.measure()
                     evaluate.assert_not_called()
+                    self.assertEqual(len(FakeLlama.instances), 1)
+                    self.assertTrue(FakeLlama.instances[0].closed)
             finally:
                 rows.pop()
+
+    def test_reused_token_buffer_is_snapshotted_across_splits(self):
+        original_cases = self.manifest['cases']
+        self.manifest['cases'] = {
+            'baseline': [{'prompt': 'a first', 'expected_token': 2},
+                         {'prompt': 'a second', 'expected_token': 3}],
+            'dev': [{'prompt': 'dev first', 'expected_token': 1},
+                    {'prompt': 'dev second', 'expected_token': 2}],
+            'confirm-1': [{'prompt': 'confirm first', 'expected_token': 3},
+                          {'prompt': 'confirm second', 'expected_token': 1}],
+        }
+        ids = {b'a first': (0, 1), b'a second': (0, 2),
+               b'dev first': (0, 3), b'dev second': (1, 1),
+               b'confirm first': (1, 2), b'confirm second': (1, 3)}
+        try:
+            # Fresh lists define the expected per split digest and eval inputs.
+            fresh_results = {}
+            for split in ('baseline', 'dev', 'confirm-1'):
+                FakeLlama.evaluated = []
+                with mock.patch.object(FakeLlama, 'tokenize', autospec=True,
+                                       side_effect=lambda self, raw, **kw: list(ids[raw])):
+                    result = self.measure(split=split)
+                fresh_results[split] = (result['case_digest'], list(FakeLlama.evaluated))
+
+            shared = [0, 0]
+            def reuse_buffer(model, raw, **kwargs):
+                shared[:] = ids[raw]
+                return shared
+
+            # Reverse mapping order to ensure group validation order cannot mask mutation.
+            self.manifest['cases'] = dict(reversed(list(self.manifest['cases'].items())))
+            for split in ('confirm-1', 'dev', 'baseline'):
+                FakeLlama.evaluated = []
+                with mock.patch.object(FakeLlama, 'tokenize', autospec=True, side_effect=reuse_buffer):
+                    result = self.measure(split=split)
+                self.assertEqual((result['case_digest'], FakeLlama.evaluated), fresh_results[split])
+        finally:
+            self.manifest['cases'] = original_cases
 
     def test_case_binding_uses_effective_tokens(self):
         before = self.measure()['case_digest']
