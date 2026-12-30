@@ -693,6 +693,67 @@ class ProjectionTests(Synthetic):
         self.assertTrue(f.row(r)['missing_raw'])
         self.assertEqual(f.view(r)['confirmed_frontier'], [])
 
+    def test_shared_missing_raw_across_attempt_roles_reprojects_and_recovers(self):
+        f = self.new('live')
+        shared_bytes = b'synthetic:shared-proof-used-in-two-roles'
+        shared = f.j.put_raw(shared_bytes)
+
+        def complete(*, binding=h('binding'), restoration_proof=h('restore')):
+            f.begin()
+            f.request()
+            f.lease()
+            f.arm_snapshot()
+            f.action(binding=binding)
+            f.send('after', f.result())
+            f.send('restoration', {'status': 'match', 'readback': h('entry'),
+                                   'proof': restoration_proof})
+            f.send('grade', grade())
+            f.confirm()
+            f.close('retain')
+
+        # The same digest is used as an action binding and a restoration proof.
+        complete(binding=shared)
+        complete(restoration_proof=shared)
+        complete()
+        review = f.review()
+        baseline = f.j.project(review)
+        baseline_view = json.loads(baseline)
+        self.assertEqual(baseline_view['confirmed_frontier'], [1, 2, 3])
+        self.assertTrue(all(row['eligible'] for row in baseline_view['history']))
+        event_bytes = (f.path / 'events.jsonl').read_bytes()
+        tip_bytes = (f.path / 'tip.json').read_bytes()
+        tip = f.j.verify()
+
+        (f.path / 'raw' / shared).unlink()
+        reopened = Journal(f.base, 'live')
+        projected = reopened.project(review)
+        view = json.loads(projected)
+        first, second, independent = view['history']
+        for row in (first, second):
+            self.assertTrue(row['missing_raw'])
+            self.assertFalse(row['eligible'])
+            self.assertFalse(row['revoked'])
+            self.assertEqual(row['verified_positive'], 7)
+            self.assertEqual(row['occupied_ns'], 2_000_000_000)
+            self.assertEqual(row['vu_per_min_ratio'], [210, 1])
+        self.assertFalse(independent['missing_raw'])
+        self.assertTrue(independent['eligible'])
+        self.assertFalse(independent['revoked'])
+        self.assertEqual(view['confirmed_frontier'], [3])
+        self.assertEqual(Journal(f.base, 'live').project(review), projected)
+
+        self.assertEqual(reopened.put_raw(shared_bytes), shared)
+        self.assertEqual(reopened.verify(expected_tip=tip), tip)
+        self.assertEqual(reopened.project(review), baseline)
+        self.assertEqual((f.path / 'events.jsonl').read_bytes(), event_bytes)
+        self.assertEqual((f.path / 'tip.json').read_bytes(), tip_bytes)
+
+        # A present object with the expected name but wrong bytes is corruption,
+        # so it stops projection rather than being treated as missing evidence.
+        (f.path / 'raw' / shared).write_bytes(b'synthetic:corrupt-proof')
+        with self.assertRaises(IntegrityError):
+            reopened.project(review)
+
     def test_unconfirmed_unfinished_and_revoked_points(self):
         f = self.new('live')
         f.dispatch()
