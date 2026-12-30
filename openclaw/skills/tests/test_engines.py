@@ -849,6 +849,113 @@ class ContractTests(unittest.TestCase):
                 engines._open('onnxruntime-cuda', b'model', 'default')
         self.assertFalse(os.path.exists(CudaSession.profile_dir))
 
+    def test_ort_options_are_rechecked_before_and_after_each_prediction(self):
+        class Options:
+            def __init__(self):
+                self.enable_mem_pattern = False
+                self.enable_cpu_mem_arena = False
+                self.intra_op_num_threads = 1
+                self.inter_op_num_threads = 1
+
+        class Session:
+            drift_at = None
+            option_reads = 0
+            run_calls = 0
+            def __init__(self, raw, sess_options, providers):
+                self.options = sess_options
+            def get_providers(self):
+                return ['CPUExecutionProvider']
+            def get_session_options(self):
+                Session.option_reads += 1
+                if Session.option_reads == Session.drift_at:
+                    self.options.intra_op_num_threads = 2
+                return self.options
+            def get_inputs(self):
+                return [types.SimpleNamespace(name=name, type='tensor(int64)', shape=[1, None])
+                        for name in ('input_ids', 'attention_mask')]
+            def get_outputs(self):
+                return [object()]
+            def run(self, _, feed):
+                Session.run_calls += 1
+                return [Logits([[0, 1]])]
+
+        ort = types.SimpleNamespace(SessionOptions=Options, InferenceSession=Session,
+                                    get_available_providers=lambda: ['CPUExecutionProvider'])
+        numpy = types.SimpleNamespace(asarray=lambda value, **kwargs: value, int64=object())
+        m = manifest()
+        m['cases']['baseline'] = [
+            {'input_ids': [1], 'expected': 1},
+            {'input_ids': [2], 'expected': 1},
+            {'input_ids': [3], 'expected': 1},
+        ]
+        with patch.dict(sys.modules, {'onnxruntime': ort, 'numpy': numpy}), \
+                patch.object(engines, '_artifact', return_value=b'model'):
+            for memory in ('default', 'optimized'):
+                cfg = {**m['baseline'], 'memory': memory}
+                Session.option_reads = Session.run_calls = 0
+                Session.drift_at = None
+                result = engines.measure(m, cfg, 'baseline', 1)
+                self.assertEqual((result['correct'], result['total']), (3, 3))
+                # Read #1 validates construction; #2 is before row 1; #3 after
+                # row 1; #4 before row 2; #5 after row 2.
+                for drift_at, expected_runs in ((2, 0), (4, 1), (5, 2), (7, 3)):
+                    with self.subTest(memory=memory, drift_at=drift_at):
+                        Session.option_reads = Session.run_calls = 0
+                        Session.drift_at = drift_at
+                        with self.assertRaisesRegex(engines.EngineError, '^profile_mismatch$'):
+                            engines.measure(m, cfg, 'baseline', 1)
+                        self.assertEqual(Session.run_calls, expected_runs)
+                        self.assertEqual(Session.option_reads, drift_at)
+
+    def test_openvino_threads_are_rechecked_with_device_before_and_after_each_prediction(self):
+        class Port:
+            element_type = 'i64'
+            partial_shape = [1, None]
+            def __init__(self, name): self.name = name
+            def get_any_name(self): return self.name
+
+        class Compiled:
+            thread_reads = 0
+            drift_at = None
+            run_calls = 0
+            inputs = [Port('input_ids'), Port('attention_mask')]
+            outputs = [object()]
+            def get_property(self, name):
+                if name == 'EXECUTION_DEVICES':
+                    return ['CPU']
+                Compiled.thread_reads += 1
+                if Compiled.thread_reads == Compiled.drift_at:
+                    return '2'
+                return '1'
+            def __call__(self, feed):
+                Compiled.run_calls += 1
+                return {'scores': Logits([[0, 1]])}
+            def output(self, index): return 'scores'
+
+        class Core:
+            def read_model(self, model): return model
+            def compile_model(self, model, device, properties): return Compiled()
+
+        m = manifest()
+        m['cases']['baseline'] = [
+            {'input_ids': [1], 'expected': 1},
+            {'input_ids': [2], 'expected': 1},
+            {'input_ids': [3], 'expected': 1},
+        ]
+        cfg = {**m['baseline'], 'engine': 'openvino', 'memory': 'default'}
+        with patch.dict(sys.modules, {'openvino': types.SimpleNamespace(Core=Core),
+                                      'numpy': types.SimpleNamespace(asarray=lambda value, **kwargs: value,
+                                                                     int64=object())}), \
+                patch.object(engines, '_artifact', return_value=b'model'):
+            for drift_at, expected_runs in ((2, 0), (4, 1), (5, 2), (7, 3)):
+                with self.subTest(drift_at=drift_at):
+                    Compiled.thread_reads = Compiled.run_calls = 0
+                    Compiled.drift_at = drift_at
+                    with self.assertRaisesRegex(engines.EngineError, '^profile_mismatch$'):
+                        engines.measure(m, cfg, 'baseline', 1)
+                    self.assertEqual(Compiled.run_calls, expected_runs)
+                    self.assertEqual(Compiled.thread_reads, drift_at)
+
 
 if __name__ == '__main__':
     unittest.main()
