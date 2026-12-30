@@ -1441,3 +1441,72 @@ class OfflineGate(unittest.TestCase):
         self.offer(self.commit(a))
         self.doc.write_bytes(self.after)
         self.gate('manifest', b'not the immediate')
+
+    def test_isolated_rejects_alternate_layout_without_touching_fixture(self):
+        isolation_env = {key: '' for key in (
+            'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_OBJECT_DIRECTORY', 'GIT_COMMON_DIR',
+            'GIT_NAMESPACE', 'GIT_GRAFT_FILE', 'GIT_SHALLOW_FILE', 'GIT_REPLACE_REF_BASE',
+            'GIT_INDEX_FILE')}
+        self.enterContext(patch.dict(os.environ))
+        for key in isolation_env:
+            os.environ.pop(key, None)
+        self.prepare()
+        index = self.root / '.git/index'
+        before_index = index.read_bytes()
+        before_worktree = {p: (self.root / p).read_bytes() for p in BASELINE}
+
+        cases = (
+            ('environment', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', str(self.lab)),
+            ('environment', 'GIT_OBJECT_DIRECTORY', str(self.lab / 'objects')),
+            ('environment', 'GIT_COMMON_DIR', str(self.root / '.git')),
+            ('environment', 'GIT_NAMESPACE', 'fixture'),
+            ('environment', 'GIT_GRAFT_FILE', str(self.lab / 'grafts')),
+            ('environment', 'GIT_SHALLOW_FILE', str(self.lab / 'shallow')),
+            ('environment', 'GIT_REPLACE_REF_BASE', 'refs/fixture/replace'),
+            ('redirected index', 'GIT_INDEX_FILE', str(self.lab / 'index')),
+            ('metadata', 'objects/info/alternates', str(self.lab / 'objects')),
+            ('metadata', 'commondir', '..'),
+            ('metadata', 'shallow', '0' * 40 + '\n'),
+            ('config', 'core.sparseCheckout', 'true'),
+            ('config', 'url.https://example.invalid/.insteadOf', 'https://github.com/'),
+        )
+
+        def assert_unchanged():
+            self.assertEqual(index.read_bytes(), before_index)
+            self.assertEqual({p: (self.root / p).read_bytes() for p in BASELINE}, before_worktree)
+
+        for kind, name, value in cases:
+            with self.subTest(kind=kind, setting=name):
+                if kind == 'environment':
+                    with patch.dict(os.environ, {name: value}):
+                        self.gate('manifest', b'')
+                        assert_unchanged()
+                elif kind == 'metadata':
+                    path = self.root / '.git' / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(value)
+                    try:
+                        self.gate('manifest', b'')
+                        assert_unchanged()
+                    finally:
+                        path.unlink()
+                else:
+                    key = name if kind == 'config' else None
+                    if kind == 'config':
+                        self.git('config', key, value)
+                    else:
+                        with patch.dict(os.environ, {name: value}):
+                            self.gate('manifest', b'')
+                            assert_unchanged()
+                        continue
+                    try:
+                        self.gate('manifest', b'')
+                        assert_unchanged()
+                    finally:
+                        self.git('config', '--unset', key)
+
+        # An explicit absolute path is accepted when it names the repository's
+        # normal index, and every rejected condition has been removed.
+        with patch.dict(os.environ, {'GIT_INDEX_FILE': str(index)}):
+            self.gate('manifest')
+        assert_unchanged()
