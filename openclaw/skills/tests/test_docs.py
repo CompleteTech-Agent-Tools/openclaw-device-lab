@@ -15,6 +15,64 @@ import hardware
 
 
 class DocumentationLinkTests(unittest.TestCase):
+    def test_worked_offline_service_comparison_is_self_consistent(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Worked offline service comparison"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0])
+
+        intended = example["intended"]
+        self.assertTrue(intended["offline"])
+        self.assertTrue(intended["strict_model"])
+        self.assertTrue(intended["reject_overlong_input"])
+        self.assertEqual(intended["bind_scope"], "loopback")
+        self.assertEqual(intended["text_slots"], 1)
+        self.assertFalse(intended["drafting"])
+        self.assertGreaterEqual(intended["context_tokens"], 8192)
+        self.assertIn("6.0 GiB available", section)
+
+        observations = example["observations"]
+        expected_cases = {"matching", "restarted", "unknown_capability", "busy"}
+        self.assertEqual(set(observations), expected_cases)
+        matching = observations["matching"]
+        restarted = observations["restarted"]
+        identity_fields = ("version", "model", "identity", "context_tokens", "started_at")
+        for field, value in intended.items():
+            self.assertEqual(matching[field], value, field)
+            if field != "started_at":
+                self.assertEqual(restarted[field], value, field)
+        for field in identity_fields:
+            self.assertIn(field, matching)
+            self.assertIn(field, restarted)
+        for field in identity_fields[:-1]:
+            self.assertEqual(matching[field], restarted[field], field)
+        self.assertNotEqual(matching["started_at"], restarted["started_at"])
+        self.assertEqual(matching["context_tokens"], intended["context_tokens"])
+        for field in ("offline", "strict_model", "reject_overlong_input"):
+            self.assertTrue(matching[field])
+        self.assertEqual(matching["bind_scope"], intended["bind_scope"])
+        self.assertEqual(matching["text_slots"], intended["text_slots"])
+        self.assertFalse(matching["drafting"])
+        self.assertFalse(matching["busy"])
+        self.assertFalse(restarted["busy"])
+        self.assertEqual(observations["unknown_capability"]["reject_overlong_input"], "unknown")
+        self.assertTrue(observations["busy"]["busy"])
+
+        outcomes = example["outcomes"]
+        self.assertEqual(set(outcomes), expected_cases)
+        self.assertIn("allow", outcomes["matching"].lower())
+        self.assertIn("stop", outcomes["restarted"].lower())
+        self.assertIn("start", outcomes["restarted"].lower())
+        self.assertIn("stop", outcomes["unknown_capability"].lower())
+        self.assertIn("unknown", outcomes["unknown_capability"].lower())
+        self.assertIn("stop", outcomes["busy"].lower())
+        self.assertIn("busy", outcomes["busy"].lower())
+        self.assertIn("shutdown", section.lower())
+        self.assertIn("cleanup", section.lower())
+
     def test_strata_pointer_targets_worksheet_heading(self):
         skill = (SKILL_DIR / "SKILL.md").read_text()
         models = (SKILL_DIR / "MODELS.md").read_text()
