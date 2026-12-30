@@ -319,6 +319,85 @@ class MetricTests(unittest.TestCase):
             with self.subTest(lane=f'history {lane}'), self.assertRaises(ValueError):
                 encode_report(altered)
 
+    def test_report_latency_nullability_counts_and_order(self):
+        from copy import deepcopy
+        from measurement import canonical
+        from .metrics import budget_history, encode_report
+        from .oracles import LANES
+
+        direct, fresh = LANES
+        rows = [sample(ns=100, visible=None), sample(ns=100, visible=None)]
+        empty_visibility_lane = summarize(rows)
+        zero_visible = comparison('development', empty_visibility_lane, empty_visibility_lane)
+        partial_lane = summarize([sample(ns=100, visible=None), sample(ns=100, visible=10)])
+        partial = comparison('development', partial_lane, partial_lane)
+        partial['comparison_history'] = budget_history([
+            (direct, 80_000_000_000, None), (direct, 1000, 1), (fresh, 1000, 1)])
+
+        # All empty and partial visibility shapes are valid; equal ranks remain valid.
+        self.assertEqual(zero_visible[direct]['visible_ttft'],
+                         {'samples': 0, 'p50_ns': None, 'p95_ns': None})
+        self.assertEqual(partial[direct]['visible_ttft'],
+                         {'samples': 1, 'p50_ns': 10, 'p95_ns': 10})
+        self.assertEqual(partial[direct]['occupied_latency'],
+                         {'samples': 2, 'p50_ns': 100, 'p95_ns': 100})
+        for valid in (zero_visible, partial):
+            with self.subTest(history='comparison_history' in valid):
+                self.assertEqual(encode_report(valid), canonical(valid))
+
+        # Check every contradiction independently on each lane using fresh copies.
+        for base in (zero_visible, partial):
+            for lane_name in LANES:
+                for latency_name in ('visible_ttft', 'occupied_latency'):
+                    with self.subTest(history='comparison_history' in base,
+                                      lane=lane_name, latency=latency_name):
+                        for field, bad in (('p50_ns', 1), ('p95_ns', 1)):
+                            altered = deepcopy(base)
+                            if latency_name == 'occupied_latency':
+                                altered[lane_name]['cases'] = 0
+                                visible = altered[lane_name]['visible_ttft']
+                                visible['samples'] = 0
+                                visible['p50_ns'] = visible['p95_ns'] = None
+                            latency = altered[lane_name][latency_name]
+                            latency['samples'] = 0
+                            latency['p50_ns'] = latency['p95_ns'] = None
+                            latency[field] = bad
+                            with self.assertRaises(ValueError):
+                                encode_report(altered)
+
+                        for field in ('p50_ns', 'p95_ns'):
+                            altered = deepcopy(base)
+                            if latency_name == 'occupied_latency':
+                                altered[lane_name]['cases'] = 1
+                            latency = altered[lane_name][latency_name]
+                            latency['samples'] = 1
+                            latency['p50_ns'] = latency['p95_ns'] = 10
+                            latency[field] = None
+                            with self.assertRaises(ValueError):
+                                encode_report(altered)
+
+                        altered = deepcopy(base)
+                        if latency_name == 'occupied_latency':
+                            altered[lane_name]['cases'] = 1
+                        latency = altered[lane_name][latency_name]
+                        latency['samples'] = 1
+                        latency['p50_ns'], latency['p95_ns'] = 11, 10
+                        with self.assertRaises(ValueError):
+                            encode_report(altered)
+
+                # Occupied latency must account for every case; visible samples
+                # can be sparse but never exceed the number of cases.
+                altered = deepcopy(base)
+                altered[lane_name]['occupied_latency']['samples'] -= 1
+                with self.assertRaises(ValueError):
+                    encode_report(altered)
+                altered = deepcopy(base)
+                visible = altered[lane_name]['visible_ttft']
+                visible['samples'] = altered[lane_name]['cases'] + 1
+                visible['p50_ns'] = visible['p95_ns'] = 10
+                with self.assertRaises(ValueError):
+                    encode_report(altered)
+
     def test_report_lane_numeric_counters_reject_booleans(self):
         from copy import deepcopy
         from .metrics import encode_report
