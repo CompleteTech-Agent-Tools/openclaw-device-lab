@@ -277,6 +277,7 @@ class Fixture:
         before = intent['event']
         mid, lane = before['measurement_id'], before['data']['lane']
         action = events['action']['event']['data']
+        decision = events['decision']['event']['data']
         authority = events['authority']['event']['data']
         lease = events['lease']['event']['data']
         snapshot = events['snapshot']['event']['data']
@@ -286,8 +287,19 @@ class Fixture:
         failed = data['outcome'] == 'failed'
         stages = ('before', 'decision', 'authority', 'lease', 'snapshot', 'action',
                   'after', 'restoration') + (() if failed else ('grade',)) + ('next_decision',)
-        if tuple(events) != stages or canonical(before['data']) != canonical(self._context(mid, lane)):
+        context = self._context(mid, lane)
+        if tuple(events) != stages or canonical(before['data']) != canonical(context):
             raise IntegrityError('incompatible fixture history')
+
+        # The projection retains only the initial choice. Reconcile the full
+        # journal event against the commitments derived for this lane so a
+        # valid but unrelated or reordered decision cannot pass as this run.
+        expected_decision = {
+            'choice': 'measure_once', 'reason': 'fixture',
+            'inputs': [context['inputs']['prompts'], context['inputs']['rubric']],
+        }
+        if decision != expected_decision:
+            raise IntegrityError('incompatible fixture decision')
 
         result = data['result']
         occupied = result['resources']['occupied_ns']
