@@ -550,8 +550,12 @@ class Checker(unittest.TestCase):
             selected_catalog = copy.deepcopy(self.catalog)
             selected_catalog['selection'] = sha(encode(changed))
             selected_pin = save(directory / 'catalog-new-selection', selected_catalog)
+            command[command.index('--catalog') + 1] = directory / 'catalog-new-selection'
             command[-1] = selected_pin
-            refused(run(selection=changed))
+            result = run(selection=changed)
+            refused(result)
+            self.assertIn(b'wrong branch or non-passing decision', result.stderr)
+            command[command.index('--catalog') + 1] = catalog_path
             command[-1] = pin
 
             # Present the proof but omit its required active catalog pin.
@@ -559,11 +563,15 @@ class Checker(unittest.TestCase):
             reduced = copy.deepcopy(self.catalog)
             del reduced['receipts'][root]
             reduced_pin = save(directory / 'catalog-without-root-pin', reduced)
+            command[command.index('--catalog') + 1] = directory / 'catalog-without-root-pin'
             command[-1] = reduced_pin
-            refused(run())
+            result = run()
+            refused(result)
+            self.assertIn(b'missing or unverified receipt', result.stderr)
 
             # Restore the original independently saved catalog, then change
             # proof bytes while preserving its receipt pin.
+            command[command.index('--catalog') + 1] = catalog_path
             command[-1] = pin
             tampered = copy.deepcopy(self.data)
             tampered[root]['evidence'] = marker
