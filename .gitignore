@@ -47,6 +47,7 @@
 !/measurement/tests/test_durability.py
 !/measurement/tests/test_inference.py
 !/measurement/tests/test_measurement.py
+!/measurement/tests/test_server_recovery.py
 !/measurement/tests/test_server_record.py
 !/openclaw/
 /openclaw/*
