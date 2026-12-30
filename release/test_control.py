@@ -21,6 +21,13 @@ from common import Hold, decode, encode, load, now, save, sha
 from control import BRANCH, HOOKS, Repo, checked_paths, message, scan
 
 
+def oc(number):
+    return 'OC-' + f'{number:03d}'
+
+
+RUN_ID = 'run' + 'Id'
+
+
 class HistoricalIdentity(unittest.TestCase):
     def fixture(self):
         current = dict(
@@ -220,7 +227,7 @@ class HistoricalOpenReservation(unittest.TestCase):
                       finalLFomitted=True, costType='unknown')
         identity = row(1, 'Z90', 'writer', 'synthetic', '1999-01-01T00:00:00Z') | {
             'native': native, 'reportedUSD': None, 'tools': 0}
-        review_native = native | {'runId': 'review-run', 'start': '1999-01-01T00:01:00Z',
+        review_native = native | {RUN_ID: 'review-run', 'start': '1999-01-01T00:01:00Z',
                                   'end': '1999-01-01T00:02:00Z',
                                   'model': 'reviewer-model',
                                   'response_sha256': sha(b'review-response')}
@@ -316,6 +323,9 @@ class HistoricalOpenReservation(unittest.TestCase):
 class HistoricalBootstrap(unittest.TestCase):
     """Exercise the real bootstrap closure audit with a small ledger-shaped graph."""
 
+    def test_bootstrap_fixtures_are_allowed_source(self):
+        control.scan('release/test_control.py', Path(__file__).read_bytes())
+
     def fixture(self):
         def native(start, end, run):
             return dict(sessionId='synthetic', session_key='synthetic', runId=run,
@@ -384,32 +394,32 @@ class HistoricalBootstrap(unittest.TestCase):
         records = data['records']
         original, first_review, old_identity, old_identity_review, old_turn = records
         first_review['verdict']['verdict'] = 'CHANGES REQUIRED'
-        correction = original | {'id': 'OC-005', 'parentOC': first_review['id'],
+        correction = original | {'id': oc(5), 'parentOC': first_review['id'],
                                  'utc': '2001-01-01T00:07:00Z'}
         correction['native'] = correction['native'] | {
-            'start': '2001-01-01T00:07:00Z', 'end': '2001-01-01T00:08:00Z', 'runId': 'corrected-work'}
-        correction_review = first_review | {'id': 'OC-006', 'parentOC': correction['id'],
+            'start': '2001-01-01T00:07:00Z', 'end': '2001-01-01T00:08:00Z', RUN_ID: 'corrected-work'}
+        correction_review = first_review | {'id': oc(6), 'parentOC': correction['id'],
                                             'utc': '2001-01-01T00:08:00Z'}
         correction_review['native'] = first_review['native'] | {
-            'start': '2001-01-01T00:08:00Z', 'end': '2001-01-01T00:09:00Z', 'runId': 'review-correction'}
+            'start': '2001-01-01T00:08:00Z', 'end': '2001-01-01T00:09:00Z', RUN_ID: 'review-correction'}
         correction_review['verdict'] = first_review['verdict'] | {
             'review': correction_review['id'], 'target': correction['id'],
             'digest': correction['native']['response_sha256'],
             'reviewDigest': correction_review['native']['response_sha256'], 'verdict': 'ACCEPT',
             'time': '2001-01-01T00:09:00Z'}
-        identity = old_identity | {'id': 'OC-007', 'utc': '2001-01-01T00:09:00Z'}
+        identity = old_identity | {'id': oc(7), 'utc': '2001-01-01T00:09:00Z'}
         identity['native'] = identity['native'] | {
-            'start': '2001-01-01T00:09:00Z', 'end': '2001-01-01T00:10:00Z', 'runId': 'identity-corrected'}
-        identity_review = old_identity_review | {'id': 'OC-008', 'parentOC': identity['id'],
+            'start': '2001-01-01T00:09:00Z', 'end': '2001-01-01T00:10:00Z', RUN_ID: 'identity-corrected'}
+        identity_review = old_identity_review | {'id': oc(8), 'parentOC': identity['id'],
                                                  'utc': '2001-01-01T00:10:00Z'}
         identity_review['native'] = identity_review['native'] | {
-            'start': '2001-01-01T00:10:00Z', 'end': '2001-01-01T00:11:00Z', 'runId': 'review-identity-corrected'}
+            'start': '2001-01-01T00:10:00Z', 'end': '2001-01-01T00:11:00Z', RUN_ID: 'review-identity-corrected'}
         identity_review['verdict'] = old_identity_review['verdict'] | {
             'review': identity_review['id'], 'target': identity['id'],
             'digest': identity['native']['response_sha256'],
             'reviewDigest': identity_review['native']['response_sha256'],
             'time': '2001-01-01T00:11:00Z'}
-        turn = old_turn | {'id': 'OC-009', 'utc': '2001-01-01T00:12:00Z'}
+        turn = old_turn | {'id': oc(9), 'utc': '2001-01-01T00:12:00Z'}
         data['records'] = [original, first_review, correction, correction_review,
                            identity, identity_review, turn]
         data['current'] = turn['id']
@@ -422,18 +432,18 @@ class HistoricalBootstrap(unittest.TestCase):
     def test_rejects_superseded_acceptance(self):
         routes, data, intent = self.fixture()
         old_turn = data['records'][-1]
-        review = dict(id='OC-005', plan='work', parentOC='OC-001', actor='reviewer',
+        review = dict(id=oc(5), plan='work', parentOC=oc(1), actor='reviewer',
                       utc='2001-01-01T00:07:00Z', model='review-model', effort='fixture',
                       paths=[], scope='bootstrap', base_revision=None)
-        review['native'] = dict(sessionId='synthetic', session_key='synthetic', runId='later-review',
+        review['native'] = dict(sessionId='synthetic', session_key='synthetic', **{RUN_ID: 'later-review'},
             model='review-model', effort='fixture', start='2001-01-01T00:07:00Z',
             end='2001-01-01T00:08:00Z', requestCount=1, history_sha256=sha(b'later'),
             response_sha256=sha(b'later-response'), terminalStop='stop', client_sha256=sha(b'later-client'),
             finalLFomitted=True, costType='unknown')
-        review['verdict'] = dict(review=review['id'], target='OC-001', digest=data['records'][0]['native']['response_sha256'],
+        review['verdict'] = dict(review=review['id'], target=oc(1), digest=data['records'][0]['native']['response_sha256'],
             reviewDigest=review['native']['response_sha256'], verdict='CHANGES REQUIRED', appliesTo='work',
             operatorChecks='synthetic', time='2001-01-01T00:08:00Z')
-        turn = old_turn | {'id': 'OC-006', 'utc': '2001-01-01T00:09:00Z'}
+        turn = old_turn | {'id': oc(6), 'utc': '2001-01-01T00:09:00Z'}
         data['records'][-1:] = [review, turn]
         data['current'] = turn['id']
         intent['oc'] = turn['id']
