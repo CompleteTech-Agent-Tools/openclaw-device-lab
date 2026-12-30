@@ -1,5 +1,6 @@
 """All captures, clocks, machines and out-of-band pins in this file are synthetic."""
 from copy import deepcopy
+from fractions import Fraction
 import json
 from pathlib import Path
 import subprocess
@@ -184,12 +185,108 @@ class PairTests(unittest.TestCase):
                 p = fixture(); p['candidate']['run']['result'].update(occupied_ns=occupied, time_error_ns=error)
                 v = verify(p); self.assertEqual((v['decision'], v['reasons']), ('keep_incumbent', [reason]))
 
+    def test_exact_uncertainty_boundary_with_independent_nonzero_errors(self):
+        p = fixture()
+        base = p['baseline']['result']
+        cand = p['candidate']['run']['result']
+        base['time_error_ns'] = 7
+        cand['time_error_ns'] = 11
+        base['occupied_ns'] = 2*SECOND
+        cand['occupied_ns'] = 2*SECOND - 18
+        p['candidate']['baseline_sha256'] = digest(p['baseline'])
+
+        result = verify(p)
+        lower = Fraction(*result['metrics']['candidate']['rate_lower'])
+        upper = Fraction(*result['metrics']['baseline']['rate_upper'])
+        self.assertEqual(lower, upper)
+        self.assertEqual((result['decision'], result['reasons']),
+                         ('keep_incumbent', ['gain_within_uncertainty']))
+
+        cand['occupied_ns'] -= 1
+        improved = verify(p)
+        self.assertGreater(Fraction(*improved['metrics']['candidate']['rate_lower']),
+                           Fraction(*improved['metrics']['baseline']['rate_upper']))
+        self.assertEqual((improved['decision'], improved['reasons']),
+                         ('prefer_candidate', ['bounded_correct_work_gain']))
+
+        cand['occupied_ns'] = 2*SECOND - 17
+        regressed = verify(p)
+        self.assertLess(Fraction(*regressed['metrics']['candidate']['rate_lower']),
+                        Fraction(*regressed['metrics']['baseline']['rate_upper']))
+        self.assertEqual((regressed['decision'], regressed['reasons']),
+                         ('keep_incumbent', ['gain_within_uncertainty']))
+
+    def test_uncertainty_caps_per_arm_and_negative_control_occupies_time(self):
+        # The negative control is the slowest sample in both lanes. It earns no
+        # useful work, while its latency still has to fit the contract.
+        for lane in ('baseline', 'candidate'):
+            for boundary, passes, reason in ((0, True, ''), (1, False, 'latency_limit')):
+                with self.subTest(lane=lane, boundary=boundary):
+                    p = fixture()
+                    row = p['baseline'] if lane == 'baseline' else p['candidate']['run']
+                    result = row['result']
+                    result['occupied_ns'] = 3*SECOND
+                    result['time_error_ns'] = 2 if lane == 'baseline' else 3
+                    result['samples'][0]['latency_ns'] = SECOND - result['time_error_ns'] - 1
+                    result['samples'][1]['latency_ns'] = SECOND - result['time_error_ns']
+                    result['samples'][1]['latency_ns'] += boundary
+                    p['contract']['max_latency_ns'] = SECOND
+                    p['capability']['contract_sha256'] = digest(p['contract'])
+                    for run in (p['baseline'], p['candidate']['run']):
+                        run['contract_sha256'] = digest(p['contract'])
+                        run['capability_sha256'] = digest(p['capability'])
+                    p['candidate']['baseline_sha256'] = digest(p['baseline'])
+                    v = verify(p)
+                    if passes:
+                        self.assertNotEqual(v['decision'], 'hold')
+                        self.assertEqual(v['metrics'][lane]['verified_positive'], 1)
+                        self.assertEqual(v['metrics'][lane]['negative_failures'], 0)
+                        self.assertEqual(v['metrics'][lane]['samples'], 2)
+                        self.assertEqual(Fraction(*v['metrics'][lane]['vu_per_min_ratio']),
+                                         Fraction(60*SECOND, result['occupied_ns']))
+                    else:
+                        decision = 'hold' if lane == 'baseline' else 'reject_candidate'
+                        self.assertEqual((v['decision'], v['reasons']),
+                                         (decision, [lane + '_' + reason]))
+
+    def test_occupied_time_error_cap_per_arm(self):
+        for lane in ('baseline', 'candidate'):
+            for boundary, fails in ((0, False), (1, True)):
+                with self.subTest(lane=lane, boundary=boundary):
+                    p = fixture(occupied_limit=4*SECOND)
+                    row = p['baseline'] if lane == 'baseline' else p['candidate']['run']
+                    result = row['result']
+                    error = 2 if lane == 'baseline' else 3
+                    result['time_error_ns'] = error
+                    result['occupied_ns'] = 4*SECOND - error + boundary
+                    p['capability']['contract_sha256'] = digest(p['contract'])
+                    for run in (p['baseline'], p['candidate']['run']):
+                        run['contract_sha256'] = digest(p['contract'])
+                        run['capability_sha256'] = digest(p['capability'])
+                    p['candidate']['baseline_sha256'] = digest(p['baseline'])
+                    v = verify(p)
+                    if fails:
+                        decision = 'hold' if lane == 'baseline' else 'reject_candidate'
+                        self.assertEqual((v['decision'], v['reasons']),
+                                         (decision, [lane + '_resource_limit']))
+                    else:
+                        self.assertNotEqual(v['decision'], 'hold')
+                        self.assertEqual(v['metrics'][lane]['occupied_ns'], result['occupied_ns'])
+                        self.assertEqual(v['metrics'][lane]['verified_positive'], 1)
+                        self.assertEqual(v['metrics'][lane]['negative_failures'], 0)
+                        self.assertEqual(v['metrics'][lane]['samples'], 2)
+                        self.assertEqual(Fraction(*v['metrics'][lane]['vu_per_min_ratio']),
+                                         Fraction(60*SECOND, result['occupied_ns']))
+
     def test_one_tick_gain_above_float_resolution_remains_exact(self):
         p = fixture(occupied_limit=2**63+1)
         p['baseline']['result']['occupied_ns'] = 2**63+1
         p['candidate']['baseline_sha256'] = digest(p['baseline'])
         p['candidate']['run']['result']['occupied_ns'] = 2**63
-        self.assertEqual(verify(p)['decision'], 'prefer_candidate')
+        result = verify(p)
+        self.assertEqual(result['decision'], 'prefer_candidate')
+        self.assertEqual(result['benchmark_admissibility'], 'fixture_only')
+        self.assertEqual((result['action'], result['device_authority']), ('none', 'none'))
 
     def test_impossible_accounting_does_not_produce_a_rate(self):
         for change in ({'occupied_ns': 1}, {'time_error_ns': SECOND}):
