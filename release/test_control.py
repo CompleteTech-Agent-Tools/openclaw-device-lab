@@ -63,8 +63,64 @@ class HistoricalIdentity(unittest.TestCase):
         with patch.object(evidence, 'now', return_value=datetime(2000, 1, 1, 0, 3, tzinfo=UTC)):
             evidence.identity(*fixture, accepted=datetime(2000, 1, 1, 0, 0, tzinfo=UTC))
 
+    def set_destination_name(self, fixture, full_name, organization=None):
+        dest, ready, intent, _turn = fixture
+        current = dest['current']
+        current['full_name'] = full_name
+        url = 'https://github.com/' + full_name + '.git' if type(full_name) is str else full_name
+        current['clone_url'] = current['intendedFetch'] = current['intendedPush'] = url
+        dest['preserved']['full_name'] = full_name + '-2' if type(full_name) is str else full_name
+        if organization is not None:
+            dest['organization'] = organization
+        ready['destination'] = copy.deepcopy(current)
+        intent['recheck']['destination'] = copy.deepcopy(current)
+
     def test_accepts_exact_120_seconds(self):
         self.audit(self.fixture())
+
+    def test_destination_identity_names_must_have_safe_two_component_shape(self):
+        malformed = (
+            None, 7, [], {}, '', '   ',
+            'empty', 'synthetic-example/', '/empty', 'synthetic-example//empty',
+            'synthetic-example/empty/extra', '../empty', './empty',
+            'synthetic-example/..', 'synthetic-example/.',
+            'synthetic\\example/empty', 'synthetic-example\\empty',
+            'synthetic-example/empty?query', 'synthetic-example/empty#fragment',
+            ' synthetic-example/empty', 'synthetic-example/empty ',
+            'synthetic-example /empty', 'synthetic-example/ empty',
+        )
+        for full_name in malformed:
+            fixture = self.fixture()
+            self.set_destination_name(fixture, full_name)
+            with self.subTest(full_name=type(full_name).__name__), \
+                    self.assertRaises(Hold) as caught:
+                self.audit(fixture)
+            self.assertEqual(str(caught.exception), 'invalid evidence')
+
+    def test_organization_must_be_printable_nonblank_text_and_match_owner(self):
+        for organization in (None, 7, [], {}, '', '   ', 'synthetic\nexample',
+                             'synthetic-example/other', 'other-org'):
+            fixture = self.fixture()
+            fixture[0]['organization'] = organization
+            with self.subTest(organization=type(organization).__name__), \
+                    self.assertRaises(Hold) as caught:
+                self.audit(fixture)
+            self.assertEqual(str(caught.exception), 'invalid evidence')
+
+    def test_destination_identity_accepts_valid_punctuation(self):
+        fixture = self.fixture()
+        self.set_destination_name(fixture, 'synthetic_org.example/repo-name.git',
+                                  'synthetic_org.example')
+        self.audit(fixture)
+
+    def test_malformed_destination_identity_hold_is_sanitized(self):
+        bad_name = 'hidden-name?query#fragment'
+        fixture = self.fixture()
+        self.set_destination_name(fixture, 'synthetic-example/' + bad_name)
+        with self.assertRaises(Hold) as caught:
+            self.audit(fixture)
+        self.assertEqual(str(caught.exception), 'invalid evidence')
+        self.assertNotIn(bad_name, str(caught.exception))
 
     def test_blank_destination_claims_are_checked_independently(self):
         # Keep the ready and intent recheck byte-identical to the current
