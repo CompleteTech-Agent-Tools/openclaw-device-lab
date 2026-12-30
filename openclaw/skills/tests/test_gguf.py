@@ -336,6 +336,24 @@ class GGUFTests(unittest.TestCase):
         self.assertEqual(len(FakeLlama.instances), 1)
         self.assertEqual(FakeLlama.instances[0].close_count, 1)
 
+    def test_vocabulary_change_during_final_option_readback_is_rejected(self):
+        FakeLlama.instances = []
+        FakeLlama.evaluated = []
+
+        def install_mutating_n_ctx(model, count):
+            def change_vocabulary_during_readback():
+                model.n_vocab = lambda: 5
+                return model.context_params.n_ctx
+
+            model.n_ctx = change_vocabulary_during_readback
+
+        FakeLlama.phase_mutations = {'eval': install_mutating_n_ctx}
+        with self.assertRaisesRegex(gguf.GGUFError, '^invalid_vocabulary$'):
+            self.measure()
+        self.assertEqual(FakeLlama.evaluated, [(0, 1)])
+        self.assertEqual(len(FakeLlama.instances), 1)
+        self.assertEqual(FakeLlama.instances[0].close_count, 1)
+
     def test_zero_and_last_valid_effective_tokens_can_win(self):
         for expected in (0, 3):
             with self.subTest(expected=expected):

@@ -254,6 +254,7 @@ def measure(manifest, config, split, seed):
             _check_vocabulary(model, vocab)
             _validate_effective_options(model, config)
             _need(_readback_integer(model.n_tokens, len(tokens)), 'unsupported_options')
+            _check_vocabulary(model, vocab)
             scores = model.scores[len(tokens) - 1]
             _need(not isinstance(scores, (str, bytes, bytearray, Mapping)), 'unsupported_options')
             try:
