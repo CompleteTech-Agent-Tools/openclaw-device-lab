@@ -460,13 +460,63 @@ class ProjectionTests(Synthetic):
 
     def test_missing_raw_evidence_is_not_a_zero(self):
         f = self.new('live')
-        f.complete()
-        r = f.review()
-        (f.path / 'raw' / h('basis')).unlink()
+        shared_basis = b'synthetic private basis shared by two attempts'
+        alternative_basis = b'synthetic private basis for unrelated alternative'
+        shared_key = f.j.put_raw(shared_basis)
+        alternative_key = f.j.put_raw(alternative_basis)
+        f.complete(result={**f.result(peak_bytes=400, occupied_ns=2_000_000_000),
+                           'basis': shared_key})
+        f.complete(result={**f.result(peak_bytes=600, occupied_ns=3_000_000_000),
+                           'basis': shared_key})
+        f.complete(result={**f.result(peak_bytes=800, occupied_ns=4_000_000_000),
+                           'basis': alternative_key})
+        review = f.review()
+        tip = f.j.verify()
+        before = f.j.project(review)
+        before_view = json.loads(before)
+        self.assertEqual(before_view['confirmed_frontier'], [1])
+        self.assertEqual([r['ordinal'] for r in before_view['history']], [1, 2, 3])
+        self.assertNotIn(shared_basis, before)
+        self.assertNotIn(alternative_basis, before)
+        self.assertNotIn(shared_key.encode(), before)
+        self.assertNotIn(alternative_key.encode(), before)
+
+        (f.path / 'raw' / shared_key).unlink()
+        reopened = Journal(f.base, 'live')
         with self.assertRaises(IntegrityError):
-            f.j.verify()
-        self.assertTrue(f.row(r)['missing_raw'])
-        self.assertEqual(f.view(r)['confirmed_frontier'], [])
+            reopened.verify()
+        missing = json.loads(reopened.project(review))
+        self.assertEqual([r['missing_raw'] for r in missing['history']], [True, True, False])
+        self.assertEqual([r['eligible'] for r in missing['history']], [False, False, True])
+        self.assertEqual([r['ordinal'] for r in missing['history']], [1, 2, 3])
+        self.assertEqual(missing['confirmed_frontier'], [3])
+        self.assertEqual([(r['occupied_ns'], r['peak_bytes']) for r in missing['history']],
+                         [(2_000_000_000, 400), (3_000_000_000, 600),
+                          (4_000_000_000, 800)])
+        missing_bytes = reopened.project(review)
+        self.assertNotIn(shared_basis, missing_bytes)
+        self.assertNotIn(shared_key.encode(), missing_bytes)
+
+        self.assertEqual(reopened.put_raw(shared_basis), shared_key)
+        self.assertEqual(reopened.verify(), tip)
+        self.assertEqual(reopened.project(review), before)
+        restored = json.loads(reopened.project(review))
+        self.assertEqual([r['ordinal'] for r in restored['history']], [1, 2, 3])
+
+        # A damaged object at the committed content address blocks projection.
+        raw_path = f.path / 'raw' / shared_key
+        raw_path.write_bytes(b'corrupt replacement')
+        with self.assertRaises(IntegrityError):
+            reopened.project(review)
+        raw_path.unlink()
+        self.assertEqual(reopened.put_raw(shared_basis), shared_key)
+
+        revoked = replace(review, revoked=frozenset([shared_key]))
+        revoked_view = json.loads(reopened.project(revoked))
+        self.assertEqual([r['revoked'] for r in revoked_view['history']], [True, True, False])
+        self.assertEqual([r['eligible'] for r in revoked_view['history']], [False, False, True])
+        self.assertEqual(revoked_view['confirmed_frontier'], [3])
+        self.assertNotIn(shared_key.encode(), reopened.project(revoked))
 
     def test_unconfirmed_unfinished_and_revoked_points(self):
         f = self.new('live')
