@@ -160,6 +160,84 @@ os._exit(73)'''
             self.assertEqual(log.records[review]['verdict'], v)
             log.compare(self.data, self.pin)
 
+    def test_correction_cannot_precede_bound_decision_and_cycles_replay(self):
+        def at(tag, timestamp):
+            body = request(tag)
+            body['utc'] = timestamp
+            return body
+
+        def result_at(tag, timestamp, *, reviewer=False):
+            body = outcome(tag, reviewer=reviewer)
+            body['native']['start'] = timestamp
+            body['native']['end'] = timestamp
+            return body
+
+        child = self.append('reserve', at('chronology-child', '2001-01-01T00:00:01Z') |
+                            {'kind': 'child', 'parentOC': number(3)})
+        self.append('outcome', dict(id=child, value=result_at('chronology-child',
+                                                               '2001-01-01T00:00:02Z')))
+        review = self.append('reserve', at('chronology-review', '2001-01-01T00:00:03Z') |
+                             {'kind': 'review', 'parentOC': child,
+                              'actor': 'reviewer', 'model': 'other', 'plan': 'Z91'})
+        self.append('outcome', dict(id=review, value=result_at('chronology-review',
+                                                               '2001-01-01T00:00:04Z', reviewer=True)))
+        verdict = dict(target=child, digest=h('chronology-child:response'), review=review,
+                       reviewDigest=h('chronology-review:response'), verdict='CHANGES REQUIRED',
+                       appliesTo='Z90', operatorChecks='synthetic', time='2001-01-01T00:00:05Z')
+        self.append('decision', dict(id=review, value=verdict))
+
+        # Rejected reservation must leave both the durable checkpoint and allocation
+        # sequence untouched. Equality with the bound decision time is permitted.
+        checkpoint = self.head
+        early = at('chronology-early', '2001-01-01T00:00:04Z') | {
+            'kind': 'correction', 'parentOC': review}
+        with self.assertRaises(Hold):
+            self.append('reserve', early)
+        self.assertEqual(self.head, checkpoint)
+        first_fix = self.append('reserve', at('chronology-equal', '2001-01-01T00:00:05Z') |
+                                {'kind': 'correction', 'parentOC': review})
+        self.assertEqual(first_fix, number(6))
+        self.append('outcome', dict(id=first_fix, value=result_at('chronology-equal',
+                                                                   '2001-01-01T00:00:06Z')))
+
+        # A second completed review cycle can bind its own later decision time.
+        review2 = self.append('reserve', at('chronology-review-2', '2001-01-01T00:00:07Z') |
+                              {'kind': 'review', 'parentOC': first_fix,
+                               'actor': 'reviewer', 'model': 'other', 'plan': 'Z91'})
+        self.append('outcome', dict(id=review2, value=result_at('chronology-review-2',
+                                                                 '2001-01-01T00:00:08Z', reviewer=True)))
+        verdict2 = dict(target=first_fix, digest=h('chronology-equal:response'), review=review2,
+                        reviewDigest=h('chronology-review-2:response'), verdict='CHANGES REQUIRED',
+                        appliesTo='Z90', operatorChecks='synthetic', time='2001-01-01T00:00:09Z')
+        self.append('decision', dict(id=review2, value=verdict2))
+        later_fix = self.append('reserve', at('chronology-later', '2001-01-01T00:00:10Z') |
+                                {'kind': 'correction', 'parentOC': review2})
+        self.assertEqual(later_fix, number(8))
+        with journal(self.db, head=self.head) as log:
+            self.assertEqual(log.records[later_fix]['parentOC'], review2)
+
+    def test_legacy_inferred_correction_import_checks_decision_time(self):
+        child = request('legacy-child') | {'id': number(1), 'utc': '2001-01-01T00:00:01Z'}
+        child.update(outcome('legacy-child'))
+        child['native']['start'] = child['native']['end'] = '2001-01-01T00:00:02Z'
+        review = request('legacy-review') | {
+            'id': number(2), 'parentOC': number(1), 'actor': 'reviewer', 'model': 'other',
+            'plan': 'Z91', 'utc': '2001-01-01T00:00:03Z'}
+        review.update(outcome('legacy-review', reviewer=True))
+        review['native']['start'] = review['native']['end'] = '2001-01-01T00:00:04Z'
+        review['verdict'] = dict(
+            target=number(1), digest=h('legacy-child:response'), review=number(2),
+            reviewDigest=h('legacy-review:response'), verdict='CHANGES REQUIRED',
+            appliesTo='Z90', operatorChecks='synthetic', time='2001-01-01T00:00:06Z')
+        correction = request('legacy-fix') | {
+            'id': number(3), 'parentOC': number(2), 'utc': '2001-01-01T00:00:05Z'}
+        correction.update(outcome('legacy-fix'))
+        data = dict(source='synthetic', prerequisites={}, current=number(3),
+                    records=[child, review, correction])
+        pin = save(self.root / 'legacy-projection', data)
+        with self.assertRaises(Hold), journal(self.root / 'legacy-events', create=True) as log:
+            log.migrate(data, pin)
+
     def test_duplicate_or_switched_outcome_and_invalid_parent(self):
         for tag in ('first', 'switched'):
             body = outcome(tag)
