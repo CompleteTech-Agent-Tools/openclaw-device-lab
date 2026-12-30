@@ -42,7 +42,7 @@ def interrupt(root, blob):
         raise ValueError(stage)
     os._exit(73)
 journal._append_bytes = interrupt
-Journal(sys.argv[2], 'fixture').append(json.load(sys.stdin))
+Journal(sys.argv[2], sys.argv[4] if len(sys.argv) > 4 else 'fixture').append(json.load(sys.stdin))
 '''
 
 # Stop only the fixture writer, after replacement and before syncing the raw name.
@@ -665,6 +665,114 @@ class DurabilityTests(Synthetic):
                 self.assertEqual(f.row()['stage'], 'dispatched')
                 self.assertIsNone(f.row()['outcome'])
                 self.assertIsNone(f.row()['occupied_ns'])
+
+    def test_interrupted_grade_correction_recovers_once_and_replaces_review(self):
+        for stage in ('prepared', 'partial', 'synced', 'published'):
+            with self.subTest(stage=stage):
+                f = self.new('live')
+                f.complete()
+                old_grade = f.hashes['grade']
+                old_confirmation = f.hashes['confirmation']
+                old_disposition = f.hashes['next_decision']
+                event = f.event('correction', {
+                    'reason': 'synthetic-regrade', 'supersedes': old_grade,
+                    'grade': grade(verified_positive=4, proof=h('corrected')),
+                })
+
+                if stage == 'published':
+                    # The final tip rename is visible, but its directory sync
+                    # fails before append can acknowledge it.
+                    fsync = os.fsync
+                    root_syncs = 0
+
+                    def fail_final_tip_sync(fd):
+                        nonlocal root_syncs
+                        if os.path.samestat(os.fstat(fd), f.path.stat()):
+                            root_syncs += 1
+                            if root_syncs == 2:
+                                raise OSError(errno.EIO, 'synthetic correction tip sync failure')
+                        fsync(fd)
+
+                    with patch.object(os, 'fsync', fail_final_tip_sync), self.assertRaisesRegex(
+                            OSError, 'correction tip sync failure'):
+                        f.j.append(event)
+                    self.assertEqual(root_syncs, 2)
+                else:
+                    self.child(_CRASH, f.base, stage, 'live', stdin=canonical(event), expected=73)
+
+                cold = Journal(f.base, 'live')
+                if stage != 'published':
+                    for operation in (cold.verify, cold.project, lambda: cold.append(event)):
+                        with self.assertRaises(Interrupted):
+                            operation()
+                    recovered = cold.recover()
+                else:
+                    recovered = cold.verify()
+                self.assertEqual(cold.append(event), recovered)
+                corrected = cold.records()
+                self.assertEqual(sum(r['event'] == event for r in corrected), 1)
+                self.assertEqual(corrected[-1]['digest'], recovered)
+
+                f.j = cold
+                f.last = recovered
+                f.n += 1
+                f.hashes['correction'] = recovered
+                row = f.row(f.review())
+                self.assertEqual(row['grade'], 'pass')
+                self.assertEqual(row['verified_positive'], 4)
+                self.assertIsNone(row['next_decision'])
+                self.assertIsNone(row['reported_confirmation'])
+                self.assertFalse(row['eligible'])
+                self.assertNotEqual(old_confirmation, recovered)
+                self.assertNotEqual(old_disposition, recovered)
+
+                # The old confirmation remains in the synthetic allowlist,
+                # but the corrected projection has removed its approval.
+                review_with_old_approval = f.review()
+                self.assertIn(old_confirmation, review_with_old_approval.confirmations)
+                self.assertFalse(f.row(review_with_old_approval)['eligible'])
+
+                f.begin()
+                f.request()
+                lease_tip = f.j.verify()
+                lease_log = (f.path / 'events.jsonl').read_bytes()
+                with self.assertRaisesRegex(Invalid, 'unreconciled lease'):
+                    f.lease()
+                self.assertEqual(f.j.verify(), lease_tip)
+                self.assertEqual((f.path / 'events.jsonl').read_bytes(), lease_log)
+                f.send('after', empty('no_run'))
+                f.close()
+
+                # A stale correction and stale confirmation are rejected
+                # without changing either authoritative journal file.
+                tip = f.j.verify()
+                snapshot = files(f.path)
+                f.arm, f.last = 1, recovered
+                stale_correction = f.event('correction', {
+                    'reason': 'synthetic-stale-regrade', 'supersedes': old_grade,
+                    'grade': grade(proof=h('corrected')),
+                })
+                with self.assertRaises(Invalid):
+                    f.j.append(stale_correction)
+                stale_confirmation = f.event('confirmation', {
+                    'grade': old_grade, 'status': 'confirmed',
+                    'long_run': h('long_run'), 'proof': h('confirm'),
+                })
+                with self.assertRaises(Invalid):
+                    f.j.append(stale_confirmation)
+                self.assertEqual(f.j.verify(), tip)
+                self.assertEqual(files(f.path), snapshot)
+
+                # Complete the corrected attempt with a fresh confirmation
+                # and disposition, then compare warm and cold replay.
+                f.confirm()
+                f.close('retain')
+                final_tip = f.j.verify()
+                reopened = Journal(f.base, 'live')
+                self.assertEqual(reopened.verify(), final_tip)
+                self.assertEqual(reopened.records(), f.j.records())
+                self.assertEqual(reopened.project(f.review()), f.j.project(f.review()))
+                self.assertEqual(reopened.project(), f.j.project())
 
     def test_damaged_prepared_record_with_empty_tail_is_integrity_failure(self):
         # Each mutation is made after a real durable prepare and before any
