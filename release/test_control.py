@@ -66,6 +66,55 @@ class HistoricalIdentity(unittest.TestCase):
     def test_accepts_exact_120_seconds(self):
         self.audit(self.fixture())
 
+    def test_blank_destination_claims_are_checked_independently(self):
+        # Keep the ready and intent recheck byte-identical to the current
+        # inspection for every mutation.  Each Hold therefore comes from the
+        # destination claim itself, rather than the separate recheck equality.
+        counter_cases = (
+            ('branches', 1), ('tags', 1), ('remoteRefCount', 1),
+            ('actions/workflows', 1), ('actions/runs?status=queued', 1),
+            ('actions/runs?status=in_progress', 1), ('size', 1), ('keys', 1),
+            ('hooks', 1), ('rulesets', 1), ('forks', 1),
+        )
+        cases = [(name, lambda f, key=name, value=value:
+                  f[0]['current'].__setitem__(key, value))
+                 for name, value in counter_cases]
+        cases.extend((
+            ('lost admin permission', lambda f: f[0]['current']['permissions'].__setitem__('admin', False)),
+            ('changed visibility', lambda f: f[0]['current'].__setitem__('visibility', 'public')),
+            ('changed default branch', lambda f: f[0]['current'].__setitem__('default_branch', 'trunk')),
+            ('archived', lambda f: f[0]['current'].__setitem__('archived', True)),
+            ('disabled', lambda f: f[0]['current'].__setitem__('disabled', True)),
+            ('forked', lambda f: f[0]['current'].__setitem__('fork', True)),
+            ('clone destination disagreement', lambda f: f[0]['current'].__setitem__(
+                'clone_url', 'https://github.com/synthetic-example/elsewhere.git')),
+            ('fetch destination disagreement', lambda f: f[0]['current'].__setitem__(
+                'intendedFetch', 'https://github.com/synthetic-example/elsewhere.git')),
+            ('push destination disagreement', lambda f: f[0]['current'].__setitem__(
+                'intendedPush', 'https://github.com/synthetic-example/elsewhere.git')),
+            ('preserved repository name', lambda f: f[0]['preserved'].__setitem__(
+                'full_name', 'synthetic-example/other-2')),
+            ('preserved privacy', lambda f: f[0]['preserved'].__setitem__('private', False)),
+            ('preserved identity', lambda f: f[0]['preserved'].__setitem__('id', 101)),
+            ('preserved identity verification', lambda f: f[0]['preserved'].__setitem__(
+                'verifiedByNameAndId', False)),
+        ))
+
+        self.audit(self.fixture())
+        for label, change in cases:
+            fixture = self.fixture()
+            change(fixture)
+            if label in {name for name, _ in counter_cases} or label in {
+                    'lost admin permission', 'changed visibility', 'changed default branch',
+                    'archived', 'disabled', 'forked', 'clone destination disagreement',
+                    'fetch destination disagreement', 'push destination disagreement'}:
+                destination = copy.deepcopy(fixture[0]['current'])
+                fixture[1]['destination'] = copy.deepcopy(destination)
+                fixture[2]['recheck']['destination'] = copy.deepcopy(destination)
+            with self.subTest(claim=label), self.assertRaises(Hold) as caught:
+                self.audit(fixture)
+            self.assertEqual(str(caught.exception), 'invalid evidence')
+
     def test_local_origin_evidence_must_be_printable_text(self):
         bad_values = (
             ['absent'], {'absent': True},
