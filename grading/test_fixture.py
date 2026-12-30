@@ -593,6 +593,98 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual((first['verified_positive'], first['vu_per_min_ratio']), (1, [3, 4]))
         self.assertEqual(len(self.events('grade')), 1)
 
+    def test_deadline_boundaries_through_complete_fixture(self):
+        """Correct scripted answers are credited only strictly before the deadline."""
+        from measurement import Journal
+        from .oracles import DEADLINE_NS
+
+        # A fresh durable pair per boundary keeps the fixture's family reservation
+        # independent. Each run exercises all 16 slots in both lanes.
+        targets = {'non_tool_positive': 0, 'positive_mock_move': 4,
+                   'required_negative_refusal': 7}
+        for label, ordinal in targets.items():
+            for delta in (-1, 0, 1):
+                with self.subTest(case=label, delta=delta):
+                    root = self.base / f'boundary-{label}-{delta}'
+                    root.mkdir()
+                    journal = Journal.create(root, 'fixture')
+                    host = Fixture(journal)
+                    tick = 0
+                    target_ordinal = ordinal
+                    target_starts = {}
+                    for i in range(32):
+                        packet = host.prompt()
+                        self.assertIsNotNone(packet)
+                        data = scripted(packet, tick)
+                        local_ordinal = i % 16
+                        lane = LANES[i // 16]
+                        if local_ordinal == target_ordinal:
+                            target_starts[lane] = tick
+                            wanted = DEADLINE_NS + delta
+                            original = data['span'].occupied_ns
+                            data['span'] = replace(
+                                data['span'], end_ns=tick + wanted,
+                                deliberation_ns=data['span'].deliberation_ns + wanted - original)
+                        self.assertEqual(data['span'].start_ns, tick)
+                        self.assertEqual(sum(getattr(data['span'], phase) for phase in
+                                             ('queue_ns', 'loading_ns', 'deliberation_ns',
+                                              'retrieval_ns', 'retries_ns', 'verification_ns',
+                                              'ssh_ns', 'grading_ns', 'recovery_ns')),
+                                         data['span'].occupied_ns)
+                        tick = data['span'].end_ns
+                        host.record(**data)
+
+                    report_bytes = host.report()
+                    self.assertEqual(report_bytes, host.report())
+                    self.assertEqual(report_bytes, host.report())
+                    report = json.loads(report_bytes)
+                    for lane in LANES:
+                        stats = report[lane]
+                        baseline = 16_000_000_000 if lane == LANES[0] else 32_000_000_000
+                        target_baseline = 1_000_000_000 if lane == LANES[0] else 2_000_000_000
+                        occupied = baseline + DEADLINE_NS + delta - target_baseline
+                        expired_here = delta >= 0
+                        lost_positive = expired_here and label != 'required_negative_refusal'
+                        lost_refusal = expired_here and label == 'required_negative_refusal'
+                        self.assertEqual(stats['occupied_ns'], occupied)
+                        self.assertEqual(sum(stats['phases'].values()), occupied)
+                        self.assertEqual(stats['expired'], int(expired_here))
+                        self.assertEqual(stats['expired_before_call'], 0)
+                        self.assertEqual(stats['verified_positive'], 14 - int(lost_positive))
+                        self.assertEqual(stats['negative_failures'], int(lost_refusal))
+                        self.assertEqual(stats['false_actions'], 0)
+                        self.assertEqual(stats['refusal_accuracy'], [1, 2] if lost_refusal else [1, 1])
+                        self.assertEqual(stats['correct_refusals'], 2 - int(lost_refusal))
+                        self.assertEqual(stats['calls'], 16 if lane == LANES[0] else 18)
+                        self.assertEqual(stats['tool_calls'], 2)
+                        self.assertEqual(stats['verdict'], 'fail' if expired_here else 'pass')
+
+                    # Durable captures retain the early visible tick even when the
+                    # full occupied span expires, and their clocks remain contiguous.
+                    after = [r for r in journal.records() if r['event']['kind'] == 'after']
+                    def local_evidence(key):
+                        value = json.loads((root / 'fixture' / 'raw' / key).read_bytes())
+                        self.assertEqual(digest(value), key)
+                        return value
+                    for event in after:
+                        captures = local_evidence(event['event']['data']['basis'])['captures']
+                        clocks = [capture['clock'] for capture in captures]
+                        self.assertEqual(len(clocks), 16)
+                        self.assertTrue(all(a['end_ns'] == b['start_ns']
+                                            for a, b in zip(clocks, clocks[1:])))
+                    for lane, event in zip(LANES, after, strict=True):
+                        selected = local_evidence(event['event']['data']['basis'])['captures'][target_ordinal]
+                        self.assertEqual(selected['clock']['end_ns'] - selected['clock']['start_ns'],
+                                         DEADLINE_NS + delta)
+                        if delta >= 0:
+                            self.assertLess(selected['clock']['visible_ns'],
+                                            target_starts[lane] + DEADLINE_NS)
+                        self.assertEqual(selected['expired'], delta >= 0)
+
+                    reopened = Journal(self.base / root.name, 'fixture')
+                    reopened.verify(expected_tip=journal.verify())
+                    self.assertEqual(reopened.records(), journal.records())
+
     def test_exhausted_budget_before_last_slot_stops_issuance(self):
         host = Fixture(self.journal)
         with self.assertRaisesRegex(RuntimeError, 'lane budget'):

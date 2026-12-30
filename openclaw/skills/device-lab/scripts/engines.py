@@ -147,14 +147,24 @@ def _profile_json(raw):
 
 class _CudaPredictor:
     """Collect private ORT node execution evidence and dispose of it on every path."""
-    def __init__(self, session, inputs, np, scratch):
+    def __init__(self, session, inputs, np, scratch, memory='default', profile_prefix=None):
         self.session, self.inputs, self.np, self.scratch = session, inputs, np, scratch
+        self.memory_optimized = memory == 'optimized'
+        self.profile_prefix = profile_prefix
         self.runs = 0
 
     def _check(self):
         _need(self.session.get_providers() == ['CUDAExecutionProvider', 'CPUExecutionProvider'], 'provider_drift')
         options = self.session.get_provider_options()
         _need(options.get('CUDAExecutionProvider', {}).get('device_id') == '0', 'provider_drift')
+        actual = self.session.get_session_options()
+        _need(type(actual.enable_mem_pattern) is bool and actual.enable_mem_pattern is self.memory_optimized and
+              type(actual.enable_cpu_mem_arena) is bool and actual.enable_cpu_mem_arena is self.memory_optimized and
+              type(actual.intra_op_num_threads) is int and actual.intra_op_num_threads == 1 and
+              type(actual.inter_op_num_threads) is int and actual.inter_op_num_threads == 1 and
+              type(actual.enable_profiling) is bool and actual.enable_profiling is True and
+              actual.profile_file_prefix == self.profile_prefix and
+              actual.get_session_config_entry('session.disable_cpu_ep_fallback') == '1', 'profile_mismatch')
 
     def __call__(self, ids, mask):
         feed = {'input_ids': self.np.asarray([ids], dtype=self.np.int64),
@@ -257,22 +267,28 @@ def _open(engine, raw, memory):
                 if scratch is not None:
                     scratch.cleanup()
                 raise
-            actual = session.get_session_options()
-            _need(type(actual.enable_mem_pattern) is bool and
-                  actual.enable_mem_pattern is (memory == 'optimized') and
-                  type(actual.enable_cpu_mem_arena) is bool and
-                  actual.enable_cpu_mem_arena is (memory == 'optimized') and
-                  type(actual.intra_op_num_threads) is int and actual.intra_op_num_threads == 1 and
-                  type(actual.inter_op_num_threads) is int and actual.inter_op_num_threads == 1,
-                  'profile_mismatch')
-            if cuda:
-                try:
+            def check_ort_state():
+                expected_providers = (['CUDAExecutionProvider', 'CPUExecutionProvider'] if cuda
+                                      else ['CPUExecutionProvider'])
+                _need(session.get_providers() == expected_providers, 'provider_drift')
+                if cuda:
+                    _need(session.get_provider_options().get('CUDAExecutionProvider', {}).get('device_id') == '0',
+                          'provider_drift')
+                actual = session.get_session_options()
+                _need(type(actual.enable_mem_pattern) is bool and
+                      actual.enable_mem_pattern is (memory == 'optimized') and
+                      type(actual.enable_cpu_mem_arena) is bool and
+                      actual.enable_cpu_mem_arena is (memory == 'optimized') and
+                      type(actual.intra_op_num_threads) is int and actual.intra_op_num_threads == 1 and
+                      type(actual.inter_op_num_threads) is int and actual.inter_op_num_threads == 1,
+                      'profile_mismatch')
+                if cuda:
                     _need(type(actual.enable_profiling) is bool and actual.enable_profiling is True and
                           actual.profile_file_prefix == options.profile_file_prefix and
-                          actual.get_session_config_entry('session.disable_cpu_ep_fallback') == '1', 'profile_mismatch')
-                except Exception:
-                    scratch.cleanup()
-                    raise
+                          actual.get_session_config_entry('session.disable_cpu_ep_fallback') == '1',
+                          'profile_mismatch')
+
+            check_ort_state()
             inputs = session.get_inputs()
             input_names = [i.name for i in inputs]
             _need(len(input_names) in (2, 3) and all(type(name) is str for name in input_names) and
@@ -283,14 +299,14 @@ def _open(engine, raw, memory):
                   'unsupported_model')
             _need(len(session.get_outputs()) == 1, 'unsupported_model')
             if cuda:
-                return _CudaPredictor(session, inputs, np, scratch)
+                return _CudaPredictor(session, inputs, np, scratch, memory, options.profile_file_prefix)
             def predict(ids, mask):
                 feed = {'input_ids': np.asarray([ids], dtype=np.int64), 'attention_mask': np.asarray([mask], dtype=np.int64)}
                 if len(inputs) == 3:
                     feed['token_type_ids'] = np.zeros((1, len(ids)), dtype=np.int64)
-                _need(session.get_providers() == ['CPUExecutionProvider'], 'provider_drift')
+                check_ort_state()
                 result = session.run(None, feed)
-                _need(session.get_providers() == ['CPUExecutionProvider'], 'provider_drift')
+                check_ort_state()
                 return _single_ort_output(result)
             return predict
         _need(memory == 'default', 'unsupported_profile')
@@ -298,11 +314,12 @@ def _open(engine, raw, memory):
         core = ov.Core()
         model = core.read_model(model=raw)
         compiled = core.compile_model(model, 'CPU', {'INFERENCE_NUM_THREADS': '1'})
-        devices = compiled.get_property('EXECUTION_DEVICES')
-        _need(list(devices) == ['CPU'], 'provider_drift')
-        threads = compiled.get_property('INFERENCE_NUM_THREADS')
-        _need((type(threads) is int and threads == 1) or
-              (type(threads) is str and threads == '1'), 'profile_mismatch')
+        def check_openvino_state():
+            _need(list(compiled.get_property('EXECUTION_DEVICES')) == ['CPU'], 'provider_drift')
+            threads = compiled.get_property('INFERENCE_NUM_THREADS')
+            _need((type(threads) is int and threads == 1) or
+                  (type(threads) is str and threads == '1'), 'profile_mismatch')
+        check_openvino_state()
         inputs = list(compiled.inputs)
         input_names = [p.get_any_name() for p in inputs]
         _need(len(input_names) in (2, 3) and all(type(name) is str for name in input_names) and
@@ -317,9 +334,9 @@ def _open(engine, raw, memory):
             feed = {'input_ids': np.asarray([ids], dtype=np.int64), 'attention_mask': np.asarray([mask], dtype=np.int64)}
             if len(inputs) == 3:
                 feed['token_type_ids'] = np.zeros((1, len(ids)), dtype=np.int64)
-            _need(list(compiled.get_property('EXECUTION_DEVICES')) == ['CPU'], 'provider_drift')
+            check_openvino_state()
             result = compiled(feed)
-            _need(list(compiled.get_property('EXECUTION_DEVICES')) == ['CPU'], 'provider_drift')
+            check_openvino_state()
             return result[compiled.output(0)]
         return predict
     except EngineError:
