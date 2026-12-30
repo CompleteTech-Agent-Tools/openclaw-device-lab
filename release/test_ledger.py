@@ -270,21 +270,83 @@ os._exit(73)'''
             self.append('outcome', dict(id=number(3), value=bad))
 
     def test_child_review_rejection_correction_and_decision_are_distinct(self):
-        child = self.append('reserve', request('child', 'child', number(3)))
-        self.append('outcome', dict(id=child, value=outcome('child')))
-        review = self.append('reserve', request('check', 'review', child))
-        self.append('outcome', dict(id=review, value=outcome('check', reviewer=True)))
-        v = dict(target=child, digest=h('child:response'), review=review, reviewDigest=h('check:response'),
-                 verdict='CHANGES REQUIRED', appliesTo='Z90', operatorChecks='synthetic', time=WHEN)
+        def at(tag, plan):
+            return request(tag) | {'plan': plan}
+
+        def complete_target(tag, plan):
+            target = self.append('reserve', at(tag, plan))
+            self.append('outcome', dict(id=target, value=outcome(tag)))
+            return target
+
+        def complete_review(tag, target, plan):
+            review = self.append('reserve', request(tag, 'review', target) | {'plan': plan})
+            self.append('outcome', dict(id=review, value=outcome(tag, reviewer=True)))
+            return review
+
+        first = complete_target('decision-first', 'Z90')
+        sibling = complete_target('decision-sibling', 'Z92')
+        review = complete_review('decision-review', first, 'Z91')
+        sibling_review = complete_review('sibling-review', sibling, 'Z93')
+        self.assertNotEqual(outcome('decision-first')['native']['response_sha256'],
+                            outcome('decision-sibling')['native']['response_sha256'])
+        self.assertNotEqual(outcome('decision-review', reviewer=True)['native']['response_sha256'],
+                            outcome('sibling-review', reviewer=True)['native']['response_sha256'])
+
+        valid = dict(target=first, digest=h('decision-first:response'), review=review,
+                     reviewDigest=h('decision-review:response'), verdict='CHANGES REQUIRED',
+                     appliesTo='Z90', operatorChecks='synthetic', time=WHEN)
+        invalid = (
+            ('sibling target digest', {'digest': h('decision-sibling:response')}),
+            ('sibling target id', {'target': sibling}),
+            ('sibling review id', {'review': sibling_review}),
+            ('sibling review digest', {'reviewDigest': h('sibling-review:response')}),
+            ('immediate review plan', {'appliesTo': 'Z91'}),
+            ('empty operator checks', {'operatorChecks': ''}),
+            ('decision before completed review', {'time': '1999-01-01T00:00:00Z'}),
+        )
+        for label, change in invalid:
+            with self.subTest(label=label):
+                prior = self.head
+                with self.assertRaises(Hold):
+                    self.append('decision', dict(id=review, value=valid | change))
+                self.assertEqual(self.head, prior)
+                with journal(self.db, head=prior) as log:
+                    self.assertEqual(log.head, prior)
+                    self.assertNotIn('verdict', log.records[review])
+                    log.compare(self.data, self.pin)
+
+        self.append('decision', dict(id=review, value=valid))
+        prior = self.head
         with self.assertRaises(Hold):
-            self.append('decision', dict(id=review, value=v | {'digest': h('other')}))
-        self.append('decision', dict(id=review, value=v))
-        fix = self.append('reserve', request('fix', 'correction', review))
-        self.assertEqual([child, review, fix], list(map(number, (4, 5, 6))))
+            self.append('decision', dict(id=review, value=valid | {'verdict': 'ACCEPT'}))
+        self.assertEqual(self.head, prior)
+        with journal(self.db, head=prior) as log:
+            self.assertEqual(log.records[review]['verdict'], valid)
+            log.compare(self.data, self.pin)
+
+        fix = self.append('reserve', request('fix', 'correction', review) | {'plan': 'Z94'})
+        self.assertEqual([first, sibling, review, sibling_review, fix],
+                         list(map(number, (4, 5, 6, 7, 8))))
+        self.append('outcome', dict(id=fix, value=outcome('fix')))
+        corrected_review = complete_review('correction-review', fix, 'Z95')
+        correction_decision = dict(
+            target=fix, digest=h('fix:response'), review=corrected_review,
+            reviewDigest=h('correction-review:response'), verdict='ACCEPT', appliesTo='Z90',
+            operatorChecks='synthetic correction review', time=WHEN)
+        prior = self.head
         with self.assertRaises(Hold):
-            self.append('decision', dict(id=review, value=v | {'verdict': 'ACCEPT'}))
+            self.append('decision', dict(id=corrected_review,
+                                         value=correction_decision | {'appliesTo': 'Z94'}))
+        self.assertEqual(self.head, prior)
+        with journal(self.db, head=prior) as log:
+            self.assertNotIn('verdict', log.records[corrected_review])
+            log.compare(self.data, self.pin)
+
+        self.append('decision', dict(id=corrected_review, value=correction_decision))
         with journal(self.db, head=self.head) as log:
-            self.assertEqual(log.records[review]['verdict'], v)
+            self.assertEqual(log.records[review]['verdict'], valid)
+            self.assertEqual(log.records[corrected_review]['verdict'], correction_decision)
+            self.assertEqual(log.imported, self.data)
             log.compare(self.data, self.pin)
 
     def test_correction_cannot_precede_bound_decision_and_cycles_replay(self):
