@@ -37,22 +37,93 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(len(packed), size)
             self.assertEqual(model._unpack(packed, precision), weights)
 
-    def test_context_memory_and_split(self):
+    def test_context_memory_uses_selected_prefix_and_resets_per_measurement(self):
         base, _ = model.plan()
-        results = []
-        for context in (16, 32, 64):
-            result = model.measure({**base, 'engine': 'sparse', 'context': context,
-                                    'memory': 'cached', 'batch': 1}, 'baseline', 29)
-            self.assertEqual(result['correct'], result['total'])
-            self.assertGreater(result['details']['cache_hits'], 0)
-            results.append(result['case_digest'])
-        self.assertEqual(len(set(results)), 1)
-        cases = [model._cases(split, 29) for split in ('baseline', 'dev', 'confirm-1', 'confirm-2')]
-        self.assertEqual(len({case['text'] for batch in cases for case in batch}), 4 * model.CASES)
+        shared = ['t0'] * 4 + ['t1'] * 4 + ['t2'] * 8
+        cases = []
+        for label, start, prefix, suffixes in (
+                (0, 0, shared, (['t3'] * 48, ['t4'] * 48,
+                                ['t3'] * 16 + ['t5'] * 32, ['t3'] * 16 + ['t5'] * 32)),
+                (1, 8, ['t8'] * 4 + ['t9'] * 4 + ['t10'] * 8,
+                 (['t11'] * 48, ['t12'] * 48, ['t11'] * 16 + ['t13'] * 32,
+                  ['t11'] * 16 + ['t14'] * 32))):
+            for offset, suffix in enumerate(suffixes):
+                text = ' '.join([*prefix, *suffix, 't' + str(start + offset)])
+                cases.append({'text': text, 'label': label})
+        # Repeat the same cohort so a repeated prefix also appears after the
+        # 32-row batch boundary.
+        cases *= 8
+        weights = model._train()
+        def expected_correct(context):
+            correct = 0
+            for case in cases:
+                features = {}
+                for token in case['text'].split()[:context]:
+                    if token.startswith('t') and token[1:].isdigit():
+                        index = int(token[1:])
+                        features[index] = features.get(index, 0) + 1
+                scores = [sum(weights[c][i] * n for i, n in features.items())
+                          for c in range(model.CLASSES)]
+                correct += max(range(model.CLASSES), key=lambda c: scores[c]) == case['label']
+            return correct
+
+        def visible_prefix_hits(context):
+            prefixes = [tuple(case['text'].split()[:context]) for case in cases]
+            return len(prefixes) - len(set(prefixes))
+
+        def expected_digest():
+            from hashlib import sha256
+            import json
+            return sha256(json.dumps(cases, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+        for engine in ('dense', 'sparse'):
+            for context in (16, 32, 64):
+                for memory in ('cached', 'stream'):
+                    calls = []
+                    original = model._features
+                    def wrapped(text, selected_context):
+                        calls.append((text, selected_context))
+                        return original(text, selected_context)
+                    config = {**base, 'engine': engine, 'context': context,
+                              'memory': memory, 'batch': 32}
+                    with patch.object(model, '_cases', return_value=cases), \
+                         patch.object(model, '_features', side_effect=wrapped):
+                        result = model.measure(config, 'baseline', 17)
+                    expected_hits = visible_prefix_hits(context) if memory == 'cached' else 0
+                    expected_work = len(cases) - expected_hits
+                    self.assertEqual(len(calls), expected_work)
+                    self.assertTrue(all(selected_context == context
+                                        for _, selected_context in calls))
+                    self.assertEqual(result['details']['cache_hits'], expected_hits)
+                    self.assertEqual(result['details']['cache_entries'],
+                                     len(set(tuple(case['text'].split()[:context]) for case in cases))
+                                     if memory == 'cached' else 0)
+                    self.assertEqual(result['correct'], expected_correct(context))
+                    self.assertEqual(result['total'], len(cases))
+                    self.assertEqual(result['case_digest'], expected_digest())
+
+        # Repeating the same configuration starts empty again; changing context
+        # changes the key and does not reuse the preceding measurement's cache.
+        for context in (16, 64, 16):
+            calls = []
+            original = model._features
+            def wrapped(text, selected_context):
+                calls.append(text)
+                return original(text, selected_context)
+            with patch.object(model, '_cases', return_value=cases), \
+                 patch.object(model, '_features', side_effect=wrapped):
+                result = model.measure({**base, 'memory': 'cached', 'context': context,
+                                        'batch': 32}, 'baseline', 17)
+            self.assertEqual(len(calls), len(set(tuple(c['text'].split()[:context])
+                                                  for c in cases)))
+            self.assertEqual(result['details']['cache_hits'], visible_prefix_hits(context))
+
+        splits = [model._cases(split, 29) for split in ('baseline', 'dev', 'confirm-1', 'confirm-2')]
+        self.assertEqual(len({case['text'] for batch in splits for case in batch}), 4 * model.CASES)
         self.assertEqual(len({model.measure({**base, 'engine': 'sparse'}, split, 29)['case_digest']
                               for split in ('baseline', 'dev', 'confirm-1', 'confirm-2')}), 4)
-        self.assertNotEqual(model._features(cases[0][0]['text'], 16),
-                            model._features(cases[0][0]['text'], 64))
+        self.assertNotEqual(model._features(splits[0][0]['text'], 16),
+                            model._features(splits[0][0]['text'], 64))
         with self.assertRaises(ValueError):
             model._features('t1 t2 t3 t4', 3)
 

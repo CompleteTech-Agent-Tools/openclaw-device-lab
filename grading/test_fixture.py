@@ -104,6 +104,80 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             Fixture(self.journal, run=1)
 
+    def test_unchanged_completed_fixture_exports_repeatedly(self):
+        host = self._complete(1)
+        report = host.report()
+        self.assertEqual(report, host.report())
+        self.assertEqual(report, host.report())
+
+    def _run_with_setup_fault(self, field, *, reopen=False, budget_failure=False):
+        """Substitute valid existing raw objects into synthetic setup receipts."""
+        from unittest.mock import patch
+
+        append = self.journal.append
+        substitute = self.journal.put_raw(canonical({'synthetic': 'unrelated-valid-proof',
+                                                     'lane': 'existing-object'}))
+
+        def append_fault(event):
+            kind = event['kind']
+            if kind in ('authority', 'lease', 'snapshot', 'restoration'):
+                event = dict(event)
+                data = dict(event['data'])
+                if field == 'mock-only' and kind == 'authority':
+                    data['proof'] = substitute
+                elif field == 'isolated-bins' and kind == 'lease':
+                    data['proof'] = substitute
+                elif field in ('target_id', 'lease_id', 'boot_id', 'fence') and kind == 'lease':
+                    data[field] = {
+                        'target_id': event['measurement_id'] + '.other-target',
+                        'lease_id': event['measurement_id'] + '.other-lease',
+                        'boot_id': 'other-boot', 'fence': 2,
+                    }[field]
+                elif field in ('empty-workspace', 'discard-on-exit') and kind == 'snapshot':
+                    data['entry' if field == 'empty-workspace' else 'armed'] = substitute
+                    if field == 'empty-workspace':
+                        self._replacement_entry = substitute
+                elif field == 'discarded-bins' and kind == 'restoration':
+                    data['proof'] = substitute
+                event['data'] = data
+            if field == 'empty-workspace' and kind == 'restoration':
+                event = dict(event)
+                data = dict(event['data'])
+                data['readback'] = self._replacement_entry
+                event['data'] = data
+            return append(event)
+
+        with patch.object(self.journal, 'append', side_effect=append_fault):
+            host = Fixture(self.journal)
+            if budget_failure:
+                with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+                    self._record_duration(host, 0, 80_000_000_000)
+            else:
+                tick = 0
+                while (packet := host.prompt()) is not None:
+                    data = scripted(packet, tick)
+                    host.record(**data)
+                    tick = data['span'].end_ns
+        self.journal.verify()
+        if reopen:
+            self._reopen()
+            host = self._complete(2)
+        with self.assertRaises(IntegrityError):
+            host.report()
+
+    def test_export_rejects_setup_and_reset_receipt_substitutions(self):
+        for field in ('mock-only', 'isolated-bins', 'target_id', 'lease_id', 'boot_id', 'fence',
+                      'empty-workspace', 'discard-on-exit', 'discarded-bins'):
+            with self.subTest(field=field):
+                self.setUp()
+                self._run_with_setup_fault(field)
+
+    def test_export_rejects_setup_substitution_in_historical_lane_after_reopen(self):
+        self._run_with_setup_fault('empty-workspace', reopen=True)
+
+    def test_export_rejects_setup_substitution_with_budget_failure_after_reopen(self):
+        self._run_with_setup_fault('isolated-bins', reopen=True, budget_failure=True)
+
     def test_confirmation_burns_before_first_prompt_even_if_abandoned(self):
         Fixture(self.journal, 'confirmation', run=8)
         pinned = self.journal.verify()

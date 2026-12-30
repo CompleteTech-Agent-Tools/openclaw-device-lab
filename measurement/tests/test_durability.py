@@ -5,6 +5,10 @@ import errno
 from hashlib import sha256
 import json
 import os
+import select
+import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import patch
 
 from measurement import (IntegrityError, Interrupted, Invalid, Journal, SCHEMA_DIGEST,
@@ -66,6 +70,16 @@ os.fsync = track
 key = j.put_raw(sys.stdin.buffer.read())
 assert synced == [True]
 sys.stdout.write(key)
+'''
+
+_HOLD_LOCK = '''
+import sys
+from measurement import Journal
+j = Journal(sys.argv[2], 'fixture')
+with j._locked():
+    print('READY', flush=True)
+    if sys.stdin.buffer.read(1) != b'x':
+        raise SystemExit('release signal missing')
 '''
 
 _REBUILD_REVIEWED = '''
@@ -571,6 +585,54 @@ class DurabilityTests(Synthetic):
         f.begin()
         self.assertEqual(f.j.verify(), f.last)
 
+    def test_busy_lock_rejects_all_storage_operations_without_side_effects(self):
+        f, action = self.crash('prepared')
+        j = Journal(f.base, 'fixture')
+        before = files(f.path)
+        holder = subprocess.Popen(
+            [sys.executable, '-I', '-B', '-c',
+             'import sys; sys.path.insert(0, sys.argv[1])\n' + _HOLD_LOCK,
+             str(Path(__file__).resolve().parents[2]), str(f.base)],
+            cwd=Path(__file__).resolve().parents[2],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            ready, _, _ = select.select([holder.stdout], [], [], 5)
+            self.assertTrue(ready, 'lock holder did not signal readiness')
+            self.assertEqual(holder.stdout.readline(), b'READY\n')
+
+            for operation in (
+                    lambda: j.put_raw(b'busy-lock-must-not-create-this-object'),
+                    j.verify, j.project, j.records, j.recover):
+                with self.assertRaises(BlockingIOError):
+                    operation()
+            self.assertEqual(files(f.path), before)
+
+            # A distinct synthetic realm has an independent directory lock.
+            other = Journal.create(f.base, 'live')
+            self.assertEqual(other.records(), ())
+            self.assertEqual(other.verify(), other.recover())
+        finally:
+            if holder.poll() is None:
+                holder.stdin.write(b'x')
+                holder.stdin.flush()
+            try:
+                holder.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                holder.kill()
+                holder.wait(timeout=5)
+            holder.stdin.close()
+            holder.stdout.close()
+            holder.stderr.close()
+
+        self.assertEqual(holder.returncode, 0)
+        recovered = j.recover()
+        self.assertEqual(j.verify(expected_tip=recovered), recovered)
+        records = j.records()
+        self.assertEqual(len(records), 6)
+        self.assertEqual(records[-1]['event'], action)
+        self.assertEqual(j.recover(), recovered)
+        self.assertEqual(j.records(), records)
+
     def crash(self, stage):
         f = self.new()
         f.begin()
@@ -603,6 +665,63 @@ class DurabilityTests(Synthetic):
                 self.assertEqual(f.row()['stage'], 'dispatched')
                 self.assertIsNone(f.row()['outcome'])
                 self.assertIsNone(f.row()['occupied_ns'])
+
+    def test_damaged_prepared_record_with_empty_tail_is_integrity_failure(self):
+        # Each mutation is made after a real durable prepare and before any
+        # bytes of that record reach the committed log. Re-sealing the tip
+        # wrapper lets the check reach the pending-record comparison itself.
+        mutations = {
+            'previous': lambda record: record.__setitem__('previous', h('other-head')),
+            'seq': lambda record: record.__setitem__('seq', record['seq'] + 1),
+            'payload_sha256': lambda record: record.__setitem__(
+                'payload_sha256', h('other-payload')),
+            'digest': lambda record: record.__setitem__('digest', h('other-record')),
+            'event': lambda record: record['event'].__setitem__('event_id', 'damaged-event'),
+        }
+        for field, damage in mutations.items():
+            with self.subTest(field=field):
+                f = self.new()
+                f.begin()
+                event = f.event('decision', decision('measure_once', f.last))
+                self.child(_CRASH, f.base, 'prepared', stdin=canonical(event), expected=73)
+
+                log = f.path / 'events.jsonl'
+                tip_path = f.path / 'tip.json'
+                wrapper = json.loads(tip_path.read_bytes())
+                tip = wrapper['body']
+                pending = tip['pending']
+                self.assertIsNotNone(pending)
+                committed_size = tip['size']
+                self.assertEqual(log.stat().st_size, committed_size)
+                damage(pending)
+                wrapper['checksum'] = digest(tip)
+                tip_path.write_bytes(canonical(wrapper) + b'\n')
+                snapshot = files(f.path)
+
+                cold = Journal(f.base, f.realm)
+                for operation in (cold.verify, cold.records, cold.project, cold.recover):
+                    with self.subTest(operation=operation.__name__):
+                        with self.assertRaises(IntegrityError):
+                            operation()
+                        self.assertEqual(files(f.path), snapshot)
+
+    def test_intact_empty_tail_prepared_record_recovers_once_and_retries(self):
+        f = self.new()
+        f.begin()
+        event = f.event('decision', decision('measure_once', f.last))
+        self.child(_CRASH, f.base, 'prepared', stdin=canonical(event), expected=73)
+        log = f.path / 'events.jsonl'
+        tip = json.loads((f.path / 'tip.json').read_bytes())['body']
+        self.assertEqual(log.stat().st_size, tip['size'])
+        cold = Journal(f.base, f.realm)
+
+        recovered = cold.recover()
+        committed = files(f.path)
+        self.assertEqual(cold.verify(), recovered)
+        self.assertEqual(len(cold.records()), 2)
+        self.assertEqual(cold.append(event), recovered)
+        self.assertEqual(files(f.path), committed)
+        self.assertEqual(len(cold.records()), 2)
 
     def test_interrupted_late_grant_revokes_on_cold_replay(self):
         f = self.new()

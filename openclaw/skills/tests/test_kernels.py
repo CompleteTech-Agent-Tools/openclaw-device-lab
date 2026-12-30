@@ -294,6 +294,60 @@ class CuPyAdapterTests(unittest.TestCase):
         self.assertNotIn('get', fake.events)
         self.assertIsNotNone(fake.launch)
 
+    def test_remaining_workspace_at_each_allocation_and_launch_boundary(self):
+        # Distinct dimensions make the three allocation sizes distinguishable:
+        # weights=60, inputs=40, outputs=24, total workspace=124 bytes.
+        weights = [[1, 0, 0, 0, 0], [0, 1, 0, 0, 0], [0, 0, 1, 0, 0]]
+        inputs = [[1, 2, 3, 4, 5], [5, 4, 3, 2, 1]]
+        rows, classes, features = 2, 3, 5
+        workspace = 4 * (rows * features + classes * features + rows * classes)
+        reserve = kernels.RESERVE_BYTES
+        thresholds = [reserve + workspace, reserve + 64, reserve + 24, reserve]
+        total = 3 * reserve
+
+        for backend, hip in [('cuda', False), ('rocm', True)]:
+            readings = [(reserve + workspace, total)]
+            readings.extend((threshold, total) for threshold in thresholds)
+            readings.append((reserve, total))
+            fake = FakeCuPy(hip=hip, memory_values=readings)
+            with self.subTest(backend=backend, exact_headroom=True), \
+                    patch.dict(sys.modules, {'cupy': fake}):
+                result, details = kernels.score(weights, inputs, backend + '-64')
+            self.assertEqual(result, [[1, 2, 3], [5, 4, 3]])
+            self.assertTrue(details['parity_verified'])
+            self.assertEqual(fake.events.count('memory'), 6)
+            self.assertEqual(fake.events[-5:], ['sync', 'memory', 'get', 'exit_allocator', 'free_pool'])
+
+        # Each run has a successful outer admission, then exact headroom at
+        # every earlier boundary and a one-byte deficit at its selected check.
+        for backend, hip, failing_check in [
+                (name, name == 'rocm', check)
+                for name in ('cuda', 'rocm') for check in range(len(thresholds))]:
+            readings = [(reserve + workspace, total)]
+            readings.extend((threshold, total) for threshold in thresholds[:failing_check])
+            readings.append((thresholds[failing_check] - 1, total))
+            fake = FakeCuPy(hip=hip, memory_values=readings)
+            with self.subTest(backend=backend, failing_check=failing_check), \
+                    patch.dict(sys.modules, {'cupy': fake}), \
+                    self.assertRaisesRegex(kernels.KernelError, '^insufficient_memory$'):
+                kernels.score(weights, inputs, backend + '-64')
+
+            expected_events = ['memory', 'pool', 'enter_allocator']
+            for check in range(failing_check + 1):
+                expected_events.append('memory')
+                if check < failing_check:
+                    expected_events.append(('asarray', 'asarray', 'empty')[check])
+                    if check == 2:
+                        expected_events.append('compile')
+            expected_events.extend(['exit_allocator', 'free_pool'])
+            self.assertEqual(fake.events, expected_events)
+            self.assertIsNone(fake.launch)
+            self.assertNotIn('launch', fake.events)
+            self.assertEqual(fake.events.count('asarray'), min(failing_check, 2))
+            self.assertEqual(fake.events.count('empty'), int(failing_check == 3))
+            self.assertEqual(fake.events.count('compile'), int(failing_check == 3))
+            self.assertEqual(fake.events.count('memory'), failing_check + 2)
+
     def test_failure_releases_pool_and_never_returns_result(self):
         for stage in ('asarray', 'empty', 'compile', 'launch', 'sync', 'get'):
             fake = FakeCuPy(fail_at=stage)

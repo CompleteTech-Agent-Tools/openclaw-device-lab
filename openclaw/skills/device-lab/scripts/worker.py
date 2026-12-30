@@ -41,15 +41,16 @@ def measure(payload):
     result = profiles.measure(payload['profile'], profile, split, seed)
     result['details']['executed_backend'] = target
     if target != 'cpu':
-        admission.validate_dispatch(profile, result['details'], result['total'])
         final = kernels.probe(target)
         require(final['device_key'] == before['device_key'], 'device_changed')
+        admission.validate_dispatch(profile, result['details'], result['total'])
         result['details'].update(device_key=final['device_key'],
                                  free_device_bytes_before=before['free_bytes'],
                                  free_device_bytes_after=final['free_bytes'])
     # Check for runtime-induced drift even when the calculation was correct.
     after = system.parent_state()
     require(observed == {**settings, **after}, 'control_drift')
+    require(profiles.versions(payload['profile']) == payload['runtimes'], 'runtime_drift')
     result['effective'].update(settings)
     result['details']['controls_sha256'] = digest(observed)
     result['peak_bytes'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024

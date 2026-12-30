@@ -105,7 +105,7 @@ class InstalledTuning(unittest.TestCase):
         # may only be replayed for history. Unknown policies fail closed.
         def without_policy(lines):
             for line in (lines[0], lines[-1]):
-                self.assertEqual(line['data']['plan'].pop('cohort_policy'), 'run/1')
+                self.assertEqual(line['data']['plan'].pop('cohort_policy'), 'run/2')
         evidence, tip = rechained(without_policy)
         archived = json.loads(self.invoke('verify', '--tip', tip, data=evidence, code=3))
         self.assertEqual(archived['status'], 'installation_hold')
@@ -232,6 +232,63 @@ except Exception as exc:
         # applies to the complete searched axis, not just observed candidates.
         validate(header(['alpha', 'beta', 'gamma'], [8]), False)
         validate(header(['alpha'], list(range(1, 18))), False)
+
+    def test_gguf_replay_binds_successful_arm_artifacts(self):
+        # Validate the replay projection directly: it uses only recorded arm
+        # evidence and never reads a model or imports the inference runtime.
+        spec = importlib.util.spec_from_file_location('installed_tune_gguf_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+
+        def arm(variant, context, digest, file_type, split='dev', status='ok', **details):
+            evidence = {'cpu_only': True, 'greedy': True, 'runtime_version': '0.4.2',
+                        'model_sha256': digest, 'file_type': file_type}
+            evidence.update(details)
+            return {'kind': 'after', 'status': status, 'split': split,
+                    'config': {'variant': variant, 'n_ctx': context},
+                    'result': {'details': evidence}}
+
+        a = 'a' * 64
+        b = 'b' * 64
+        c = 'c' * 64
+        # A variant may appear at multiple contexts. A second observed variant
+        # must have its own stable digest and type. Unvisited variants add no
+        # evidence and are therefore not required here.
+        valid = [arm('alpha', 128, a, 2, 'baseline'),
+                 arm('alpha', 256, a, 2, 'dev'),
+                 arm('beta', 128, b, 3, 'dev'),
+                 arm('beta', 256, b, 3, 'confirm-1')]
+        tune.validate_gguf_evidence(valid)
+
+        contradictions = [
+            # Each phase is independently checked, including baseline and
+            # confirmation rather than only development samples.
+            [arm('alpha', 128, a, 2, 'baseline'), arm('alpha', 256, c, 2, 'dev')],
+            [arm('alpha', 128, a, 2, 'baseline'), arm('alpha', 256, a, 2, 'dev'),
+             arm('alpha', 256, c, 2, 'confirm-1')],
+            [arm('alpha', 128, a, 2, 'baseline'), arm('alpha', 256, a, 2, 'dev'),
+             arm('beta', 128, b, 3, 'dev'), arm('beta', 256, b, 4, 'confirm-1')],
+            [arm('alpha', 128, a, 2), arm('beta', 128, a, 3)],
+            [arm('alpha', 128, a, 2), arm('beta', 128, b, 2)],
+            [arm('alpha', 128, 'A' * 64, 2, 'baseline')],
+            [arm('alpha', 128, a, True)],
+            [arm('alpha', 128, a, 2, 'baseline', cpu_only=1)],
+            [arm('alpha', 128, a, 2, 'dev', greedy=False)],
+            [arm('alpha', 128, a, 2, 'baseline'),
+             arm('alpha', 128, a, 2, 'confirm-1', runtime_version='0.4.3')],
+        ]
+        for events in contradictions:
+            with self.subTest(events=events):
+                with self.assertRaises(tune.Invalid):
+                    tune.validate_gguf_evidence(events)
+
+        # Failed arms and records for variants that were never observed as
+        # successful do not establish artifact identities.
+        tune.validate_gguf_evidence([
+            arm('alpha', 128, a, 2),
+            arm('alpha', 256, c, 7, status='failed'),
+            arm('unvisited', 128, 'malformed', -1, status='failed'),
+        ])
 
     def test_prior_schema_completed_streams_are_safe_holds(self):
         source = list(map(json.loads, self.invoke('baseline').splitlines()))
