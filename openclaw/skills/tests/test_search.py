@@ -304,6 +304,97 @@ class SearchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_search(strategy='coverage', cohort_policy='unknown')
 
+    def test_rejection_plateau_resets_only_on_confirmed_promotion(self):
+        # x=2 is a confirmed win; later neighbors are rejected. With plateau=2,
+        # seeing three trials proves that the win cleared the earlier miss.
+        def measured(c, s, seed, timeout):
+            r = runner(c, s, seed, timeout)
+            r['elapsed_ns'] = 80 if c['x'] == 2 else 100
+            return r
+
+        for strategy in ('classic', 'coverage'):
+            with self.subTest(strategy=strategy):
+                callbacks = []
+                report = search({'x': 1}, {'x': [1, 2, 3, 4, 5]}, measured,
+                                strategy=strategy, clock=Ticks(), plateau=2,
+                                max_trials=3, on_event=callbacks.append)
+                expected = ([{'x': 2}, {'x': 1}, {'x': 3}] if strategy == 'classic'
+                            else [{'x': 2}, {'x': 3}, {'x': 4}])
+                self.assertEqual([t['candidate'] for t in report['trials']], expected)
+                self.assertEqual([t['decision'] for t in report['trials']],
+                                 ['promote', 'reject', 'reject'])
+                self.assertEqual([t['after'] for t in report['trials']],
+                                 [{'x': 2}, {'x': 2}, {'x': 2}])
+                self.assertEqual(report['stop'], 'plateau')
+                decisions = [e for e in callbacks if e['kind'] == 'decision']
+                self.assertEqual([(e['trial'], e['decision'], e['reason']) for e in decisions],
+                                 [(0, 'baseline', 'ok'), (1, 'promote', 'confirmed_gain'),
+                                  (2, 'reject', 'insufficient_gain'),
+                                  (3, 'reject', 'insufficient_gain')])
+                if strategy == 'coverage':
+                    self.assertEqual(report['coverage']['x']['deferred'],
+                                     [{'value': 5, 'reason': 'plateau'}])
+                encoded = json.dumps(report, sort_keys=True)
+                replayed = json.loads(encoded)
+                self.assertTrue(verify_report(replayed))
+                edited = copy.deepcopy(replayed)
+                edited['stop'] = 'trial_limit'
+                self.assertFalse(verify_report(edited))
+                invented = copy.deepcopy(replayed)
+                invented['trials'].append(copy.deepcopy(invented['trials'][-1]))
+                self.assertFalse(verify_report(invented))
+
+    def test_failed_confirmation_counts_toward_plateau_and_limits_win_tie(self):
+        def measured(c, s, seed, timeout):
+            r = runner(c, s, seed, timeout)
+            r['elapsed_ns'] = 60 if c['x'] == 3 else (80 if c['x'] == 2 else 100)
+            if s == 'confirm-2':
+                r['correct'] = 3
+            return r
+
+        callbacks = []
+        report = search({'x': 1}, {'x': [1, 2, 3, 4]}, measured,
+                        strategy='coverage', clock=Ticks(), plateau=2,
+                        max_trials=3, on_event=callbacks.append)
+        self.assertEqual([t['candidate'] for t in report['trials']],
+                         [{'x': 2}, {'x': 3}, {'x': 4}])
+        self.assertEqual([t['reason'] for t in report['trials']],
+                         ['confirmed_gain', 'quality_failed', 'insufficient_gain'])
+        self.assertEqual([t['after'] for t in report['trials']],
+                         [{'x': 2}, {'x': 2}, {'x': 2}])
+        self.assertEqual(report['stop'], 'plateau')
+        decisions = [e for e in callbacks if e['kind'] == 'decision']
+        self.assertEqual([e['decision'] for e in decisions],
+                         ['baseline', 'promote', 'reject', 'reject'])
+        self.assertEqual(report['coverage']['x']['deferred'], [])
+        self.assertTrue(verify_report(json.loads(json.dumps(report))))
+
+    def test_plateau_space_exhaustion_and_incumbent_failure_stops(self):
+        def rejected(c, s, seed, timeout):
+            r = runner(c, s, seed, timeout)
+            r['elapsed_ns'] = 100
+            return r
+
+        # A finite neighborhood ends before reaching the requested threshold.
+        exhausted = search({'x': 1}, {'x': [1, 2]}, rejected,
+                           clock=Ticks(), plateau=3)
+        self.assertEqual([t['candidate'] for t in exhausted['trials']], [{'x': 2}])
+        self.assertEqual(exhausted['stop'], 'space_exhausted')
+        self.assertTrue(verify_report(json.loads(json.dumps(exhausted))))
+
+        def incumbent_fails(c, s, seed, timeout):
+            if c['x'] == 1 and s == 'dev':
+                return {'error': 'unavailable', 'restored': True, 'elapsed_ns': 1}
+            return runner(c, s, seed, timeout)
+
+        stopped = search({'x': 1}, {'x': [1, 2, 3]}, incumbent_fails,
+                         clock=Ticks(), plateau=1)
+        self.assertEqual(stopped['stop'], 'incumbent_runner_error')
+        self.assertEqual(len(stopped['trials']), 1)
+        self.assertEqual(stopped['trials'][0]['decision'], 'stop')
+        self.assertEqual(stopped['trials'][0]['after'], {'x': 1})
+        self.assertTrue(verify_report(json.loads(json.dumps(stopped))))
+
     def test_coverage_repeated_dev_and_fresh_confirmation_are_valid(self):
         r = self.run_search(strategy='coverage')
         self.assertEqual(r['trials'][0]['reason'], 'confirmed_gain')
