@@ -294,6 +294,19 @@ def encode_report(report):
     fields = ordinary_fields(report)
     for name in LANES:
         lane_shape(fields[name])
+    direct, fresh = (fields[name] for name in LANES)
+    if (direct['cases'], direct['positive'], direct['negative']) != (
+            fresh['cases'], fresh['positive'], fresh['negative']):
+        raise ValueError('comparison lanes have different workload counts')
+    if direct['family_accuracy'].keys() != fresh['family_accuracy'].keys():
+        raise ValueError('comparison lanes have different workload families')
+    if (any(direct['family_accuracy'][name]['cases'] !=
+            fresh['family_accuracy'][name]['cases']
+            for name in direct['family_accuracy']) or
+            any(direct['variant_accuracy'][name]['cases'] !=
+                fresh['variant_accuracy'][name]['cases']
+                for name in direct['variant_accuracy'])):
+        raise ValueError('comparison lanes have different workload distribution')
     # One exact format for small and wide pairs, with or without history.
     header = {k: v for k, v in fields.items() if k not in LANES and k != 'comparison_history'}
     if header != _report_header(header.get('family')):
