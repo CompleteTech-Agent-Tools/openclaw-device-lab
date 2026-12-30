@@ -43,7 +43,8 @@ and reconcile with the independent register. Do not edit events or reimport.
 Newly appended decision events change journal encoding by using the
 `bound-decision-v1` envelope. Replay checks
 the stored `boundPlan` and the verdict's `appliesTo` against the root plan.
-The checkpoint calculation includes the new event bytes. Existing events and
+The hash algorithm is unchanged, but the checkpoint calculation includes the
+new event bytes, so the resulting checkpoint hash differs. Existing events and
 the imported projection stay unchanged. Once a journal contains this format,
 rolling back to an older ledger without format support will fail replay.
 

@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
-from common import Hold, decode, encode, load, save, sha
+from common import Hold, decode, encode, fields, load, save, sha
 from ledger import journal, number
 
 HERE = Path(__file__).resolve().parent
@@ -563,6 +563,11 @@ os._exit(73)'''
                                   'boundPlan': 'Z92'})
         self.assertEqual(event_hash, sha(encode([seq, 'decision', 4, stored, previous])))
         self.assertNotEqual(event_hash, sha(encode([seq, 'decision', 4, writer_decision, previous])))
+        self.assertEqual(reviewed_head, event_hash)
+        # Older decision readers require exactly the original verdict fields.
+        with self.assertRaisesRegex(Hold, 'missing or unexpected field'):
+            fields(stored, ' '.join(writer_decision))
+        self.assertIn('The hash algorithm is unchanged', (HERE / 'OPERATIONS.md').read_text())
 
         with journal(db, head=reviewed_head) as log:
             self.assertEqual(log.index()['entries'][2]['kind'], 'turn')
