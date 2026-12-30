@@ -23,6 +23,16 @@ SPECIAL = {'combine', 'promotion', 'retention', 'platform', 'certificate', 'read
 STAGES = ('pre', 'certify', 'ready', 'execute', 'post')
 EARLIEST = datetime.min.replace(tzinfo=UTC)
 
+# Route checks that consume authority evidence are declared semantically; the
+# receipt key itself is caller-controlled and cannot establish this role.
+SIMPLE_AUTHORITY = {
+    'runtime': {'profile-grant'},
+    'enrollment': {'installation-grant'},
+    'provision': {'provision-grant'},
+    'baselineCheck': {'one-use-grant'},
+    'operation': {'fresh-grant', 'fenced-lease'},
+}
+
 
 def labels(items):
     require(type(items) is list and all(text(s) and '/' not in s for s in items)
@@ -145,7 +155,7 @@ class Proofs:
         self.used = {}
         self.authority = {}
 
-    def need(self, key, verdict='PASS', after=EARLIEST):
+    def need(self, key, verdict='PASS', after=EARLIEST, *, authority=False):
         p = self.data.get(key)
         require(p is not None and self.pins.get(key) == sha(encode(p)), 'missing or unverified receipt')
         fields(p, 'key binding issuer reviewer evidence review verdict issued expires')
@@ -156,7 +166,7 @@ class Proofs:
                 'independent evidence required')
         issued = utc(p['issued'])
         require(after <= issued <= self.at < utc(p['expires']), 'stale, premature or expired evidence')
-        if 'lease' in key or 'grant' in key:
+        if authority:
             require(self.authority.setdefault(p['evidence'], key) == key, 'authority cannot transfer')
         self.used[key] = issued
         return issued
@@ -181,8 +191,10 @@ class Gate:
         self.active, self.done = set(), {}
         self.scopes_done, self.scopes_active = set(), set()
 
-    def checks(self, prefix, names, after=EARLIEST):
-        return max(self.p.need(prefix + '/' + tag, after=after) for tag in names.split())
+    def checks(self, prefix, names, after=EARLIEST, authority=()):
+        authority = set(authority)
+        return max(self.p.need(prefix + '/' + tag, after=after, authority=tag in authority)
+                   for tag in names.split())
 
     def condition(self, task, start):
         r, s = self.r, self.s
@@ -197,10 +209,12 @@ class Gate:
             if role in ('enrollment', 'provision', 'baselineCheck', 'baseline', 'operation'):
                 require(self.devices and s['release'], 'missing active device binding')
             if role == 'operation':
-                return max(self.checks(prefix + '/' + d, SIMPLE[role], start) for d in self.devices)
-            return self.checks(prefix, SIMPLE[role], start)
+                return max(self.checks(prefix + '/' + d, SIMPLE[role], start,
+                                       SIMPLE_AUTHORITY.get(role, ())) for d in self.devices)
+            return self.checks(prefix, SIMPLE[role], start, SIMPLE_AUTHORITY.get(role, ()))
         require(role not in ('certificate', 'readiness', 'execution'), 'use the named stage')
         require(self.devices and s['release'], 'missing live subject')
+        authority = set()
         if role == 'platform':
             require(len(self.devices) >= 2)
             needs = 'enrolled independent-platform-proof'
@@ -210,6 +224,7 @@ class Gate:
                 require(len(self.classes) >= r.minimum, 'insufficient distinct classes')
                 start = max(start, *(self.task(r.classes[c]) for c in self.classes))
                 needs = 'actual-compatible-treatments sustained-proof fresh-grant fenced-lease'
+                authority = {'fresh-grant', 'fenced-lease'}
             elif role == 'promotion':
                 require(s['source'] in r.sources, 'no matching source')
                 start = max(start, self.task(s['source']))
@@ -223,9 +238,10 @@ class Gate:
                 require(task in [r.classes[c] for c in self.classes], 'class outside selected claims')
                 needs = ('class-controls actual-treatment independent-readback recovery-reserve '
                          'operation-recheck fresh-grant fenced-lease')
+                authority = {'fresh-grant', 'fenced-lease'}
                 if task == r.classes[r.boot]:
                     needs += ' boot-inverse'
-        return max(self.checks(prefix + '/' + d, needs, start) for d in self.devices)
+        return max(self.checks(prefix + '/' + d, needs, start, authority) for d in self.devices)
 
     def task(self, task):
         if task in self.done:
@@ -322,7 +338,7 @@ class Gate:
             return
         if self.s['previous'] is not None:
             self.p.need('previous/reconciled')
-        grant = self.p.need('action/explicit-grant', after=max(self.p.used.values()))
+        grant = self.p.need('action/explicit-grant', after=max(self.p.used.values()), authority=True)
         if stage == 'execute':
             return
         attempt = self.p.need('action/attempt', after=grant)
