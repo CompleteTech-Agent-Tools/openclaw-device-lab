@@ -423,7 +423,7 @@ class PairTests(unittest.TestCase):
 class CliTests(Synthetic):
     def test_two_cold_rebuilds_from_empty_cwd_and_read_only_failure(self):
         root = Path(__file__).resolve().parents[2]
-        argv = [sys.executable, '-IB', '-c', 'import sys,runpy; sys.path.insert(0,sys.argv.pop()); '
+        argv = [sys.executable, '-IB', '-c', 'import sys,runpy; sys.path.insert(0,sys.argv[1]); del sys.argv[1]; '
                 'runpy.run_module("measurement.inference",run_name="__main__",alter_sys=True)', str(root)]
         p = fixture(); raw = canonical(p); expected = canonical(verify(p))+b'\n'
         for data, code, output in [(raw, 0, expected), (raw, 0, expected),
@@ -432,6 +432,49 @@ class CliTests(Synthetic):
             child = subprocess.run(argv, input=data, cwd=self.area, capture_output=True, timeout=15)
             self.assertEqual((child.returncode, child.stdout, child.stderr), (code, output, b''))
             self.assertEqual(list(self.area.iterdir()), [])
+
+    def test_stdin_contract_boundaries_and_rejected_packets_are_sanitized(self):
+        root = Path(__file__).resolve().parents[2]
+        argv = [sys.executable, '-IB', '-c', 'import sys,runpy; sys.path.insert(0,sys.argv[1]); del sys.argv[1]; '
+                'runpy.run_module("measurement.inference",run_name="__main__",alter_sys=True)', str(root)]
+        raw = canonical(fixture())
+        self.assertLessEqual(len(raw), LIMIT)
+        at_limit = raw + b' ' * (LIMIT - len(raw))
+        self.assertEqual(len(at_limit), LIMIT)
+        marker = b'PRIVATE-MARKER-7e24'
+        sample_needle = b'"latency_ns":250000000'
+        self.assertEqual(raw.count(sample_needle), 2)
+        nested_duplicate = raw.replace(
+            sample_needle,
+            b'"latency_ns":250000000,"private":"' + marker +
+            b'","nested":{"same":1,"same":2}', 1)
+        self.assertIn(marker, nested_duplicate)
+        self.assertIn(b'"nested":{"same":1,"same":2}', nested_duplicate)
+        rejected = [
+            (nested_duplicate, 'duplicate_key'),
+            (b'{"private":"' + marker + b'","value":"\xff"}', 'invalid_json_or_input'),
+            (b'{} {}', 'invalid_json_or_input'),
+            (b'{"private":"' + marker + b'","value":1.5}', 'non-wire value'),
+            (b'{"private":"' + marker + b'","value":NaN}', 'non-wire value'),
+            (b'[' * 1200 + b'0' + b']' * 1200, 'too deeply nested'),
+        ]
+        cases = [(at_limit, 0, canonical(verify(fixture())) + b'\n')]
+        cases.append((at_limit + b' ', 2,
+                      canonical({'schema': VERDICT, 'error': 'packet_too_large'}) + b'\n'))
+        cases.extend((data, 2, canonical({'schema': VERDICT, 'error': error}) + b'\n')
+                     for data, error in rejected)
+        for data, code, output in cases:
+            with self.subTest(size=len(data), code=code):
+                child = subprocess.run(argv, input=data, cwd=self.area, capture_output=True, timeout=15)
+                self.assertEqual((child.returncode, child.stdout, child.stderr), (code, output, b''))
+                self.assertEqual(list(self.area.iterdir()), [])
+                self.assertNotIn(marker, child.stdout)
+
+        child = subprocess.run(argv + ['unexpected'], input=raw, cwd=self.area,
+                               capture_output=True, timeout=15)
+        expected = canonical({'schema': VERDICT, 'error': 'usage_read_json_from_stdin'}) + b'\n'
+        self.assertEqual((child.returncode, child.stdout, child.stderr), (2, expected, b''))
+        self.assertEqual(list(self.area.iterdir()), [])
 
     def test_stock_module_stdin_holds_live_claims_and_reports_bad_json(self):
         argv = [sys.executable, '-BEs', '-m', 'measurement.inference']
