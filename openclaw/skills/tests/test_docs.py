@@ -20,6 +20,9 @@ class DocumentationLinkTests(unittest.TestCase):
 
     def test_this_test_is_included_in_source_archives(self):
         repo = SKILL_DIR.parents[2]
+        if not (repo / ".git").exists():
+            self.skipTest("not a git checkout")
+
         path = "openclaw/skills/tests/test_docs.py"
 
         ignored = subprocess.run(
