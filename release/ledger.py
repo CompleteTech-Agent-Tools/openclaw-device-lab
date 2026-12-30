@@ -70,6 +70,7 @@ def reservation(rec, records):
         require(parent['actor'] != rec['actor'] and parent['model'] != rec['model'], 'self-review')
     if k == 'correction':
         require(parent.get('verdict', {}).get('verdict') == 'CHANGES REQUIRED')
+        require(utc(parent['verdict']['time']) <= when, 'correction precedes decision')
 
 
 def result(rec, body, seen):
