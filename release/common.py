@@ -109,6 +109,11 @@ def save(path, value):
         f.write(data)
         f.flush()
         os.fsync(f.fileno())
+    directory_fd = os.open(p.parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
     return sha(data)
 
 

@@ -31,6 +31,127 @@ class PrivateExportTests(unittest.TestCase):
                     self.assertEqual(fingerprint, common.sha(expected))
                     self.assertEqual(common.load(path, fingerprint), value)
 
+    def test_save_syncs_file_then_closes_it_then_syncs_parent(self):
+        path = self.root / 'ordered.json'
+        real_open = os.open
+        events = []
+        descriptors = {}
+
+        def tracked_open(target, flags, mode=0o777):
+            fd = real_open(target, flags, mode)
+            descriptors[fd] = Path(target)
+            events.append(('open', Path(target)))
+            return fd
+
+        def tracked_fsync(fd):
+            events.append(('fsync', descriptors[fd]))
+
+        real_fdopen = os.fdopen
+
+        class TrackedFile:
+            def __init__(self, raw):
+                self.raw = raw
+
+            def __enter__(self):
+                self.raw.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                result = self.raw.__exit__(*exc)
+                events.append(('close', path))
+                return result
+
+            def write(self, data):
+                return self.raw.write(data)
+
+            def flush(self):
+                return self.raw.flush()
+
+            def fileno(self):
+                return self.raw.fileno()
+
+        def tracked_fdopen(fd, *args, **kwargs):
+            return TrackedFile(real_fdopen(fd, *args, **kwargs))
+
+        with patch.object(common.os, 'open', side_effect=tracked_open), \
+                patch.object(common.os, 'fdopen', side_effect=tracked_fdopen), \
+                patch.object(common.os, 'fsync', side_effect=tracked_fsync):
+            pin = common.save(path, {'value': 'durable'})
+
+        self.assertEqual(events, [
+            ('open', path), ('fsync', path), ('close', path),
+            ('open', self.root), ('fsync', self.root),
+        ])
+        self.assertEqual(common.load(path, pin), {'value': 'durable'})
+
+    def test_directory_open_failure_leaves_visible_file_unacknowledged_and_retry_fails(self):
+        path = self.root / 'open-failure.json'
+        value = {'value': 'written'}
+        expected = common.encode(value) + b'\n'
+        real_open = os.open
+        file_descriptors = []
+
+        def fail_parent(target, flags, mode=0o777):
+            if Path(target) == self.root:
+                raise OSError('simulated parent open failure')
+            fd = real_open(target, flags, mode)
+            file_descriptors.append(fd)
+            return fd
+
+        with patch.object(common.os, 'open', side_effect=fail_parent):
+            with self.assertRaisesRegex(OSError, 'simulated parent open failure'):
+                common.save(path, value)
+        self.assertEqual(path.read_bytes(), expected)
+        for fd in file_descriptors:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+        with self.assertRaises(FileExistsError):
+            common.save(path, {'value': 'replacement'})
+        self.assertEqual(path.read_bytes(), expected)
+
+    def test_directory_sync_failure_closes_directory_and_does_not_acknowledge(self):
+        path = self.root / 'sync-failure.json'
+        value = {'value': 'written'}
+        expected = common.encode(value) + b'\n'
+        real_open = os.open
+        opened = []
+        closed = []
+
+        def tracked_open(target, flags, mode=0o777):
+            fd = real_open(target, flags, mode)
+            opened.append((Path(target), fd))
+            return fd
+
+        real_close = os.close
+
+        def tracked_close(fd):
+            closed.append(fd)
+            return real_close(fd)
+
+        def fail_parent_sync(fd):
+            if any(target == self.root and opened_fd == fd for target, opened_fd in opened):
+                raise OSError('simulated parent sync failure')
+
+        with patch.object(common.os, 'open', side_effect=tracked_open), \
+                patch.object(common.os, 'close', side_effect=tracked_close), \
+                patch.object(common.os, 'fsync', side_effect=fail_parent_sync):
+            with self.assertRaisesRegex(OSError, 'simulated parent sync failure'):
+                common.save(path, value)
+        directory_fd = next(fd for target, fd in opened if target == self.root)
+        self.assertIn(directory_fd, closed)
+        self.assertEqual(path.read_bytes(), expected)
+        with self.assertRaises(FileExistsError):
+            common.save(path, {'value': 'replacement'})
+        self.assertEqual(path.read_bytes(), expected)
+
+    def test_successful_save_pin_loads_independently(self):
+        path = self.root / 'independent.json'
+        value = {'text': 'private café 雪'}
+        pin = common.save(path, value)
+        independently_read = path.read_bytes()
+        self.assertEqual(pin, common.sha(independently_read))
+        self.assertEqual(common.load(path, pin), value)
+
     def test_one_byte_over_limit_is_rejected_before_creation(self):
         value = {'text': 'abc'}
         encoded = common.encode(value) + b'\n'
@@ -110,6 +231,88 @@ class PrivateExportTests(unittest.TestCase):
             'number': 1.25,
             'text': 'café 雪',
         })
+
+    def test_private_paths_reject_git_layouts_but_accept_nearby_storage(self):
+        worktree = self.root / 'worktree'
+        (worktree / '.git').mkdir(parents=True)
+        nested = worktree / 'nested'
+        nested.mkdir()
+
+        bare = self.root / 'bare'
+        (bare / 'objects').mkdir(parents=True)
+        (bare / 'HEAD').write_text('ref: refs/heads/main\n', encoding='ascii')
+        bare_nested = bare / 'nested'
+        bare_nested.mkdir()
+
+        git_named = self.root / '.git'
+        git_named.mkdir()
+        git_nested = git_named / 'nested'
+        git_nested.mkdir()
+
+        real = self.root / 'real-private'
+        real.mkdir()
+        alias = self.root / 'private-alias'
+        alias.symlink_to(real, target_is_directory=True)
+
+        denied_parents = (nested, bare_nested, git_nested, alias)
+        valid_temp = tempfile.TemporaryDirectory(dir=os.environ['LAB_SCRATCH'], prefix='valid-')
+        self.addCleanup(valid_temp.cleanup)
+        valid_root = Path(valid_temp.name)
+        good_parents = tuple(valid_root / f'good-{index}' for index in range(len(denied_parents)))
+        for parent in good_parents:
+            parent.mkdir(mode=0o700)
+
+        payload = {'purpose': 'private fixture'}
+        raw = common.encode(payload) + b'\n'
+        for index, (denied_parent, good_parent) in enumerate(zip(denied_parents, good_parents)):
+            with self.subTest(layout=denied_parent):
+                denied_read = denied_parent / 'existing.json'
+                denied_read.write_bytes(raw)
+                before = denied_read.read_bytes()
+                with self.assertRaises(common.Hold):
+                    common.load(denied_read, common.sha(raw))
+                self.assertEqual(denied_read.read_bytes(), before)
+
+                denied_save = denied_parent / 'new.json'
+                with self.assertRaises(common.Hold):
+                    common.save(denied_save, payload)
+                self.assertFalse(denied_save.exists())
+
+                valid_path = good_parent / f'fresh-{index}.json'
+                pin = common.save(valid_path, payload)
+                self.assertEqual(valid_path.read_bytes(), raw)
+                self.assertEqual(common.load(valid_path, pin), payload)
+
+    def test_cli_private_path_refusal_does_not_disclose_synthetic_name(self):
+        repo = self.root / 'synthetic-private-repository'
+        (repo / '.git').mkdir(parents=True)
+        destination = repo / 'nested' / 'private-secret-name.json'
+        destination.parent.mkdir()
+        output = io.StringIO()
+        errors = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            with self.assertRaises(SystemExit) as raised:
+                common.cli(lambda: common.save(destination, {'value': 1}))
+        message = str(raised.exception.code)
+        self.assertTrue(message.startswith('HOLD: '), message)
+        self.assertNotIn('synthetic-private-repository', message)
+        self.assertNotIn('private-secret-name', message)
+        self.assertFalse(destination.exists())
+        self.assertEqual(output.getvalue(), '')
+        self.assertEqual(errors.getvalue(), '')
+
+    def test_read_permission_stays_distinct_from_write_permission(self):
+        parent = self.root / 'readable-shared-directory'
+        parent.mkdir(mode=0o755)
+        parent.chmod(0o755)
+        path = parent / 'existing.json'
+        raw = common.encode({'read': 'allowed'}) + b'\n'
+        path.write_bytes(raw)
+        self.assertEqual(common.load(path, common.sha(raw)), {'read': 'allowed'})
+        denied = parent / 'new.json'
+        with self.assertRaisesRegex(common.Hold, 'owner-only directory required'):
+            common.save(denied, {'write': 'denied'})
+        self.assertFalse(denied.exists())
 
     def test_cli_holds_on_malformed_private_data_without_disclosure(self):
         cases = (

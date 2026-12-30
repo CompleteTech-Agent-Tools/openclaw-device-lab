@@ -443,6 +443,74 @@ class MetricTests(unittest.TestCase):
                     with self.subTest(reason=reason, split='development history', target=target), \
                             self.assertRaises(ValueError):
                         encode_report(report | {target: mismatch})
+    def test_report_occupied_denominator_matches_phase_breakdown(self):
+        from copy import deepcopy
+        import json
+        from measurement import canonical
+        from .metrics import budget_history, encode_report
+        from .oracles import LANES
+
+        direct, fresh = LANES
+        lane = summarize([sample()])
+        reports = [
+            comparison('development', lane, lane) | {
+                'comparison_history': budget_history([
+                    (direct, 80_000_000_000, None), (direct, 1000, 1),
+                    (fresh, 1000, 1)])
+            },
+            comparison('confirmation', lane, lane),
+        ]
+        for report in reports:
+            encoded = encode_report(report)
+            self.assertEqual(encoded, canonical(report))
+            self.assertEqual(encoded, json.dumps(
+                report, sort_keys=True, separators=(',', ':')).encode('ascii'))
+
+            for lane_name in LANES:
+                for phase in PHASES:
+                    for tick in (-1, 1):
+                        altered = deepcopy(report)
+                        altered[lane_name]['phases'][phase] += tick
+                        with self.subTest(family=report['family'], lane=lane_name,
+                                          phase=phase, tick=tick), \
+                                self.assertRaises(ValueError):
+                            encode_report(altered)
+                for tick in (-1, 1):
+                    altered = deepcopy(report)
+                    altered[lane_name]['occupied_ns'] += tick
+                    with self.subTest(family=report['family'], lane=lane_name,
+                                      total_tick=tick), self.assertRaises(ValueError):
+                        encode_report(altered)
+
+        # Reallocation between phases is allowed when the exact total stays fixed.
+        redistributed = deepcopy(reports[0])
+        for lane_name in LANES:
+            phases = redistributed[lane_name]['phases']
+            phases['queue_ns'] += 1
+            phases['loading_ns'] -= 1
+        self.assertEqual(encode_report(redistributed), canonical(redistributed))
+
+        # Zero is not a valid occupied duration even when all phase totals are zero.
+        zero = deepcopy(reports[0])
+        for lane_name in LANES:
+            zero[lane_name]['occupied_ns'] = 0
+            zero[lane_name]['phases'] = {phase: 0 for phase in PHASES}
+        with self.assertRaises(ValueError):
+            encode_report(zero)
+
+        # Summation and equality are exact beyond IEEE-754 integer precision.
+        large_total = 2**60 + 3
+        large = deepcopy(reports[0])
+        for lane_name in LANES:
+            current = large[lane_name]
+            current['occupied_ns'] = large_total
+            current['phases'] = {phase: 0 for phase in PHASES}
+            current['phases']['queue_ns'] = large_total - 1
+            current['phases']['loading_ns'] = 1
+            rate = Fraction(60_000_000_000, large_total)
+            current['vu_per_min_ratio'] = [rate.numerator, rate.denominator]
+        self.assertEqual(encode_report(large), canonical(large))
+
     def test_report_accuracy_is_exact_for_both_lanes_and_breakdowns(self):
         from copy import deepcopy
         from .metrics import encode_report

@@ -14,11 +14,12 @@ def identity(dest, ready, intent, turn, accepted):
             type(ready.get('remoteRefs')) is list and ready['remoteRefs'] == [])
     current, old, local = dest['current'], dest['preserved'], dest['local']
     require(encode(current) == encode(ready['destination']) and
-            type(old['id']) is int and type(ready['original']) is int and type(current['id']) is int and
+            all(type(value) is int and value > 0 for value in
+                (old['id'], ready['original'], current['id'])) and
             old['id'] == ready['original'] != current['id'] and
             old['full_name'] == current['full_name'] + '-2' and
             old['private'] is True and old['verifiedByNameAndId'] is True)
-    require(type(dest['orgID']) is int and type(intent['owner']) is int and
+    require(all(type(value) is int and value > 0 for value in (dest['orgID'], intent['owner'])) and
             dest['orgID'] == intent['owner'] and
             current['full_name'].split('/')[0] == dest['organization'] and
             type(current['id']) is int and current['verifiedByNameAndId'] is True and
