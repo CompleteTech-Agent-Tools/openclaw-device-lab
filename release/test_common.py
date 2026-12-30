@@ -31,6 +31,127 @@ class PrivateExportTests(unittest.TestCase):
                     self.assertEqual(fingerprint, common.sha(expected))
                     self.assertEqual(common.load(path, fingerprint), value)
 
+    def test_save_syncs_file_then_closes_it_then_syncs_parent(self):
+        path = self.root / 'ordered.json'
+        real_open = os.open
+        events = []
+        descriptors = {}
+
+        def tracked_open(target, flags, mode=0o777):
+            fd = real_open(target, flags, mode)
+            descriptors[fd] = Path(target)
+            events.append(('open', Path(target)))
+            return fd
+
+        def tracked_fsync(fd):
+            events.append(('fsync', descriptors[fd]))
+
+        real_fdopen = os.fdopen
+
+        class TrackedFile:
+            def __init__(self, raw):
+                self.raw = raw
+
+            def __enter__(self):
+                self.raw.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                result = self.raw.__exit__(*exc)
+                events.append(('close', path))
+                return result
+
+            def write(self, data):
+                return self.raw.write(data)
+
+            def flush(self):
+                return self.raw.flush()
+
+            def fileno(self):
+                return self.raw.fileno()
+
+        def tracked_fdopen(fd, *args, **kwargs):
+            return TrackedFile(real_fdopen(fd, *args, **kwargs))
+
+        with patch.object(common.os, 'open', side_effect=tracked_open), \
+                patch.object(common.os, 'fdopen', side_effect=tracked_fdopen), \
+                patch.object(common.os, 'fsync', side_effect=tracked_fsync):
+            pin = common.save(path, {'value': 'durable'})
+
+        self.assertEqual(events, [
+            ('open', path), ('fsync', path), ('close', path),
+            ('open', self.root), ('fsync', self.root),
+        ])
+        self.assertEqual(common.load(path, pin), {'value': 'durable'})
+
+    def test_directory_open_failure_leaves_visible_file_unacknowledged_and_retry_fails(self):
+        path = self.root / 'open-failure.json'
+        value = {'value': 'written'}
+        expected = common.encode(value) + b'\n'
+        real_open = os.open
+        file_descriptors = []
+
+        def fail_parent(target, flags, mode=0o777):
+            if Path(target) == self.root:
+                raise OSError('simulated parent open failure')
+            fd = real_open(target, flags, mode)
+            file_descriptors.append(fd)
+            return fd
+
+        with patch.object(common.os, 'open', side_effect=fail_parent):
+            with self.assertRaisesRegex(OSError, 'simulated parent open failure'):
+                common.save(path, value)
+        self.assertEqual(path.read_bytes(), expected)
+        for fd in file_descriptors:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+        with self.assertRaises(FileExistsError):
+            common.save(path, {'value': 'replacement'})
+        self.assertEqual(path.read_bytes(), expected)
+
+    def test_directory_sync_failure_closes_directory_and_does_not_acknowledge(self):
+        path = self.root / 'sync-failure.json'
+        value = {'value': 'written'}
+        expected = common.encode(value) + b'\n'
+        real_open = os.open
+        opened = []
+        closed = []
+
+        def tracked_open(target, flags, mode=0o777):
+            fd = real_open(target, flags, mode)
+            opened.append((Path(target), fd))
+            return fd
+
+        real_close = os.close
+
+        def tracked_close(fd):
+            closed.append(fd)
+            return real_close(fd)
+
+        def fail_parent_sync(fd):
+            if any(target == self.root and opened_fd == fd for target, opened_fd in opened):
+                raise OSError('simulated parent sync failure')
+
+        with patch.object(common.os, 'open', side_effect=tracked_open), \
+                patch.object(common.os, 'close', side_effect=tracked_close), \
+                patch.object(common.os, 'fsync', side_effect=fail_parent_sync):
+            with self.assertRaisesRegex(OSError, 'simulated parent sync failure'):
+                common.save(path, value)
+        directory_fd = next(fd for target, fd in opened if target == self.root)
+        self.assertIn(directory_fd, closed)
+        self.assertEqual(path.read_bytes(), expected)
+        with self.assertRaises(FileExistsError):
+            common.save(path, {'value': 'replacement'})
+        self.assertEqual(path.read_bytes(), expected)
+
+    def test_successful_save_pin_loads_independently(self):
+        path = self.root / 'independent.json'
+        value = {'text': 'private café 雪'}
+        pin = common.save(path, value)
+        independently_read = path.read_bytes()
+        self.assertEqual(pin, common.sha(independently_read))
+        self.assertEqual(common.load(path, pin), value)
+
     def test_one_byte_over_limit_is_rejected_before_creation(self):
         value = {'text': 'abc'}
         encoded = common.encode(value) + b'\n'
