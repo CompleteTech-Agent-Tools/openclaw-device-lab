@@ -110,6 +110,33 @@ def _profile_interval(event):
     return start, start + duration
 
 
+def _profile_json(raw):
+    """Decode a profiler trace without accepting ambiguous or nonfinite JSON."""
+    def object_without_duplicates(pairs):
+        result = {}
+        for key, value in pairs:
+            _need(key not in result, 'dispatch_unverified')
+            result[key] = value
+        return result
+
+    def finite_float(value):
+        number = float(value)
+        _need(math.isfinite(number), 'dispatch_unverified')
+        return number
+
+    def reject_constant(_value):
+        raise EngineError('dispatch_unverified')
+
+    try:
+        text = raw.decode('utf-8')
+        return json.loads(text, object_pairs_hook=object_without_duplicates,
+                          parse_float=finite_float, parse_constant=reject_constant)
+    except EngineError:
+        raise
+    except Exception:
+        raise EngineError('dispatch_unverified') from None
+
+
 class _CudaPredictor:
     """Collect private ORT node execution evidence and dispose of it on every path."""
     def __init__(self, session, inputs, np, scratch):
@@ -144,7 +171,7 @@ class _CudaPredictor:
                 _need(stat.S_ISREG(os.fstat(f.fileno()).st_mode), 'dispatch_unverified')
                 raw = f.read(16 * 1024 * 1024 + 1)
             _need(len(raw) <= 16 * 1024 * 1024, 'dispatch_unverified')
-            events = json.loads(raw)
+            events = _profile_json(raw)
             _need(type(events) is list, 'dispatch_unverified')
             nodes = []
             runs = []
