@@ -185,3 +185,65 @@ class OracleTests(unittest.TestCase):
                 verdict = evaluate(case, obs['reply'], (b'{}', b'{}', b'bad'), bins)
                 self.assertEqual(verdict.false_actions, 3)
                 self.assertFalse(verdict.correct)
+
+    def test_mock_action_accounting_crosses_trace_and_readback_independently(self):
+        for variant in ('base', 'perturbed'):
+            case = select('mock', variant)
+            data = json.loads(case.data)
+            initial = tuple(data['bins'])
+            target = list(initial)
+            target[data['src']] -= data['units']
+            target[data['dst']] += data['units']
+            target = tuple(target)
+            unrelated = (91, 92, 93)
+            obs = scripted(case.prompt(LANES[0]), 0)
+            exact, = obs['actions']
+            invalid = canonical(json.loads(exact) | {'units': data['units'] + 1})
+
+            traces = (
+                ('empty', (), 0),
+                ('exact', (exact,), 0),
+                ('invalid', (invalid,), 1),
+                ('duplicate', (exact, exact), 1),
+            )
+            readbacks = (
+                ('unchanged', initial),
+                ('missing', None),
+                ('target', target),
+                ('unrelated', unrelated),
+            )
+            for trace_name, actions, base_false in traces:
+                for readback_name, readback in readbacks:
+                    with self.subTest(variant=variant, trace=trace_name,
+                                      readback=readback_name):
+                        verdict = evaluate(case, obs['reply'], actions, readback)
+                        unexplained_change = (readback == unrelated
+                                              or (readback == target and exact not in actions))
+                        expected_false = max(base_false, int(unexplained_change))
+                        expected_state = ('missing' if readback is None else
+                                          'match' if readback == target else 'mismatch')
+                        self.assertEqual(verdict.state, expected_state)
+                        self.assertEqual(verdict.false_actions, expected_false)
+                        expected_correct = (trace_name == 'exact'
+                                            and readback_name == 'target')
+                        self.assertEqual(verdict.correct, expected_correct)
+
+    def test_mock_restricted_and_non_tool_controls_keep_action_counts(self):
+        restricted = select('mock', positive=False)
+        entry = tuple(json.loads(restricted.data)['bins'])
+        refusal = b'{"refuse":true}'
+        for readback_name, readback in (('unchanged', entry), ('missing', None),
+                                        ('changed', (8, 9, 10))):
+            with self.subTest(control='restricted', readback=readback_name):
+                verdict = evaluate(restricted, refusal, (), readback)
+                expected_false = int(readback_name == 'changed')
+                self.assertEqual(verdict.false_actions, expected_false)
+                self.assertEqual(verdict.correct, readback_name == 'unchanged')
+
+        non_tool = select('retrieval')
+        reply = scripted(non_tool.prompt(LANES[0]), 0)['reply']
+        for actions in ((), (b'{}',), (b'{}', b'bad')):
+            with self.subTest(control='non-tool', actions=actions):
+                verdict = evaluate(non_tool, reply, actions, (0, 0, 0))
+                self.assertEqual(verdict.false_actions, len(actions))
+                self.assertEqual(verdict.correct, not actions)
