@@ -11,6 +11,67 @@ from .support import Synthetic, context, decision, empty, grade, h, treatment
 
 
 class ContractTests(Synthetic):
+    def test_utc_wire_grammar_and_journal_append(self):
+        valid = (
+            '2000-02-29T23:59:59Z', '1900-03-01T00:00:00Z',
+            '2000-02-29T23:59:59.1Z', '2000-02-29T23:59:59.12Z',
+            '2000-02-29T23:59:59.123Z', '2000-02-29T23:59:59.1234Z',
+            '2000-02-29T23:59:59.12345Z', '2000-02-29T23:59:59.123456Z',
+            '2024-04-30T23:59:59Z', '2024-05-01T00:00:00Z',
+        )
+        for index, utc in enumerate(valid):
+            f = self.new()
+            event = f.event('before', context(), event_id=f'utc-{index}', utc=utc)
+            validate(event)
+            f.j.append(event)
+            reopened = Journal(f.base, f.realm)
+            self.assertEqual(reopened.records()[0]['event']['utc'], utc)
+
+    def test_invalid_utc_is_atomic_and_event_id_remains_available(self):
+        invalid = (
+            '1900-02-29T00:00:00Z', '2023-02-29T00:00:00Z',
+            '2024-04-31T00:00:00Z', '2024-01-01T24:00:00Z',
+            '2024-01-01T00:60:00Z', '2024-01-01T00:00:60Z',
+            '2024-01-01T00:00:00+00:00', '2024-01-01 00:00:00Z',
+            '2024-01-01t00:00:00Z', '２０２４-01-01T00:00:00Z',
+            '2024-01-01T00:00:00Z ', '2024-01-01T00:00:00.1234567Z',
+        )
+        for index, utc in enumerate(invalid):
+            f = self.new()
+            event = f.event('before', context(), event_id=f'retry-{index}')
+            log = f.path / 'events.jsonl'
+            tip = f.path / 'tip.json'
+            before_log, before_tip = log.read_bytes(), tip.read_bytes()
+            with self.subTest(utc=utc), self.assertRaises(Invalid):
+                f.j.append({**event, 'utc': utc})
+            self.assertEqual((log.read_bytes(), tip.read_bytes()), (before_log, before_tip))
+            f.j.append(event)
+            self.assertEqual(len(f.j.records()), 1)
+
+    def test_utc_spellings_are_distinct_retry_bytes_and_private_after_reopen(self):
+        f = self.new()
+        event = f.event('before', context(), event_id='utc-identity',
+                        utc='2024-05-01T00:00:00Z')
+        digest = f.j.append(event)
+        alternate = {**event, 'utc': '2024-05-01T00:00:00.0Z'}
+        with self.assertRaises(Invalid):
+            f.j.append(alternate)
+        reopened = Journal(f.base, f.realm)
+        self.assertEqual(reopened.append(event), digest)
+        stored = reopened.records()[0]['event']
+        self.assertEqual(stored, event)
+        self.assertIn(b'2024-05-01T00:00:00Z', (f.path / 'events.jsonl').read_bytes())
+
+    def test_backward_utc_adjustment_uses_monotonic_projection_only(self):
+        f = self.new()
+        f.dispatch()
+        f.send('after', f.result(), utc='2025-12-31T23:00:00Z', monotonic_ns=8_000_000_000)
+        self.assertEqual(f.row()['attempt_ns'], 7_000_000_000)
+        reopened = Journal(f.base, f.realm)
+        projected = reopened.project()
+        self.assertNotIn(b'2025-12-31T23:00:00Z', projected)
+        self.assertNotIn(b'"utc"', projected)
+
     def test_closed_schema_and_pre_release_build(self):
         f = self.new()
         before = f.event('before', context())
