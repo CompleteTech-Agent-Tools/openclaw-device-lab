@@ -200,6 +200,56 @@ class HardwareTests(unittest.TestCase):
         f.files['/sys/bus/pci/devices/two/vendor'] = PermissionError()
         self.assertEqual(hardware.probe(f)['gpu']['pci'], {'status': 'unknown', 'counts': None})
 
+    def test_synthetic_linux_cpu_and_visible_limits(self):
+        f = Fake()
+        f.files['/proc/cpuinfo'] = '\n\n'.join(
+            f'processor: {n}\nflags: sse4_2 avx2' for n in range(4))
+
+        result = hardware.probe(f)
+
+        self.assertEqual(result['platform'], {'os': 'linux', 'architecture': 'x86_64', 'supported': True})
+        self.assertEqual(result['cpu']['features'], ['avx2', 'sse4_2'])
+        self.assertEqual(result['cpu']['affinity_count'], 4)
+        self.assertEqual(result['cpu']['visible_quota_cores'], [3, 2])
+        self.assertIsNone(result['cpu']['quota_cores'])
+        self.assertEqual(result['memory']['total_bytes'], 8388608)
+        self.assertEqual(result['memory']['available_bytes'], 4194304)
+        self.assertEqual(result['memory']['visible_cgroup_limit_bytes'], 2500000)
+        self.assertEqual(result['memory']['visible_cgroup_headroom_bytes'], 1000000)
+        self.assertIsNone(result['memory']['effective_available_bytes'])
+
+    def test_synthetic_arm_inventory_overlaps_pci_drm_and_lacks_evidence(self):
+        f = Fake()
+        f.architecture = lambda: 'aarch64'
+        f.dirs['/sys/bus/pci/devices'] = ['device0']
+        f.dirs['/sys/class/drm'] = ['card0', 'card0-HDMI-A-1']
+        f.files.update({
+            '/sys/bus/pci/devices/device0/class': '0x030000',
+            '/sys/bus/pci/devices/device0/vendor': '0x8086',
+            '/sys/class/drm/card0/device/vendor': '0x8086',
+            '/cg/tenant/job/memory.current': PermissionError(),
+        })
+        # No proc memory or cpuinfo record is supplied; the inventory cannot
+        # establish memory availability or CPU instruction features.
+        del f.files['/proc/meminfo']
+
+        result = hardware.probe(f)
+
+        self.assertEqual(result['platform']['architecture'], 'aarch64')
+        self.assertIsNone(result['cpu']['features'])
+        self.assertIsNone(result['memory']['total_bytes'])
+        self.assertIsNone(result['memory']['available_bytes'])
+        self.assertIsNone(result['memory']['visible_cgroup_limit_bytes'])
+        self.assertIsNone(result['memory']['visible_cgroup_headroom_bytes'])
+        self.assertIsNone(result['memory']['effective_available_bytes'])
+        self.assertEqual(result['gpu']['pci'], {
+            'status': 'observed', 'counts': {'nvidia': 0, 'amd': 0, 'intel': 1, 'other': 0}})
+        self.assertEqual(result['gpu']['drm'], {
+            'status': 'observed', 'counts': {'nvidia': 0, 'amd': 0, 'intel': 1, 'other': 0}})
+        self.assertEqual(result['gpu']['pci']['counts']['intel'], result['gpu']['drm']['counts']['intel'])
+        self.assertEqual(result['gpu']['backend_status'], 'not_checked')
+        self.assertNotIn('placement', result['gpu'])
+
     def test_identity_excludes_live_observations_and_tracks_limits(self):
         a = hardware.probe(Fake()); b = copy.deepcopy(a)
         b['memory']['available_bytes'] = 100; b['memory']['effective_available_bytes'] = 1

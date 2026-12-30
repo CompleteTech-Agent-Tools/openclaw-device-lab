@@ -94,6 +94,117 @@ CPU dense and sparse engines run with stock Python. Compare lossless integer pac
 
 ## Strata preparation worksheet
 
+### Offline synthetic hardware dry run
+
+The following two cases are repeatable examples of how an operator can read
+`hardware.probe` before recording a provisional build target. They call the
+probe with in-memory sources derived from the test `Fake`; they do not inspect
+the machine running the test. The inventory fields are observations from the
+synthetic source. Statements about upstream Strata support, memory budgets,
+build flags, and service settings are separate operator inputs and remain
+unverified here.
+
+From the repository root, run the inventory assertions:
+
+```sh
+python3.13 -B -m unittest discover -s openclaw/skills/tests -p 'test_hardware.py' -v
+```
+
+In the first synthetic source, use Linux `x86_64`, four allowed CPUs out of
+eight logical CPUs, and four complete `/proc/cpuinfo` records. Give every
+allowed CPU the shared `sse4_2 avx2` flags. Keep the base `Fake` memory and
+cgroup contents from `test_hardware.py`. The relevant output is:
+
+```json
+{
+  "platform": {"os": "linux", "architecture": "x86_64", "supported": true},
+  "cpu": {
+    "logical_count": 8,
+    "affinity_count": 4,
+    "features": ["avx2", "sse4_2"],
+    "visible_quota_cores": [3, 2],
+    "quota_cores": null,
+    "cgroup_status": "visible_only"
+  },
+  "memory": {
+    "total_bytes": 8388608,
+    "available_bytes": 4194304,
+    "visible_cgroup_limit_bytes": 2500000,
+    "visible_cgroup_headroom_bytes": 1000000,
+    "effective_available_bytes": null,
+    "address_limit_bytes": 6000000,
+    "cgroup_status": "visible_only"
+  },
+  "gpu": {
+    "pci": {"status": "unknown", "counts": null},
+    "drm": {"status": "unknown", "counts": null},
+    "backend_status": "not_checked"
+  }
+}
+```
+
+Memory values are bytes; `[3, 2]` is the reduced visible CPU quota in cores,
+not a count of devices. The probe establishes only the common CPU flags among
+the allowed CPUs and the listed visible limits. The 8 MiB synthetic total and
+6,000,000-byte address limit are not a plausible Strata host budget. To show
+the fit calculation separately, suppose the operator later obtains trusted
+capacity evidence for a different intended host and records this hypothetical
+8K plan in GiB: weights 3.0 + runtime 0.5 + context cache 1.0 + other
+allocations 0.5 + safety reserve 1.0 = 6.0 GiB. An 8K context is conditionally
+affordable only if the operator verifies at least 6.0 GiB available to this
+service after tighter cgroup or service limits. `effective_available_bytes`
+is null here, so this probe cannot satisfy that condition.
+
+Given the inventory alone, `x86_64` is a provisional native target to
+investigate because the allowed CPUs share the reported flags. This is not a
+claim that upstream Strata supports that target or uses either feature. The
+operator still needs a pinned source and toolchain, upstream build
+documentation, verified build inputs, and exact artifact pins before choosing
+flags or recording a supported build. If that evidence is absent, record
+support and build flags as unknown and hold.
+
+For the second source, derive another `Fake`, set architecture to `aarch64`,
+use four complete CPU records with shared `neon asimd`, and provide one Intel
+PCI display function and one Intel DRM `card0` entry. They are overlapping
+views; do not add their counts. Make `/proc/meminfo` inaccessible and make a
+required cgroup memory file inaccessible so the memory values stay unknown.
+The fields relevant to the decision are:
+
+```json
+{
+  "platform": {"os": "linux", "architecture": "aarch64", "supported": true},
+  "cpu": {"affinity_count": 4, "features": ["asimd", "neon"]},
+  "memory": {
+    "total_bytes": null,
+    "available_bytes": null,
+    "visible_cgroup_limit_bytes": null,
+    "visible_cgroup_headroom_bytes": null,
+    "effective_available_bytes": null
+  },
+  "gpu": {
+    "pci": {"status": "observed", "counts": {"nvidia": 0, "amd": 0, "intel": 1, "other": 0}},
+    "drm": {"status": "observed", "counts": {"nvidia": 0, "amd": 0, "intel": 1, "other": 0}},
+    "backend_status": "not_checked"
+  }
+}
+```
+
+The provisional native target to research is `aarch64`, based only on the
+reported architecture and shared CPU flags. The two Intel counts do not prove
+two devices, usable accelerator placement, a driver, or backend readiness.
+Hold the 8K decision: memory and effective limits are missing, and the
+inventory contains no accelerator placement evidence. The operator must
+independently verify placement and budget, then check upstream target support,
+offline operation, strict model matching and overlong-request behavior in the
+pinned build before any authorized service preparation. No prompts or service
+are part of either dry run.
+
+An unsupported OS is a stop condition for this Linux worker recipe. The
+synthetic Darwin case in `test_hardware.py` must return `platform.supported`
+false, perform no Linux file reads, and leave `gpu.backend_status` as
+`not_checked`; do not treat its portable CPU or memory values as Linux worker
+support.
+
 This is an **offline worksheet for an external operator** preparing a bounded local inference experiment with Strata. It does not establish that Strata or any listed feature is installed or supported by this skill. Fill it from the exact artifacts and documentation available to the operator. Keep paths and service details private; use placeholders in shared notes.
 
 ### Record the intended build and artifacts
