@@ -101,6 +101,29 @@ class InstalledTuning(unittest.TestCase):
             with self.subTest(mutation=mutate):
                 evidence, tip = rechained(mutate)
                 self.invoke('verify', '--tip', tip, data=evidence, code=2)
+
+        sentinel = 'private-control-sentinel-7f31'
+        controls = [
+            # The static control space may be restricted: a known option that
+            # was not offered cannot become the base value during replay.
+            lambda p: p['base'].__setitem__('affinity', None),
+            # bool is an int subclass in Python, but is not an emitted choice.
+            lambda p: p['base'].__setitem__('nice_delta', True),
+            # Validate all offered options, including axes the baseline never
+            # visited. These strings must never surface in a replay summary.
+            lambda p: p['space']['scheduler'].append(sentinel),
+            lambda p: p['base'].__setitem__('address_mib', sentinel),
+        ]
+        for mutate_plan in controls:
+            def mutate_both_plans(lines):
+                mutate_plan(lines[0]['data']['plan'])
+                mutate_plan(lines[-1]['data']['plan'])
+
+            with self.subTest(control_mutation=mutate_plan):
+                evidence, tip = rechained(mutate_both_plans)
+                output = self.invoke('verify', '--tip', tip, data=evidence, code=2)
+                self.assertEqual(output, b'')
+                self.assertNotIn(sentinel.encode(), output)
         # Even if the build digest matches, a plan without a cohort policy
         # may only be replayed for history. Unknown policies fail closed.
         def without_policy(lines):
@@ -196,11 +219,11 @@ except Exception as exc:
             space = {
                 'engine': ['onnxruntime'], 'model': models, 'context': contexts,
                 'padding': ['context'], 'memory': ['default'],
-                'affinity': [None], 'scheduler': ['other'],
+                'affinity': ['inherit'], 'scheduler': ['inherit'],
                 'nice_delta': [0], 'address_mib': [0],
             }
             base = {key: values[0] for key, values in space.items()}
-            base.update(affinity=None, scheduler='other', nice_delta=0, address_mib=0)
+            base.update(affinity='inherit', scheduler='inherit', nice_delta=0, address_mib=0)
             selection = {'mode': 'cpu', 'provisional': False,
                          'selected_baseline_backend': 'cpu',
                          'permitted_backends': ['cpu'], 'reasons': {},
@@ -289,6 +312,146 @@ except Exception as exc:
             arm('alpha', 256, c, 7, status='failed'),
             arm('unvisited', 128, 'malformed', -1, status='failed'),
         ])
+
+    def test_onnx_replay_binds_successful_arm_evidence(self):
+        spec = importlib.util.spec_from_file_location('installed_tune_onnx_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+
+        def arm(model, engine='onnxruntime', context=8, padding='context', split='dev',
+                status='ok', artifact=None, cases=2, padded=(8, 8), total=None):
+            return {'kind': 'after', 'status': status, 'split': split,
+                    'config': {'model': model, 'engine': engine, 'context': context,
+                               'padding': padding, 'memory': 'default'},
+                    'result': {'total': cases if total is None else total, 'details': {
+                        'cases': cases,
+                        'artifact_sha256': artifact or ('a' * 64 if model == 'alpha' else 'b' * 64),
+                        'runtime': engine, 'padded_min': padded[0], 'padded_max': padded[1]}}}
+
+        def header(options=('onnxruntime',), runtimes=None):
+            packages = runtimes or {'numpy': None, 'onnx': None,
+                                    **({'onnxruntime': None} if 'onnxruntime' in options else {}),
+                                    **({'openvino': None} if 'openvino' in options else {}),
+                                    **({'onnxruntime-gpu': None} if 'onnxruntime-cuda' in options else {})}
+            space = {'engine': list(options), 'model': ['alpha', 'beta'],
+                     'context': [8, 10], 'padding': ['context', 'bucket'],
+                     'memory': ['default']}
+            return {'workload': 'device-lab/onnx-classifier/1', 'runtimes': packages,
+                    'route': {'engine_options': list(options), 'engines': [options[0]]},
+                    'plan': {'space': space}}
+
+        good = [arm('alpha', split='baseline'), arm('alpha', split='dev'),
+                arm('alpha', split='confirm-1')]
+        tune.validate_onnx_evidence(header(), good)
+        tune.validate_onnx_evidence(header(), [
+            arm('alpha', context=10, padding='bucket', split='baseline', padded=(8, 10)),
+            arm('alpha', context=10, padding='bucket', split='dev', padded=(10, 10))])
+        tune.validate_onnx_evidence(header(), good + [
+            arm('alpha', split='confirm-2', status='failed', artifact='bad', cases=True,
+                padded=(-1, 999))])
+
+        contradictions = [
+            [arm('alpha', split='baseline'), arm('alpha', split='dev', artifact='c' * 64)],
+            [arm('alpha', split='baseline'), arm('beta', split='dev', artifact='a' * 64)],
+            [arm('alpha', split='baseline', cases=True)],
+            [arm('alpha', split='dev', cases=3, total=2)],
+            [arm('alpha', split='dev', engine='openvino')],
+            [arm('alpha', split='dev', padded=(7, 8))],
+            [arm('alpha', split='dev', padded=(8, 16))],
+            [arm('alpha', context=10, padding='bucket', split='dev', padded=(6, 10))],
+        ]
+        for events in contradictions:
+            with self.subTest(events=events):
+                with self.assertRaises(tune.Invalid):
+                    tune.validate_onnx_evidence(header(), events)
+
+        filtered = header(('onnxruntime', 'openvino'),
+                          {'numpy': 'unknown-numpy', 'onnx': 'unknown-onnx',
+                           'onnxruntime': 'unknown-ort', 'openvino': 'unknown-ov'})
+        tune.validate_onnx_evidence(filtered, [arm('alpha', split='baseline')])
+
+    def test_onnx_replay_rechecks_rechained_synthetic_campaign(self):
+        # Start with a real baseline stream so the record framing and chain
+        # are authentic. The synthetic report keeps replay's ONNX header and
+        # arm validation active while isolating unrelated hardware/search checks.
+        spec = importlib.util.spec_from_file_location('installed_tune_onnx_chain_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+        source = list(map(json.loads, self.invoke('baseline').splitlines()))
+
+        def chain(mutate):
+            lines = json.loads(json.dumps(source))
+            mutate(lines)
+            tip = '0' * 64
+            output = []
+            for index, line in enumerate(lines):
+                body = {'seq': index, 'prior': tip, 'kind': line['kind'],
+                        'data': line['data']}
+                raw = json.dumps(body, sort_keys=True, separators=(',', ':')).encode()
+                tip = sha256(raw).hexdigest()
+                output.append(json.dumps({**body, 'sha256': tip}, sort_keys=True,
+                                         separators=(',', ':')).encode() + b'\n')
+            return b''.join(output), tip
+
+        def adapt(lines, bad=None):
+            header = lines[0]['data']
+            outcome = lines[-1]['data']
+            plan = {'base': {'engine': 'onnxruntime', 'model': 'alpha', 'context': 8,
+                             'padding': 'context', 'memory': 'default', 'affinity': None,
+                             'scheduler': 'other', 'nice_delta': 0, 'address_mib': 0},
+                    'space': {'engine': ['onnxruntime', 'openvino'], 'model': ['alpha', 'beta'],
+                              'context': [8], 'padding': ['context'], 'memory': ['default'],
+                              'affinity': [None], 'scheduler': ['other'], 'nice_delta': [0],
+                              'address_mib': [0]},
+                    'strategy': 'coverage', 'cohort_policy': 'run/1', 'max_trials': 0,
+                    'seconds': 60, 'plateau': 1, 'min_gain_pct': 5,
+                    'max_peak_bytes': 536870912}
+            header.update(workload='device-lab/onnx-classifier/1',
+                          manifest_sha256='c' * 64, binding='d' * 64,
+                          runtimes={'numpy': None, 'onnx': None, 'onnxruntime': 'future-ort',
+                                    'openvino': 'future-ov'},
+                          route={**header['route'], 'initial_engine': 'onnxruntime',
+                                 'engine_options': ['onnxruntime', 'openvino'],
+                                 'engines': ['onnxruntime']}, plan=plan)
+            if bad == 'packages':
+                header['runtimes'].pop('openvino')
+            outcome.update(plan=plan, stop='trial_limit', trials=[])
+            lines[0]['data'] = header
+            lines[-1]['data'] = outcome
+            # Replace baseline's generated-workload events with replayable
+            # ONNX arm evidence for all three campaign phases.
+            lines[1:-1] = []
+            artifact = 'a' * 64
+            arm_events = []
+            for split in ('baseline', 'dev', 'confirm-1'):
+                details = {'runtime': 'onnxruntime', 'cases': 2, 'artifact_sha256': artifact,
+                           'padded_min': 8, 'padded_max': 8}
+                config = dict(model='alpha', engine='onnxruntime', context=8,
+                              padding='context', memory='default')
+                if bad == 'padding' and split == 'dev':
+                    details['padded_min'] = 7
+                if bad == 'identity' and split == 'confirm-1':
+                    details['artifact_sha256'] = 'b' * 64
+                arm_events.append({'kind': 'event', 'data': {'kind': 'after', 'status': 'ok',
+                                     'split': split, 'config': config,
+                                     'result': {'total': 2, 'details': details}}})
+            lines[1:1] = arm_events
+
+        for bad in (None, 'padding', 'identity', 'packages'):
+            with self.subTest(bad=bad):
+                evidence, tip = chain(lambda rows: adapt(rows, bad))
+                with patch.object(tune.admission, 'validate_route'), \
+                     patch.object(tune.hardware, 'validate_inventory'), \
+                     patch.object(tune.hardware, 'identity', return_value=source[0]['data']['capability_sha256']), \
+                     patch.object(tune.search, 'verify_report', return_value=True), \
+                     patch.object(tune.host_trials, 'verify'), \
+                     patch.object(tune, 'emit'):
+                    stream = __import__('io').BytesIO(evidence)
+                    if bad is None:
+                        self.assertEqual(tune.replay(stream, tip), 0)
+                    else:
+                        with self.assertRaises(tune.Invalid):
+                            tune.replay(stream, tip)
 
     def test_prior_schema_completed_streams_are_safe_holds(self):
         source = list(map(json.loads, self.invoke('baseline').splitlines()))

@@ -265,7 +265,10 @@ def _run(weights, cases, config, digest, *, private):
                     kernel_details['elapsed_ns'] += details['elapsed_ns']
                     kernel_details['free_bytes_before'] = min(kernel_details['free_bytes_before'], details['free_bytes_before'])
                     kernel_details['workspace_bytes'] = max(kernel_details['workspace_bytes'], details['workspace_bytes'])
-                scores.extend(result)
+                # Kernel adapters may reuse their output buffers on a later
+                # batch. Keep the validated values for this batch before the
+                # next call can mutate those rows.
+                scores.extend([list(row) for row in result])
     correct = sum(max(range(CLASSES), key=lambda c: row[c]) == case['label']
                   for row, case in zip(scores, cases))
     details = {'features': FEATURES, 'classes': CLASSES, 'packed_bytes': len(packed),

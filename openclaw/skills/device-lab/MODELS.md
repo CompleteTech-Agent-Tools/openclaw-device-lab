@@ -346,14 +346,32 @@ under the hypothetical budget above only after the operator verifies at
 least 6.0 GiB available to the service. This example defines no service
 options, client protocol, revision, or live command.
 
+Record build capabilities separately from settings enabled for this service.
+Obtain the supported input modalities and maximum total concurrent slots from
+independent local build documentation or inspection of the pinned binary;
+record the evidence source. Then record the effective enabled inputs, text
+slot count, and total slot count from independent local service configuration
+or readback. A build's ability to accept an input does not prove that input is
+disabled. A text slot count does not establish that other inputs are disabled
+or that total concurrency is one. Hold if either capability evidence or
+effective settings are unknown, inconsistent, or cannot be independently
+verified.
+
 ```json
 {
+  "build_capabilities": {
+    "supported_inputs": ["text", "image"],
+    "max_concurrent_slots": 4,
+    "evidence": "<local-build-record-placeholder>"
+  },
   "intended": {
     "offline": true,
     "strict_model": true,
     "reject_overlong_input": true,
     "bind_scope": "loopback",
+    "enabled_inputs": ["text"],
     "text_slots": 1,
+    "total_slots": 1,
     "drafting": false,
     "context_tokens": 8192,
     "version": "<synthetic-version-a>",
@@ -367,7 +385,9 @@ options, client protocol, revision, or live command.
       "strict_model": true,
       "reject_overlong_input": true,
       "bind_scope": "loopback",
+      "enabled_inputs": ["text"],
       "text_slots": 1,
+      "total_slots": 1,
       "drafting": false,
       "context_tokens": 8192,
       "version": "<synthetic-version-a>",
@@ -382,7 +402,9 @@ options, client protocol, revision, or live command.
       "strict_model": true,
       "reject_overlong_input": true,
       "bind_scope": "loopback",
+      "enabled_inputs": ["text"],
       "text_slots": 1,
+      "total_slots": 1,
       "drafting": false,
       "context_tokens": 8192,
       "version": "<synthetic-version-a>",
@@ -396,7 +418,9 @@ options, client protocol, revision, or live command.
       "strict_model": true,
       "reject_overlong_input": "unknown",
       "bind_scope": "loopback",
+      "enabled_inputs": ["text"],
       "text_slots": 1,
+      "total_slots": 1,
       "drafting": false,
       "context_tokens": 8192,
       "version": "<synthetic-version-a>",
@@ -410,7 +434,9 @@ options, client protocol, revision, or live command.
       "strict_model": true,
       "reject_overlong_input": true,
       "bind_scope": "loopback",
+      "enabled_inputs": ["text"],
       "text_slots": 1,
+      "total_slots": 1,
       "drafting": false,
       "context_tokens": 8192,
       "version": "<synthetic-version-a>",
@@ -418,13 +444,47 @@ options, client protocol, revision, or live command.
       "identity": "<synthetic-service-a>",
       "started_at": "<synthetic-time-a>",
       "busy": true
+    },
+    "extra_enabled_input": {
+      "offline": true,
+      "strict_model": true,
+      "reject_overlong_input": true,
+      "bind_scope": "loopback",
+      "enabled_inputs": ["text", "image"],
+      "text_slots": 1,
+      "total_slots": 1,
+      "drafting": false,
+      "context_tokens": 8192,
+      "version": "<synthetic-version-a>",
+      "model": "<synthetic-model-a>",
+      "identity": "<synthetic-service-a>",
+      "started_at": "<synthetic-time-a>",
+      "busy": false
+    },
+    "unknown_total_concurrency": {
+      "offline": true,
+      "strict_model": true,
+      "reject_overlong_input": true,
+      "bind_scope": "loopback",
+      "enabled_inputs": ["text"],
+      "text_slots": 1,
+      "total_slots": "unknown",
+      "drafting": false,
+      "context_tokens": 8192,
+      "version": "<synthetic-version-a>",
+      "model": "<synthetic-model-a>",
+      "identity": "<synthetic-service-a>",
+      "started_at": "<synthetic-time-a>",
+      "busy": false
     }
   },
   "outcomes": {
     "matching": "allow only after all fields match, idle is verified, and available_service_memory_gib is at least 6.0; otherwise stop or lower the context",
     "restarted": "stop: started_at differs; recheck the new instance",
     "unknown_capability": "stop: reject_overlong_input is unknown",
-    "busy": "stop: service is busy; wait and recheck"
+    "busy": "stop: service is busy; wait and recheck",
+    "extra_enabled_input": "stop: one text slot does not prove text-only; image input is enabled",
+    "unknown_total_concurrency": "stop: total_slots is unknown; verify effective total concurrency"
   }
 }
 ```
@@ -440,6 +500,14 @@ stop because it is a different service instance and compare its evidence
 again. Unknown is not verified true, so stop at the missing overlong-input
 check. A busy service also stops at the gate; wait until it is idle and
 repeat the comparison. Do not send prompts for any stopped case.
+
+The `extra_enabled_input` observation has one text slot but also enables image
+input, so it fails the text-only restriction. The `unknown_total_concurrency`
+observation has a text slot count of one but no verified total concurrency, so
+it also fails. The cases show why neither fact can be inferred from
+`text_slots` alone. Only a matching record with independently verified build
+capabilities and effective enabled settings can meet these modality and
+concurrency checks.
 
 After an authorized exercise, shut down using the operator's locally
 verified procedure. Independently confirm the recorded service identity is
