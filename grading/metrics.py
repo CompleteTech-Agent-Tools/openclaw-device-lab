@@ -109,6 +109,7 @@ def _accuracy(rows):
 
 
 def summarize(rows):
+    rows = list(rows)
     if not rows:
         raise ValueError('no evidence')
     positive = [r for r in rows if r.positive]
