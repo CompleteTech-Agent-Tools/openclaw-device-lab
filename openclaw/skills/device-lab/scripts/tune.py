@@ -170,8 +170,63 @@ def validate_workload(header):
                 'invalid_workload_shape')
         engine_packages = {'onnxruntime': 'onnxruntime', 'onnxruntime-cuda': 'onnxruntime-gpu',
                            'openvino': 'openvino'}
+        expected_packages = {'numpy', 'onnx'} | {engine_packages[v] for v in options}
         require(initial in ('onnxruntime', 'openvino') and
-                all(engine_packages.get(v) in runtimes for v in options), 'runtime_mismatch')
+                set(runtimes) == expected_packages, 'runtime_mismatch')
+
+
+def validate_onnx_evidence(header, events):
+    """Reconcile successful ONNX arm claims with their selected configurations."""
+    model_digests = {}
+    digest_models = {}
+    space = header['plan']['space']
+    for event in events:
+        if event.get('kind') != 'after' or event.get('status') != 'ok':
+            continue
+        result = event.get('result')
+        config = event.get('config')
+        require(type(result) is dict and type(config) is dict,
+                'invalid_onnx_evidence')
+        details = result.get('details')
+        require(type(details) is dict, 'invalid_onnx_evidence')
+        engine = config.get('engine')
+        model = config.get('model')
+        context = config.get('context')
+        padding = config.get('padding')
+        total = result.get('total')
+        cases = details.get('cases')
+        artifact = details.get('artifact_sha256')
+        padded_min = details.get('padded_min')
+        padded_max = details.get('padded_max')
+        require(type(engine) is str and engine in space['engine'] and
+                type(model) is str and model in space['model'] and
+                type(context) is int and context in space['context'] and
+                type(padding) is str and padding in space['padding'],
+                'invalid_onnx_evidence')
+        require(details.get('runtime') == engine and type(total) is int and
+                1 <= total <= 256 and type(cases) is int and cases == total,
+                'invalid_onnx_evidence')
+        require(type(artifact) is str and re.fullmatch(r'[0-9a-f]{64}', artifact) and
+                type(padded_min) is int and type(padded_max) is int and
+                1 <= padded_min <= padded_max <= context,
+                'invalid_onnx_evidence')
+        if padding == 'context':
+            require(padded_min == context and padded_max == context,
+                    'invalid_onnx_evidence')
+        else:
+            # Bucket lengths are powers of two, with the selected context as the
+            # cap. A non-power-of-two context can therefore be the clipped bucket.
+            require((padded_min & (padded_min - 1)) == 0 or padded_min == context,
+                    'invalid_onnx_evidence')
+            require((padded_max & (padded_max - 1)) == 0 or padded_max == context,
+                    'invalid_onnx_evidence')
+            require(padded_max == context, 'invalid_onnx_evidence')
+        require(model not in model_digests or model_digests[model] == artifact,
+                'model_identity_mismatch')
+        require(artifact not in digest_models or digest_models[artifact] == model,
+                'model_identity_reused')
+        model_digests[model] = artifact
+        digest_models[artifact] = model
 
 
 def validate_gguf_evidence(events):
@@ -304,6 +359,8 @@ def replay(stream, expected_tip):
         validate_workload(header)
         if header['workload'] == 'device-lab/gguf/1':
             validate_gguf_evidence(events)
+        elif header['workload'] == 'device-lab/onnx-classifier/1':
+            validate_onnx_evidence(header, events)
         require(header['plan'].get('strategy') == 'coverage', 'strategy_mismatch')
         try:
             host_trials.verify(header, events, receipts)
