@@ -10,6 +10,10 @@ from measurement.schema import Invalid
 from measurement.tests.server_record import compare
 
 
+class EqualString(str):
+    """String value that compares equal but is outside the wire contract."""
+
+
 def record():
     return {
         'schema': 'lab/server-record/1.0.0',
@@ -370,6 +374,58 @@ class ServerRecordTests(unittest.TestCase):
                     compare(None, cap)
                 self.assertEqual(str(raised.exception), reason)
                 self.assertNotIn(str(bad_value), str(raised.exception))
+
+    def test_schema_requires_an_exact_builtin_string(self):
+        sample = record()
+        sample['schema'] = EqualString('lab/server-record/1.0.0')
+        with self.assertRaises(Invalid) as raised:
+            compare(sample, limits())
+        self.assertEqual(str(raised.exception), 'unsupported_schema')
+
+        sample['schema'] = 7
+        with self.assertRaises(Invalid) as raised:
+            compare(sample, limits())
+        self.assertEqual(str(raised.exception), 'unsupported_schema')
+
+    def test_equal_string_subclass_field_names_are_rejected_at_each_level(self):
+        cases = (
+            ('record', lambda value: value, 'schema'),
+            ('placement', lambda value: value['placement'], 'configured'),
+            ('cold_start', lambda value: value['cold_start'], 'duration_ms'),
+            ('steady_state', lambda value: value['steady_state'], 'storage_write_bytes'),
+        )
+        for level, get_object, field in cases:
+            with self.subTest(level=level):
+                sample = record()
+                target = get_object(sample)
+                target[EqualString(field)] = target.pop(field)
+                with self.assertRaises(Invalid) as raised:
+                    compare(sample, limits())
+                self.assertEqual(str(raised.exception), 'invalid_fields')
+                self.assertNotIn(field, str(raised.exception))
+
+        cap = limits()
+        cap[EqualString('max_cold_start_ms')] = cap.pop('max_cold_start_ms')
+        with self.assertRaises(Invalid) as raised:
+            compare(None, cap)
+        self.assertEqual(str(raised.exception), 'invalid_fields')
+        self.assertNotIn('max_cold_start_ms', str(raised.exception))
+
+    def test_json_roundtrip_preserves_ready_and_held_unknowns_and_zeroes(self):
+        held_sample = record()
+        held_sample['cold_start']['storage_write_bytes'] = None
+        ready_sample = record()
+        ready_sample['cold_start']['storage_write_bytes'] = 0
+        for sample, expected_status, expected_cold_write in (
+                (held_sample, 'hold', None), (ready_sample, 'ready', 0)):
+            with self.subTest(status=expected_status):
+                summary = compare(sample, limits())
+                restored = json.loads(json.dumps(summary))
+                self.assertEqual(restored, summary)
+                self.assertEqual(restored['status'], expected_status)
+                self.assertEqual(restored['cold_start']['storage_write_bytes'], expected_cold_write)
+                self.assertEqual(restored['steady_state']['storage_read_bytes'], 0)
+                self.assertEqual(restored['steady_state']['storage_write_bytes'], 0)
 
     def test_returned_summary_mutation_does_not_change_inputs_or_comparisons(self):
         sample, cap = record(), limits()
