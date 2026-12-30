@@ -290,6 +290,96 @@ except Exception as exc:
             arm('unvisited', 128, 'malformed', -1, status='failed'),
         ])
 
+    def test_linear_replay_reconciles_successful_arm_details(self):
+        spec = importlib.util.spec_from_file_location('installed_tune_linear_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+
+        def event(phase, *, total=19, precision='i16', memory='stream',
+                  engine='dense', context=64, batch=32, features=1024,
+                  classes=4, quantized=True, packed_bytes=None, entries=0, hits=0,
+                  detail_context=None, detail_memory=None, detail_batch=None,
+                  detail_engine=None):
+            packed_bytes = packed_bytes if packed_bytes is not None else {
+                'i16': 8192, 'int8': 4096, 'int4': 2048,
+            }[precision]
+            config = dict(engine=engine, precision=precision, context=context,
+                          memory=memory, batch=batch)
+            details = dict(features=features, classes=classes,
+                           packed_bytes=packed_bytes,
+                           quantization_verified=quantized,
+                           memory=memory if detail_memory is None else detail_memory,
+                           cache_entries=entries, cache_hits=hits,
+                           batch=batch if detail_batch is None else detail_batch,
+                           context=context if detail_context is None else detail_context,
+                           engine=engine if detail_engine is None else detail_engine)
+            return {'kind': 'after', 'status': 'ok', 'split': phase,
+                    'config': config,
+                    'result': {'total': total, 'effective': dict(config),
+                               'details': details}}
+
+        # All three phases are successful evidence, and private case counts
+        # may differ from the generated fixture's fixed count.
+        valid = [event('baseline'), event('dev', precision='int8', memory='cached',
+                                          entries=19, hits=0),
+                 event('confirm-1', precision='int4', memory='cached',
+                       entries=12, hits=7)]
+        tune.validate_linear_evidence(valid, 'device-lab/linear/1')
+        tune.validate_linear_evidence([event('baseline', total=256)],
+                                      'generated-classifier/1')
+
+        invalid = [
+            [event('baseline', features=True)], [event('baseline', classes=4.0)],
+            [event('baseline', quantized=1)], [event('baseline', packed_bytes=8191)],
+            [event('baseline', detail_engine='sparse')],
+            [event('baseline', detail_context=32)],
+            [event('baseline', detail_memory='cached')],
+            [event('baseline', detail_batch=1)],
+            [event('baseline', entries=1)],
+            [event('baseline', memory='cached', entries=20, hits=0)],
+            [event('baseline', memory='cached', entries=12, hits=6)],
+            [event('baseline', total=True)], [event('baseline', features=None)],
+            [event('baseline', context=True)], [event('baseline', entries=True)],
+        ]
+        missing = event('baseline')
+        del missing['result']['details']['classes']
+        invalid.append([missing])
+        missing = event('baseline')
+        del missing['result']['details']['cache_hits']
+        invalid.append([missing])
+        missing = event('baseline')
+        del missing['result']['effective']
+        invalid.append([missing])
+        for events in invalid:
+            with self.subTest(events=events):
+                with self.assertRaises(tune.Invalid):
+                    tune.validate_linear_evidence(events, 'device-lab/linear/1')
+        with self.assertRaises(tune.Invalid):
+            tune.validate_linear_evidence([event('baseline', total=255)],
+                                          'generated-classifier/1')
+
+        # Rebuild every digest after changing all successful generated arms in
+        # the same way. The stream is chain-consistent, but arm evidence is not.
+        raw = self.invoke('baseline')
+        records = list(map(json.loads, raw.splitlines()))
+        changed = 0
+        for row in records:
+            data = row['data']
+            if data.get('kind') == 'after' and data.get('status') == 'ok':
+                data['result']['details']['features'] += 1
+                changed += 1
+        self.assertGreater(changed, 0)
+        tip = '0' * 64
+        output = []
+        for row in records:
+            body = {k: row[k] for k in ('seq', 'prior', 'kind', 'data')}
+            body['prior'] = tip
+            canonical = lambda x: json.dumps(x, sort_keys=True, separators=(',', ':'),
+                                              ensure_ascii=False).encode()
+            tip = sha256(canonical(body)).hexdigest()
+            output.append(canonical({**body, 'sha256': tip}) + b'\n')
+        self.invoke('verify', '--tip', tip, data=b''.join(output), code=2)
+
     def test_prior_schema_completed_streams_are_safe_holds(self):
         source = list(map(json.loads, self.invoke('baseline').splitlines()))
         sentinel = 'unchecked-archive-sentinel-7b21'
