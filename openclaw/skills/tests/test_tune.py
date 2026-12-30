@@ -221,6 +221,66 @@ def run_worker(*args):
         finally:
             hidden.rename(worker)
 
+    def test_incomplete_replay_holds_with_valid_last_search_kind(self):
+        def evidence(records):
+            tip = '0' * 64
+            output = []
+            for seq, (kind, data) in enumerate(records):
+                body = dict(seq=seq, prior=tip, kind=kind, data=data)
+                canonical = json.dumps(body, sort_keys=True, separators=(',', ':'),
+                                       ensure_ascii=False).encode()
+                tip = sha256(canonical).hexdigest()
+                output.append(json.dumps({**body, 'sha256': tip}, sort_keys=True,
+                                         separators=(',', ':'), ensure_ascii=False).encode() + b'\n')
+            return b''.join(output), tip
+
+        plan = ('plan', {'schema': 'device-lab/tuning/3'})
+        cases = [
+            [plan],
+            [('probe_begin', {'phase': 'probe'})],
+            *[[plan, ('event', {'kind': kind})] for kind in ('before', 'after', 'decision')],
+            *[[plan, ('event', {'kind': kind})]
+              for kind in ('deadline_hold', 'drift_hold', 'recovery_hold')],
+        ]
+        for records in cases:
+            with self.subTest(records=records):
+                raw, tip = evidence(records)
+                result = json.loads(self.invoke('verify', '--tip', tip, data=raw, code=3))
+                self.assertEqual(result, {
+                    'status': 'incomplete_hold', 'records': len(records), 'tip': tip,
+                    'last_event': records[-1][1]['kind'] if records[-1][0] == 'event' else None,
+                    'recommendation': None, 'deployed': False,
+                })
+
+    def test_incomplete_replay_rejects_malformed_search_kind_safely(self):
+        sentinel = 'private-kind-sentinel-9f4c'
+        cases = [
+            ('missing', {'private': sentinel}),
+            ('unknown', {'kind': sentinel}),
+            ('object', {'kind': {'private': sentinel}}),
+            ('list', {'kind': [sentinel]}),
+        ]
+        for label, event_data in cases:
+            with self.subTest(kind=label):
+                tip = '0' * 64
+                rows = []
+                for seq, (kind, data) in enumerate((
+                        ('plan', {'schema': 'device-lab/tuning/3'}),
+                        ('event', event_data))):
+                    body = dict(seq=seq, prior=tip, kind=kind, data=data)
+                    canonical = json.dumps(body, sort_keys=True, separators=(',', ':'),
+                                           ensure_ascii=False).encode()
+                    tip = sha256(canonical).hexdigest()
+                    rows.append(json.dumps({**body, 'sha256': tip}, sort_keys=True,
+                                           separators=(',', ':'), ensure_ascii=False).encode() + b'\n')
+                raw = b''.join(rows)
+                result = subprocess.run([sys.executable, '-IB', str(self.script), 'verify'],
+                                        input=raw, cwd=self.root, capture_output=True, timeout=30,
+                                        env={'HOME': str(self.root), 'PATH': '/usr/bin:/bin'})
+                self.assertEqual(result.returncode, 2)
+                self.assertNotIn(sentinel.encode(), result.stdout)
+                self.assertNotIn(sentinel.encode(), result.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
