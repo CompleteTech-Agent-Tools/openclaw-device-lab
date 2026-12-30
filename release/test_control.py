@@ -242,6 +242,46 @@ class HistoricalIdentity(unittest.TestCase):
                 with self.assertRaises(Hold):
                     self.audit(fixture)
 
+    def test_repository_and_owner_ids_must_be_positive(self):
+        # Keep all copies of each identifier equal so the rejection reaches
+        # the identifier range check rather than the surrounding bindings.
+        def set_id(fixture, name, value):
+            dest, ready, intent, _turn = fixture
+            recheck = intent['recheck']
+            if name == 'preserved':
+                dest['preserved']['id'] = value
+                ready['original'] = recheck['original'] = value
+            elif name == 'current':
+                dest['current']['id'] = value
+                ready['destination']['id'] = recheck['destination']['id'] = value
+            elif name == 'owner':
+                dest['orgID'] = intent['owner'] = value
+            else:
+                raise AssertionError(name)
+
+        for name in ('preserved', 'current', 'owner'):
+            for value in (0, -1):
+                fixture = self.fixture()
+                set_id(fixture, name, value)
+                with self.subTest(identifier=name, value=value), self.assertRaises(Hold):
+                    self.audit(fixture)
+
+    def test_repository_and_owner_id_copies_must_remain_bound(self):
+        edits = (
+            ('preserved repository', lambda f: f[0]['preserved'].__setitem__('id', 203)),
+            ('original repository', lambda f: f[1].__setitem__('original', 203)),
+            ('current repository', lambda f: f[0]['current'].__setitem__('id', 102)),
+            ('rechecked current repository',
+             lambda f: f[2]['recheck']['destination'].__setitem__('id', 102)),
+            ('destination owner', lambda f: f[0].__setitem__('orgID', 304)),
+            ('intent owner', lambda f: f[2].__setitem__('owner', 304)),
+        )
+        for label, edit in edits:
+            fixture = self.fixture()
+            edit(fixture)
+            with self.subTest(copy=label), self.assertRaises(Hold):
+                self.audit(fixture)
+
     def test_rejects_stale_or_reversed_observation_times(self):
         for ready_time, intent_time in (
                 ('2000-01-01T00:00:00Z', '2000-01-01T00:02:01Z'),
