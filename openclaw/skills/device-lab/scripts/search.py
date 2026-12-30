@@ -146,13 +146,13 @@ def _search(base, space, runner, *, max_trials, seconds, plateau, min_gain_pct,
     def arm(config, split, seed, trial, lane):
         remaining = deadline - now()
         if remaining <= 0:
-            return None, 'budget_exhausted'
+            return None, 'budget_exhausted', False
         request = dict(config=copy.deepcopy(config), split=split, seed=seed, trial=trial, lane=lane)
         event(dict(kind='before', **request))
         remaining = deadline - now()
         if remaining <= 0:
             event(dict(kind='after', **request, result=None, status='budget_exhausted'))
-            return None, 'budget_exhausted'
+            return None, 'budget_exhausted', False
         try:
             result = runner(copy.deepcopy(config), split, seed, remaining / 1_000_000_000)
             try:
@@ -165,13 +165,13 @@ def _search(base, space, runner, *, max_trials, seconds, plateau, min_gain_pct,
         status = _result(result, config, max_peak_bytes)
         event(dict(kind='after', **request, result=copy.deepcopy(result), status=status))
         if now() >= deadline and status != 'quarantine':
-            return result, 'budget_exhausted'
-        return result, status
+            return result, 'budget_exhausted', True
+        return result, status, True
     def decide(trial, decision, reason):
         event(dict(kind='decision', trial=trial, decision=decision, reason=reason,
                    incumbent=copy.deepcopy(incumbent)))
     incumbent = copy.deepcopy(base)
-    baseline, status = arm(base, 'baseline', 17, 0, 'baseline')
+    baseline, status, _ = arm(base, 'baseline', 17, 0, 'baseline')
     stop = None
     decide(0, 'baseline' if status == 'ok' else 'stop', status)
     if status != 'ok':
@@ -231,11 +231,12 @@ def _search(base, space, runner, *, max_trials, seconds, plateau, min_gain_pct,
                                    ('confirm-' + str(number), 101, ('candidate', 'incumbent'))]:
             pair = {}
             for lane in order:
-                result, status = arm(incumbent if lane == 'incumbent' else candidate,
-                                     split, seed, number, lane)
+                result, status, dispatched = arm(
+                    incumbent if lane == 'incumbent' else candidate,
+                    split, seed, number, lane)
                 trial['samples'].append(dict(split=split, seed=seed, lane=lane,
                                              result=result, status=status))
-                if strategy == 'coverage' and lane == 'candidate' and result is not None:
+                if strategy == 'coverage' and lane == 'candidate' and dispatched:
                     visited.add(_wire(candidate))
                     value = candidate[selected_axis]
                     if _wire(value) not in {_wire(v) for v in attempted[selected_axis]}:
