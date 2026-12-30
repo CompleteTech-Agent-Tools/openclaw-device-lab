@@ -268,6 +268,129 @@ class WorkerMeasure(unittest.TestCase):
                                                   if k not in {'affinity', 'scheduler', 'nice_delta', 'address_mib'}},
                                         'baseline', 17)
 
+    def accelerator_payload(self):
+        payload, state = self.payload()
+        payload.update(backend='cuda', device_index=0, device_key='device-a')
+        payload['config'].update(engine='cuda-64', batch=32)
+        return payload, state
+
+    @staticmethod
+    def accelerator_result():
+        return {'details': {'batch': 32, 'kernel_backend': 'cuda',
+                            'kernel_variant': 'cuda-64', 'kernel_block_size': 64,
+                            'kernel_dispatches': 1, 'kernel_synchronized': True,
+                            'kernel_parity_verified': True},
+                'effective': {}, 'total': 4, 'peak_bytes': 0}
+
+    def accelerator_probe(self, key='device-a', free=900):
+        return {'backend': 'cuda', 'device_key': key, 'free_bytes': free}
+
+    def test_accelerator_wrong_initial_device_prevents_inference(self):
+        worker = self.worker
+        payload, state = self.accelerator_payload()
+        before = self.accelerator_probe(key='other-device')
+        with patch.object(worker.system, 'parent_state', return_value=state), \
+             patch.object(worker.system, 'control_space', return_value=(dict(affinity='inherit', scheduler='inherit', nice_delta=0, address_mib=0), {})), \
+             patch.object(worker.system, 'apply_controls', return_value={**payload['config'], **state}), \
+             patch.object(profiles, 'versions', return_value={}), \
+             patch.object(profiles, 'measure') as measure, \
+             patch('kernels.probe', return_value=before) as probe, \
+             patch.object(tune, 'build_digest', return_value='build-pin'):
+            with self.assertRaisesRegex(ValueError, 'device_changed'):
+                worker.measure(payload)
+        measure.assert_not_called()
+        probe.assert_called_once_with('cuda')
+
+    def test_accelerator_final_device_change_prevents_returning_result(self):
+        worker = self.worker
+        payload, state = self.accelerator_payload()
+        observations = [self.accelerator_probe(), self.accelerator_probe(key='other-device')]
+        with patch.object(worker.system, 'parent_state', return_value=state), \
+             patch.object(worker.system, 'control_space', return_value=(dict(affinity='inherit', scheduler='inherit', nice_delta=0, address_mib=0), {})), \
+             patch.object(worker.system, 'apply_controls', return_value={**payload['config'], **state}), \
+             patch.object(profiles, 'versions', return_value={}), \
+             patch.object(profiles, 'measure', return_value=self.accelerator_result()) as measure, \
+             patch('kernels.probe', side_effect=observations) as probe, \
+             patch.object(tune, 'build_digest', return_value='build-pin'):
+            with self.assertRaisesRegex(ValueError, 'device_changed'):
+                worker.measure(payload)
+        measure.assert_called_once()
+        self.assertEqual(probe.call_args_list, [unittest.mock.call('cuda'), unittest.mock.call('cuda')])
+
+    def test_accelerator_invalid_dispatch_evidence_cannot_succeed(self):
+        worker = self.worker
+        payload, state = self.accelerator_payload()
+        result = self.accelerator_result()
+        result['details']['kernel_dispatches'] = 0
+        with patch.object(worker.system, 'parent_state', return_value=state), \
+             patch.object(worker.system, 'control_space', return_value=(dict(affinity='inherit', scheduler='inherit', nice_delta=0, address_mib=0), {})), \
+             patch.object(worker.system, 'apply_controls', return_value={**payload['config'], **state}), \
+             patch.object(profiles, 'versions', return_value={}), \
+             patch.object(profiles, 'measure', return_value=result) as measure, \
+             patch('kernels.probe', return_value=self.accelerator_probe()) as probe, \
+             patch.object(tune, 'build_digest', return_value='build-pin'):
+            with self.assertRaisesRegex(ValueError, 'missing_dispatch'):
+                worker.measure(payload)
+        measure.assert_called_once()
+        probe.assert_called_once_with('cuda')
+
+    def test_accelerator_matching_devices_report_observations_and_call_order(self):
+        worker = self.worker
+        payload, state = self.accelerator_payload()
+        before, after = self.accelerator_probe(free=900), self.accelerator_probe(free=875)
+        events = []
+        applied = {k: payload['config'][k] for k in ('affinity', 'scheduler', 'nice_delta', 'address_mib')}
+        applied.update(state)
+
+        def parent():
+            events.append('parent')
+            return state
+
+        def control_space():
+            events.append('control_space')
+            return dict(affinity='inherit', scheduler='inherit', nice_delta=0, address_mib=0), {}
+
+        def apply(settings):
+            events.append('apply_controls')
+            self.assertEqual(settings, {k: payload['config'][k] for k in
+                                        ('affinity', 'scheduler', 'nice_delta', 'address_mib')})
+            return applied
+
+        def versions(profile):
+            events.append('versions')
+            return {}
+
+        def probe(target):
+            events.append('probe')
+            return (before, after)[events.count('probe') - 1]
+
+        def measure(profile, config, split, seed):
+            events.append('measure')
+            self.assertEqual(config, {k: v for k, v in payload['config'].items()
+                                      if k not in {'affinity', 'scheduler', 'nice_delta', 'address_mib'}})
+            return self.accelerator_result()
+
+        with patch.object(worker.system, 'parent_state', side_effect=parent), \
+             patch.object(worker.system, 'control_space', side_effect=control_space), \
+             patch.object(worker.system, 'apply_controls', side_effect=apply), \
+             patch.object(profiles, 'versions', side_effect=versions), \
+             patch.object(profiles, 'measure', side_effect=measure), \
+             patch('kernels.probe', side_effect=probe), \
+             patch.object(tune, 'build_digest', return_value='build-pin'), \
+             patch('resource.getrusage', return_value=type('Usage', (), {'ru_maxrss': 2})()):
+            result = worker.measure(payload)
+
+        self.assertEqual(events, ['parent', 'versions', 'control_space', 'apply_controls',
+                                  'probe', 'measure', 'probe', 'parent'])
+        self.assertEqual(result['details']['executed_backend'], 'cuda')
+        self.assertEqual(result['details']['device_key'], 'device-a')
+        self.assertEqual(result['details']['free_device_bytes_before'], 900)
+        self.assertEqual(result['details']['free_device_bytes_after'], 875)
+        self.assertEqual(result['details']['controls_sha256'], self.digest(applied))
+        self.assertEqual(result['effective'], {k: payload['config'][k] for k in
+                                               ('affinity', 'scheduler', 'nice_delta', 'address_mib')})
+        self.assertEqual(result['peak_bytes'], 2048)
+
 
 if __name__ == '__main__':
     unittest.main()
