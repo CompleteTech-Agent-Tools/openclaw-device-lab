@@ -532,6 +532,60 @@ class FixtureTests(unittest.TestCase):
             self._record_duration(host, 0, 80_000_000_000)
         self._assert_budget_stop(host, 80_000_000_000, 1)
 
+    def test_confirmation_reservation_survives_partial_and_fresh_budget_failures(self):
+        from measurement import Journal
+
+        suite_base = self.base
+        scenarios = ('partial-direct', 'fresh-after-graded-direct')
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                root = suite_base / scenario
+                root.mkdir()
+                self.base = root
+                journal = Journal.create(root, 'fixture')
+                self.journal = journal
+                host = Fixture(journal, 'confirmation', run=17)
+                if scenario == 'partial-direct':
+                    with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+                        self._record_duration(host, 0, 80_000_000_000)
+                    failed_duration, count = 80_000_000_000, 1
+                else:
+                    tick = 0
+                    for _ in range(16):
+                        tick = self._record_duration(host, tick, 1_000_000_000)
+                    self.assertEqual(len(self.events('grade')), 1)
+                    for _ in range(15):
+                        tick = self._record_duration(host, tick, 5_000_000_000)
+                    with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+                        self._record_duration(host, tick, 5_000_000_001)
+                    failed_duration, count = 80_000_000_001, 16
+
+                self._assert_budget_stop(host, failed_duration, count)
+                # The completed direct lane is the sole grade in the fresh-lane
+                # scenario; the stopped lane has no grade or further packet.
+                self.assertEqual(len(self.events('grade')), 0 if scenario == 'partial-direct' else 1)
+                restoration = self.events('restoration')[-1]['event']['data']
+                self.assertEqual(restoration['status'], 'match')
+                self.assertEqual(self.events('next_decision')[-1]['event']['data']['choice'], 'hold')
+                tip = journal.verify()
+                records = journal.records()
+                reopened = Journal(root, 'fixture')
+                reopened.verify(expected_tip=tip)
+                self.journal = reopened
+                with self.assertRaises(PermissionError):
+                    Fixture(reopened, 'confirmation', run=18)
+                self.assertEqual(reopened.verify(), tip)
+                self.assertEqual(reopened.records(), records)
+
+                # A separate development pair remains reportable without
+                # inheriting the failed confirmation into comparison history.
+                self._complete(1)
+                report = json.loads(self._complete(2).report())
+                self.assertEqual(report['family'], 'development')
+                self.assertEqual([report[lane]['cases'] for lane in LANES], [16, 16])
+                self.assertNotIn('comparison_history', report)
+        self.base = suite_base
+
     def test_report_rejects_projection_drift_for_this_pair(self):
         from unittest.mock import patch
         exercise(self.journal, faults=False)
