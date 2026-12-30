@@ -58,6 +58,24 @@ class PairTests(unittest.TestCase):
         self.assertEqual((v['benchmark_admissibility'], v['metrics']), ('inadmissible', None))
         return v
 
+    def rebind(self, p, *, baseline_setting=('cpu', 1), candidate_setting=None):
+        """Rebuild all downstream references after a deliberate fixture edit."""
+        c, cap = p['contract'], p['capability']
+        cap['contract_sha256'] = digest(c)
+        cap_sha = digest(cap)
+        for run in (p['baseline'], p['candidate']['run']):
+            run['contract_sha256'] = digest(c)
+            run['capability_sha256'] = cap_sha
+        settings = (baseline_setting, candidate_setting)
+        for run, setting in zip((p['baseline'], p['candidate']['run']), settings):
+            if setting is None:
+                continue
+            profile = next(row for row in cap['profiles']
+                           if (row['backend'], row['batch']) == setting)
+            run['result']['profile_sha256'] = digest(profile)
+        p['candidate']['baseline_sha256'] = digest(p['baseline'])
+        return p
+
     def test_known_answer_accelerator_and_exact_useful_work(self):
         p = fixture(); saved = deepcopy(p)
         r = verify(p)
@@ -98,6 +116,62 @@ class PairTests(unittest.TestCase):
                 r = self.held(fixture(accel_probe=accel, cpu_probe=cpu), 'no_qualified_candidate_profile')
                 self.assertEqual(r['support'], dict(status=status, backend=None, reasons=reasons))
         self.held(fixture(accel_probe='wrong'), 'candidate_observed_profile_mismatch')
+
+    def test_probe_answer_and_capture_are_independently_required(self):
+        for missing in ('probe_answer_sha256', 'probe_capture_sha256'):
+            with self.subTest(missing=missing):
+                p = fixture()
+                profile = next(row for row in p['capability']['profiles']
+                               if (row['backend'], row['batch']) == ('cuda', 2))
+                profile[missing] = None
+                p = self.rebind(p, candidate_setting=('cuda', 2))
+                result = self.held(p, 'candidate_observed_profile_mismatch')
+                self.assertEqual(result['support'], {
+                    'status': 'cpu_fallback', 'backend': 'cpu',
+                    'reasons': ['requested_probe_missing', 'cpu_probe_match']})
+
+    def test_cpu_fallback_requires_the_requested_batch_and_observed_setting(self):
+        # A qualified CPU profile at batch one cannot stand in for batch two.
+        p = fixture(requested='cuda', accelerator=None)
+        p['capability']['profiles'] = [row for row in p['capability']['profiles']
+                                       if (row['backend'], row['batch']) != ('cpu', 2)]
+        p = self.rebind(p)
+        result = self.held(p, 'no_qualified_candidate_profile')
+        self.assertEqual(result['support'], {
+            'status': 'insufficient_evidence', 'backend': None,
+            'reasons': ['requested_profile_missing', 'cpu_profile_missing']})
+
+        # At batch two, a matching CPU profile is a valid fallback.
+        p = fixture(requested='cuda', accelerator=None, observed='cpu')
+        self.rebind(p)
+        result = verify(p)
+        self.assertEqual((result['decision'], result['support']['status'],
+                          result['support']['backend'], result['benchmark_admissibility']),
+                         ('prefer_candidate', 'cpu_fallback', 'cpu', 'fixture_only'))
+
+        # Selection qualifies cuda/batch two, but the run claims cpu/batch two.
+        p = fixture(requested='cuda', accelerator='cuda', observed='cpu')
+        self.rebind(p, candidate_setting=('cpu', 2))
+        self.held(p, 'candidate_observed_profile_mismatch')
+
+    def test_incumbent_probe_and_contract_batch_are_qualified(self):
+        for mutation in ('absent_answer', 'absent_capture', 'incompatible', 'above_batch_limit'):
+            with self.subTest(mutation=mutation):
+                p = fixture()
+                incumbent = next(row for row in p['capability']['profiles']
+                                 if (row['backend'], row['batch']) == ('cpu', 1))
+                baseline_setting = ('cpu', 1)
+                if mutation == 'absent_answer':
+                    incumbent['probe_answer_sha256'] = None
+                elif mutation == 'absent_capture':
+                    incumbent['probe_capture_sha256'] = None
+                elif mutation == 'incompatible':
+                    incumbent['probe_answer_sha256'] = h('incompatible incumbent probe')
+                else:
+                    incumbent['batch'] = p['contract']['max_batch'] + 1
+                    baseline_setting = ('cpu', p['contract']['max_batch'] + 1)
+                self.rebind(p, baseline_setting=baseline_setting)
+                self.held(p, 'baseline_profile_unqualified')
 
     def test_baseline_seal_covers_measurements_and_readbacks(self):
         p = fixture(); p['baseline']['result']['samples'][0]['latency_ns'] += 1
