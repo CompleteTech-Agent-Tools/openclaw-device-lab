@@ -13,6 +13,154 @@ spec.loader.exec_module(model)
 
 
 class ModelTests(unittest.TestCase):
+    def test_kernel_batches_snapshot_reused_score_rows(self):
+        weights = [[0] * model.FEATURES for _ in range(model.CLASSES)]
+        # Distinct token scores make the first maximum rule observable. Token 4
+        # has a tie between classes 1 and 3; the other cases include ties and
+        # deliberately incorrect labels.
+        columns = {
+            0: (4, 1, 0, 0), 1: (0, 3, 0, 3), 2: (0, 0, 0, 0),
+            3: (0, 0, 2, 0), 4: (0, 5, 0, 5), 5: (0, 0, 0, 7),
+        }
+        for feature, column in columns.items():
+            for label, value in enumerate(column):
+                weights[label][feature] = value
+        operator_cases = ([{'tokens': [i % 6, 6 + i],
+                            'label': [0, 1, 0, 2, 3, 1][i % 6]}
+                           for i in range(65)])
+        manifest = {'schema': 'device-lab/linear/1', 'weights': weights,
+                    'cases': {'baseline': operator_cases, 'dev': [{'tokens': [0], 'label': 0}]}}
+        private_base, _ = model.private_plan(manifest, cuda=True)
+        generated_base, _ = model.plan(cuda=True)
+
+        def check_reused_rows(config, run):
+            calls = 0
+            shared_rows = []
+            expected = []
+
+            def score(score_weights, rows, variant):
+                nonlocal calls
+                calls += 1
+                if not shared_rows:
+                    shared_rows.extend([[0] * model.CLASSES for _ in rows])
+                for index, dense in enumerate(rows):
+                    values = [sum(a * b for a, b in zip(weight, dense))
+                              for weight in score_weights]
+                    shared_rows[index][:] = values
+                    expected.append(max(range(model.CLASSES), key=lambda c: values[c]))
+                backend, block = variant.split('-')
+                proof = {'backend': backend, 'variant': variant, 'dispatches': 1,
+                         'synchronized': True, 'block_size': int(block), 'elapsed_ns': calls,
+                         'free_bytes_before': 1024 * 1024 * 1024,
+                         'total_bytes': 2 * 1024 * 1024 * 1024,
+                         'workspace_bytes': len(rows), 'reserve_bytes': 768 * 1024 * 1024,
+                         'parity_verified': True}
+                return shared_rows[:len(rows)], proof
+
+            with patch.dict(sys.modules, {'kernels': SimpleNamespace(score=score)}):
+                result = run(config)
+            return result, expected, calls
+
+        case_labels = [case['label'] for case in operator_cases]
+        expected_preds = [max(range(model.CLASSES), key=lambda c: weights[c][case['tokens'][0]])
+                          for case in operator_cases]
+        self.assertEqual(expected_preds[:6], [0, 1, 0, 2, 1, 3])
+        self.assertNotEqual(expected_preds, case_labels)
+        result, predicted, calls = check_reused_rows(
+            {**private_base, 'engine': 'cuda-64', 'batch': 32},
+            lambda config: model.private_measure(manifest, config, 'baseline', 17))
+        self.assertEqual(predicted, expected_preds)
+        self.assertEqual(result['correct'], sum(a == b for a, b in zip(expected_preds, case_labels)))
+        self.assertEqual(result['total'], 65)
+        self.assertEqual(calls, 3)  # includes the one row final batch
+
+        generated_cases = model._cases('dev', 17)
+        generated_weights = model._unpack(model._pack(model._train(), 'i16'), 'i16')
+        generated_expected = []
+        for case in generated_cases:
+            row = model._features(case['text'], generated_base['context'])
+            dense = [row.get(i, 0) for i in range(model.FEATURES)]
+            scores = [sum(a * b for a, b in zip(weight, dense)) for weight in generated_weights]
+            generated_expected.append(max(range(model.CLASSES), key=lambda c: scores[c]))
+        generated, predicted, calls = check_reused_rows(
+            {**generated_base, 'engine': 'cuda-64', 'batch': 32},
+            lambda config: model.measure(config, 'dev', 17))
+        self.assertEqual(predicted, generated_expected)
+        self.assertEqual(generated['correct'], sum(
+            prediction == case['label'] for prediction, case in zip(generated_expected, generated_cases)))
+        self.assertEqual(generated['total'], model.CASES)
+        self.assertEqual(calls, 8)
+
+    def test_kernel_output_validation_happens_before_snapshot(self):
+        weights = [[0] * model.FEATURES for _ in range(model.CLASSES)]
+        for i in range(model.CLASSES):
+            weights[i][i] = 1
+        manifest = {'schema': 'device-lab/linear/1', 'weights': weights,
+                    'cases': {'baseline': [{'tokens': [i % 4, 4 + i], 'label': i % 4}
+                                           for i in range(33)],
+                              'dev': [{'tokens': [0], 'label': 0}]}}
+        base, _ = model.private_plan(manifest, cuda=True)
+        rows = [[0] * model.CLASSES for _ in range(32)]
+
+        def score(_, dense, variant):
+            for row, values in zip(rows, dense):
+                predicted = max(range(model.CLASSES), key=lambda c: values[c])
+                row[:] = [1 if c == predicted else 0 for c in range(model.CLASSES)]
+            backend, block = variant.split('-')
+            proof = {'backend': backend, 'variant': variant, 'dispatches': 1,
+                     'synchronized': True, 'block_size': int(block), 'elapsed_ns': 1,
+                     'free_bytes_before': 1024 * 1024 * 1024,
+                     'total_bytes': 2 * 1024 * 1024 * 1024,
+                     'workspace_bytes': len(dense), 'reserve_bytes': 768 * 1024 * 1024,
+                     'parity_verified': True}
+            if len(dense) == 1:
+                rows[0][:] = []  # malformed value at the point of return
+            return rows[:len(dense)], proof
+
+        with patch.dict(sys.modules, {'kernels': SimpleNamespace(score=score)}):
+            with self.assertRaisesRegex(ValueError, 'invalid kernel output'):
+                model.private_measure(manifest, {**base, 'engine': 'cuda-64', 'batch': 32},
+                                      'baseline', 17)
+
+    def test_later_call_malformed_previous_buffer_is_ignored(self):
+        weights = [[0] * model.FEATURES for _ in range(model.CLASSES)]
+        for i in range(model.CLASSES):
+            weights[i][i] = 1
+        manifest = {'schema': 'device-lab/linear/1', 'weights': weights,
+                    'cases': {'baseline': [{'tokens': [i % 4, 4 + i], 'label': i % 4}
+                                           for i in range(33)],
+                              'dev': [{'tokens': [0], 'label': 0}]}}
+        base, _ = model.private_plan(manifest, cuda=True)
+        first_buffer = [[0] * model.CLASSES for _ in range(32)]
+        calls = 0
+
+        def score(_, dense, variant):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                first_buffer[0][:] = []
+                returned = [[0] * model.CLASSES]
+            else:
+                returned = first_buffer
+            for row, values in zip(returned, dense):
+                predicted = max(range(model.CLASSES), key=lambda c: values[c])
+                row[:] = [1 if c == predicted else 0 for c in range(model.CLASSES)]
+            backend, block = variant.split('-')
+            proof = {'backend': backend, 'variant': variant, 'dispatches': 1,
+                     'synchronized': True, 'block_size': int(block), 'elapsed_ns': 1,
+                     'free_bytes_before': 1024 * 1024 * 1024,
+                     'total_bytes': 2 * 1024 * 1024 * 1024,
+                     'workspace_bytes': len(dense), 'reserve_bytes': 768 * 1024 * 1024,
+                     'parity_verified': True}
+            return returned, proof
+
+        with patch.dict(sys.modules, {'kernels': SimpleNamespace(score=score)}):
+            result = model.private_measure(manifest, {**base, 'engine': 'cuda-64', 'batch': 32},
+                                           'baseline', 17)
+        self.assertEqual(calls, 2)
+        self.assertEqual(result['correct'], 33)
+        self.assertEqual(result['total'], 33)
+
     def test_engines_and_quantization_agree(self):
         base, axes = model.plan()
         self.assertEqual(axes['engine'], ['dense', 'sparse'])
