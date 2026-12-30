@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from io import BytesIO
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -103,6 +104,54 @@ class InstalledTuning(unittest.TestCase):
                 else:
                     self.assertEqual(replay['status'], 'replayed')
                     self.assertIsNotNone(replay['recommendation'])
+
+    def test_current_promoted_replay_withholds_expired_incumbent(self):
+        spec = importlib.util.spec_from_file_location('installed_tune_deadline_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+
+        def runner(config, split, seed, _timeout):
+            return {'elapsed_ns': 10 if config['engine'] == 'sparse' else 1000,
+                    'correct': 4, 'total': 4, 'peak_bytes': 1024,
+                    'effective': dict(config),
+                    'case_digest': sha256(f'{split}:{seed}'.encode()).hexdigest(),
+                    'restored': True, 'details': {}}
+
+        tick = iter(range(100, 10000, 100))
+        report = tune.search.search(
+            {'engine': 'dense'}, {'engine': ['dense', 'sparse']}, runner,
+            max_trials=1, seconds=1, plateau=1, min_gain_pct=5,
+            max_peak_bytes=4096, strategy='coverage', clock=lambda: next(tick))
+        self.assertEqual(report['stop'], 'trial_limit')
+        self.assertEqual(report['incumbent'], {'engine': 'sparse'})
+        report['elapsed_ns'] = 1_000_000_000
+        report['clock_trace'][-1] = report['clock_trace'][0] + report['elapsed_ns']
+
+        header = {'schema': tune.SCHEMA, 'plan': report['plan'],
+                  'hardware': {}, 'capability_sha256': 'a' * 64,
+                  'build': 'b' * 64, 'workload': 'generated-classifier/1',
+                  'route': {'selection': 'cpu'}, 'host': {'state': 'off'}}
+        outcome = {key: value for key, value in report.items() if key != 'events'}
+        rows = [{'kind': 'plan', 'data': header}]
+        rows.extend({'kind': 'event', 'data': event} for event in report['events'])
+        rows.append({'kind': 'outcome', 'data': outcome})
+        evidence, tip = self.rechained(rows)
+        output = BytesIO()
+        with (patch.object(tune, 'validate_campaign_header'),
+              patch.object(tune.admission, 'validate_route'),
+              patch.object(tune.hardware, 'validate_inventory'),
+              patch.object(tune.hardware, 'identity', return_value=header['capability_sha256']),
+              patch.object(tune, 'validate_workload'),
+              patch.object(tune, 'validate_linear_evidence'),
+              patch.object(tune.host_trials, 'verify'),
+              patch.object(tune, 'build_digest', return_value=header['build']),
+              patch.object(tune.admission, 'engine', return_value='cpu'),
+              patch.object(tune.sys, 'stdout', type('Stdout', (), {'buffer': output})())):
+            self.assertEqual(tune.replay(BytesIO(evidence), tip), 3)
+        replay = json.loads(output.getvalue())
+        self.assertEqual(replay['status'], 'deadline_hold')
+        self.assertIsNone(replay['selected_backend'])
+        self.assertIsNone(replay['recommendation'])
 
     def test_replay_rejects_rechained_contradictions(self):
         raw = self.invoke('baseline')
