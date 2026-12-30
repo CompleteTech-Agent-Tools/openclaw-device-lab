@@ -18,6 +18,23 @@ class Ticks:
         return self.value
 
 
+class SequenceClock:
+    def __init__(self, values):
+        self.values = iter(values)
+
+    def __call__(self):
+        return next(self.values)
+
+
+class CountingRunner:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, config, split, seed, timeout_s):
+        self.calls.append((config, split, seed, timeout_s))
+        return runner(config, split, seed, timeout_s)
+
+
 def runner(config, split, seed, timeout_s):
     return dict(elapsed_ns=80 if config['x'] == 2 else 100, correct=4, total=4,
                 peak_bytes=100, effective=config, case_digest=hashlib.sha256(split.encode()).hexdigest(),
@@ -460,6 +477,70 @@ class SearchTests(unittest.TestCase):
                 self.assertEqual(after['status'], 'budget_exhausted')
                 self.assertIsNone(after['result'])
                 self.assertTrue(verify_report(json.loads(json.dumps(r))))
+
+    def test_clock_rejects_invalid_initial_values_without_dispatch(self):
+        for invalid in (-1, True, 1.5, '1', None):
+            with self.subTest(tick=invalid):
+                measured = CountingRunner()
+                with self.assertRaises(ValueError):
+                    search({'x': 1}, {'x': [1, 2]}, measured,
+                           clock=SequenceClock([invalid]))
+                self.assertEqual(measured.calls, [])
+
+    def test_clock_regression_after_before_callback_does_not_dispatch(self):
+        measured = CountingRunner()
+        # start, before-dispatch budget check, then the check after callback.
+        with self.assertRaises(ValueError):
+            search({'x': 1}, {'x': [1, 2]}, measured,
+                   clock=SequenceClock([10, 11, 10]))
+        self.assertEqual(measured.calls, [])
+
+    def test_clock_regression_after_runner_return_does_not_dispatch_again(self):
+        measured = CountingRunner()
+        # The baseline runner returns, then its completion tick regresses.
+        with self.assertRaises(ValueError):
+            search({'x': 1}, {'x': [1, 2]}, measured,
+                   clock=SequenceClock([10, 11, 12, 11]))
+        self.assertEqual(len(measured.calls), 1)
+
+    def test_equal_adjacent_clock_ticks_are_valid(self):
+        # Equal values are valid evidence of a clock with coarse resolution.
+        report = search({'x': 1}, {'x': [1, 2]}, runner, max_trials=0,
+                        clock=SequenceClock([7, 7, 7, 7, 7]))
+        self.assertEqual(report['clock_trace'], [7, 7, 7, 7, 7])
+        self.assertEqual(report['elapsed_ns'], 0)
+        self.assertTrue(verify_report(json.loads(json.dumps(report))))
+
+    def test_clock_trace_replay_rejects_incomplete_or_contradictory_reports(self):
+        def tied(config, split, seed, timeout_s):
+            result = runner(config, split, seed, timeout_s)
+            result['elapsed_ns'] = 100
+            return result
+
+        reports = [
+            self.run_search(tied),
+            search({'x': 1}, {'x': [1, 2]}, tied, strategy='coverage', clock=Ticks()),
+        ]
+        for report in reports:
+            with self.subTest(strategy=report['plan'].get('strategy', 'classic')):
+                untouched = json.loads(json.dumps(report, sort_keys=True))
+                self.assertTrue(verify_report(untouched))
+
+                altered = copy.deepcopy(untouched)
+                altered['clock_trace'].pop()
+                self.assertFalse(verify_report(altered))
+
+                altered = copy.deepcopy(untouched)
+                altered['clock_trace'].append(altered['clock_trace'][-1])
+                self.assertFalse(verify_report(altered))
+
+                altered = copy.deepcopy(untouched)
+                altered['clock_trace'][1] = altered['clock_trace'][0] - 1
+                self.assertFalse(verify_report(altered))
+
+                altered = copy.deepcopy(untouched)
+                altered['elapsed_ns'] += 1
+                self.assertFalse(verify_report(altered))
 
 
 if __name__ == '__main__':
