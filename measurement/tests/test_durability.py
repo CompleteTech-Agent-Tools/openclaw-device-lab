@@ -10,6 +10,7 @@ from unittest.mock import patch
 from measurement import (IntegrityError, Interrupted, Invalid, Journal, SCHEMA_DIGEST,
                          canonical, digest)
 from measurement import journal as storage
+from measurement import schema
 from measurement.schema import MAX_EVENT
 from .support import Synthetic, context, decision, empty, grade, h, treatment
 
@@ -120,7 +121,9 @@ class DurabilityTests(Synthetic):
                 if not remaining:
                     break
                 key = next(k for k in params if k.startswith(f'treat-{i:03d}-'))
-                add = min(remaining, 128 - len(key))
+                # Leave one character of headroom for the legal +1-byte
+                # sibling below.
+                add = min(remaining, 127 - len(key))
                 if add:
                     del params[key]
                     params[key + 'k' * add] = 'v' * width
@@ -146,6 +149,8 @@ class DurabilityTests(Synthetic):
         else:
             larger['data']['requested']['parameters'][first_key + 'k'] = value
         self.assertEqual(len(canonical(larger)), MAX_EVENT + 1)
+        with patch.object(schema, 'MAX_EVENT', MAX_EVENT + 1):
+            schema.validate(larger)
 
         before = files(f.path)
         with self.assertRaisesRegex(Invalid, 'oversize event'):
