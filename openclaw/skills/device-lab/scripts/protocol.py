@@ -180,6 +180,13 @@ def validate_baseline(b, task):
     p = r['phases_ns']; fields(p, ' '.join(PHASES))
     for k, v in p.items(): uint(v, 0 if k == 'bookkeeping' else 1, ns)
     require(sum(p.values()) == ns and sum(s['latency_ns'] for s in r['samples']) == p['inference'], 'unreconciled_phases')
+    # The binding is recorded after all preparation and before control entry.
+    # Validation straddles that point and bookkeeping is unassigned, so leave
+    # both durations free to fall on either side when deriving conservative bounds.
+    earliest = p['preparation']
+    latest = ns - sum(p[k] for k in ('control_entry', 'build', 'inference', 'grading', 'restoration'))
+    bound_offset = pre['bound_at_ns'] - pre['monotonic_ns']
+    require(earliest <= bound_offset <= latest, 'invalid_binding_time')
     pairs = DOCUMENTS * CASES
     require(exact(r['signal'], {'document_splits': pairs, 'documents_examined': pairs,
                                 'nonzero_matches': task.nonzero, 'possible_pairs': pairs}), 'invalid_scan_signal')

@@ -129,6 +129,46 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(state['restoration']['status'], 'not_activated')
         self.assertFalse(tracemalloc.is_tracing())
 
+    def reseal_binding_time(self, offset):
+        """Make a self-consistent baseline with a synthetic binding timestamp."""
+        b = copy.deepcopy(self.record)
+        b['before']['bound_at_ns'] = b['before']['monotonic_ns'] + offset
+        return wire.seal(b)
+
+    def binding_time_bounds(self):
+        r = self.record['after']['result']
+        p = r['phases_ns']
+        tick = self.record['context']['environment']['tick_ns']
+        earliest = p['preparation']
+        latest = r['occupied_ns'] - sum(p[k] for k in
+                                        ('control_entry', 'build', 'inference', 'grading', 'restoration'))
+        return earliest, latest, tick
+
+    def test_binding_time_admissible_boundaries_and_impossible_spans(self):
+        earliest, latest, tick = self.binding_time_bounds()
+        task = wire.prepare()
+        self.assertEqual(wire.validate_baseline(self.record, task), self.record['grading'])
+        for offset in (earliest, latest):
+            with self.subTest(offset=offset):
+                record = wire.open_wire(self.reseal_binding_time(offset))
+                wire.validate_baseline(record, task)
+        for offset in (earliest - tick, latest + tick, 0,
+                       self.record['after']['result']['occupied_ns']):
+            with self.subTest(offset=offset):
+                record = wire.open_wire(self.reseal_binding_time(offset))
+                with self.assertRaises(core.Invalid):
+                    wire.validate_baseline(record, task)
+
+    def test_impossible_binding_time_stops_before_candidate_build(self):
+        earliest, _, tick = self.binding_time_bounds()
+        raw = self.reseal_binding_time(earliest - tick)
+        state = bench.initial_state()
+        with patch.object(nn.Index, '__init__', side_effect=AssertionError('candidate built')):
+            with self.assertRaises(core.Invalid):
+                bench.experiment('index', BytesIO(raw), state)
+        self.assertEqual(state['action'], 'none')
+        self.assertEqual(state['restoration']['status'], 'not_activated')
+
     def test_only_exact_canonical_line_is_accepted(self):
         self.assertEqual(wire.seal(wire.open_wire(self.raw)), self.raw)
         for raw in (self.raw[:-1], self.raw + b' ', self.raw * 2, self.raw.replace(b'local_scan', b'local_mock'),
