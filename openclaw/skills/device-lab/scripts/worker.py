@@ -50,6 +50,7 @@ def measure(payload):
     # Check for runtime-induced drift even when the calculation was correct.
     after = system.parent_state()
     require(observed == {**settings, **after}, 'control_drift')
+    require(profiles.versions(payload['profile']) == payload['runtimes'], 'runtime_drift')
     result['effective'].update(settings)
     result['details']['controls_sha256'] = digest(observed)
     result['peak_bytes'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
