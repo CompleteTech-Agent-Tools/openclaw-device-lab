@@ -484,7 +484,8 @@ os._exit(73)'''
         with sqlite3.connect(db) as connection:
             stored = decode(connection.execute(
                 "SELECT body FROM events WHERE op='decision' AND ref=4").fetchone()[0].encode())
-        self.assertEqual(stored, {'decision': writer_decision, 'boundPlan': 'Z92'})
+        self.assertEqual(stored, {'format': 'bound-decision-v1', 'decision': writer_decision,
+                                  'boundPlan': 'Z92'})
 
         with journal(db, head=reviewed_head) as log:
             self.assertEqual(log.index()['entries'][2]['kind'], 'turn')

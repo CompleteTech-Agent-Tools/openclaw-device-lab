@@ -15,6 +15,7 @@ NATIVE = ('sessionId session_key runId model effort start end requestCount histo
           'response_sha256 terminalStop client_sha256 finalLFomitted costType')
 RESULT = 'native reportedUSD tools'
 ZERO = '0' * 64
+BOUND_DECISION_FORMAT = 'bound-decision-v1'
 SCHEMA = '''
 CREATE TABLE events(seq INTEGER PRIMARY KEY, op TEXT NOT NULL, ref INTEGER NOT NULL,
  body TEXT NOT NULL, previous TEXT NOT NULL, hash TEXT NOT NULL UNIQUE) STRICT;
@@ -172,9 +173,12 @@ class Journal:
             if op == 'outcome':
                 result(rec, value, self.seen)
             elif op == 'decision':
-                if type(value) is dict and set(value) == {'decision', 'boundPlan'}:
+                if type(value) is dict and value.get('format') == BOUND_DECISION_FORMAT:
+                    fields(value, 'format decision boundPlan')
                     decision(rec, value['decision'], self.records, value['boundPlan'])
                 else:
+                    require(not (type(value) is dict and 'format' in value),
+                            'unsupported decision event format')
                     decision(rec, value, self.records)
             else:
                 require(op == 'interrupt' and 'native' not in rec and 'interruption' not in rec)
@@ -230,7 +234,7 @@ class Journal:
             if op == 'decision':
                 rec = self.records[payload['id']]
                 require(kind(rec, self.records) == 'review' and rec['parentOC'] in self.records)
-                value = {'decision': value,
+                value = {'format': BOUND_DECISION_FORMAT, 'decision': value,
                          'boundPlan': root_plan(self.records[rec['parentOC']], self.records)}
             self.apply(op, i, value)
         return number(i)

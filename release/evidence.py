@@ -40,8 +40,11 @@ def identity(dest, ready, intent, turn, accepted):
             and (started - seen).total_seconds() <= 120, 'invalid first-write recheck')
 
 
-def bootstrap(routes, data, intent):
+def bootstrap(routes, data, intent, reserved_kinds=None):
     records = {r['id']: r for r in data['records']}
+    if reserved_kinds is not None:
+        for row in data['records']:
+            row['_reserved_kind'] = reserved_kinds[row['id']]
     turn = records[data['current']]
     require(turn['id'] == intent['oc'] and turn['plan'] == intent['plan'] and
             turn.get('status') == 'reserved' and intent['parent'] is None and
@@ -102,7 +105,8 @@ def main():
                 'native' not in log.records[data['current']] and
                 'interruption' not in log.records[data['current']],
                 'bootstrap is historical only')
-        count = bootstrap(routes, data, intent)
+        reservation_kinds = {key: value['_reserved_kind'] for key, value in log.records.items()}
+        count = bootstrap(routes, data, intent, reservation_kinds)
         v = data['prerequisites'][routes.roles['identity']]
         identity(entries['destination.json'], ready, intent, data['records'][-1], utc(v['time']))
         return dict(dependencies=count, routes=len(routes.graph), conditions=len(routes.conditions),

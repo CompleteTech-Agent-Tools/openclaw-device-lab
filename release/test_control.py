@@ -199,6 +199,45 @@ class HistoricalIdentity(unittest.TestCase):
 
 
 class HistoricalOpenReservation(unittest.TestCase):
+    def test_bootstrap_uses_journal_reservation_kind_for_legacy_ancestry(self):
+        from ledger import number
+
+        def row(i, plan, parent, actor, model, minute, *, kind=None, verdict=None):
+            value = dict(id=number(i), plan=plan, parentOC=parent, actor=actor,
+                         model=model, effort='fixture', utc=f'2001-01-01T00:{minute:02d}:00Z',
+                         base_revision=None, scope='bootstrap', paths=[], remainingUSD=1,
+                         concurrency=1,
+                         native={'terminalStop': 'stop', 'end': f'2001-01-01T00:{minute:02d}:00Z'})
+            if kind:
+                value['kind'] = kind
+            if verdict:
+                value['verdict'] = verdict
+            return value
+
+        rejected = dict(verdict='CHANGES REQUIRED', appliesTo='Z90', time='2001-01-01T00:03:00Z')
+        accepted = dict(verdict='ACCEPT', appliesTo='identity', target=number(3),
+                        time='2001-01-01T00:07:00Z')
+        records = [
+            row(1, 'Z90', None, 'writer', 'synthetic', 1),
+            row(2, 'Z91', number(1), 'reviewer', 'other', 3, verdict=rejected),
+            row(3, 'identity', number(2), 'writer', 'synthetic', 5),
+            row(4, 'Z93', number(3), 'reviewer', 'other', 7, verdict=accepted),
+            row(5, 'Z92', None, 'writer', 'synthetic', 9, kind='turn'),
+        ]
+        records[-1]['status'] = 'reserved'
+        data = dict(records=records, current=number(5), prerequisites={'identity': accepted})
+        intent = dict(oc=number(5), plan='Z92', parent=None, model='synthetic', recorded='2001-01-01T00:10:00Z')
+        routes = type('RoutesFixture', (), {
+            'graph': {'Z90': [], 'Z91': [], 'identity': [], 'Z92': ['identity'], 'Z93': []},
+            'conditions': {'identity': {}}, 'roles': {'identity': 'identity'}})()
+
+        with self.assertRaises(Hold):
+            evidence.bootstrap(routes, data, intent)
+        self.assertEqual(evidence.bootstrap(routes, data, intent,
+                                            {number(1): 'turn', number(2): 'review',
+                                             number(3): 'turn', number(4): 'review',
+                                             number(5): 'turn'}), 1)
+
     def test_first_write_requires_current_ledger_slot_to_remain_open(self):
         from ledger import journal, number
 
