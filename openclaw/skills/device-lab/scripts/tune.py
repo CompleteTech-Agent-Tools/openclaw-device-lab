@@ -213,6 +213,52 @@ def validate_gguf_evidence(events):
         type_owners[file_type] = variant
 
 
+def validate_linear_evidence(events, workload):
+    """Reconcile successful generated and private linear arm measurements."""
+    if workload not in ('generated-classifier/1', profiles.LINEAR):
+        return
+    packed_sizes = {'i16': 4096 * 2, 'int8': 4096, 'int4': 4096 // 2}
+    expected = {'features': 1024, 'classes': 4, 'quantization_verified': True}
+    for event in events:
+        if event.get('kind') != 'after' or event.get('status') != 'ok':
+            continue
+        result, config = event.get('result'), event.get('config')
+        require(type(result) is dict and type(config) is dict,
+                'invalid_linear_evidence')
+        require({'engine', 'precision', 'context', 'memory', 'batch'} <= set(config) and
+                type(config['engine']) is str and config['engine'] in
+                ('dense', 'sparse', 'cuda-64', 'cuda-128', 'rocm-64', 'rocm-128') and
+                type(config['precision']) is str and config['precision'] in packed_sizes and
+                type(config['context']) is int and config['context'] in (16, 32, 64) and
+                type(config['memory']) is str and config['memory'] in ('stream', 'cached') and
+                type(config['batch']) is int and config['batch'] in (1, 32),
+                'invalid_linear_evidence')
+        effective = result.get('effective')
+        require(type(effective) is dict and set(effective) == set(config) and
+                all(type(effective[key]) is type(value) and effective[key] == value
+                    for key, value in config.items()), 'invalid_linear_evidence')
+        details = result.get('details')
+        require(type(details) is dict and
+                all(type(details.get(key)) is type(value) and details.get(key) == value
+                    for key, value in expected.items()) and
+                type(details.get('packed_bytes')) is int and
+                details['packed_bytes'] == packed_sizes[config['precision']] and
+                type(details.get('engine')) is str and details['engine'] == config['engine'] and
+                type(details.get('context')) is int and details['context'] == config['context'] and
+                type(details.get('memory')) is str and details['memory'] == config['memory'] and
+                type(details.get('batch')) is int and details['batch'] == config['batch'],
+                'invalid_linear_evidence')
+        total = result.get('total')
+        require(type(total) is int and total > 0 and
+                (workload != 'generated-classifier/1' or total == 256),
+                'invalid_linear_evidence')
+        entries, hits = details.get('cache_entries'), details.get('cache_hits')
+        require(type(entries) is int and entries >= 0 and
+                type(hits) is int and hits >= 0 and
+                ((entries == 0 and hits == 0) if config['memory'] == 'stream'
+                 else entries + hits == total), 'invalid_linear_evidence')
+
+
 def validate_campaign_header(header):
     """Validate the exact offline metadata emitted by the current writer."""
     fields = {'schema', 'build', 'workload', 'host', 'manifest_sha256', 'binding',
@@ -302,6 +348,7 @@ def replay(stream, expected_tip):
         require(not probes, 'unexpected_probes')
     if header['schema'] == SCHEMA:
         validate_workload(header)
+        validate_linear_evidence(events, header['workload'])
         if header['workload'] == 'device-lab/gguf/1':
             validate_gguf_evidence(events)
         require(header['plan'].get('strategy') == 'coverage', 'strategy_mismatch')
