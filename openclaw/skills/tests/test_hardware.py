@@ -68,6 +68,153 @@ class HardwareTests(unittest.TestCase):
         self.assertIsNone(result['memory']['effective_available_bytes'])
         self.assertIsNone(result['cpu']['quota_cores'])
 
+    def test_cpu_fraction_minimum_is_exact_across_v1_and_v2_ancestors(self):
+        def source_for(version, leaf, parent):
+            f = Fake()
+            if version == 2:
+                f.files['/proc/self/cgroup'] = '0::/tenant/job\n'
+                f.files['/proc/self/mountinfo'] = '1 0 0:1 / /cg rw - cgroup2 cgroup rw\n'
+                f.files['/cg/tenant/job/cpu.max'] = leaf
+                f.files['/cg/tenant/cpu.max'] = parent
+            else:
+                f.files['/proc/self/cgroup'] = (
+                    '5:memory:/tenant/job\n4:cpu,cpuacct:/tenant/job\n')
+                f.files['/proc/self/mountinfo'] = (
+                    '1 0 0:1 /tenant /mem rw - cgroup cgroup rw,memory\n'
+                    '2 0 0:2 / /cg rw - cgroup cgroup rw,cpu,cpuacct\n')
+                leaf_quota, leaf_period = leaf.split()
+                parent_quota, parent_period = parent.split()
+                f.files.update({
+                    '/cg/tenant/job/cpu.cfs_quota_us': leaf_quota,
+                    '/cg/tenant/job/cpu.cfs_period_us': leaf_period,
+                    '/cg/tenant/cpu.cfs_quota_us': parent_quota,
+                    '/cg/tenant/cpu.cfs_period_us': parent_period,
+                    '/cg/cpu.cfs_quota_us': parent_quota,
+                    '/cg/cpu.cfs_period_us': parent_period,
+                    '/mem/job/memory.limit_in_bytes': '3000000',
+                    '/mem/job/memory.usage_in_bytes': '1000000',
+                    '/mem/memory.limit_in_bytes': '2500000',
+                    '/mem/memory.usage_in_bytes': '1500000',
+                })
+            return f
+
+        # The parent has the smaller raw quota (2 < 3), but the exact minimum
+        # comes from comparing each quota with its own period: 3/10 < 2/5.
+        readings = {
+            2: ('3 10', '2 5'),
+            1: ('3 10', '2 5'),
+        }
+        for version, (leaf, parent) in readings.items():
+            with self.subTest(version=version):
+                inventory = hardware.probe(source_for(version, leaf, parent))
+                self.assertEqual(inventory['cpu']['visible_quota_cores'], [3, 10])
+                self.assertIsNone(inventory['cpu']['quota_cores'])
+                self.assertEqual(inventory['cpu']['cgroup_status'], 'visible_only')
+                self.assertIsNone(hardware.validate_inventory(inventory))
+
+        # These distinct fractions round to the same binary float. Exact
+        # comparison must retain the smaller 3333333333333333/10^16 value.
+        close = {
+            2: ('3333333333333333 10000000000000000', '1 3'),
+            1: ('3333333333333333 10000000000000000', '1 3'),
+        }
+        self.assertEqual(float(3333333333333333 / 10000000000000000), float(1 / 3))
+        for version, (leaf, parent) in close.items():
+            with self.subTest(version=version, case='float collision'):
+                inventory = hardware.probe(source_for(version, leaf, parent))
+                self.assertEqual(inventory['cpu']['visible_quota_cores'],
+                                 [3333333333333333, 10000000000000000])
+                self.assertIsNone(hardware.validate_inventory(inventory))
+
+        # Equivalent unreduced inputs normalize to the same exact minimum and
+        # therefore retain stable inventory identity.
+        v2_equivalent = hardware.probe(source_for(2, '2 6', '4 12'))
+        v1_equivalent = hardware.probe(source_for(1, '2 6', '4 12'))
+        self.assertEqual(v2_equivalent['cpu']['visible_quota_cores'], [1, 3])
+        self.assertEqual(v1_equivalent['cpu']['visible_quota_cores'], [1, 3])
+        self.assertIsNone(hardware.validate_inventory(v2_equivalent))
+        self.assertIsNone(hardware.validate_inventory(v1_equivalent))
+        equivalent_unreduced = hardware.probe(source_for(2, '1 3', '2 6'))
+        self.assertEqual(hardware.identity(v2_equivalent), hardware.identity(v1_equivalent))
+        self.assertEqual(hardware.identity(v2_equivalent), hardware.identity(equivalent_unreduced))
+
+    def test_cpu_unlimited_markers_and_invalid_ancestors(self):
+        def source_for(version, leaf_quota, leaf_period='100000', parent_quota=None,
+                       parent_period='100000'):
+            f = Fake()
+            if version == 2:
+                f.files['/proc/self/cgroup'] = '0::/tenant/job\n'
+                f.files['/proc/self/mountinfo'] = '1 0 0:1 / /cg rw - cgroup2 cgroup rw\n'
+                f.files['/cg/tenant/job/cpu.max'] = f'{leaf_quota} {leaf_period}'
+                if parent_quota is not None:
+                    f.files['/cg/tenant/cpu.max'] = f'{parent_quota} {parent_period}'
+            else:
+                f.files['/proc/self/cgroup'] = (
+                    '5:memory:/tenant/job\n4:cpu,cpuacct:/tenant/job\n')
+                f.files['/proc/self/mountinfo'] = (
+                    '1 0 0:1 /tenant /mem rw - cgroup cgroup rw,memory\n'
+                    '2 0 0:2 / /cg rw - cgroup cgroup rw,cpu,cpuacct\n')
+                f.files.update({
+                    '/cg/tenant/job/cpu.cfs_quota_us': str(leaf_quota),
+                    '/cg/tenant/job/cpu.cfs_period_us': str(leaf_period),
+                    '/cg/cpu.cfs_quota_us': str(
+                        parent_quota if parent_quota is not None else '-1'),
+                    '/cg/cpu.cfs_period_us': str(parent_period),
+                    '/mem/job/memory.limit_in_bytes': '3000000',
+                    '/mem/job/memory.usage_in_bytes': '1000000',
+                    '/mem/memory.limit_in_bytes': '2500000',
+                    '/mem/memory.usage_in_bytes': '1500000',
+                })
+                if parent_quota is not None:
+                    f.files.update({
+                        '/cg/tenant/cpu.cfs_quota_us': str(parent_quota),
+                        '/cg/tenant/cpu.cfs_period_us': str(parent_period),
+                    })
+            return f
+
+        for version, valid_unlimited, wrong_unlimited in ((2, 'max', '-1'), (1, '-1', 'max')):
+            with self.subTest(version=version, case='unlimited'):
+                inventory = hardware.probe(source_for(version, valid_unlimited,
+                                                      parent_quota=valid_unlimited))
+                self.assertIsNone(inventory['cpu']['visible_quota_cores'])
+                self.assertIsNone(inventory['cpu']['quota_cores'])
+                self.assertEqual(inventory['cpu']['cgroup_status'], 'visible_only')
+                self.assertIsNone(hardware.validate_inventory(inventory))
+            with self.subTest(version=version, case='wrong marker'):
+                inventory = hardware.probe(source_for(version, wrong_unlimited,
+                                                      parent_quota=valid_unlimited))
+                self.assertEqual(inventory['cpu']['cgroup_status'], 'unknown')
+                self.assertIsNone(inventory['cpu']['visible_quota_cores'])
+
+        for version in (1, 2):
+            with self.subTest(version=version, case='zero quota'):
+                inventory = hardware.probe(source_for(version, '50000', parent_quota='0'))
+                self.assertEqual(inventory['cpu']['cgroup_status'], 'unknown')
+                self.assertIsNone(inventory['cpu']['visible_quota_cores'])
+            with self.subTest(version=version, case='bad parent period'):
+                inventory = hardware.probe(source_for(version, '50000', parent_quota='25000',
+                                                      parent_period='0'))
+                self.assertEqual(inventory['cpu']['cgroup_status'], 'unknown')
+                self.assertIsNone(inventory['cpu']['visible_quota_cores'])
+                self.assertEqual(inventory['memory']['visible_cgroup_limit_bytes'], 2500000)
+                self.assertEqual(inventory['memory']['visible_cgroup_headroom_bytes'], 1000000)
+                self.assertIsNone(inventory['memory']['effective_available_bytes'])
+                self.assertIsNone(hardware.validate_inventory(inventory))
+
+        # Unknown is distinct from a completely observed unlimited hierarchy;
+        # CPU capacity stays unset while independent memory observations remain.
+        unknown = hardware.probe(source_for(2, '50000', parent_quota='25000',
+                                           parent_period='bad'))
+        unlimited = hardware.probe(source_for(2, 'max', parent_quota='max'))
+        self.assertEqual(unknown['cpu']['cgroup_status'], 'unknown')
+        self.assertEqual(unlimited['cpu']['cgroup_status'], 'visible_only')
+        for inventory in (unknown, unlimited):
+            self.assertIsNone(inventory['cpu']['quota_cores'])
+            self.assertEqual(inventory['memory']['visible_cgroup_limit_bytes'], 2500000)
+            self.assertEqual(inventory['memory']['visible_cgroup_headroom_bytes'], 1000000)
+            self.assertIsNone(inventory['memory']['effective_available_bytes'])
+            self.assertIsNone(hardware.validate_inventory(inventory))
+
     def test_hierarchy_rejects_competing_and_prefix_only_mounts(self):
         cases = [
             ('two roots for one controller',
