@@ -723,6 +723,49 @@ class DurabilityTests(Synthetic):
         self.assertEqual(files(f.path), committed)
         self.assertEqual(len(cold.records()), 2)
 
+    def test_prepared_raw_evidence_is_not_recreated_by_recovery(self):
+        # Exercise all three tails of one prepared authority record. Recovery
+        # owns only the journal bytes; the private proof remains a separate fact.
+        for stage in ('prepared', 'partial', 'synced'):
+            with self.subTest(stage=stage):
+                f = self.new()
+                f.complete()  # An unrelated intact attempt remains exportable.
+                f.begin()
+                f.send('decision', decision('measure_once', f.last))
+                blob = f'synthetic:pending-proof:{stage}'.encode()
+                key = f.j.put_raw(blob)
+                event = f.event('authority', {'status': 'granted', 'proof': key})
+                log = f.path / 'events.jsonl'
+                prefix = log.read_bytes()
+                self.child(_CRASH, f.base, stage, stdin=canonical(event), expected=73)
+                (f.path / 'raw' / key).unlink()
+
+                cold = Journal(f.base, f.realm)
+                recovered = cold.recover()
+                self.assertTrue(log.read_bytes().startswith(prefix))
+                self.assertEqual(cold.recover(), recovered)
+                records = cold.records()
+                self.assertEqual(records[-1]['event'], event)
+                self.assertEqual(sum(r['event'] == event for r in records), 1)
+                reopened = Journal(f.base, f.realm)
+                self.assertEqual(reopened.recover(), recovered)
+                self.assertEqual(reopened.append(event), records[-1]['digest'])
+                self.assertFalse((f.path / 'raw' / key).exists())
+                with self.assertRaises(IntegrityError):
+                    cold.verify()
+                projection = json.loads(cold.project())
+                self.assertFalse(projection['history'][0]['missing_raw'])
+                self.assertTrue(projection['history'][-1]['missing_raw'])
+
+                # Exact restoration re-establishes private evidence. Wrong bytes
+                # under that committed name must continue to block export.
+                self.assertEqual(cold.put_raw(blob), key)
+                self.assertEqual(Journal(f.base, f.realm).verify(), recovered)
+                self.assertFalse(json.loads(cold.project())['history'][-1]['missing_raw'])
+                (f.path / 'raw' / key).write_bytes(b'synthetic:wrong-proof')
+                with self.assertRaises(IntegrityError):
+                    cold.project()
+
     def test_interrupted_late_grant_revokes_on_cold_replay(self):
         f = self.new()
         f.complete()
