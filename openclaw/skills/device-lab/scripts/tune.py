@@ -275,6 +275,19 @@ def replay(stream, expected_tip):
                    and build_digest() == header['build'])
     except (Invalid, OSError):
         matches = False
+    if header['schema'] in PRIOR:
+        # Historical headers predate today's metadata validation. Their values
+        # may be internally consistent with the chain yet still be attacker
+        # controlled, so expose only counts established by replay validation
+        # and fixed labels. In particular, don't serialize the archived plan,
+        # trial changes, route selection, workload, or host values.
+        emit(dict(status='historical_hold', tip=chain.tip, schema=header['schema'],
+                  matches_install=False, workload='historical', host='withheld',
+                  selection='withheld', selected_backend=None,
+                  records=chain.seq, events=len(events), trials=len(report['trials']),
+                  verified_transactions=len(receipts), recommendation=None,
+                  deployed=False))
+        return 3
     result = summary(report)
     if not matches:
         result['recommendation'] = None

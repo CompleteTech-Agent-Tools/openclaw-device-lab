@@ -419,6 +419,91 @@ class PairTests(unittest.TestCase):
         p = fixture(); p['capability']['profiles'] += [deepcopy(p['capability']['profiles'][0])]
         with self.assertRaisesRegex(Invalid, 'ambiguous_profile'): verify(p)
 
+    def test_structured_list_boundaries_with_maximum_comparable_pair(self):
+        p = fixture()
+        cases = [{'input_sha256': h(f'boundary case {i} input'),
+                  'expected_sha256': h(f'boundary case {i} answer'),
+                  'positive': i % 2 == 0} for i in range(256)]
+        p['contract']['cases'] = cases
+        p['contract']['max_batch'] = 64
+        p['capability']['profiles'] = [
+            dict(backend=backend, batch=batch, target_sha256=h(f'{backend} target'),
+                 runtime_sha256=h(f'{backend} runtime'),
+                 probe_capture_sha256=h(f'{backend} {batch} capture'),
+                 probe_answer_sha256=cases[0]['expected_sha256'])
+            for backend, batch in [('cpu', 1), ('cpu', 2), ('cuda', 2)] +
+            [(f'profile{i:02d}', (i % 64) + 1) for i in range(61)]]
+        for lane, run, occupied in (('baseline', p['baseline'], 2 * SECOND),
+                                    ('candidate', p['candidate']['run'], SECOND)):
+            run['result']['occupied_ns'] = occupied
+            run['result']['samples'] = [dict(input_sha256=case['input_sha256'],
+                                             answer_sha256=case['expected_sha256'], latency_ns=1)
+                                        for case in cases]
+        self.rebind(p, baseline_setting=('cpu', 1), candidate_setting=('cuda', 2))
+
+        self.assertEqual(len(p['capability']['profiles']), 64)
+        self.assertEqual(len({(row['backend'], row['batch']) for row in p['capability']['profiles']}), 64)
+        self.assertLess(len(canonical(p)), LIMIT)
+        result = verify(p)
+        self.assertEqual(result['decision'], 'prefer_candidate')
+        self.assertEqual((result['metrics']['baseline']['samples'],
+                          result['metrics']['baseline']['verified_positive'],
+                          result['metrics']['baseline']['negative_failures'],
+                          result['metrics']['baseline']['vu_per_min_ratio']), (256, 128, 0, [3840, 1]))
+        self.assertEqual((result['metrics']['candidate']['samples'],
+                          result['metrics']['candidate']['verified_positive'],
+                          result['metrics']['candidate']['negative_failures'],
+                          result['metrics']['candidate']['vu_per_min_ratio']), (256, 128, 0, [7680, 1]))
+
+        p['candidate']['run']['result']['samples'][-1]['answer_sha256'] = h('changed final answer')
+        result = verify(self.rebind(p, baseline_setting=('cpu', 1), candidate_setting=('cuda', 2)))
+        self.assertEqual((result['decision'], result['reasons']),
+                         ('reject_candidate', ['candidate_quality_failed']))
+        self.assertEqual((result['metrics']['candidate']['samples'],
+                          result['metrics']['candidate']['verified_positive'],
+                          result['metrics']['candidate']['negative_failures'],
+                          result['metrics']['candidate']['vu_per_min_ratio']), (256, 128, 1, [7680, 1]))
+
+    def test_structured_list_overflow_and_invalid_manifest_boundaries(self):
+        p = fixture()
+        p['contract']['cases'] = [dict(p['contract']['cases'][0]) for _ in range(257)]
+        with self.assertRaisesRegex(Invalid, 'invalid_list_size'):
+            verify(p)
+
+        for lane in ('baseline', 'candidate'):
+            with self.subTest(lane=lane):
+                p = fixture()
+                run = p['baseline'] if lane == 'baseline' else p['candidate']['run']
+                run['result']['samples'] = run['result']['samples'] * 128 + \
+                    [deepcopy(run['result']['samples'][0])]
+                self.assertEqual(len(run['result']['samples']), 257)
+                with self.assertRaisesRegex(Invalid, 'invalid_list_size'):
+                    verify(p)
+
+        p = fixture()
+        p['capability']['profiles'] = [
+            dict(backend=f'profile{i:02d}', batch=1, target_sha256=h(f'target {i}'),
+                 runtime_sha256=h(f'runtime {i}'), probe_capture_sha256=h(f'capture {i}'),
+                 probe_answer_sha256=p['contract']['cases'][0]['expected_sha256'])
+            for i in range(65)]
+        with self.assertRaisesRegex(Invalid, 'invalid_list_size'):
+            verify(p)
+
+        p = fixture()
+        p['contract']['cases'][1]['input_sha256'] = p['contract']['cases'][0]['input_sha256']
+        with self.assertRaisesRegex(Invalid, 'invalid_case_manifest'):
+            verify(p)
+        p = fixture()
+        p['contract']['cases'][0]['positive'] = False
+        with self.assertRaisesRegex(Invalid, 'invalid_case_manifest'):
+            verify(p)
+
+        p = fixture()
+        p['capability']['profiles'] = []
+        result = verify(self.rebind(p, baseline_setting=None, candidate_setting=None))
+        self.assertEqual((result['decision'], result['reasons'], result['metrics']),
+                         ('hold', ['no_qualified_candidate_profile'], None))
+
 
 class CliTests(Synthetic):
     def test_two_cold_rebuilds_from_empty_cwd_and_read_only_failure(self):

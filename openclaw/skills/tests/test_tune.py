@@ -175,6 +175,71 @@ class InstalledTuning(unittest.TestCase):
                 self.assertNotIn(b'injected text', output)
                 self.assertEqual(output, b'')
 
+    def test_prior_schema_completed_streams_are_safe_holds(self):
+        source = list(map(json.loads, self.invoke('baseline').splitlines()))
+        sentinel = 'unchecked-archive-sentinel-7b21'
+
+        def archived(schema):
+            records = json.loads(json.dumps(source))
+            records[0]['data']['schema'] = schema
+            # These fields were copied into the old replay output without
+            # validation. Keep route and search material intact for their
+            # version-specific checks.
+            records[0]['data']['workload'] = sentinel + '-workload'
+            records[0]['data']['host'] = sentinel + '-host'
+            tip = '0' * 64
+            output = []
+            for line in records:
+                body = {k: line[k] for k in ('seq', 'prior', 'kind', 'data')}
+                body['prior'] = tip
+                canonical = lambda x: json.dumps(x, sort_keys=True, separators=(',', ':'),
+                                                  ensure_ascii=False).encode()
+                tip = sha256(canonical(body)).hexdigest()
+                output.append(canonical({**body, 'sha256': tip}) + b'\n')
+            return b''.join(output), tip
+
+        for schema in ('device-lab/tuning/1', 'device-lab/tuning/2'):
+            with self.subTest(schema=schema):
+                raw, tip = archived(schema)
+                worker = self.script.with_name('worker.py')
+                marker = self.root / 'worker-called'
+                original = worker.read_bytes()
+                try:
+                    worker.write_text("from pathlib import Path\nPath(" + repr(str(marker)) +
+                                      ").write_text('called')\n")
+                    result = self.invoke('verify', '--tip', tip, data=raw, code=3)
+                    replay = json.loads(result)
+                    self.assertFalse(marker.exists())
+                finally:
+                    worker.write_bytes(original)
+                self.assertEqual(replay['status'], 'historical_hold')
+                self.assertEqual(replay['records'], len(source))
+                self.assertEqual(replay['tip'], tip)
+                self.assertIsNone(replay['recommendation'])
+                self.assertNotIn(sentinel.encode(), result)
+                self.assertEqual(replay['host'], 'withheld')
+                self.assertEqual(replay['workload'], 'historical')
+                self.assertEqual(replay['selection'], 'withheld')
+
+                # The independent tip and the record chain remain mandatory.
+                self.invoke('verify', '--tip', 'f' * 64, data=raw, code=2)
+                self.invoke('verify', data=raw[:-2], code=2)
+
+                # Rechaining does not make a broken search report valid.
+                records = json.loads(json.dumps(list(map(json.loads, raw.splitlines()))))
+                records[-1]['data']['stop'] = sentinel
+                tip2 = '0' * 64
+                broken = []
+                for line in records:
+                    body = {k: line[k] for k in ('seq', 'prior', 'kind', 'data')}
+                    body['prior'] = tip2
+                    canonical = lambda x: json.dumps(x, sort_keys=True, separators=(',', ':'),
+                                                      ensure_ascii=False).encode()
+                    tip2 = sha256(canonical(body)).hexdigest()
+                    broken.append(canonical({**body, 'sha256': tip2}) + b'\n')
+                invalid = self.invoke('verify', '--tip', tip2, data=b''.join(broken), code=2)
+                self.assertNotIn(sentinel.encode(), invalid)
+
     def test_refusal_and_resource_hold(self):
         for args in (('run', '--trials', '129'), ('baseline', '--cuda'),
                      ('run', '--axes', 'engine,unknown'), ('run', '--seconds', '0')):
