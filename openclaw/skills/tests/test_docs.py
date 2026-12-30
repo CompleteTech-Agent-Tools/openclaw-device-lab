@@ -1,5 +1,6 @@
 import pathlib
 import re
+import subprocess
 import unittest
 
 
@@ -16,3 +17,17 @@ class DocumentationLinkTests(unittest.TestCase):
         heading_anchor = "strata-preparation-worksheet"
         self.assertEqual(match.group(1), heading_anchor)
         self.assertRegex(models, r"(?m)^## Strata preparation worksheet$")
+
+    def test_this_test_is_included_in_source_archives(self):
+        repo = SKILL_DIR.parents[2]
+        path = "openclaw/skills/tests/test_docs.py"
+
+        ignored = subprocess.run(
+            ["git", "check-ignore", "--no-index", path], cwd=repo,
+            capture_output=True, text=True, check=False)
+        self.assertEqual(ignored.returncode, 1, ignored.stdout + ignored.stderr)
+
+        exported = subprocess.run(
+            ["git", "check-attr", "export-ignore", "--", path], cwd=repo,
+            capture_output=True, text=True, check=True)
+        self.assertEqual(exported.stdout.strip(), f"{path}: export-ignore: unset")

@@ -62,6 +62,7 @@
 /openclaw/skills/tests -export-ignore
 /openclaw/skills/tests/test_admission.py -export-ignore
 /openclaw/skills/tests/test_cpu.py -export-ignore
+/openclaw/skills/tests/test_docs.py -export-ignore
 /openclaw/skills/tests/test_engines.py -export-ignore
 /openclaw/skills/tests/test_gguf.py -export-ignore
 /openclaw/skills/tests/test_hardware.py -export-ignore
