@@ -246,7 +246,9 @@ class Gate:
         for tag in tags:
             producers = self.r.producer.get(tag, set())
             if producers:
-                require(len(producers) == 1 and self.name not in producers, 'circular postcondition')
+                require(len(producers) == 1 and
+                        not (self.s['kind'] == 'action' and self.name in producers),
+                        'circular postcondition')
                 self.p.need('post/' + next(iter(producers)) + '/' + tag)
             else:
                 self.p.need('evidence/' + tag)
