@@ -480,8 +480,13 @@ os._exit(73)'''
         with journal(db, head=decided_head, write=True) as log:
             # This is the exact event shape accepted by main: the earlier
             # verdict makes the legacy writer look like a correction.
-            log.apply('decision', 4, writer_decision)
+            log.append('decision', dict(id=number(4), value=writer_decision))
             reviewed_head = log.head
+
+        with sqlite3.connect(db) as connection:
+            stored = decode(connection.execute(
+                "SELECT body FROM events WHERE op='decision' AND ref=4").fetchone()[0].encode())
+        self.assertEqual(stored, writer_decision)
 
         with journal(db, head=reviewed_head) as log:
             self.assertEqual(log.index()['entries'][2]['kind'], 'turn')

@@ -226,11 +226,7 @@ class Journal:
             fields(payload, 'id value')
             require(payload['id'] in self.records, 'unknown reservation')
             i = int(payload['id'][3:])
-            value = payload['value']
-            if op == 'decision':
-                target = self.records[self.records[payload['id']]['parentOC']]
-                value = {'decision': value, 'boundPlan': root_plan(target, self.records)}
-            self.apply(op, i, value)
+            self.apply(op, i, payload['value'])
         return number(i)
 
     def index(self):
