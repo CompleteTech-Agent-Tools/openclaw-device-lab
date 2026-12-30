@@ -626,6 +626,71 @@ class PairTests(unittest.TestCase):
         self.assertEqual((result['decision'], result['reasons'], result['metrics']),
                          ('hold', ['no_qualified_candidate_profile'], None))
 
+    def test_complete_runs_report_multiple_grading_failures_in_order(self):
+        def impair(packet, lane):
+            run = packet['baseline'] if lane == 'baseline' else packet['candidate']['run']
+            result = run['result']
+            # Keep the serial sum below occupied time while breaking the positive
+            # and negative answers, worst-case latency, and both resource bounds.
+            result['samples'][0]['answer_sha256'] = h(lane + ' wrong positive')
+            result['samples'][1]['answer_sha256'] = h(lane + ' failed negative')
+            result['samples'][0]['latency_ns'] = SECOND + 1
+            result['samples'][1]['latency_ns'] = SECOND // 4
+            result.update(occupied_ns=5 * SECOND, peak_bytes=8193)
+
+        def assert_fixture_verdict(result, decision, reasons):
+            self.assertEqual((result['decision'], result['reasons']), (decision, reasons))
+            self.assertEqual(result['benchmark_admissibility'], 'fixture_only')
+            self.assertEqual((result['action'], result['device_authority'], result['restoration'],
+                              result['confirmation']), ('none', 'none', 'not_verified', 'not_verified'))
+
+        expected_issues = ['quality_failed', 'latency_limit', 'resource_limit']
+
+        # Candidate failures retain metrics for both completed arms. Failed
+        # negative controls add a failure count but never useful positive units.
+        p = fixture(); impair(p, 'candidate'); self.rebind(p)
+        result = verify(p)
+        assert_fixture_verdict(result, 'reject_candidate',
+                               ['candidate_' + issue for issue in expected_issues])
+        self.assertEqual(set(result['metrics']), {'baseline', 'candidate'})
+        self.assertEqual((result['metrics']['candidate']['verified_positive'],
+                          result['metrics']['candidate']['negative_failures'],
+                          result['metrics']['candidate']['vu_per_min_ratio']), (0, 1, [0, 1]))
+        self.assertEqual((result['metrics']['baseline']['verified_positive'],
+                          result['metrics']['baseline']['negative_failures']), (1, 0))
+
+        # The same combined faults on the incumbent block the faster candidate.
+        p = fixture(); impair(p, 'baseline')
+        cand = p['candidate']['run']['result']
+        cand.update(occupied_ns=SECOND // 2, time_error_ns=0)
+        for sample in cand['samples']:
+            sample['latency_ns'] = SECOND // 4
+        self.rebind(p)
+        result = verify(p)
+        assert_fixture_verdict(result, 'hold', ['baseline_' + issue for issue in expected_issues])
+        self.assertEqual(set(result['metrics']), {'baseline', 'candidate'})
+        self.assertGreater(result['metrics']['candidate']['vu_per_min_ratio'][0],
+                           result['metrics']['baseline']['vu_per_min_ratio'][0])
+        self.assertEqual((result['metrics']['baseline']['verified_positive'],
+                          result['metrics']['baseline']['negative_failures'],
+                          result['metrics']['baseline']['vu_per_min_ratio']), (0, 1, [0, 1]))
+
+        # With both arms impaired, deterministic reporting is incumbent first;
+        # the candidate's complete metrics remain available for diagnosis.
+        p = fixture(); impair(p, 'baseline'); impair(p, 'candidate'); self.rebind(p)
+        result = verify(p)
+        assert_fixture_verdict(result, 'hold', ['baseline_' + issue for issue in expected_issues])
+        self.assertEqual(set(result['metrics']), {'baseline', 'candidate'})
+        for lane in ('baseline', 'candidate'):
+            self.assertEqual((result['metrics'][lane]['verified_positive'],
+                              result['metrics'][lane]['negative_failures'],
+                              result['metrics'][lane]['vu_per_min_ratio']), (0, 1, [0, 1]))
+
+        # Removing all faults restores a complete comparable pair.
+        result = verify(self.rebind(fixture()))
+        assert_fixture_verdict(result, 'prefer_candidate', ['bounded_correct_work_gain'])
+        self.assertEqual(set(result['metrics']), {'baseline', 'candidate'})
+
 
 class CliTests(Synthetic):
     def test_two_cold_rebuilds_from_empty_cwd_and_read_only_failure(self):

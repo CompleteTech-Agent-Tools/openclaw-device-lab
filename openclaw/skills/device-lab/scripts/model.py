@@ -240,11 +240,13 @@ def _run(weights, cases, config, digest, *, private):
                 expected = {'backend': backend, 'variant': config['engine'],
                             'synchronized': True, 'block_size': int(block),
                             'parity_verified': True}
+                required = {'dispatches', 'elapsed_ns', 'free_bytes_before',
+                            'total_bytes', 'workspace_bytes', 'reserve_bytes'}
+                if set(details) != set(expected) | required:
+                    raise ValueError('invalid kernel details')
                 if any(details.get(k) != v or type(details.get(k)) is not type(v)
                        for k, v in expected.items()):
                     raise ValueError('unverified kernel')
-                required = ('dispatches', 'elapsed_ns', 'free_bytes_before',
-                            'total_bytes', 'workspace_bytes', 'reserve_bytes')
                 if any(type(details.get(k)) is not int or details[k] < 0 for k in required):
                     raise ValueError('invalid kernel accounting')
                 if details['dispatches'] != 1:
