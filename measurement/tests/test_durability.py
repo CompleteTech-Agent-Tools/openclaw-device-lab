@@ -366,6 +366,59 @@ class DurabilityTests(Synthetic):
                 self.assertEqual(f.j.verify(), tip)
                 self.assertEqual(len(f.j.records()), 1)
 
+    def test_lost_final_tip_sync_requires_retry_durability(self):
+        # A successful final rename can expose a committed, pending-free tip even
+        # though append reports the directory fsync failure. Both read-style
+        # recovery and exact retry must re-establish that directory durability.
+        for operation in ('recover', 'retry'):
+            with self.subTest(operation=operation):
+                f = self.new()
+                event = f.event('before', context())
+                root = f.path
+                fsync = os.fsync
+                root_syncs = 0
+
+                def fail_final_tip_sync(fd):
+                    nonlocal root_syncs
+                    if os.path.samestat(os.fstat(fd), root.stat()):
+                        root_syncs += 1
+                        if root_syncs == 2:  # prepare tip succeeded; final tip renamed
+                            raise OSError(errno.EIO, 'synthetic final tip directory sync failure')
+                    fsync(fd)
+
+                with patch.object(os, 'fsync', fail_final_tip_sync), self.assertRaisesRegex(
+                        OSError, 'final tip directory sync failure'):
+                    f.j.append(event)
+                self.assertEqual(root_syncs, 2)
+                log = root / 'events.jsonl'
+                committed_log = log.read_bytes()
+                committed_tip = json.loads((root / 'tip.json').read_bytes())['body']
+                head = committed_tip['digest']
+                self.assertIsNone(committed_tip['pending'])
+                self.assertEqual(committed_tip['size'], len(committed_log))
+
+                reopened = Journal(f.base, f.realm)
+                retries = 0
+
+                def fail_retry_sync(fd):
+                    nonlocal retries
+                    if os.path.samestat(os.fstat(fd), root.stat()):
+                        retries += 1
+                        if retries == 1:
+                            raise OSError(errno.EIO, 'synthetic retry directory sync failure')
+                    fsync(fd)
+
+                retry = reopened.recover if operation == 'recover' else lambda: reopened.append(event)
+                with patch.object(os, 'fsync', fail_retry_sync):
+                    with self.assertRaisesRegex(OSError, 'retry directory sync failure'):
+                        retry()
+                    self.assertEqual(retries, 1)
+                    self.assertEqual(retry(), head)
+                    self.assertEqual(retries, 2)
+                self.assertEqual(log.read_bytes(), committed_log)
+                self.assertEqual(reopened.verify(expected_tip=head), head)
+                self.assertEqual(len(reopened.records()), 1)
+
     def test_short_writes_and_lost_acknowledgement(self):
         f = self.new()
         event = f.event('before', context())
