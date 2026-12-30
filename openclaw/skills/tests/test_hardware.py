@@ -372,6 +372,80 @@ class HardwareTests(unittest.TestCase):
         f.files['/proc/cpuinfo'] = '\n\n'.join('processor: %d\nFeatures: neon asimd' % n for n in range(4))
         self.assertEqual(hardware.probe(f)['cpu']['features'], ['asimd', 'neon'])
 
+    def test_cpu_features_require_unambiguous_complete_allowed_records(self):
+        f = Fake()
+        f.affinity = lambda: [2, 7]
+        rows = {
+            0: 'processor: 0\nflags: avx512f',
+            2: 'processor: 2\nflags: sse4_2 avx2 outside_flag',
+            5: 'processor: 5\nflags: neon',
+            7: 'processor: 7\nflags: avx2 sse4_2',
+        }
+        f.files['/proc/cpuinfo'] = '\n\n'.join(rows[n] for n in (7, 0, 5, 2))
+        inventory = hardware.probe(f)
+        self.assertEqual(inventory['cpu']['affinity_count'], 2)
+        self.assertEqual(inventory['cpu']['features'], ['avx2', 'sse4_2'])
+        self.assertIsNone(hardware.validate_inventory(inventory))
+
+        # Record order is immaterial to both the sorted intersection and its
+        # stable inventory identity. Features on CPUs outside affinity do not
+        # enter the intersection.
+        reordered = Fake()
+        reordered.affinity = lambda: [2, 7]
+        reordered.files['/proc/cpuinfo'] = '\n\n'.join(rows[n] for n in (2, 5, 7, 0))
+        reordered_inventory = hardware.probe(reordered)
+        self.assertEqual(reordered_inventory['cpu']['features'], ['avx2', 'sse4_2'])
+        self.assertIsNone(hardware.validate_inventory(reordered_inventory))
+        self.assertEqual(hardware.identity(inventory), hardware.identity(reordered_inventory))
+
+        # Fully observed records with no shared recognized feature establish
+        # an empty intersection; this differs from unavailable evidence.
+        f.files['/proc/cpuinfo'] = (
+            'processor: 2\nflags: avx512f\n\n'
+            'processor: 7\nflags: neon')
+        empty_inventory = hardware.probe(f)
+        self.assertEqual(empty_inventory['cpu']['features'], [])
+        self.assertIsNone(hardware.validate_inventory(empty_inventory))
+        f.files.pop('/proc/cpuinfo')
+        unknown_inventory = hardware.probe(f)
+        self.assertIsNone(unknown_inventory['cpu']['features'])
+        self.assertIsNone(hardware.validate_inventory(unknown_inventory))
+
+    def test_ambiguous_cpu_feature_evidence_is_discarded_without_losing_other_inventory(self):
+        f = Fake()
+        f.affinity = lambda: [2, 7]
+        ambiguous_cpuinfo = [
+            # A repeated processor identifier makes the mapping ambiguous.
+            'processor: 2\nflags: avx2\n\nprocessor: 2\nflags: avx2\n\n'
+            'processor: 7\nflags: avx2',
+            # Repeated feature keys are not merged into evidence.
+            'processor: 2\nflags: avx2\nflags: sse4_2\n\n'
+            'processor: 7\nflags: avx2',
+            'processor: 2\nFeatures: neon\nFeatures: asimd\n\n'
+            'processor: 7\nFeatures: neon',
+            # A record cannot claim both Linux spellings at once.
+            'processor: 2\nflags: avx2\nFeatures: neon\n\n'
+            'processor: 7\nflags: avx2',
+            # Missing an allowed processor prevents a complete intersection.
+            'processor: 2\nflags: avx2\n\nprocessor: 5\nflags: avx2',
+            # Processor identifiers must be valid nonnegative integers.
+            'processor: 2\nflags: avx2\n\nprocessor: nope\nflags: avx2\n\n'
+            'processor: 7\nflags: avx2',
+        ]
+
+        for raw in ambiguous_cpuinfo:
+            with self.subTest(cpuinfo=raw):
+                f.files['/proc/cpuinfo'] = raw
+                inventory = hardware.probe(f)
+                self.assertIsNone(inventory['cpu']['features'])
+                self.assertEqual(inventory['cpu']['affinity_count'], 2)
+                self.assertEqual(inventory['memory']['total_bytes'], 8388608)
+                self.assertEqual(inventory['memory']['available_bytes'], 4194304)
+                self.assertEqual(inventory['memory']['visible_cgroup_limit_bytes'], 2500000)
+                self.assertEqual(inventory['memory']['visible_cgroup_headroom_bytes'], 1000000)
+                self.assertIsNone(inventory['memory']['effective_available_bytes'])
+                self.assertIsNone(hardware.validate_inventory(inventory))
+
     def test_large_cpuinfo_uses_bounded_reader_and_requires_complete_records(self):
         class BoundedFake(Fake):
             def affinity(self): return list(range(64))
