@@ -247,6 +247,93 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(state['cleanup'], 'released_readback_unverified')
         self.assertFalse(tracemalloc.is_tracing())
 
+    def test_raised_entry_readback_stops_before_candidate_construction(self):
+        state = bench.initial_state(); probes = []; builds = []
+        failure = RuntimeError('entry probe interrupted')
+        def readback(control, task):
+            probes.append(control.active)
+            raise failure
+        def build(*args, **kwargs):
+            builds.append(args)
+            raise AssertionError('candidate constructed after failed entry probe')
+        with patch.object(bench.Control, 'readback', readback), \
+             patch.object(nn.Index, '__init__', side_effect=build), \
+             self.assertRaisesRegex(RuntimeError, 'entry probe interrupted'):
+            bench.experiment('index', BytesIO(self.raw), state)
+        self.assertEqual(len(probes), 1)
+        self.assertEqual(builds, [])
+        self.assertEqual(state['action'], 'none')
+        self.assertEqual(state['restoration'], {'status': 'not_activated', 'entry_sha256': None,
+                                                'readback_sha256': None})
+        self.assertEqual(state['cleanup'], 'released_no_persistence')
+        self.assertFalse(tracemalloc.is_tracing())
+        clean = bench.experiment('scan', BytesIO(), bench.initial_state())
+        self.assertEqual(clean['kind'], 'baseline')
+        self.assertEqual(clean['restoration']['status'], 'match')
+        self.assertFalse(tracemalloc.is_tracing())
+
+    def test_raised_restoration_readback_keeps_entry_but_claims_no_match(self):
+        entry = wire.expected_control(self.record['context'])
+        state = bench.initial_state(); probes = []; builds = []
+        failure = RuntimeError('restoration probe interrupted')
+        def readback(control, task):
+            probes.append(control.active)
+            if len(probes) == 1:
+                return entry
+            self.assertIs(control.active, probes[0])
+            raise failure
+        original = nn.Index.__init__
+        def build(obj, docs):
+            builds.append(obj)
+            original(obj, docs)
+        with patch.object(bench.Control, 'readback', readback), \
+             patch.object(nn.Index, '__init__', build), \
+             self.assertRaisesRegex(RuntimeError, 'restoration probe interrupted'):
+            bench.experiment('index', BytesIO(self.raw), state)
+        self.assertEqual(len(probes), 2)
+        self.assertEqual(len(builds), 1)
+        self.assertEqual(state['action'], 'local_index')
+        self.assertEqual(state['restoration'], {'status': 'unknown', 'entry_sha256': entry,
+                                                'readback_sha256': None})
+        self.assertEqual(state['cleanup'], 'released_readback_unverified')
+        self.assertFalse(tracemalloc.is_tracing())
+        clean = bench.experiment('scan', BytesIO(), bench.initial_state())
+        self.assertEqual(clean['restoration']['status'], 'match')
+        self.assertFalse(tracemalloc.is_tracing())
+
+    def test_prediction_interruption_and_raised_final_probe_stay_unverified(self):
+        entry = wire.expected_control(self.record['context'])
+        state = bench.initial_state(); probes = []; builds = []; predictions = []
+        failure = RuntimeError('final probe interrupted')
+        def readback(control, task):
+            probes.append(control.active)
+            if len(probes) == 1:
+                return entry
+            self.assertIs(control.active, probes[0])
+            raise failure
+        original = nn.Index.__init__
+        def build(obj, docs):
+            builds.append(obj)
+            original(obj, docs)
+        def predict(obj, query):
+            predictions.append(query)
+            raise KeyboardInterrupt('prediction interrupted')
+        with patch.object(bench.Control, 'readback', readback), \
+             patch.object(nn.Index, '__init__', build), \
+             patch.object(nn.Index, 'predict', predict), \
+             self.assertRaisesRegex(RuntimeError, 'final probe interrupted'):
+            bench.experiment('index', BytesIO(self.raw), state)
+        self.assertEqual(len(probes), 2)
+        self.assertEqual(len(builds), 1)
+        self.assertEqual(len(predictions), 1)
+        self.assertEqual(state['restoration'], {'status': 'unknown', 'entry_sha256': entry,
+                                                'readback_sha256': None})
+        self.assertEqual(state['cleanup'], 'released_readback_unverified')
+        self.assertFalse(tracemalloc.is_tracing())
+        clean = bench.experiment('scan', BytesIO(), bench.initial_state())
+        self.assertEqual(clean['restoration']['status'], 'match')
+        self.assertFalse(tracemalloc.is_tracing())
+
 
 class CLITests(unittest.TestCase):
     @classmethod
