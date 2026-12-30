@@ -465,18 +465,22 @@ os._exit(73)'''
                                appliesTo='Z90', operatorChecks='synthetic',
                                time='2001-01-01T00:00:08Z')
         with journal(db, head=imported_head, write=True) as log:
-            log.append('decision', dict(id=number(2), value=review_decision))
+            # Main wrote the original decision body directly, without a binding
+            # envelope. Keep this on-disk format in the regression fixture.
+            log.apply('decision', 2, review_decision)
             decided_head = log.head
 
-        # A later review of the legacy writer still binds to its own plan. If the
-        # earlier verdict retroactively made it a correction, replay would reject.
+        # Preserve main's binding for a decision already recorded on this
+        # legacy writer, even though the new index keeps its reservation kind.
         writer_decision = dict(target=number(3), digest=h('stable-writer:response'),
                                review=number(4), reviewDigest=h('stable-descendant-review:response'),
-                               verdict='ACCEPT', appliesTo='Z92',
+                               verdict='ACCEPT', appliesTo='Z90',
                                operatorChecks='synthetic descendant review',
                                time='2001-01-01T00:00:09Z')
         with journal(db, head=decided_head, write=True) as log:
-            log.append('decision', dict(id=number(4), value=writer_decision))
+            # This is the exact event shape accepted by main: the earlier
+            # verdict makes the legacy writer look like a correction.
+            log.apply('decision', 4, writer_decision)
             reviewed_head = log.head
 
         with journal(db, head=reviewed_head) as log:

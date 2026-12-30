@@ -100,16 +100,32 @@ def result(rec, body, seen):
     rec.update(body)
 
 
-def decision(rec, v, records):
+def root_plan(target, records, *, legacy=False):
+    root = target
+    while (kind(root, records) if not legacy else legacy_kind(root, records)) == 'correction':
+        root = records[records[root['parentOC']]['parentOC']]
+    return root['plan']
+
+
+def legacy_kind(rec, records):
+    if 'kind' in rec:
+        return rec['kind']
+    if rec['actor'] == 'reviewer':
+        return 'review'
+    parent = records.get(rec['parentOC'], {})
+    return 'correction' if parent.get('verdict', {}).get('verdict') == 'CHANGES REQUIRED' else 'turn'
+
+
+def decision(rec, v, records, bound_plan=None):
     fields(v, 'target digest review reviewDigest verdict appliesTo operatorChecks time')
     require(kind(rec, records) == 'review' and complete(rec) and 'verdict' not in rec)
     target = records[rec['parentOC']]
-    root = target
-    while kind(root, records) == 'correction':
-        root = records[records[root['parentOC']]['parentOC']]
+    plan = root_plan(target, records, legacy=bound_plan is None)
+    if bound_plan is not None:
+        require(bound_plan == plan, 'decision binding mismatch')
     require(v['review'] == rec['id'] and v['target'] == target['id'] and
             v['digest'] == target['native']['response_sha256'] and
-            v['reviewDigest'] == rec['native']['response_sha256'] and v['appliesTo'] == root['plan'],
+            v['reviewDigest'] == rec['native']['response_sha256'] and v['appliesTo'] == plan,
             'review not bound to exact response')
     require(v['verdict'] in ('ACCEPT', 'CHANGES REQUIRED', 'REJECT', 'HOLD') and
             text(v['operatorChecks']) and utc(rec['native']['end']) <= utc(v['time']) <= now())
@@ -156,7 +172,10 @@ class Journal:
             if op == 'outcome':
                 result(rec, value, self.seen)
             elif op == 'decision':
-                decision(rec, value, self.records)
+                if type(value) is dict and set(value) == {'decision', 'boundPlan'}:
+                    decision(rec, value['decision'], self.records, value['boundPlan'])
+                else:
+                    decision(rec, value, self.records)
             else:
                 require(op == 'interrupt' and 'native' not in rec and 'interruption' not in rec)
                 fields(value, 'utc evidence_sha256')
@@ -207,7 +226,11 @@ class Journal:
             fields(payload, 'id value')
             require(payload['id'] in self.records, 'unknown reservation')
             i = int(payload['id'][3:])
-            self.apply(op, i, payload['value'])
+            value = payload['value']
+            if op == 'decision':
+                target = self.records[self.records[payload['id']]['parentOC']]
+                value = {'decision': value, 'boundPlan': root_plan(target, self.records)}
+            self.apply(op, i, value)
         return number(i)
 
     def index(self):
