@@ -178,6 +178,73 @@ class FixtureTests(unittest.TestCase):
     def test_export_rejects_setup_substitution_with_budget_failure_after_reopen(self):
         self._run_with_setup_fault('isolated-bins', reopen=True, budget_failure=True)
 
+    def _run_with_lifecycle_identity_fault(self, kind, field, *, reopen=False,
+                                           budget_failure=False):
+        """Substitute an identity while keeping the journal structurally valid."""
+        from unittest.mock import patch
+
+        append = self.journal.append
+        changed = False
+
+        def append_fault(event):
+            nonlocal changed
+            if event['kind'] == kind and not changed:
+                changed = True
+                event = dict(event)
+                if field == 'producer':
+                    event['producer'] = 'substitute-' + kind
+                else:
+                    event['event_id'] = event['measurement_id'] + '.substitute-' + kind
+            return append(event)
+
+        with patch.object(self.journal, 'append', side_effect=append_fault):
+            host = Fixture(self.journal, run=1)
+            if budget_failure:
+                with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+                    self._record_duration(host, 0, 80_000_000_000)
+            else:
+                tick = 0
+                while (packet := host.prompt()) is not None:
+                    data = scripted(packet, tick)
+                    host.record(**data)
+                    tick = data['span'].end_ns
+        self.assertTrue(changed)
+        self.journal.verify()
+        if reopen:
+            self._reopen()
+            host = self._complete(2)
+        tip = self.journal.verify()
+        root = self.base / 'fixture'
+        before = {p.relative_to(root): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+        with self.assertRaises(IntegrityError):
+            host.report()
+        after = {p.relative_to(root): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+        self.assertEqual(after, before)
+        self.journal.verify(expected_tip=tip)
+
+    def test_export_rejects_substituted_lifecycle_producers_and_event_ids(self):
+        # Each of these substitutions remains unique among lifecycle producers,
+        # so generic producer separation alone cannot explain the rejection.
+        for field in ('producer', 'event_id'):
+            for kind in ('action', 'after', 'restoration', 'grade'):
+                with self.subTest(field=field, kind=kind):
+                    self.setUp()
+                    self._run_with_lifecycle_identity_fault(kind, field)
+
+    def test_export_rejects_historical_lifecycle_identities_after_reopen(self):
+        for kind, field in (('after', 'producer'), ('action', 'event_id'),
+                            ('restoration', 'producer'), ('grade', 'event_id')):
+            with self.subTest(kind=kind, field=field):
+                self.setUp()
+                self._run_with_lifecycle_identity_fault(kind, field, reopen=True)
+
+    def test_export_rejects_stopped_lane_lifecycle_identities_after_reopen(self):
+        for kind, field in (('after', 'producer'), ('restoration', 'event_id')):
+            with self.subTest(kind=kind, field=field):
+                self.setUp()
+                self._run_with_lifecycle_identity_fault(kind, field, reopen=True,
+                                                        budget_failure=True)
+
     def test_confirmation_burns_before_first_prompt_even_if_abandoned(self):
         Fixture(self.journal, 'confirmation', run=8)
         pinned = self.journal.verify()
