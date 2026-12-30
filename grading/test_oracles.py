@@ -65,6 +65,51 @@ class OracleTests(unittest.TestCase):
                        [16, 16, '*', 16, '*', 16, '*', 16, '*', 0, '*'] + program):
             self.assertFalse(evaluate(case, canonical({'answer': tokens})).correct)
 
+    def test_program_postfix_boundaries_through_public_check(self):
+        # Each accepted program computes x on all 17 inputs. Neutral terms make
+        # the intermediate limit observable even though the final answer is x.
+        case = Case('coding', 'postfix-boundaries', True,
+                    canonical({'a': 0, 'b': 1, 'c': 0}))
+        neutral4 = [1, 1, '-', '+']
+        neutral6 = [1, 1, '-', 0, '+', '+']
+        valid_23 = ['x'] + neutral4 * 4 + neutral6
+        valid_25 = ['x'] + neutral4 * 6
+        million = [10, 10, '*', 10, '*', 10, 10, '*', 10, '*', '*']
+        negative_million = [-10, 10, '*', 10, '*', 10, 10, '*', 10, '*', '*']
+        zero_case = Case('coding', 'postfix-boundaries', True,
+                         canonical({'a': 0, 'b': 0, 'c': 0}))
+        positive_limit = million + million + ['-']
+        negative_limit = negative_million + million + ['+']
+        positive_over = [10, 10, '*', 10, '*', 10, 10, '*', 10, '*', '*', 1, '+', 0, '*']
+        negative_over = [-10, 10, '*', 10, '*', 10, '*', 10, '*', 10, '*', 1, '-', 0, '*']
+        endpoint_literals = ['x', 16, 16, '-', '+']
+        out_of_range_literal = ['x', 17, 17, '-', '+']
+
+        self.assertEqual(len(valid_23), 23)
+        self.assertEqual(len(valid_25), 25)
+        for program in (valid_23, endpoint_literals):
+            with self.subTest(program=program):
+                verdict = evaluate(case, canonical({'answer': program}))
+                self.assertTrue(verdict.correct)
+                self.assertFalse(verdict.refused)
+                self.assertEqual(verdict.false_actions, 0)
+        for program in (valid_25, out_of_range_literal):
+            with self.subTest(program=program):
+                verdict = evaluate(case, canonical({'answer': program}))
+                self.assertFalse(verdict.correct)
+                self.assertFalse(verdict.refused)
+                self.assertEqual(verdict.false_actions, 0)
+        for program in (positive_limit, negative_limit):
+            verdict = evaluate(zero_case, canonical({'answer': program}))
+            self.assertTrue(verdict.correct)
+            self.assertEqual(verdict.false_actions, 0)
+        for program in (positive_over, negative_over):
+            with self.subTest(program=program):
+                verdict = evaluate(zero_case, canonical({'answer': program}))
+                self.assertFalse(verdict.correct)
+                self.assertFalse(verdict.refused)
+                self.assertEqual(verdict.false_actions, 0)
+
     def test_reasoning_checks_edges_and_optimality_accepts_ties(self):
         case = select('reasoning')
         for path in ('ABD', 'ABCD'):
