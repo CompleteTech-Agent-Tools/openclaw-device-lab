@@ -284,6 +284,65 @@ class ProjectionTests(Synthetic):
             with self.subTest(revoked=revoked):
                 self.assertFalse(f.row(replace(r, revoked=frozenset([revoked])))['eligible'])
 
+    def test_review_revokes_each_point_commitment_independently(self):
+        f = self.new('live')
+        f.complete()
+        review = f.review()
+        c = context()
+        commitments = {
+            'model revision': c['model']['revision'],
+            'controller digest': c['controller_sha256'],
+            'environment digest': c['environment_sha256'],
+            'input commitment': c['inputs']['work'],
+            'rubric': h('rubric'),
+            'action binding': h('binding'),
+            'snapshot entry evidence': h('entry'),
+            'snapshot armed evidence': h('armed'),
+            'result readback': h('readback'),
+            'restoration': h('restore'),
+            'long-run proof': h('long_run'),
+        }
+        for label, commitment in commitments.items():
+            with self.subTest(commitment=label):
+                row = f.row(replace(review, revoked=frozenset([commitment])))
+                self.assertTrue(row['revoked'])
+                self.assertFalse(row['eligible'])
+
+        unrelated = h('unrelated-review-digest')
+        row = f.row(replace(review, revoked=frozenset([unrelated])))
+        self.assertFalse(row['revoked'])
+        self.assertTrue(row['eligible'])
+
+    def test_review_revocation_scope_and_reopened_projection(self):
+        f = self.new('live')
+        f.complete()
+        f.complete(before={'model': {'route': 'synthetic-model', 'revision': h('revision-two')}})
+        journal = Journal(f.base, 'live')
+        pinned_tip = journal.verify()
+        private_before = canonical(list(journal.records()))
+        review = f.review()
+
+        shared = replace(review, revoked=frozenset([h('controller')]))
+        shared_view = journal.project(shared)
+        shared_rows = __import__('json').loads(shared_view)['history']
+        self.assertEqual([row['eligible'] for row in shared_rows], [False, False])
+        self.assertEqual([row['revoked'] for row in shared_rows], [True, True])
+        self.assertEqual(__import__('json').loads(shared_view)['confirmed_frontier'], [])
+
+        distinct = replace(review, revoked=frozenset([h('revision-two')]))
+        distinct_view = journal.project(distinct)
+        distinct_rows = __import__('json').loads(distinct_view)['history']
+        self.assertEqual([row['eligible'] for row in distinct_rows], [True, False])
+        self.assertEqual([row['revoked'] for row in distinct_rows], [False, True])
+        self.assertEqual(__import__('json').loads(distinct_view)['confirmed_frontier'], [1])
+
+        baseline = __import__('json').loads(journal.project(review))
+        self.assertEqual([row['eligible'] for row in baseline['history']], [True, True])
+        self.assertEqual(baseline['confirmed_frontier'], [1, 2])
+        self.assertEqual(journal.verify(), pinned_tip)
+        self.assertEqual(canonical(list(journal.records())), private_before)
+        self.assertEqual(Journal(f.base, 'live').verify(), pinned_tip)
+
     def test_missing_and_inconsistent_points_never_dominate(self):
         f = self.new('live')
         f.complete()
