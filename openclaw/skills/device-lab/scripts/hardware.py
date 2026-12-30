@@ -409,7 +409,7 @@ def validate_inventory(inventory):
         require(available <= total)
     limit, headroom = (memory['visible_cgroup_limit_bytes'],
                        memory['visible_cgroup_headroom_bytes'])
-    require(optional_int(limit, 1) and optional_int(headroom))
+    require(optional_int(limit) and optional_int(headroom))
     require((limit is None) == (headroom is None))
     if limit is not None:
         require(headroom <= limit)
