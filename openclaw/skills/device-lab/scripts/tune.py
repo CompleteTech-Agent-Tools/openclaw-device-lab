@@ -250,6 +250,11 @@ def replay(stream, expected_tip):
             search.verify_report(report, allow_legacy=True), 'replay_failed')
     if header['schema'] != PRIOR[0]:
         admission.validate_route(header, probes, events)
+        if header['schema'] == SCHEMA:
+            try:
+                hardware.validate_inventory(header['hardware'])
+            except (ValueError, TypeError, KeyError) as exc:
+                raise Invalid('invalid_hardware_inventory') from exc
         require(hardware.identity(header['hardware']) == header['capability_sha256'],
                 'capability_mismatch')
     else:

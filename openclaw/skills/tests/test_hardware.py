@@ -261,5 +261,82 @@ class HardwareTests(unittest.TestCase):
         self.assertNotEqual(hardware.identity(a), hardware.identity(b))
         self.assertEqual(len(hardware.identity(a)), 64)
 
+    def test_closed_validator_accepts_linux_and_portable_probe_inventories(self):
+        linux = Fake()
+        linux.files['/proc/cpuinfo'] = '\n\n'.join(
+            f'processor: {n}\nflags: sse4_2 avx2' for n in range(4))
+        portable = Fake(); portable.os = 'darwin'
+
+        linux_inventory = hardware.probe(linux)
+        portable_inventory = hardware.probe(portable)
+        self.assertIsNone(hardware.validate_inventory(linux_inventory))
+        self.assertIsNone(hardware.validate_inventory(portable_inventory))
+        # These are the pre-validation identity digests. The validator must not
+        # silently change the stable identity projection.
+        self.assertEqual(hardware.identity(linux_inventory),
+                         '96ed3c6b022fc95e72e6d5e4a1f163e27db9e792be3ae925841b0edecf89cf48')
+        self.assertEqual(hardware.identity(portable_inventory),
+                         '24401468dca5829b72e9e80f0004a5e6a7783cc625f2a15bdf20bfe608653679')
+
+    def test_validator_accepts_legitimate_unknowns_and_visible_only_observations(self):
+        inventory = hardware.probe(Fake())
+        self.assertIsNone(hardware.validate_inventory(inventory))
+
+        unknown = copy.deepcopy(inventory)
+        unknown['cpu'].update(affinity_count=None, features=None,
+                              visible_quota_cores=None, cgroup_status='unknown')
+        unknown['memory'].update(visible_cgroup_limit_bytes=None,
+                                 visible_cgroup_headroom_bytes=None,
+                                 cgroup_status='unknown')
+        self.assertIsNone(hardware.validate_inventory(unknown))
+
+        # A visible quota larger than one core and a visible memory headroom
+        # are observations, not claims of effective limits.
+        self.assertEqual(inventory['cpu']['visible_quota_cores'], [3, 2])
+        self.assertEqual(inventory['memory']['cgroup_status'], 'visible_only')
+
+    def test_validator_rejects_mutated_impossible_inventories(self):
+        base = hardware.probe(Fake())
+        mutations = [
+            lambda r: r.__setitem__('schema', 'device-lab/hardware/2'),
+            lambda r: r.__setitem__('unexpected', 1),
+            lambda r: r['platform'].__setitem__('supported', False),  # linux is supported
+            lambda r: r['cpu'].__setitem__('logical_count', True),
+            lambda r: r['cpu'].__setitem__('affinity_count', True),
+            lambda r: r['cpu'].__setitem__('features', ['sse4_2', 'avx2']),
+            lambda r: r['cpu'].__setitem__('features', ['avx2', 'avx2']),
+            lambda r: r['cpu'].__setitem__('visible_quota_cores', [True, 2]),
+            lambda r: r['cpu'].__setitem__('quota_cores', [1, 1]),
+            lambda r: r['cpu'].__setitem__('cgroup_status', 'observed'),
+            lambda r: r['cpu'].__setitem__('unexpected', None),
+            lambda r: r['memory'].__setitem__('available_bytes', r['memory']['total_bytes'] + 1),
+            lambda r: r['memory'].__setitem__('visible_cgroup_headroom_bytes',
+                                              r['memory']['visible_cgroup_limit_bytes'] + 1),
+            lambda r: r['memory'].__setitem__('effective_available_bytes', 1),
+            lambda r: r['memory'].__setitem__('effective_quota_bytes', 100),
+            lambda r: r['memory'].__setitem__('total_bytes', True),
+            lambda r: r['gpu'].__setitem__('backend_status', 'ready'),
+            lambda r: r['gpu']['pci'].__setitem__('status', 'observed'),
+            lambda r: r['gpu']['pci'].__setitem__('counts',
+                                                   {'nvidia': 0, 'amd': 0, 'intel': 0, 'other': 0}),
+            lambda r: r['gpu']['pci'].__setitem__('counts',
+                                                   {'nvidia': 1, 'amd': 0, 'intel': 0, 'other': 0}),
+        ]
+        for mutate in mutations:
+            with self.subTest(mutation=mutate):
+                candidate = copy.deepcopy(base)
+                mutate(candidate)
+                with self.assertRaises(ValueError):
+                    hardware.validate_inventory(candidate)
+
+    def test_valid_live_readings_do_not_change_identity(self):
+        baseline = hardware.probe(Fake())
+        changed = copy.deepcopy(baseline)
+        changed['memory']['available_bytes'] = 1000
+        changed['memory']['visible_cgroup_headroom_bytes'] = 100
+        changed['cpu']['affinity_count'] = 3
+        self.assertIsNone(hardware.validate_inventory(changed))
+        self.assertEqual(hardware.identity(baseline), hardware.identity(changed))
+
 
 if __name__ == '__main__': unittest.main()
