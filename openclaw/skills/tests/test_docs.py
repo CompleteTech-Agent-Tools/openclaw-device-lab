@@ -1,5 +1,6 @@
-import pathlib
+import hashlib
 import json
+import pathlib
 import re
 import subprocess
 import sys
@@ -27,6 +28,7 @@ class DocumentationLinkTests(unittest.TestCase):
     def test_published_strata_inventories_match_synthetic_probe(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
         dry_run = models.split("### Offline synthetic hardware dry run", 1)[1]
+        dry_run = dry_run.split("\n### ", 1)[0]
         blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", dry_run)
         self.assertEqual(len(blocks), 2)
         published = [json.loads(block) for block in blocks]
@@ -66,6 +68,32 @@ class DocumentationLinkTests(unittest.TestCase):
                 self.assertTrue(published_fields_match(documented, inventory))
                 self.assertIsNone(inventory["memory"]["effective_available_bytes"])
                 self.assertEqual(inventory["gpu"]["backend_status"], "not_checked")
+
+    def test_strata_synthetic_artifact_byte_comparison(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Synthetic artifact byte comparison"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0])
+
+        artifact = bytes.fromhex(example["bytes_hex"])
+        expected = example["expected_sha256"]
+        self.assertRegex(expected, r"^[0-9a-f]{64}$")
+
+        def outcome(data):
+            if data is None:
+                return "missing"
+            return "match" if hashlib.sha256(data).hexdigest() == expected else "mismatch"
+
+        changed_copy = artifact + b"changed\n"
+        self.assertEqual(outcome(artifact), "match")
+        self.assertEqual(outcome(changed_copy), "mismatch")
+        self.assertEqual(outcome(None), "missing")
+        self.assertIn("match", section)
+        self.assertIn("mismatch", section)
+        self.assertIn("missing", section)
 
     def test_this_test_is_included_in_source_archives(self):
         repo = SKILL_DIR.parents[2]
