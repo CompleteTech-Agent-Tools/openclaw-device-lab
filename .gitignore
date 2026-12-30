@@ -65,6 +65,7 @@
 !/openclaw/skills/tests/
 /openclaw/skills/tests/*
 !/openclaw/skills/tests/test_cpu.py
+!/openclaw/skills/tests/test_docs.py
 !/openclaw/skills/device-lab/scripts/search.py
 !/openclaw/skills/device-lab/scripts/system_tuning.py
 !/openclaw/skills/device-lab/scripts/kernels.py
