@@ -15,6 +15,7 @@
 !/release/test_ledger.py
 !/release/test_routes.py
 !/release/test_control.py
+!/release/test_common.py
 !/release/hooks/
 /release/hooks/*
 !/release/hooks/pre-commit
