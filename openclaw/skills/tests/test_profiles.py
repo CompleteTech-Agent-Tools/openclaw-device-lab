@@ -432,6 +432,59 @@ class WorkerMeasure(unittest.TestCase):
                     measure.assert_not_called()
                     getrusage.assert_not_called()
 
+    def probe_payload(self):
+        payload, state = self.payload()
+        return {'kind': 'probe', 'build': 'build-pin',
+                'controls': self.digest(state), 'backend': 'cuda',
+                'device_index': 0}, state
+
+    def test_probe_rechecks_build_before_returning_evidence(self):
+        worker = self.worker
+        payload, state = self.probe_payload()
+        evidence = {'device_key': 'device-a', 'free_bytes': 123}
+        cases = (('stable', ['build-pin', 'build-pin'], None),
+                 ('changed', ['build-pin', 'changed-build'], 'build_changed'),
+                 ('unreadable', ['build-pin', OSError('read failed')], 'read failed'))
+        for label, observations, error in cases:
+            with self.subTest(label=label), \
+                 patch.object(worker.system, 'parent_state', return_value=state), \
+                 patch('kernels.probe', return_value=evidence) as probe, \
+                 patch.object(tune, 'build_digest', side_effect=observations) as build:
+                if error:
+                    with self.assertRaisesRegex(Exception, error):
+                        worker.measure(payload)
+                else:
+                    self.assertEqual(worker.measure(payload), {'probe': evidence})
+                self.assertEqual(build.call_count, 2)
+                probe.assert_called_once_with('cuda')
+
+    def test_cpu_arm_rechecks_build_after_last_readback(self):
+        worker = self.worker
+        cases = (('stable', ['build-pin', 'build-pin'], None),
+                 ('changed on final readback', ['build-pin', 'changed-build'], 'build_changed'),
+                 ('unreadable on final readback', ['build-pin', OSError('read failed')], 'read failed'))
+        for label, observations, error in cases:
+            with self.subTest(label=label):
+                payload, state = self.payload()
+                settings = {k: payload['config'][k] for k in
+                            ('affinity', 'scheduler', 'nice_delta', 'address_mib')}
+                applied = {**settings, **state}
+                result = {'details': {'score': 4}, 'effective': {}, 'total': 4, 'peak_bytes': 0}
+                with patch.object(worker.system, 'parent_state', return_value=state), \
+                     patch.object(worker.system, 'control_space', return_value=(settings, {})), \
+                     patch.object(worker.system, 'apply_controls', return_value=applied), \
+                     patch.object(profiles, 'versions', return_value={}) as versions, \
+                     patch.object(profiles, 'measure', return_value=result) as measure, \
+                     patch.object(tune, 'build_digest', side_effect=observations) as build:
+                    if error:
+                        with self.assertRaisesRegex(Exception, error):
+                            worker.measure(payload)
+                    else:
+                        self.assertIs(worker.measure(payload), result)
+                    self.assertEqual(build.call_count, 2)
+                    self.assertEqual(versions.call_count, 2)
+                    measure.assert_called_once()
+
     def test_valid_arm_measures_and_detects_parent_drift_after_evaluation(self):
         worker = self.worker
         payload, state = self.payload()
@@ -652,6 +705,29 @@ class WorkerMeasure(unittest.TestCase):
         self.assertEqual(result['effective'], {k: payload['config'][k] for k in
                                                ('affinity', 'scheduler', 'nice_delta', 'address_mib')})
         self.assertEqual(result['peak_bytes'], 2048)
+
+    def test_accelerator_build_drift_at_final_readback_refuses_evidence(self):
+        worker = self.worker
+        payload, state = self.accelerator_payload()
+        settings = {k: payload['config'][k] for k in
+                    ('affinity', 'scheduler', 'nice_delta', 'address_mib')}
+        applied = {**settings, **state}
+        probes = [self.accelerator_probe(), self.accelerator_probe(free=875)]
+        result = self.accelerator_result()
+        with patch.object(worker.system, 'parent_state', return_value=state), \
+             patch.object(worker.system, 'control_space', return_value=(settings, {})), \
+             patch.object(worker.system, 'apply_controls', return_value=applied), \
+             patch.object(profiles, 'versions', return_value={}) as versions, \
+             patch.object(profiles, 'measure', return_value=result) as measure, \
+             patch('kernels.probe', side_effect=probes) as probe, \
+             patch.object(tune, 'build_digest', side_effect=['build-pin', 'changed-build']) as build:
+            with self.assertRaisesRegex(ValueError, '^build_changed$'):
+                worker.measure(payload)
+        self.assertEqual(build.call_count, 2)
+        self.assertEqual(probe.call_count, 2)
+        self.assertEqual(versions.call_count, 2)
+        versions.assert_called_with(payload['profile'])
+        measure.assert_called_once()
 
 
 if __name__ == '__main__':
