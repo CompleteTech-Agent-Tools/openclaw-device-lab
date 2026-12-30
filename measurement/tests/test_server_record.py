@@ -259,6 +259,131 @@ class ServerRecordTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(Invalid):
                 compare(record(), bad)
 
+    def test_closed_fields_at_every_level_reject_private_fields(self):
+        cases = (
+            ('placement', lambda value: value['placement'].__setitem__('private_placement', 'sentinel-placement')),
+            ('cold_start', lambda value: value['cold_start'].__setitem__('private_cold', 'sentinel-cold')),
+            ('steady_state', lambda value: value['steady_state'].__setitem__('private_steady', 'sentinel-steady')),
+        )
+        for level, add_private in cases:
+            with self.subTest(level=level):
+                sample = record()
+                add_private(sample)
+                with self.assertRaises(Invalid) as raised:
+                    compare(sample, limits())
+                self.assertEqual(str(raised.exception), 'invalid_fields')
+                self.assertNotIn('sentinel-', str(raised.exception))
+
+        cap = limits()
+        cap['private_limits'] = 'sentinel-limits'
+        with self.assertRaises(Invalid) as raised:
+            compare(record(), cap)
+        self.assertEqual(str(raised.exception), 'invalid_fields')
+        self.assertNotIn('sentinel-limits', str(raised.exception))
+
+    def test_closed_fields_reject_wrong_nested_types_missing_fields_and_duration(self):
+        objects = (
+            ('record', lambda value: value, ('schema', 'fixture_id', 'placement', 'cold_start', 'steady_state')),
+            ('placement', lambda value: value['placement'], ('configured', 'observed')),
+            ('cold_start', lambda value: value['cold_start'],
+             ('duration_ms', 'server_ram_bytes', 'accelerator_memory_bytes', 'available_headroom_bytes',
+              'storage_read_bytes', 'storage_write_bytes', 'throttling')),
+            ('steady_state', lambda value: value['steady_state'],
+             ('server_ram_bytes', 'accelerator_memory_bytes', 'available_headroom_bytes',
+              'storage_read_bytes', 'storage_write_bytes', 'throttling')),
+        )
+        for level, get_object, fields in objects:
+            with self.subTest(level=level, case='pairs'):
+                sample = record()
+                target = get_object(sample)
+                pairs = list(target.items())
+                if level == 'record':
+                    sample = pairs
+                elif level == 'placement':
+                    sample['placement'] = pairs
+                else:
+                    sample[level] = pairs
+                with self.assertRaises(Invalid) as raised:
+                    compare(sample, limits())
+                self.assertEqual(str(raised.exception), 'invalid_fields')
+
+            for field in fields:
+                with self.subTest(level=level, field=field, case='missing'):
+                    sample = record()
+                    target = get_object(sample)
+                    del target[field]
+                    with self.assertRaises(Invalid) as raised:
+                        compare(sample, limits())
+                    self.assertEqual(str(raised.exception), 'invalid_fields')
+
+        with self.assertRaises(Invalid) as raised:
+            compare({'schema': 'lab/server-record/1.0.0', 'fixture_id': 'synthetic-candidate',
+                     'placement': {'configured': 'full', 'observed': 'accelerator'},
+                     'cold_start': record()['cold_start'],
+                     'steady_state': {'duration_ms': 1200, **record()['steady_state']}}, limits())
+        self.assertEqual(str(raised.exception), 'invalid_fields')
+
+        limit_names = tuple(limits())
+        for field in limit_names:
+            with self.subTest(level='limits', field=field, case='missing'):
+                cap = limits()
+                del cap[field]
+                with self.assertRaises(Invalid) as raised:
+                    compare(record(), cap)
+                self.assertEqual(str(raised.exception), 'invalid_fields')
+
+        cap = list(limits().items())
+        with self.assertRaises(Invalid) as raised:
+            compare(record(), cap)
+        self.assertEqual(str(raised.exception), 'invalid_fields')
+
+    def test_nullable_readings_distinguish_omission_from_explicit_null(self):
+        fields = (
+            ('cold_start', 'duration_ms'), ('cold_start', 'server_ram_bytes'),
+            ('cold_start', 'accelerator_memory_bytes'), ('cold_start', 'available_headroom_bytes'),
+            ('cold_start', 'storage_read_bytes'), ('cold_start', 'storage_write_bytes'),
+            ('cold_start', 'throttling'), ('steady_state', 'server_ram_bytes'),
+            ('steady_state', 'accelerator_memory_bytes'), ('steady_state', 'available_headroom_bytes'),
+            ('steady_state', 'storage_read_bytes'), ('steady_state', 'storage_write_bytes'),
+            ('steady_state', 'throttling'),
+        )
+        for phase, field in fields:
+            with self.subTest(phase=phase, field=field):
+                sample = record()
+                sample[phase][field] = None
+                result = compare(sample, limits())
+                self.assertIn(f'missing_{phase}_{field}', result['hold_reasons'])
+                del sample[phase][field]
+                with self.assertRaises(Invalid) as raised:
+                    compare(sample, limits())
+                self.assertEqual(str(raised.exception), 'invalid_fields')
+
+    def test_missing_record_still_validates_operator_limits(self):
+        for field, bad_value, reason in (
+                ('max_cold_start_ms', True, 'invalid_counter'),
+                ('allow_throttling', 0, 'invalid_throttling_limit'),
+                ('required_placement', 'sentinel-private', 'invalid_required_placement')):
+            with self.subTest(field=field):
+                cap = limits()
+                cap[field] = bad_value
+                with self.assertRaises(Invalid) as raised:
+                    compare(None, cap)
+                self.assertEqual(str(raised.exception), reason)
+                self.assertNotIn(str(bad_value), str(raised.exception))
+
+    def test_returned_summary_mutation_does_not_change_inputs_or_comparisons(self):
+        sample, cap = record(), limits()
+        original_sample, original_cap = deepcopy(sample), deepcopy(cap)
+        baseline = compare(sample, cap)
+        expected = deepcopy(baseline)
+        baseline['placement']['observed'] = 'cpu'
+        baseline['cold_start']['duration_ms'] = 999
+        baseline['steady_state']['storage_read_bytes'] = 999
+        baseline['hold_reasons'].append('sentinel-summary')
+        self.assertEqual(sample, original_sample)
+        self.assertEqual(cap, original_cap)
+        self.assertEqual(compare(sample, cap), expected)
+
 
 if __name__ == '__main__':
     unittest.main()
