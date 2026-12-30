@@ -450,6 +450,25 @@ class MetricTests(unittest.TestCase):
                 set_accuracy(empty, 0, 0, None)
                 encode_report(empty)
 
+    def test_accuracy_float_counts_raise_invalid(self):
+        from copy import deepcopy
+        from measurement import Invalid
+        from .metrics import encode_report
+        from .oracles import LANES
+
+        lane = summarize([sample()])
+        report = comparison('development', lane, lane)
+        for lane_name in LANES:
+            for path in ((), ('variant_accuracy', 'base'), ('family_accuracy', 'mock')):
+                for field in ('cases', 'correct'):
+                    altered = deepcopy(report)
+                    target = altered[lane_name]
+                    for part in path:
+                        target = target[part]
+                    target[field] = float(target[field])
+                    with self.subTest(lane=lane_name, path=path, field=field), self.assertRaises(Invalid):
+                        encode_report(altered)
+
     def test_report_latency_nullability_counts_and_order(self):
         from copy import deepcopy
         from measurement import canonical

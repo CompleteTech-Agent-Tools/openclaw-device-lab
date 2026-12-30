@@ -222,6 +222,9 @@ def encode_report(report):
         integer(value['cases'], label)
         integer(value['correct'], label)
         cases, correct = value['cases'], value['correct']
+        if type(cases) is not int or type(correct) is not int:
+            canonical(value)  # Preserve the wire encoder's Invalid for non-wire counts.
+            return
         if cases < 0 or correct < 0 or correct > cases:
             raise ValueError(f'invalid {label}')
         reported = value['accuracy']
