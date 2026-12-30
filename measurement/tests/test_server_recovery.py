@@ -64,6 +64,7 @@ class ScriptedService:
     EXPECTED = {'identity': 'fixture-service', 'version': 'v1', 'model': 'model-a',
                 'context': 'ctx-a', 'start_generation': 1, 'loaded': True, 'idle': True}
     MISSING = object()
+    INVALID = object()
 
     def __init__(self, *, state=MISSING, preflight_observation=MISSING,
                  completion_observation=MISSING, operator_observation=MISSING,
@@ -90,9 +91,13 @@ class ScriptedService:
         if observation is not self.MISSING:
             if observation is None:
                 return None
+            if type(observation) is not dict or observation.keys() != self.EXPECTED.keys():
+                return self.INVALID
             return dict(observation)
         if self.state is None:
             return None
+        if type(self.state) is not dict or self.state.keys() != self.EXPECTED.keys():
+            return self.INVALID
         return dict(self.state)
 
     def preflight(self):
@@ -196,6 +201,20 @@ class ServerRecoveryTests(unittest.TestCase):
             ScriptedService(preflight_observation=missing), 'state_mismatch')
         self.failed_preflight(ScriptedService(preflight_observation=None), 'missing_status')
 
+    def test_malformed_preflight_observations_do_not_dispatch(self):
+        malformed = (
+            [('identity', 'fixture-service'), ('identity', 'fixture-service'),
+             ('version', 'v1'), ('model', 'model-a'), ('context', 'ctx-a'),
+             ('start_generation', 1), ('loaded', True), ('idle', True)],
+            dict(ScriptedService.EXPECTED, extra='private supplied value'),
+            'not a status dictionary',
+            [('identity', 'fixture-service'), ('broken pair',)],
+        )
+        for observation in malformed:
+            with self.subTest(observation_type=type(observation).__name__):
+                self.failed_preflight(
+                    ScriptedService(preflight_observation=observation), 'state_mismatch')
+
     def test_state_field_must_match_at_completion_after_one_dispatch(self):
         for field, value in (('model', 'model-b'), ('start_generation', 2),
                              ('loaded', False), ('idle', False),
@@ -216,6 +235,23 @@ class ServerRecoveryTests(unittest.TestCase):
         service = ScriptedService(completion_observation=None)
         self.assertEqual(service.request()['status'], 'held_completion_state')
         self.assertEqual(service.requests, 1)
+        self.assertEqual(service.history, ['dispatch'])
+
+    def test_malformed_completion_observations_hold_one_dispatch(self):
+        malformed = (
+            [('identity', 'fixture-service'), ('identity', 'fixture-service'),
+             ('version', 'v1'), ('model', 'model-a'), ('context', 'ctx-a'),
+             ('start_generation', 1), ('loaded', True), ('idle', True)],
+            dict(ScriptedService.EXPECTED, extra='private supplied value'),
+            17,
+            [('identity', 'fixture-service'), ('broken pair',)],
+        )
+        for observation in malformed:
+            with self.subTest(observation_type=type(observation).__name__):
+                service = ScriptedService(completion_observation=observation)
+                self.assertEqual(service.request(), {'status': 'held_completion_state'})
+                self.assertEqual(service.requests, 1)
+                self.assertEqual(service.history, ['dispatch'])
 
     def test_restart_during_request_holds_without_retry_or_promotion(self):
         service = ScriptedService()
@@ -234,6 +270,24 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertEqual(service.requests, 1)
         self.assertEqual(service.history, ['dispatch'])
         self.assertEqual(result['status'], 'held_interrupted')
+
+    def test_malformed_operator_observations_fail_recheck_after_interruption(self):
+        malformed = (
+            [('identity', 'fixture-service'), ('identity', 'fixture-service'),
+             ('version', 'v1'), ('model', 'model-a'), ('context', 'ctx-a'),
+             ('start_generation', 1), ('loaded', True), ('idle', True)],
+            dict(ScriptedService.EXPECTED, extra='private supplied value'),
+            False,
+            [('identity', 'fixture-service'), ('broken pair',)],
+        )
+        for observation in malformed:
+            with self.subTest(observation_type=type(observation).__name__):
+                service = ScriptedService(operator_observation=observation)
+                result = service.request(interrupt=True)
+                self.assertEqual(result['status'], 'held_interrupted')
+                self.assertFalse(service.operator_recheck())
+                self.assertEqual(service.requests, 1)
+                self.assertEqual(service.history, ['dispatch'])
 
     def test_matching_idle_operator_observation_leaves_interruption_held(self):
         service = ScriptedService(
