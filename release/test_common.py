@@ -180,6 +180,145 @@ class PrivateExportTests(unittest.TestCase):
             with self.assertRaises(common.Hold):
                 common.load(path, common.sha(raw))
 
+    def test_raw_file_bounds_read_and_rejects_growth_from_exact_limit(self):
+        path = self.root / 'growing-input.json'
+        original = b'12345'
+        path.write_bytes(original)
+        real_path_open = Path.open
+        real_fdopen = os.fdopen
+        reads = []
+        closed = []
+
+        class GrowingFile:
+            def __init__(self, raw):
+                self.raw = raw
+
+            def __enter__(self):
+                self.raw.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                try:
+                    return self.raw.__exit__(*exc)
+                finally:
+                    closed.append(self.raw.closed)
+
+            def fileno(self):
+                return self.raw.fileno()
+
+            def read(self, size=-1):
+                reads.append(size)
+                # Grow after raw_file's initial size check but before its read.
+                with real_path_open(path, 'wb') as changed:
+                    changed.write(original + b'oversize')
+                return self.raw.read(size)
+
+        def fdopen_with_growth(fd, *args, **kwargs):
+            return GrowingFile(real_fdopen(fd, *args, **kwargs))
+
+        with patch.object(common, 'MAX_FILE_BYTES', len(original)), \
+                patch.object(common.os, 'fdopen', side_effect=fdopen_with_growth):
+            with self.assertRaises(common.Hold):
+                common.raw_file(path)
+        self.assertEqual(reads, [len(original) + 1])
+        self.assertEqual(closed, [True])
+
+    def test_raw_file_rejects_truncation_during_bounded_read_and_closes(self):
+        path = self.root / 'shrinking-input.json'
+        original = b'12345'
+        path.write_bytes(original)
+        real_path_open = Path.open
+        real_fdopen = os.fdopen
+        closed = []
+
+        class TruncatingFile:
+            def __init__(self, raw):
+                self.raw = raw
+
+            def __enter__(self):
+                self.raw.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                try:
+                    return self.raw.__exit__(*exc)
+                finally:
+                    closed.append(self.raw.closed)
+
+            def fileno(self):
+                return self.raw.fileno()
+
+            def read(self, size=-1):
+                with real_path_open(path, 'wb') as changed:
+                    changed.write(original[:2])
+                return self.raw.read(size)
+
+        def fdopen_with_truncation(fd, *args, **kwargs):
+            return TruncatingFile(real_fdopen(fd, *args, **kwargs))
+
+        with patch.object(common, 'MAX_FILE_BYTES', len(original)), \
+                patch.object(common.os, 'fdopen', side_effect=fdopen_with_truncation):
+            with self.assertRaises(common.Hold):
+                common.raw_file(path)
+        self.assertEqual(closed, [True])
+
+    def test_raw_file_accepts_empty_and_unchanged_multibyte_files(self):
+        for name, raw in (('empty.json', b''), ('multibyte.json', 'café 雪'.encode('utf-8'))):
+            with self.subTest(name=name):
+                path = self.root / name
+                path.write_bytes(raw)
+                with patch.object(common, 'MAX_FILE_BYTES', max(1, len(raw))):
+                    self.assertEqual(common.raw_file(path), raw)
+
+    def test_cli_holds_safely_when_input_grows_past_limit_before_read(self):
+        path = self.root / 'growing-private.json'
+        original = b'{"value":1}'
+        path.write_bytes(original)
+        real_path_open = Path.open
+        real_fdopen = os.fdopen
+        closed = []
+
+        class GrowingFile:
+            def __init__(self, raw):
+                self.raw = raw
+
+            def __enter__(self):
+                self.raw.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                try:
+                    return self.raw.__exit__(*exc)
+                finally:
+                    closed.append(self.raw.closed)
+
+            def fileno(self):
+                return self.raw.fileno()
+
+            def read(self, size=-1):
+                with real_path_open(path, 'wb') as changed:
+                    changed.write(original + b' private-secret-content')
+                return self.raw.read(size)
+
+        def fdopen_with_growth(fd, *args, **kwargs):
+            return GrowingFile(real_fdopen(fd, *args, **kwargs))
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with patch.object(common, 'MAX_FILE_BYTES', len(original)), \
+                patch.object(common.os, 'fdopen', side_effect=fdopen_with_growth), \
+                patch.object(common, 'decode', side_effect=AssertionError('decoder was called')), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as raised:
+                common.cli(lambda: common.load(path, common.sha(original)))
+        message = str(raised.exception.code)
+        self.assertTrue(message.startswith('HOLD: '), message)
+        self.assertNotIn('private-secret-content', message)
+        self.assertNotIn(str(path), message)
+        self.assertEqual(stdout.getvalue(), '')
+        self.assertEqual(stderr.getvalue(), '')
+        self.assertEqual(closed, [True])
+
     def test_decoder_rejects_malformed_json_with_independent_pins(self):
         malformed = (
             ('duplicate root key', b'{"a":1,"a":2}', common.Hold),
