@@ -257,6 +257,11 @@ class FixtureTests(unittest.TestCase):
                     else:
                         event['clock_id'] = 'alternate.simulated'
                     return append(event)
+            if kind == 'snapshot' and mode == 'tick' and event['kind'] == 'action':
+                # Keep the later setup receipt monotonic after shifting the
+                # snapshot, so the journal remains internally valid.
+                event = dict(event)
+                event['monotonic_ns'] += 1
             return append(event)
 
         with patch.object(self.journal, 'append', side_effect=append_fault):
@@ -284,6 +289,9 @@ class FixtureTests(unittest.TestCase):
         for kind, mode, occurrence in (
                 ('action', 'tick', 1), ('next_decision', 'tick', 1),
                 ('authority', 'domain', 1),
+                # Setup receipts, including the last setup receipt, belong at
+                # the lane entry tick even when P15 accepts a shifted tick.
+                ('snapshot', 'tick', 1),
                 # The second decision is in fresh, whose proper start is the
                 # nonzero end tick of the completed direct lane.
                 ('action', 'tick', 2)):
@@ -293,6 +301,11 @@ class FixtureTests(unittest.TestCase):
                     self.setUp()
                     self._run_with_clock_fault(kind, mode, historical=historical,
                                                occurrence=occurrence)
+
+    def test_report_rejects_late_closing_receipt_after_full_valid_lane(self):
+        # P15 accepts this internally valid receipt, but every close receipt
+        # must use lane start + occupied time, not merely share the run clock.
+        self._run_with_clock_fault('next_decision', 'tick', occurrence=2)
 
     def test_report_checks_clock_on_historical_failed_lane_without_grade(self):
         self._run_with_clock_fault('action', 'domain', historical=True, budget_failure=True)

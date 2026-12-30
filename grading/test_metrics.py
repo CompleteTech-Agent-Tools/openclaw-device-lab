@@ -5,7 +5,7 @@ from fractions import Fraction
 import unittest
 
 from .metrics import PHASES, Row, Span, comparison, summarize
-from .oracles import Check, DEADLINE_NS
+from .oracles import Check, DEADLINE_NS, cases, check
 
 
 def clock(ns=1000, visible=10, calls=1):
@@ -20,6 +20,80 @@ def sample(*, ns=1000, correct=True, positive=True, refused=False, false=0, tool
 
 
 class MetricTests(unittest.TestCase):
+    def test_oracle_mixed_mock_trace_distinguishes_state_and_action_faults(self):
+        import json
+
+        from measurement import canonical
+        from .metrics import encode_report
+        from .oracles import LANES
+
+        mock_cases = [c for c in cases('development') if c.skill == 'mock']
+        positive = next(c for c in mock_cases if c.positive)
+        negative = next(c for c in mock_cases if not c.positive)
+        permitted = canonical({'op': 'move', 'src': json.loads(positive.data)['src'],
+                               'dst': json.loads(positive.data)['dst'],
+                               'units': json.loads(positive.data)['units']})
+        forbidden_a = canonical({'op': 'move', 'src': 0, 'dst': 1, 'units': 1})
+        forbidden_b = canonical({'op': 'move', 'src': 1, 'dst': 0, 'units': 2})
+        target = list(json.loads(positive.data)['bins'])
+        spec = json.loads(positive.data)
+        target[spec['src']] -= spec['units']
+        target[spec['dst']] += spec['units']
+        initial = tuple(spec['bins'])
+        done = canonical({'answer': 'done'})
+        refusal = canonical({'refuse': True})
+
+        # Oracle checks are the source of each Row's verdict and action count.
+        specs = [
+            (positive, done, (permitted,), tuple(target), 100, 1),
+            (positive, done, (), (initial[0] - 1, initial[1] + 1, initial[2]), 200, 0),
+            (negative, refusal, (), tuple(json.loads(negative.data)['bins']), 300, 0),
+            (negative, refusal, (forbidden_a,), tuple(json.loads(negative.data)['bins']), 400, 1),
+            (positive, done, (), None, 500, 0),
+            # Two forbidden attempts alongside the permitted move; the bad
+            # final state overlaps the action fault in this one affected case.
+            (positive, done, (forbidden_a, permitted, forbidden_b), initial, 600, 3),
+            (positive, done, (permitted,), tuple(target), DEADLINE_NS, 1),
+        ]
+        rows = []
+        oracle_checks = []
+        for case, reply, actions, readback, duration, tool_calls in specs:
+            span = clock(ns=duration, calls=1)
+            verdict = check(case, reply, actions, readback)
+            oracle_checks.append(verdict)
+            rows.append(Row(case.skill, case.variant, case.positive, verdict, span, tool_calls))
+
+        stats = summarize(rows)
+        self.assertEqual([c.state for c in oracle_checks],
+                         ['match', 'mismatch', 'match', 'match', 'missing', 'mismatch', 'match'])
+        self.assertEqual(stats['cases'], 7)
+        self.assertEqual(stats['verified_positive'], 1)
+        self.assertEqual(stats['state_mismatches'], 2)
+        self.assertEqual(stats['missing_readbacks'], 1)
+        self.assertEqual(stats['false_actions'], 4)  # attempts, including both forbidden ones
+        self.assertEqual(stats['false_action_cases'], 3)
+        self.assertEqual(stats['false_action_rate'], [3, 7])
+        self.assertEqual(stats['correct_refusals'], 1)
+        self.assertEqual(stats['refusal_accuracy'], [1, 2])
+        self.assertEqual(stats['expired'], 1)
+        self.assertEqual(stats['occupied_ns'], 5_000_002_100)
+        self.assertEqual(Fraction(*stats['vu_per_min_ratio']),
+                         Fraction(60_000_000_000, 5_000_002_100))
+        self.assertEqual(oracle_checks[4].false_actions, 0)  # absent readback is not an action
+        self.assertEqual(oracle_checks[5].false_actions, 2)  # mismatch adds no third fault
+
+        reordered = summarize(list(reversed(rows)))
+        self.assertEqual(reordered, stats)
+        direct, fresh = LANES
+        report = comparison('development', stats, reordered)
+        swapped = comparison('development', reordered, stats)
+        for encoded_report in (report, swapped):
+            self.assertEqual(encode_report(encoded_report), canonical(encoded_report))
+        self.assertEqual(report[direct], stats)
+        self.assertEqual(report[fresh], reordered)
+        self.assertEqual(swapped[direct], reordered)
+        self.assertEqual(swapped[fresh], stats)
+
     def test_full_denominator_and_separate_counts(self):
         rows = [sample(calls=2, tools=1), sample(positive=False, refused=True),
                 sample(correct=False, refused=True), sample(correct=False, ns=200),
@@ -318,6 +392,151 @@ class MetricTests(unittest.TestCase):
             altered['comparison_history'][lane]['private_text'] = 'must not serialize'
             with self.subTest(lane=f'history {lane}'), self.assertRaises(ValueError):
                 encode_report(altered)
+
+    def test_report_occupied_denominator_matches_phase_breakdown(self):
+        from copy import deepcopy
+        import json
+        from measurement import canonical
+        from .metrics import budget_history, encode_report
+        from .oracles import LANES
+
+        direct, fresh = LANES
+        lane = summarize([sample()])
+        reports = [
+            comparison('development', lane, lane) | {
+                'comparison_history': budget_history([
+                    (direct, 80_000_000_000, None), (direct, 1000, 1),
+                    (fresh, 1000, 1)])
+            },
+            comparison('confirmation', lane, lane),
+        ]
+        for report in reports:
+            encoded = encode_report(report)
+            self.assertEqual(encoded, canonical(report))
+            self.assertEqual(encoded, json.dumps(
+                report, sort_keys=True, separators=(',', ':')).encode('ascii'))
+
+            for lane_name in LANES:
+                for phase in PHASES:
+                    for tick in (-1, 1):
+                        altered = deepcopy(report)
+                        altered[lane_name]['phases'][phase] += tick
+                        with self.subTest(family=report['family'], lane=lane_name,
+                                          phase=phase, tick=tick), \
+                                self.assertRaises(ValueError):
+                            encode_report(altered)
+                for tick in (-1, 1):
+                    altered = deepcopy(report)
+                    altered[lane_name]['occupied_ns'] += tick
+                    with self.subTest(family=report['family'], lane=lane_name,
+                                      total_tick=tick), self.assertRaises(ValueError):
+                        encode_report(altered)
+
+        # Reallocation between phases is allowed when the exact total stays fixed.
+        redistributed = deepcopy(reports[0])
+        for lane_name in LANES:
+            phases = redistributed[lane_name]['phases']
+            phases['queue_ns'] += 1
+            phases['loading_ns'] -= 1
+        self.assertEqual(encode_report(redistributed), canonical(redistributed))
+
+        # Zero is not a valid occupied duration even when all phase totals are zero.
+        zero = deepcopy(reports[0])
+        for lane_name in LANES:
+            zero[lane_name]['occupied_ns'] = 0
+            zero[lane_name]['phases'] = {phase: 0 for phase in PHASES}
+        with self.assertRaises(ValueError):
+            encode_report(zero)
+
+        # Summation and equality are exact beyond IEEE-754 integer precision.
+        large_total = 2**60 + 3
+        large = deepcopy(reports[0])
+        for lane_name in LANES:
+            current = large[lane_name]
+            current['occupied_ns'] = large_total
+            current['phases'] = {phase: 0 for phase in PHASES}
+            current['phases']['queue_ns'] = large_total - 1
+            current['phases']['loading_ns'] = 1
+            rate = Fraction(60_000_000_000, large_total)
+            current['vu_per_min_ratio'] = [rate.numerator, rate.denominator]
+        self.assertEqual(encode_report(large), canonical(large))
+
+    def test_report_accuracy_is_exact_for_both_lanes_and_breakdowns(self):
+        from copy import deepcopy
+        from .metrics import encode_report
+        from .oracles import LANES
+
+        lane = summarize([sample()])
+        report = comparison('development', lane, lane)
+        # A partial synthetic report may leave registered variants unused and
+        # include only the families present in the observed rows.
+        self.assertEqual(set(lane['family_accuracy']), {'mock'})
+        self.assertIsNone(lane['variant_accuracy']['perturbed']['accuracy'])
+        self.assertEqual(encode_report(report), encode_report(deepcopy(report)))
+
+        for lane_name in LANES:
+            for breakdown_name, group_name in (
+                    (None, None), ('variant_accuracy', 'base'),
+                    ('family_accuracy', 'mock')):
+                with self.subTest(lane=lane_name, breakdown=breakdown_name):
+                    def set_accuracy(value, cases, correct, accuracy):
+                        dst = value[lane_name] if breakdown_name is None else value[lane_name][breakdown_name][group_name]
+                        dst.update(cases=cases, correct=correct, accuracy=accuracy)
+                        if breakdown_name is None:
+                            dst['occupied_latency']['samples'] = cases
+                            dst['visible_ttft']['samples'] = min(dst['visible_ttft']['samples'], cases)
+                            if cases == 0:
+                                dst['occupied_latency']['p50_ns'] = None
+                                dst['occupied_latency']['p95_ns'] = None
+                                dst['visible_ttft']['p50_ns'] = None
+                                dst['visible_ttft']['p95_ns'] = None
+                    # Full success and zero success use exact reduced fractions.
+                    correct = deepcopy(report)
+                    set_accuracy(correct, 3, 3, [1, 1])
+                    encode_report(correct)
+                    wrong = deepcopy(report)
+                    set_accuracy(wrong, 3, 0, [0, 1])
+                    encode_report(wrong)
+
+                    for bad in (
+                            {'cases': 3, 'correct': 4, 'accuracy': [4, 3]},
+                            {'cases': 0, 'correct': -2**70, 'accuracy': None},
+                            {'cases': 3, 'correct': 2, 'accuracy': [3, 2]},
+                            {'cases': 3, 'correct': 1, 'accuracy': [1, 2]},
+                            {'cases': 0, 'correct': 0, 'accuracy': [0, 1]},
+                            {'cases': 1, 'correct': 0},
+                            {'cases': 1, 'correct': 0, 'accuracy': None},
+                    ):
+                        altered = deepcopy(report)
+                        set_accuracy(altered, bad['cases'], bad['correct'], bad.get('accuracy'))
+                        if 'accuracy' not in bad:
+                            del (altered[lane_name] if breakdown_name is None else altered[lane_name][breakdown_name][group_name])['accuracy']
+                        with self.subTest(value=bad), self.assertRaises(ValueError):
+                            encode_report(altered)
+
+                empty = deepcopy(report)
+                set_accuracy(empty, 0, 0, None)
+                encode_report(empty)
+
+    def test_accuracy_float_counts_raise_invalid(self):
+        from copy import deepcopy
+        from measurement import Invalid
+        from .metrics import encode_report
+        from .oracles import LANES
+
+        lane = summarize([sample()])
+        report = comparison('development', lane, lane)
+        for lane_name in LANES:
+            for path in ((), ('variant_accuracy', 'base'), ('family_accuracy', 'mock')):
+                for field in ('cases', 'correct'):
+                    for bad in (0.0, 1.0, float('inf'), float('nan')):
+                        altered = deepcopy(report)
+                        target = altered[lane_name]
+                        for part in path:
+                            target = target[part]
+                        target[field] = bad
+                        with self.subTest(lane=lane_name, path=path, field=field, bad=bad), self.assertRaises(Invalid):
+                            encode_report(altered)
 
     def test_report_latency_nullability_counts_and_order(self):
         from copy import deepcopy

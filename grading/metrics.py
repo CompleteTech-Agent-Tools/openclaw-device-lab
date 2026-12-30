@@ -221,7 +221,20 @@ def encode_report(report):
         exact_keys(value, ('cases', 'correct', 'accuracy'), label)
         integer(value['cases'], label)
         integer(value['correct'], label)
-        ratio(value['accuracy'], label)
+        cases, correct = value['cases'], value['correct']
+        if type(cases) is not int or type(correct) is not int:
+            canonical(value)  # Preserve the wire encoder's Invalid for non-wire counts.
+            return
+        if cases < 0 or correct < 0 or correct > cases:
+            raise ValueError(f'invalid {label}')
+        reported = value['accuracy']
+        if cases == 0:
+            if reported is not None:
+                raise ValueError(f'invalid {label}')
+            return
+        ratio(reported, label, nullable=False)
+        if Fraction(*reported) != Fraction(correct, cases):
+            raise ValueError(f'invalid {label}')
 
     def lane_shape(lane):
         keys = ('cases', 'correct', 'accuracy', 'positive', 'negative', 'verified_positive',
@@ -239,7 +252,8 @@ def encode_report(report):
                      'false_action_cases', 'state_mismatches', 'missing_readbacks', 'calls',
                      'tool_calls'):
             integer(lane[name], name)
-        ratio(lane['accuracy'], 'accuracy')
+        accuracy({name: lane[name] for name in ('cases', 'correct', 'accuracy')},
+                 'lane accuracy')
         ratio(lane['vu_per_min_ratio'], 'vu_per_min_ratio', nullable=False)
         for name in ('refusal_accuracy', 'unnecessary_refusal_rate', 'false_action_rate',
                      'calls_per_success', 'tool_calls_per_success'):
@@ -247,6 +261,14 @@ def encode_report(report):
         exact_keys(lane['phases'], PHASES, 'phases')
         for name in PHASES:
             integer(lane['phases'][name], name)
+        # Keep canonical's range/type failures ahead of reconciliation. Phase
+        # totals and the claimed duration are wire counters, but their exact
+        # sum is intentionally not limited to a machine-sized integer.
+        canonical(lane['occupied_ns'])
+        canonical(lane['phases'])
+        if (lane['occupied_ns'] <= 0
+                or lane['occupied_ns'] != sum(lane['phases'][name] for name in PHASES)):
+            raise ValueError('invalid occupied duration')
         exact_keys(lane['variant_accuracy'], VARIANTS, 'variant accuracy')
         for name, value in lane['variant_accuracy'].items():
             accuracy(value, f'{name} accuracy')

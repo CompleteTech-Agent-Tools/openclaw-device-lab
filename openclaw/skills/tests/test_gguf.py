@@ -393,6 +393,60 @@ class GGUFTests(unittest.TestCase):
         self.assertTrue(FakeLlama.instances[0].closed)
         self.assertEqual(len(FakeLlama.evaluated), 1)
 
+    def test_runtime_version_drift_at_runtime_boundaries_is_rejected(self):
+        # Exercise the loaded module attribute directly; distribution metadata
+        # is deliberately absent from this fake runtime.
+        original_version = self.fake.__version__
+
+        def drift(value):
+            if value is None:
+                if hasattr(self.fake, '__version__'):
+                    del self.fake.__version__
+            else:
+                self.fake.__version__ = value
+
+        boundaries = ('construct', 'tokenize', 'reset', 'eval', 'close')
+        readbacks = ('0.3.1', None, 'not a version')
+        for boundary in boundaries:
+            for readback in readbacks:
+                with self.subTest(boundary=boundary, readback=readback):
+                    self.fake.__version__ = original_version
+                    FakeLlama.instances = []
+                    FakeLlama.evaluated = []
+                    FakeLlama.mutation = None
+                    FakeLlama.phase_mutations = {}
+                    if boundary == 'construct':
+                        FakeLlama.mutation = staticmethod(lambda model, value=readback: drift(value))
+                    elif boundary == 'tokenize':
+                        FakeLlama.phase_mutations = {
+                            'tokenize': lambda model, prompt, value=readback: drift(value)}
+                    elif boundary == 'reset':
+                        FakeLlama.phase_mutations = {
+                            'reset': lambda model, value=readback: drift(value)}
+                    elif boundary == 'eval':
+                        FakeLlama.phase_mutations = {
+                            'eval': lambda model, count, value=readback: drift(value)}
+                    else:
+                        FakeLlama.phase_mutations = {
+                            'close': lambda model, value=readback: drift(value)}
+
+                    with self.assertRaisesRegex(gguf.GGUFError, '^unsupported_runtime$') as caught:
+                        self.measure()
+                    self.assertEqual(str(caught.exception), 'unsupported_runtime')
+                    self.assertNotIn(str(readback), str(caught.exception))
+                    self.assertEqual(len(FakeLlama.instances), 1)
+                    self.assertTrue(FakeLlama.instances[0].closed)
+                    self.assertEqual(FakeLlama.instances[0].close_count, 1)
+                    self.assertEqual(len(FakeLlama.evaluated), 1 if boundary in ('eval', 'close') else 0)
+        self.fake.__version__ = original_version
+        FakeLlama.mutation = None
+
+    def test_runtime_version_stays_module_value_without_distribution_lookup(self):
+        self.fake.__version__ = '0.3.0+local'
+        with mock.patch('importlib.metadata.version', side_effect=AssertionError('distribution lookup')):
+            result = self.measure()
+        self.assertEqual(result['details']['runtime_version'], '0.3.0+local')
+
     def test_artifact_identity_rechecked_after_tokenize_eval_and_close(self):
         original_cases = self.manifest['cases']
 

@@ -8,6 +8,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 SKILL = Path(__file__).resolve().parents[1] / 'device-lab'
 sys.path.insert(0, str(SKILL / 'scripts'))
@@ -109,6 +110,139 @@ class AdmissionTests(unittest.TestCase):
             with self.subTest(backends=header['route']['selection']['probe_backends']):
                 admission.validate_route(header, records, [])
 
+    def test_prepare_uses_remaining_worker_budget_and_replays_completed_probes(self):
+        base = {'engine': 'dense', 'batch': 1}
+        space = {'engine': ['dense', 'cuda-64'], 'batch': [1, 8]}
+        start = 1_000_000_000
+        for budget_ns, expected_timeout in ((30_000_000_000, 15.0),
+                                            (2_500_000_000, 2.5)):
+            now = [start]
+            calls, emitted = [], []
+
+            def clock():
+                return now[0]
+
+            def run(request, timeout):
+                calls.append((copy.deepcopy(request), timeout))
+                now[0] += 100_000_000
+                return {'restored': True, 'elapsed_ns': 100_000_000,
+                        'probe': self.good_probe('cuda')['probe']}
+
+            with patch.object(admission.time, 'monotonic_ns', side_effect=clock):
+                initial, filtered, route = admission.prepare(
+                    base, space, 'auto-cuda', 1, run=run,
+                    emit=lambda kind, data: emitted.append((kind, data)),
+                    deadline=start + budget_ns, build='build-x', state={'x': 1})
+            self.assertEqual([kind for kind, _ in emitted], ['probe_begin', 'probe_end'])
+            self.assertEqual(calls, [({'kind': 'probe', 'backend': 'cuda',
+                                       'device_index': 1, 'build': 'build-x',
+                                       'controls': {'x': 1}}, expected_timeout)])
+            header = {'route': route, 'plan': {'base': initial, 'space': filtered}}
+            admission.validate_route(header, emitted, [])
+
+    def test_prepare_deadline_equality_and_expiry_between_backends(self):
+        base = {'engine': 'dense', 'batch': 1}
+        space = {'engine': ['dense', 'cuda-64', 'rocm-64'], 'batch': [1, 8]}
+        start = 100
+        for expire_in_callback in (False, True):
+            now = [start]
+            calls, emitted = [], []
+
+            def clock():
+                return now[0]
+
+            def run(request, timeout):
+                calls.append((copy.deepcopy(request), timeout))
+                if expire_in_callback:
+                    now[0] = start + 1_000_000_000
+                return {'restored': True, 'elapsed_ns': 1,
+                        'probe': self.good_probe(request['backend'])['probe']}
+
+            deadline = start if not expire_in_callback else start + 1_000_000_000
+            with patch.object(admission.time, 'monotonic_ns', side_effect=clock):
+                with self.assertRaisesRegex(ValueError, '^probe_deadline$'):
+                    admission.prepare(base, space, 'auto', 1, run=run,
+                                      emit=lambda kind, data: emitted.append((kind, data)),
+                                      deadline=deadline, build='build-x', state={})
+            self.assertEqual([kind for kind, _ in emitted],
+                             ['probe_begin'] if not expire_in_callback else
+                             ['probe_begin', 'probe_end', 'probe_begin'])
+            self.assertEqual([c[0]['backend'] for c in calls],
+                             [] if not expire_in_callback else ['cuda'])
+            if expire_in_callback:
+                self.assertEqual(calls, [({'kind': 'probe', 'backend': 'cuda',
+                                           'device_index': 1, 'build': 'build-x',
+                                           'controls': {}}, 1.0)])
+                self.assertEqual(emitted[0], ('probe_begin',
+                                              {'backend': 'cuda', 'device_index': 1}))
+                self.assertEqual(emitted[1], ('probe_end', {
+                    'backend': 'cuda', 'observation': self.good_probe('cuda')['probe'],
+                    'elapsed_ns': 1, 'started': True}))
+                self.assertEqual(emitted[2], ('probe_begin',
+                                              {'backend': 'rocm', 'device_index': 1}))
+
+    def test_prepare_refusal_and_quarantine_have_distinct_started_state(self):
+        base = {'engine': 'dense', 'batch': 1}
+        space = {'engine': ['dense', 'cuda-64', 'rocm-64'], 'batch': [1, 8]}
+
+        def exercise(raw):
+            emitted, calls = [], []
+
+            def run(request, timeout):
+                calls.append((copy.deepcopy(request), timeout))
+                return copy.deepcopy(raw)
+
+            with patch.object(admission.time, 'monotonic_ns', return_value=0):
+                try:
+                    result = admission.prepare(base, space, 'auto-cuda', 1, run=run,
+                                               emit=lambda kind, data: emitted.append((kind, data)),
+                                               deadline=10**12, build='b', state={})
+                    return result, emitted, calls
+                except ValueError as exc:
+                    return str(exc), emitted, calls
+
+        result, emitted, calls = exercise({'started': False,
+                                           'error': 'unsupported_visibility',
+                                           'elapsed_ns': 5})
+        self.assertEqual(emitted, [
+            ('probe_begin', {'backend': 'cuda', 'device_index': 1}),
+            ('probe_end', {'backend': 'cuda', 'observation':
+                           {'error': 'unsupported_visibility'}, 'elapsed_ns': 5,
+                           'started': False})])
+        self.assertEqual(calls, [({'kind': 'probe', 'backend': 'cuda',
+                                   'device_index': 1, 'build': 'b', 'controls': {}}, 15.0)])
+        # A refusal is recorded as evidence and validation replays the route.
+        initial, filtered, route = result
+        admission.validate_route({'route': route, 'plan': {'base': initial, 'space': filtered}},
+                                 emitted, [])
+
+        for raw in ({'started': True, 'elapsed_ns': 5},
+                    {'started': True, 'restored': False, 'elapsed_ns': 5,
+                     'probe': self.good_probe('cuda')['probe']}):
+            with self.subTest(raw=raw):
+                error, failed_events, failed_calls = exercise(raw)
+                self.assertEqual(error, 'probe_quarantine')
+                self.assertEqual(failed_events,
+                                 [('probe_begin', {'backend': 'cuda', 'device_index': 1})])
+                self.assertEqual(failed_calls, [({'kind': 'probe', 'backend': 'cuda',
+                                                  'device_index': 1, 'build': 'b',
+                                                  'controls': {}}, 15.0)])
+
+    def test_prepare_planning_does_not_consume_worker_budget(self):
+        now = [123]
+        emitted = []
+        with patch.object(admission.time, 'monotonic_ns', side_effect=lambda: now[0]):
+            initial, filtered, route = admission.prepare(
+                {'engine': 'dense'}, {'engine': ['dense', 'cuda-64']}, 'auto', 1,
+                run=None, emit=lambda kind, data: emitted.append((kind, data)),
+                deadline=123, build='b', state={})
+        self.assertEqual(now, [123])
+        self.assertEqual(emitted, [])
+        self.assertEqual(route['probes'], {})
+        self.assertTrue(route['selection']['provisional'])
+        self.assertEqual(initial['engine'], 'dense')
+        self.assertIn('cuda-64', filtered['engine'])
+
     def test_validate_route_rejects_each_extra_or_missing_probe_record_field(self):
         probe = {'cuda': self.good_probe('cuda')}
         header, records = self.prepared_route('auto-cuda', ['dense', 'cuda-64'], probe)
@@ -131,6 +265,137 @@ class AdmissionTests(unittest.TestCase):
                     admission.validate_route(header, changed, [])
                 self.assertEqual(str(caught.exception), 'probe_mismatch')
                 self.assertNotIn(injected, str(caught.exception))
+
+    def test_validate_route_binds_order_identity_and_requested_index(self):
+        probes = {
+            'cuda': self.good_probe('cuda'),
+            'rocm': {'restored': True, 'elapsed_ns': 9, 'probe': {
+                'backend': 'rocm', 'device_key': 'b' * 64,
+                'free_bytes': 2**30, 'total_bytes': 2**31,
+                'reserve_bytes': 768 * 1024**2}},
+        }
+        header, records = self.prepared_route(
+            'auto', ['dense', 'cuda-64', 'rocm-64'], probes)
+        baseline = copy.deepcopy(header['plan'])
+
+        mutations = {}
+        changed = copy.deepcopy(records)
+        changed[0:2], changed[2:4] = changed[2:4], changed[0:2]
+        mutations['swapped pairs'] = changed
+        changed = copy.deepcopy(records)
+        changed[1], changed[2] = changed[2], changed[1]
+        mutations['interleaved pairs'] = changed
+        changed = copy.deepcopy(records)
+        changed[2] = copy.deepcopy(changed[0])
+        mutations['repeated backend'] = changed
+        changed = copy.deepcopy(records)
+        changed[1][1]['observation'], changed[3][1]['observation'] = (
+            changed[3][1]['observation'], changed[1][1]['observation'])
+        mutations['exchanged observations'] = changed
+        changed = copy.deepcopy(records)
+        changed[2][1]['device_index'] = 2
+        mutations['different requested index'] = changed
+        changed = copy.deepcopy(records)
+        changed[0][1]['device_index'] = True  # bool compares equal to integer 1
+        mutations['boolean requested index'] = changed
+
+        for label, changed in mutations.items():
+            with self.subTest(mutation=label):
+                self.assertEqual(header['plan'], baseline)
+                with self.assertRaisesRegex(ValueError, '^probe_mismatch$'):
+                    admission.validate_route(header, changed, [])
+                self.assertEqual(header['plan'], baseline)
+
+    def test_validate_route_binds_started_status_and_visibility_refusal(self):
+        # A failed probe which started is recorded with started=True.
+        failed, failed_records = self.prepared_route(
+            'auto', ['dense', 'cuda-64', 'rocm-64'], {
+                'cuda': {'restored': True, 'error': 'probe_failed', 'elapsed_ns': 6},
+                'rocm': self.good_probe('rocm')})
+        baseline = copy.deepcopy(failed['plan'])
+        self.assertEqual(failed_records[1][1]['started'], True)
+        failed_records[1][1]['started'] = False
+        with self.assertRaisesRegex(ValueError, '^probe_mismatch$'):
+            admission.validate_route(failed, failed_records, [])
+        self.assertEqual(failed['plan'], baseline)
+
+        refused, refused_records = self.prepared_route(
+            'auto', ['dense', 'cuda-64', 'rocm-64'], {
+                'cuda': {'started': False, 'error': 'unsupported_visibility',
+                         'elapsed_ns': 7},
+                'rocm': self.good_probe('rocm')})
+        baseline = copy.deepcopy(refused['plan'])
+        self.assertEqual(refused_records[1][1]['started'], False)
+        refused_records[1][1]['started'] = True
+        with self.assertRaisesRegex(ValueError, '^probe_mismatch$'):
+            admission.validate_route(refused, refused_records, [])
+        self.assertEqual(refused['plan'], baseline)
+
+        # A successful finish from the second backend cannot complete a refusal.
+        refused, records = self.prepared_route(
+            'auto', ['dense', 'cuda-64', 'rocm-64'], {
+                'cuda': {'started': False, 'error': 'unsupported_visibility',
+                         'elapsed_ns': 7},
+                'rocm': self.good_probe('rocm')})
+        records[1] = copy.deepcopy(records[3])
+        with self.assertRaisesRegex(ValueError, '^probe_mismatch$'):
+            admission.validate_route(refused, records, [])
+
+    def test_validate_route_accepts_probe_identity_and_binds_arm_device_key(self):
+        probes = {
+            'cuda': self.good_probe('cuda'),
+            'rocm': {'restored': True, 'elapsed_ns': 9, 'probe': {
+                'backend': 'rocm', 'device_key': 'b' * 64,
+                'free_bytes': 2**30, 'total_bytes': 2**31,
+                'reserve_bytes': 768 * 1024**2}},
+        }
+        header, records = self.prepared_route(
+            'auto', ['dense', 'cuda-64', 'rocm-64'], probes)
+        admission.validate_route(header, records, [])
+
+        def arm(backend, key):
+            variant = backend + '-64'
+            return {'kind': 'after', 'status': 'ok',
+                    'config': {'engine': variant, 'batch': 1},
+                    'result': {'total': 1, 'details': {
+                        'executed_backend': backend, 'device_key': key,
+                        'batch': 1, 'kernel_backend': backend,
+                        'kernel_variant': variant, 'kernel_dispatches': 1,
+                        'kernel_block_size': 64, 'kernel_synchronized': True,
+                        'kernel_parity_verified': True, 'kernel_elapsed_ns': 1,
+                        'kernel_free_bytes_before': 2**30,
+                        'kernel_total_bytes': 2**31,
+                        'kernel_workspace_bytes': 4096,
+                        'kernel_reserve_bytes': 768 * 1024**2}}}
+
+        for backend, key, other_key in (('cuda', 'a' * 64, 'b' * 64),
+                                        ('rocm', 'b' * 64, 'a' * 64)):
+            with self.subTest(backend=backend):
+                admission.validate_route(header, records, [arm(backend, key)])
+                with self.assertRaisesRegex(ValueError, '^device_mismatch$'):
+                    admission.validate_route(header, records, [arm(backend, other_key)])
+
+    def test_prepare_fake_callbacks_leave_inputs_unchanged(self):
+        base = {'engine': 'dense', 'batch': 1}
+        space = {'engine': ['dense', 'cuda-64', 'rocm-64'], 'batch': [1, 8]}
+        state = {'control': {'mode': 'safe'}}
+        original = copy.deepcopy((base, space, state))
+        calls = []
+        results = {'cuda': self.good_probe('cuda'), 'rocm': {
+            'restored': True, 'elapsed_ns': 9, 'probe': {
+                'backend': 'rocm', 'device_key': 'b' * 64,
+                'free_bytes': 2**30, 'total_bytes': 2**31,
+                'reserve_bytes': 768 * 1024**2}}}
+
+        def run(request, timeout):
+            calls.append((copy.deepcopy(request), timeout))
+            return copy.deepcopy(results[request['backend']])
+
+        admission.prepare(base, space, 'auto', 1, run=run,
+                          emit=lambda kind, data: None, deadline=10**30,
+                          build='test-build', state=state)
+        self.assertEqual((base, space, state), original)
+        self.assertEqual([call[0]['backend'] for call in calls], ['cuda', 'rocm'])
 
     def test_validate_route_rejects_each_extra_or_missing_route_field(self):
         header, records = self.prepared_route('cpu', ['dense', 'sparse'], index=None)
