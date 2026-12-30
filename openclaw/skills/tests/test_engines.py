@@ -29,9 +29,9 @@ def manifest():
 
 
 class Logits:
-    def __init__(self, rows):
+    def __init__(self, rows, shape=None):
         self.rows = rows
-        self.shape = (len(rows), len(rows[0]))
+        self.shape = shape if shape is not None else (len(rows), len(rows[0]))
     def __getitem__(self, key):
         return self.rows[key]
 
@@ -91,6 +91,31 @@ class ContractTests(unittest.TestCase):
                                   (lambda *_: (_ for _ in ()).throw(RuntimeError('private content')), 'inference_failed')]:
             with patch.object(engines, '_artifact', return_value=b'model'), patch.object(engines, '_open', return_value=prediction), self.assertRaisesRegex(engines.EngineError, '^'+code+'$'):
                 engines.measure(m, m['baseline'], 'baseline', 1)
+
+    def test_cpu_logits_must_be_one_complete_numeric_row(self):
+        m = manifest()
+        malformed = [
+            ('text', Logits([['private-score', 0.0]])),
+            ('boolean', Logits([[True, 0.0]])),
+            ('complex', Logits([[1 + 2j, 0.0]])),
+            ('short row', Logits([[1.0]], shape=(1, 2))),
+            ('long row', Logits([[1.0, 0.0, -1.0]], shape=(1, 2))),
+            ('ragged rows', Logits([[1.0, 0.0], [2.0]])),
+            ('multiple rows', Logits([[1.0, 0.0], [0.0, 1.0]])),
+        ]
+        for label, logits in malformed:
+            with self.subTest(label=label), \
+                    patch.object(engines, '_artifact', return_value=b'model'), \
+                    patch.object(engines, '_open', return_value=lambda *_: logits), \
+                    self.assertRaisesRegex(engines.EngineError, '^invalid_output$') as caught:
+                engines.measure(m, m['baseline'], 'baseline', 1)
+            self.assertNotIn('private-score', str(caught.exception))
+            self.assertNotIn('model', str(caught.exception))
+
+        with patch.object(engines, '_artifact', return_value=b'model'), \
+                patch.object(engines, '_open', return_value=lambda *_: Logits([[-3.5, -1.0]])):
+            result = engines.measure(m, m['baseline'], 'baseline', 1)
+        self.assertEqual((result['correct'], result['total']), (1, 1))
 
     def test_asset_digest_fails_before_parser(self):
         import tempfile
