@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from measurement import IntegrityError, Journal, canonical, digest
+from measurement import IntegrityError, Invalid, Journal, canonical, digest
 
 from . import Fixture
 from .demo import exercise, scripted
@@ -830,6 +830,200 @@ class FixtureTests(unittest.TestCase):
         reopened = Journal(self.base / 'confirmation-failure', 'fixture')
         with self.assertRaises(PermissionError):
             Fixture(reopened, split='confirmation', run=9)
+
+    def test_start_failures_leave_exact_prefix_and_spend_only_durable_intent(self):
+        """Every start write boundary is replayed from its real journal prefix."""
+        from unittest.mock import patch
+
+        def fresh(label):
+            root = self.base / label
+            root.mkdir()
+            return root, Journal.create(root, 'fixture')
+
+        expected = {
+            'decision': ['before'],
+            'authority': ['before', 'decision'],
+            'lease': ['before', 'decision', 'authority'],
+            'snapshot': ['before', 'decision', 'authority', 'lease'],
+            'action': ['before', 'decision', 'authority', 'lease', 'snapshot'],
+        }
+        for target, prefix in expected.items():
+            with self.subTest(target=target):
+                root, journal = fresh('start-' + target)
+                append = journal.append
+
+                def fail(event, target=target):
+                    if event['kind'] == target:
+                        raise OSError('synthetic start append failure')
+                    return append(event)
+
+                with patch.object(journal, 'append', side_effect=fail):
+                    with self.assertRaisesRegex(OSError, 'synthetic start append'):
+                        Fixture(journal)
+                reopened = Journal(root, 'fixture')
+                reopened.verify()
+                self.assertEqual([r['event']['kind'] for r in reopened.records()], prefix)
+                history = json.loads(reopened.project())['history']
+                self.assertEqual(len(history), 1)
+                self.assertEqual(history[0]['stage'], {
+                    'decision': 'intent', 'authority': 'decided', 'lease': 'authority_recorded',
+                    'snapshot': 'leased', 'action': 'armed'}[target])
+                self.assertEqual(len(list((root / 'fixture' / 'raw').iterdir())),
+                                 {'decision': 0, 'authority': 1, 'lease': 2,
+                                  'snapshot': 4, 'action': 5}[target])
+                # Before a lease, retry is clean. A durable unresolved lease
+                # blocks overlapping work even with another run number.
+                if target in ('snapshot', 'action'):
+                    with self.assertRaises(Invalid):
+                        Fixture(reopened, run=2)
+                else:
+                    self.assertIsInstance(Fixture(reopened, run=2), Fixture)
+
+        # No durable before means a retry of the same run is clean. Once before
+        # is appended, a lost acknowledgement spends the confirmation family.
+        root, journal = fresh('start-before-not-written')
+        append = journal.append
+        def before_not_written(event):
+            if event['kind'] == 'before':
+                raise OSError('before not durable')
+            return append(event)
+        with patch.object(journal, 'append', side_effect=before_not_written):
+            with self.assertRaisesRegex(OSError, 'before not durable'):
+                Fixture(journal, split='confirmation')
+        reopened = Journal(root, 'fixture')
+        reopened.verify()
+        self.assertEqual(reopened.records(), ())
+        Fixture(reopened, split='confirmation')
+
+        root, journal = fresh('start-before-ack-lost')
+        append = journal.append
+        def before_ack_lost(event):
+            result = append(event)
+            if event['kind'] == 'before':
+                raise OSError('before acknowledgement lost')
+            return result
+        with patch.object(journal, 'append', side_effect=before_ack_lost):
+            with self.assertRaisesRegex(OSError, 'acknowledgement lost'):
+                Fixture(journal, split='confirmation')
+        reopened = Journal(root, 'fixture')
+        reopened.verify()
+        self.assertEqual([r['event']['kind'] for r in reopened.records()], ['before'])
+        for run in (1, 99):
+            with self.assertRaises(PermissionError):
+                Fixture(reopened, split='confirmation', run=run)
+
+        # Setup receipts are raw writes too. The journal ends at the preceding
+        # lifecycle event, and the confirmation reservation remains spent.
+        for label, proof_label, prefix in (
+                ('mock-proof', b'"synthetic":"mock-only"', ['before', 'decision']),
+                ('lease-proof', b'"synthetic":"isolated-bins"',
+                 ['before', 'decision', 'authority']),
+                ('snapshot-proof', b'"synthetic":"empty-workspace"',
+                 ['before', 'decision', 'authority', 'lease']),
+                ('action-proof', b'"synthetic":"scripted"',
+                 ['before', 'decision', 'authority', 'lease', 'snapshot'])):
+            with self.subTest(proof=label):
+                root, journal = fresh('start-' + label)
+                put = journal.put_raw
+                def fail_raw(blob, proof_label=proof_label):
+                    if proof_label in blob:
+                        raise OSError('synthetic setup proof failure')
+                    return put(blob)
+                with patch.object(journal, 'put_raw', side_effect=fail_raw):
+                    with self.assertRaisesRegex(OSError, 'setup proof'):
+                        Fixture(journal, split='confirmation')
+                reopened = Journal(root, 'fixture')
+                reopened.verify()
+                self.assertEqual([r['event']['kind'] for r in reopened.records()], prefix)
+                self.assertEqual(len(list((root / 'fixture' / 'raw').iterdir())),
+                                 {'mock-proof': 0, 'lease-proof': 1,
+                                  'snapshot-proof': 2, 'action-proof': 4}[label])
+                with self.assertRaises(PermissionError):
+                    Fixture(reopened, split='confirmation', run=2)
+
+    def test_fresh_start_failure_after_direct_close_has_no_partial_comparison(self):
+        from unittest.mock import patch
+
+        def handoff(label, fault):
+            root = self.base / label
+            root.mkdir()
+            journal = Journal.create(root, 'fixture')
+            host = Fixture(journal)
+            tick = 0
+            for _ in range(15):
+                tick = self._record_duration(host, tick, 1_000_000_000)
+            append, put = journal.append, journal.put_raw
+            raw_before_close = len(list((root / 'fixture' / 'raw').iterdir()))
+
+            def append_fault(event):
+                fresh = event['measurement_id'].endswith('.' + LANES[1])
+                if fresh and fault == 'before-not-durable' and event['kind'] == 'before':
+                    raise OSError('synthetic fresh before failure')
+                if fresh and fault == 'lease-append' and event['kind'] == 'lease':
+                    raise OSError('synthetic fresh lease failure')
+                if fresh and fault in ('snapshot-append', 'action-append') and event['kind'] == fault.split('-')[0]:
+                    raise OSError('synthetic fresh ' + fault.split('-')[0] + ' failure')
+                return append(event)
+
+            def put_fault(blob):
+                if fault == 'lease-proof' and b'"synthetic":"isolated-bins"' in blob:
+                    raise OSError('synthetic fresh lease proof failure')
+                if fault == 'snapshot-proof' and b'"synthetic":"empty-workspace"' in blob:
+                    raise OSError('synthetic fresh snapshot proof failure')
+                if fault == 'action-proof' and b'"synthetic":"scripted"' in blob:
+                    raise OSError('synthetic fresh action proof failure')
+                return put(blob)
+
+            def append_lost_ack(event):
+                result = append(event)
+                if (event['measurement_id'].endswith('.' + LANES[1])
+                        and event['kind'] == 'before'):
+                    raise OSError('synthetic fresh before acknowledgement lost')
+                return result
+
+            failing_append = append_lost_ack if fault == 'before-ack-lost' else append_fault
+            with patch.object(journal, 'append', side_effect=failing_append), \
+                    patch.object(journal, 'put_raw', side_effect=put_fault):
+                with self.assertRaisesRegex(OSError, 'synthetic fresh'):
+                    self._record_duration(host, tick, 1_000_000_000)
+
+            reopened = Journal(root, 'fixture')
+            reopened.verify()
+            kinds = [r['event']['kind'] for r in reopened.records()]
+            expected_tail = {
+                'before-not-durable': ['after', 'restoration', 'grade', 'next_decision'],
+                'before-ack-lost': ['after', 'restoration', 'grade', 'next_decision', 'before'],
+                'lease-append': ['after', 'restoration', 'grade', 'next_decision',
+                                 'before', 'decision', 'authority'],
+                'lease-proof': ['after', 'restoration', 'grade', 'next_decision',
+                                'before', 'decision', 'authority'],
+                'snapshot-proof': ['after', 'restoration', 'grade', 'next_decision',
+                                   'before', 'decision', 'authority', 'lease'],
+                'snapshot-append': ['after', 'restoration', 'grade', 'next_decision',
+                                    'before', 'decision', 'authority', 'lease'],
+                'action-proof': ['after', 'restoration', 'grade', 'next_decision',
+                                 'before', 'decision', 'authority', 'lease', 'snapshot'],
+                'action-append': ['after', 'restoration', 'grade', 'next_decision',
+                                  'before', 'decision', 'authority', 'lease', 'snapshot'],
+            }[fault]
+            self.assertEqual(kinds[-len(expected_tail):], expected_tail)
+            self.assertEqual(kinds.count('before'), 1 if fault == 'before-not-durable' else 2)
+            self.assertEqual(len(list((root / 'fixture' / 'raw').iterdir())),
+                             raw_before_close + 3 + {
+                                 'before-not-durable': 0, 'before-ack-lost': 0,
+                                 'lease-append': 2, 'lease-proof': 1,
+                                 'snapshot-proof': 2, 'snapshot-append': 4,
+                                 'action-proof': 4, 'action-append': 5}[fault])
+            self.assertEqual(sum(r['event']['kind'] == 'grade' for r in reopened.records()), 1)
+            self.assertFalse(any(r['event']['kind'] == 'comparison' for r in reopened.records()))
+            for operation in (host.prompt, host.report):
+                with self.assertRaises(RuntimeError):
+                    operation()
+
+        for fault in ('before-not-durable', 'before-ack-lost', 'lease-append', 'lease-proof',
+                      'snapshot-append', 'snapshot-proof', 'action-append', 'action-proof'):
+            with self.subTest(fault=fault):
+                handoff('fresh-' + fault, fault)
 
     def test_budget_history_across_runs_reopens_and_repeat_exports(self):
         first = Fixture(self.journal, run=12)
