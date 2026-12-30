@@ -283,6 +283,58 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(IntegrityError):
             host.report()
 
+    def _run_with_action_fault(self, field, *, reopen=False, budget_failure=False):
+        """Append a well-formed but unrelated action during fixture setup."""
+        from unittest.mock import patch
+
+        append = self.journal.append
+
+        def append_fault(event):
+            if event['kind'] == 'action':
+                event = dict(event)
+                data = dict(event['data'])
+                if field == 'binding':
+                    # A real, already stored P15 proof that does not bind the
+                    # ordered prompt commitments for this lane.
+                    data['binding'] = self.events('authority')[-1]['event']['data']['proof']
+                elif field == 'job_id':
+                    data['job_id'] = event['measurement_id'] + '.other'
+                elif field == 'resolved':
+                    data['resolved'] = {'profile': 'other-valid-profile',
+                                        'parameters': {'workers': 2}}
+                event['data'] = data
+            return append(event)
+
+        with patch.object(self.journal, 'append', side_effect=append_fault):
+            host = Fixture(self.journal, run=1)
+            if budget_failure:
+                with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+                    self._record_duration(host, 0, 80_000_000_000)
+            else:
+                tick = 0
+                while (packet := host.prompt()) is not None:
+                    data = scripted(packet, tick)
+                    host.record(**data)
+                    tick = data['span'].end_ns
+        self.journal.verify()
+        if reopen:
+            self._reopen()
+            host = self._complete(2)
+        with self.assertRaises(IntegrityError):
+            host.report()
+
+    def test_export_rejects_action_binding_to_unrelated_existing_proof(self):
+        self._run_with_action_fault('binding', reopen=True)
+
+    def test_export_rejects_action_job_id_mismatch_after_reopen(self):
+        self._run_with_action_fault('job_id', reopen=True)
+
+    def test_export_rejects_different_valid_resolved_treatment_after_reopen(self):
+        self._run_with_action_fault('resolved', reopen=True)
+
+    def test_export_rejects_budget_failure_with_unrelated_action_binding_after_reopen(self):
+        self._run_with_action_fault('binding', reopen=True, budget_failure=True)
+
     def test_independent_regrade_from_private_capture_not_reported_verdict(self):
         from .oracles import DEADLINE_NS, cases, check
         exercise(self.journal)

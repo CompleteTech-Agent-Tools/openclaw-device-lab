@@ -89,6 +89,10 @@ class InstalledTuning(unittest.TestCase):
             lambda r: r[0]['data'].__setitem__('binding', 'f' * 64),
             lambda r: r[0]['data'].__setitem__('manifest_sha256', 'f' * 64),
             lambda r: r[0]['data'].__setitem__('runtimes', []),
+            # available_bytes is intentionally excluded from hardware.identity;
+            # replay must still reject a reading that exceeds physical memory.
+            lambda r: r[0]['data']['hardware']['memory'].__setitem__(
+                'available_bytes', r[0]['data']['hardware']['memory']['total_bytes'] + 1),
             lambda r: r[-1]['data'].__setitem__('events', []),
         ]
         for mutate in mutations:

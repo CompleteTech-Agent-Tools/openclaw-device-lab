@@ -250,10 +250,17 @@ def _open(engine, raw, memory):
                     scratch.cleanup()
                 raise
             actual = session.get_session_options()
-            _need(actual.enable_mem_pattern == (memory == 'optimized') and actual.enable_cpu_mem_arena == (memory == 'optimized') and actual.intra_op_num_threads == 1 and actual.inter_op_num_threads == 1, 'profile_mismatch')
+            _need(type(actual.enable_mem_pattern) is bool and
+                  actual.enable_mem_pattern is (memory == 'optimized') and
+                  type(actual.enable_cpu_mem_arena) is bool and
+                  actual.enable_cpu_mem_arena is (memory == 'optimized') and
+                  type(actual.intra_op_num_threads) is int and actual.intra_op_num_threads == 1 and
+                  type(actual.inter_op_num_threads) is int and actual.inter_op_num_threads == 1,
+                  'profile_mismatch')
             if cuda:
                 try:
-                    _need(actual.enable_profiling and actual.profile_file_prefix == options.profile_file_prefix and
+                    _need(type(actual.enable_profiling) is bool and actual.enable_profiling is True and
+                          actual.profile_file_prefix == options.profile_file_prefix and
                           actual.get_session_config_entry('session.disable_cpu_ep_fallback') == '1', 'profile_mismatch')
                 except Exception:
                     scratch.cleanup()
@@ -279,7 +286,9 @@ def _open(engine, raw, memory):
         compiled = core.compile_model(model, 'CPU', {'INFERENCE_NUM_THREADS': '1'})
         devices = compiled.get_property('EXECUTION_DEVICES')
         _need(list(devices) == ['CPU'], 'provider_drift')
-        _need(int(compiled.get_property('INFERENCE_NUM_THREADS')) == 1, 'profile_mismatch')
+        threads = compiled.get_property('INFERENCE_NUM_THREADS')
+        _need((type(threads) is int and threads == 1) or
+              (type(threads) is str and threads == '1'), 'profile_mismatch')
         inputs = list(compiled.inputs)
         names = {p.get_any_name() for p in inputs}
         _need(names in ({'input_ids', 'attention_mask'}, {'input_ids', 'attention_mask', 'token_type_ids'}) and all(str(p.element_type) in ('<Type: \'int64_t\'>', 'i64') and len(p.partial_shape) == 2 for p in inputs), 'unsupported_model')

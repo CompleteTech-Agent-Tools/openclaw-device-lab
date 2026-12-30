@@ -69,6 +69,73 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(space['engine'], ['dense', 'sparse'])
         self.assertEqual(sel['reasons']['cuda'], 'insufficient_memory')
 
+    def test_auto_interleaved_backends_keep_baseline_and_priority_order(self):
+        base = {'engine': 'sparse', 'batch': 1}
+        space = {'engine': ['cuda-128', 'dense', 'rocm-128', 'sparse',
+                            'rocm-64', 'cuda-64'], 'batch': [1, 32]}
+        before = copy.deepcopy((base, space))
+
+        selected, filtered, decision = routing.choose(
+            base, space, 'auto', {'cuda': probe('cuda'), 'rocm': probe('rocm')})
+
+        self.assertEqual(selected['engine'], 'sparse')
+        self.assertEqual(filtered['engine'], ['sparse', 'cuda-128', 'rocm-128',
+                                              'rocm-64', 'cuda-64', 'dense'])
+        self.assertEqual(decision, {
+            'mode': 'auto', 'provisional': False,
+            'selected_baseline_backend': 'cpu',
+            'permitted_backends': ['cpu', 'cuda', 'rocm'],
+            'reasons': {'cuda': 'eligible', 'rocm': 'eligible'},
+            'probe_backends': ['cuda', 'rocm'],
+        })
+        self.assertEqual((base, space), before)
+        self.assertIsNot(selected, base)
+        self.assertIsNot(filtered, space)
+        self.assertIsNot(filtered['engine'], space['engine'])
+        selected['batch'] = 32
+        filtered['engine'].append('openvino')
+        self.assertEqual(base['batch'], 1)
+        self.assertEqual(space['engine'], before[1]['engine'])
+
+    def test_auto_cuda_rejects_extra_rocm_observation(self):
+        with self.assertRaisesRegex(routing.RoutingError, '^invalid_probes$'):
+            routing.choose(self.base, self.space, 'auto-cuda', {
+                'cuda': probe('cuda'), 'rocm': probe('rocm')})
+
+    def test_strict_cuda_pin_keeps_multiple_variants_in_input_order(self):
+        base = {'engine': 'dense', 'batch': 1}
+        space = {'engine': ['cuda-128', 'dense', 'cuda-64', 'sparse'],
+                 'batch': [1, 32]}
+        selected, filtered, decision = routing.choose(
+            base, space, 'cuda', {'cuda': probe('cuda')})
+        self.assertEqual(selected['engine'], 'cuda-128')
+        self.assertEqual(filtered['engine'], ['cuda-128', 'cuda-64'])
+        self.assertEqual(decision['permitted_backends'], ['cuda'])
+        self.assertEqual(decision['probe_backends'], ['cuda'])
+
+    def test_onnx_cpu_baseline_with_one_accelerator_option(self):
+        base = {'engine': 'onnxruntime', 'batch': 1}
+        space = {'engine': ['onnxruntime-cuda', 'onnxruntime'], 'batch': [1, 8]}
+        selected, filtered, decision = routing.choose(
+            base, space, 'auto-cuda', {'cuda': probe('cuda')})
+        self.assertEqual(selected['engine'], 'onnxruntime')
+        self.assertEqual(filtered['engine'], ['onnxruntime', 'onnxruntime-cuda'])
+        self.assertEqual(decision['probe_backends'], ['cuda'])
+
+    def test_custom_reserve_boundary_is_inclusive(self):
+        reserve = 2 * R
+        exactly = {**probe('cuda'), 'free_bytes': reserve,
+                   'total_bytes': 4 * R, 'reserve_bytes': reserve}
+        below = {**exactly, 'free_bytes': reserve - 1}
+        _, space, decision = routing.choose(
+            self.base, self.space, 'auto-cuda', {'cuda': exactly})
+        self.assertIn('cuda-64', space['engine'])
+        self.assertEqual(decision['reasons'], {'cuda': 'eligible'})
+        _, space, decision = routing.choose(
+            self.base, self.space, 'auto-cuda', {'cuda': below})
+        self.assertEqual(space['engine'], ['dense', 'sparse'])
+        self.assertEqual(decision['reasons'], {'cuda': 'insufficient_memory'})
+
     def test_error_is_never_admission(self):
         for code in ('eligible', 'planned'):
             with self.assertRaisesRegex(routing.RoutingError, '^invalid_probe$'):

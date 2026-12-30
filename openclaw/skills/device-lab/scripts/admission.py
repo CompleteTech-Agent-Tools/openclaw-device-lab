@@ -89,8 +89,16 @@ def validate_dispatch(config, details, total):
                 type(dispatch['cuda_node_events']) is int and
                 dispatch['cuda_node_events'] >= details['cases'], 'missing_dispatch')
     else:
-        require(details['kernel_backend'] == engine(config) and
+        batch = config.get('batch')
+        variant = name.rsplit('-', 1)
+        block = int(variant[1]) if len(variant) == 2 and variant[1].isdigit() else None
+        require(type(total) is int and total > 0 and type(batch) is int and batch > 0 and
+                type(details.get('batch')) is int and details['batch'] == batch and
+                details['kernel_backend'] == engine(config) and
                 details['kernel_variant'] == name and
-                type(details['kernel_dispatches']) is int and details['kernel_dispatches'] > 0 and
+                type(block) is int and type(details.get('kernel_block_size')) is int and
+                details['kernel_block_size'] == block and
+                type(details.get('kernel_dispatches')) is int and
+                details['kernel_dispatches'] == (total + batch - 1) // batch and
                 details['kernel_synchronized'] is True and
                 details['kernel_parity_verified'] is True, 'missing_dispatch')

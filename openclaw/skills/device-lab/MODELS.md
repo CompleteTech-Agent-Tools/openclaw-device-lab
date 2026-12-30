@@ -108,6 +108,7 @@ From the repository root, run the inventory assertions:
 
 ```sh
 python3.13 -B -m unittest discover -s openclaw/skills/tests -p 'test_hardware.py' -v
+python3.13 -B -m unittest discover -s openclaw/skills/tests -p 'test_docs.py' -v
 ```
 
 In the first synthetic source, use Linux `x86_64`, four allowed CPUs out of
@@ -179,7 +180,8 @@ The fields relevant to the decision are:
     "available_bytes": null,
     "visible_cgroup_limit_bytes": null,
     "visible_cgroup_headroom_bytes": null,
-    "effective_available_bytes": null
+    "effective_available_bytes": null,
+    "cgroup_status": "unknown"
   },
   "gpu": {
     "pci": {"status": "observed", "counts": {"nvidia": 0, "amd": 0, "intel": 1, "other": 0}},

@@ -6,9 +6,11 @@ expected IDs must come from the operator's pinned tokenizer, not this benchmark.
 import hashlib
 import json
 import math
+import numbers
 import os
 import re
 import stat
+from collections.abc import Mapping
 
 
 class GGUFError(ValueError):
@@ -220,9 +222,22 @@ def measure(manifest, config, split, seed):
             model.eval(tokens)
             _need(_readback_integer(model.n_tokens, len(tokens)), 'unsupported_options')
             scores = model.scores[len(tokens) - 1]
-            _need(len(scores) == vocab and all(math.isfinite(float(score)) for score in scores), 'unsupported_options')
-            best = max(scores)
-            winners = [i for i, score in enumerate(scores) if score == best]
+            _need(not isinstance(scores, (str, bytes, bytearray, Mapping)), 'unsupported_options')
+            try:
+                _need(len(scores) == vocab, 'unsupported_options')
+                numeric_scores = []
+                for score in scores:
+                    _need(isinstance(score, numbers.Real) and not isinstance(score, bool), 'unsupported_options')
+                    value = float(score)
+                    _need(math.isfinite(value), 'unsupported_options')
+                    numeric_scores.append(value)
+            except GGUFError:
+                raise
+            except Exception:
+                raise GGUFError('unsupported_options') from None
+            _need(len(numeric_scores) == vocab, 'unsupported_options')
+            best = max(numeric_scores)
+            winners = [i for i, score in enumerate(numeric_scores) if score == best]
             correct += len(winners) == 1 and winners[0] == expected_token
         result = {'correct': correct, 'total': len(manifest['cases'][split]),
                   'effective': dict(config), 'case_digest': case_digest,

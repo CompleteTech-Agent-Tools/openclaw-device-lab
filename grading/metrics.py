@@ -193,6 +193,75 @@ def comparison(split, direct, fresh):
 
 def encode_report(report):
     """Encode the current aggregate format only. Fixture verifies the evidence."""
+    def exact_keys(value, expected, label):
+        if type(value) is not dict or value.keys() != set(expected):
+            raise ValueError(f'invalid {label}')
+
+    def integer(value, label):
+        # Let canonical retain its established errors and range limits for
+        # other invalid numeric values; bool needs an explicit guard because
+        # it is an int subclass and otherwise survives JSON encoding.
+        if type(value) is bool:
+            raise ValueError(f'invalid {label}')
+
+    def ratio(value, label, *, nullable=True):
+        if value is None and nullable:
+            return
+        if (type(value) is not list or len(value) != 2
+                or any(type(n) is not int for n in value) or value[1] <= 0):
+            raise ValueError(f'invalid {label}')
+        if -2**63 <= value[0] < 0:
+            raise ValueError(f'invalid {label}')
+
+    def accuracy(value, label):
+        exact_keys(value, ('cases', 'correct', 'accuracy'), label)
+        integer(value['cases'], label)
+        integer(value['correct'], label)
+        ratio(value['accuracy'], label)
+
+    def lane_shape(lane):
+        keys = ('cases', 'correct', 'accuracy', 'positive', 'negative', 'verified_positive',
+                'negative_failures', 'expired', 'expired_before_call', 'occupied_ns', 'phases',
+                'vu_per_min_ratio', 'correct_refusals', 'refusal_accuracy',
+                'unnecessary_refusals', 'unnecessary_refusal_rate', 'false_actions',
+                'false_action_cases', 'false_action_rate', 'state_mismatches',
+                'missing_readbacks', 'variant_accuracy', 'family_accuracy', 'calls',
+                'calls_per_success', 'tool_calls', 'tool_calls_per_success', 'visible_ttft',
+                'occupied_latency', 'verdict')
+        exact_keys(lane, keys, 'lane')
+        for name in ('cases', 'correct', 'positive', 'negative', 'verified_positive',
+                     'negative_failures', 'expired', 'expired_before_call', 'occupied_ns',
+                     'correct_refusals', 'unnecessary_refusals', 'false_actions',
+                     'false_action_cases', 'state_mismatches', 'missing_readbacks', 'calls',
+                     'tool_calls'):
+            integer(lane[name], name)
+        ratio(lane['accuracy'], 'accuracy')
+        ratio(lane['vu_per_min_ratio'], 'vu_per_min_ratio', nullable=False)
+        for name in ('refusal_accuracy', 'unnecessary_refusal_rate', 'false_action_rate',
+                     'calls_per_success', 'tool_calls_per_success'):
+            ratio(lane[name], name)
+        exact_keys(lane['phases'], PHASES, 'phases')
+        for name in PHASES:
+            integer(lane['phases'][name], name)
+        exact_keys(lane['variant_accuracy'], VARIANTS, 'variant accuracy')
+        for name, value in lane['variant_accuracy'].items():
+            accuracy(value, f'{name} accuracy')
+        known_families = {'coding', 'reasoning', 'retrieval', 'recall', 'mock', 'raster', 'audio'}
+        if (type(lane['family_accuracy']) is not dict or not lane['family_accuracy']
+                or not lane['family_accuracy'].keys() <= known_families):
+            raise ValueError('invalid family accuracy')
+        for name, value in lane['family_accuracy'].items():
+            accuracy(value, f'{name} accuracy')
+        for name in ('visible_ttft', 'occupied_latency'):
+            latency = lane[name]
+            exact_keys(latency, ('samples', 'p50_ns', 'p95_ns'), name)
+            integer(latency['samples'], name)
+            for percentile in ('p50_ns', 'p95_ns'):
+                if latency[percentile] is not None:
+                    integer(latency[percentile], name)
+        if lane['verdict'] not in ('pass', 'fail') or type(lane['verdict']) is not str:
+            raise ValueError('invalid verdict')
+
     def ordinary_fields(pair):
         if type(pair) is not dict or any(type(pair.get(k)) is not dict for k in LANES):
             raise ValueError('invalid comparison')
@@ -208,6 +277,8 @@ def encode_report(report):
         return fields
 
     fields = ordinary_fields(report)
+    for name in LANES:
+        lane_shape(fields[name])
     # One exact format for small and wide pairs, with or without history.
     header = {k: v for k, v in fields.items() if k not in LANES and k != 'comparison_history'}
     if header != _report_header(header.get('family')):
@@ -219,6 +290,11 @@ def encode_report(report):
         if (header['family'] != 'development' or history.keys() != set(LANES)
                 or any(row.keys() != totals for row in history.values())):
             raise ValueError('invalid comparison history')
+        for row in history.values():
+            for name in ('attempts', 'budget_failures', 'failed_occupied_ns', 'occupied_ns',
+                         'verified_positive'):
+                integer(row[name], name)
+            ratio(row['vu_per_min_ratio'], 'vu_per_min_ratio', nullable=False)
         fields['comparison_history'] = history
     canonical(fields)  # Keep all other wire type, depth and range checks.
     return json.dumps(report, sort_keys=True, separators=(',', ':'),

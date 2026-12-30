@@ -1,6 +1,7 @@
 """Passive, privacy-preserving inventory; no device initialization or subprocesses."""
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -346,3 +347,96 @@ def identity(inventory):
            'gpu': {'pci': inventory['gpu']['pci'], 'drm': inventory['gpu']['drm']}}
     raw = json.dumps(obj, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('ascii')
     return hashlib.sha256(raw).hexdigest()
+
+
+def validate_inventory(inventory):
+    """Validate the closed passive-observation shape emitted by :func:`probe`.
+
+    Raises ``ValueError`` for unknown schemas, extra/missing fields, or values
+    that the passive probe cannot produce. The validator intentionally does
+    not infer effective limits or backend readiness from visible observations.
+    """
+    def require(condition, message='invalid hardware inventory'):
+        if not condition:
+            raise ValueError(message)
+
+    def fields(value, expected):
+        require(type(value) is dict and set(value) == set(expected))
+
+    def optional_int(value, minimum=0):
+        return value is None or (type(value) is int and value >= minimum)
+
+    fields(inventory, ('schema', 'platform', 'cpu', 'memory', 'gpu'))
+    require(inventory['schema'] == SCHEMA)
+
+    platform_info = inventory['platform']
+    fields(platform_info, ('os', 'architecture', 'supported'))
+    os_name, arch, supported = (platform_info['os'], platform_info['architecture'],
+                                platform_info['supported'])
+    require(os_name is None or (type(os_name) is str and
+                                re.fullmatch(r'[a-z0-9_-]{1,32}', os_name) is not None))
+    require(arch is None or (type(arch) is str and
+                             re.fullmatch(r'[a-z0-9_.-]{1,32}', arch) is not None))
+    require(type(supported) is bool and supported is (os_name == 'linux'))
+
+    cpu = inventory['cpu']
+    fields(cpu, ('logical_count', 'affinity_count', 'features', 'visible_quota_cores',
+                 'quota_cores', 'cgroup_status'))
+    require(optional_int(cpu['logical_count'], 1) and optional_int(cpu['affinity_count'], 1))
+    features = cpu['features']
+    allowed_features = {'sse4_2', 'avx2', 'avx512f', 'neon', 'asimd'}
+    require(features is None or (type(features) is list and
+                                 all(type(value) is str and value in allowed_features
+                                     for value in features) and
+                                 features == sorted(set(features))))
+    ratio = cpu['visible_quota_cores']
+    require(ratio is None or (type(ratio) is list and len(ratio) == 2 and
+                              all(type(value) is int and value > 0 for value in ratio) and
+                              math.gcd(*ratio) == 1))
+    require(cpu['quota_cores'] is None)
+    require(cpu['cgroup_status'] in ('unknown', 'visible_only'))
+    if cpu['cgroup_status'] == 'unknown':
+        require(ratio is None)
+
+    memory = inventory['memory']
+    fields(memory, ('total_bytes', 'available_bytes', 'visible_cgroup_limit_bytes',
+                    'visible_cgroup_headroom_bytes', 'effective_available_bytes',
+                    'address_limit_bytes', 'cgroup_status'))
+    total, available = memory['total_bytes'], memory['available_bytes']
+    require(optional_int(total, 1) and optional_int(available))
+    require(available is None or total is not None)
+    if available is not None:
+        require(available <= total)
+    limit, headroom = (memory['visible_cgroup_limit_bytes'],
+                       memory['visible_cgroup_headroom_bytes'])
+    require(optional_int(limit, 1) and optional_int(headroom))
+    require((limit is None) == (headroom is None))
+    if limit is not None:
+        require(headroom <= limit)
+    require(memory['effective_available_bytes'] is None)
+    require(optional_int(memory['address_limit_bytes']))
+    require(memory['cgroup_status'] in ('unknown', 'visible_only'))
+    if memory['cgroup_status'] == 'unknown':
+        require(limit is None and headroom is None)
+
+    gpu = inventory['gpu']
+    fields(gpu, ('pci', 'drm', 'backend_status'))
+    require(gpu['backend_status'] == 'not_checked')
+    for bus in ('pci', 'drm'):
+        observation = gpu[bus]
+        fields(observation, ('status', 'counts'))
+        status, counts = observation['status'], observation['counts']
+        require(status in ('unknown', 'observed'))
+        if status == 'unknown':
+            require(counts is None)
+        else:
+            fields(counts, ('nvidia', 'amd', 'intel', 'other'))
+            require(all(type(counts[name]) is int and counts[name] >= 0
+                        for name in ('nvidia', 'amd', 'intel', 'other')))
+            require(sum(counts.values()) > 0)
+
+    if not supported:
+        require(cpu['affinity_count'] is None and features is None and ratio is None and
+                cpu['quota_cores'] is None and cpu['cgroup_status'] == 'unknown')
+        require(limit is None and headroom is None and memory['cgroup_status'] == 'unknown')
+        require(all(gpu[name]['status'] == 'unknown' for name in ('pci', 'drm')))
