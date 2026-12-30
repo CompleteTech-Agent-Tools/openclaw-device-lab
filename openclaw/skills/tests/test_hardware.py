@@ -386,6 +386,58 @@ class HardwareTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     hardware.validate_inventory(candidate)
 
+    def test_validator_bounds_each_observed_bus_across_vendor_buckets(self):
+        base = hardware.probe(Fake())
+
+        def counts(nvidia=0, amd=0, intel=0, other=0):
+            return {'nvidia': nvidia, 'amd': amd, 'intel': intel, 'other': other}
+
+        # The limit applies to each bus independently, and all vendor buckets
+        # contribute to that bus's total.
+        exact = copy.deepcopy(base)
+        exact['gpu']['pci'] = {'status': 'observed',
+                               'counts': counts(nvidia=hardware._MAX_ENTRIES)}
+        exact['gpu']['drm'] = {'status': 'observed',
+                               'counts': counts(amd=hardware._MAX_ENTRIES)}
+        self.assertIsNone(hardware.validate_inventory(exact))
+
+        over_single_vendor = copy.deepcopy(base)
+        over_single_vendor['gpu']['pci'] = {
+            'status': 'observed', 'counts': counts(intel=hardware._MAX_ENTRIES + 1)}
+
+        over_combined_buckets = copy.deepcopy(base)
+        over_combined_buckets['gpu']['drm'] = {
+            'status': 'observed',
+            'counts': counts(nvidia=hardware._MAX_ENTRIES // 2 + 1,
+                             amd=hardware._MAX_ENTRIES // 2)}
+
+        for candidate in (over_single_vendor, over_combined_buckets):
+            with self.subTest(counts=candidate['gpu']):
+                with self.assertRaises(ValueError):
+                    hardware.validate_inventory(candidate)
+
+    def test_validator_requires_affinity_for_cpu_features(self):
+        base = hardware.probe(Fake())
+        for features in ([], ['avx2']):
+            candidate = copy.deepcopy(base)
+            candidate['cpu']['affinity_count'] = None
+            candidate['cpu']['features'] = features
+            with self.subTest(features=features):
+                with self.assertRaises(ValueError):
+                    hardware.validate_inventory(candidate)
+
+        # Missing features remain unknown even when a positive allowed set was
+        # identified, and an unavailable allowed set remains a valid unknown.
+        unavailable_features = copy.deepcopy(base)
+        unavailable_features['cpu']['affinity_count'] = 4
+        unavailable_features['cpu']['features'] = None
+        self.assertIsNone(hardware.validate_inventory(unavailable_features))
+
+        unavailable_affinity = copy.deepcopy(base)
+        unavailable_affinity['cpu']['affinity_count'] = None
+        unavailable_affinity['cpu']['features'] = None
+        self.assertIsNone(hardware.validate_inventory(unavailable_affinity))
+
     def test_valid_live_readings_do_not_change_identity(self):
         baseline = hardware.probe(Fake())
         changed = copy.deepcopy(baseline)
