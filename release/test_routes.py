@@ -657,3 +657,68 @@ class Checker(unittest.TestCase):
             tampered = copy.deepcopy(self.data)
             tampered[root]['evidence'] = marker
             refused(run(receipts=tampered))
+
+    def test_plugin_task_cycle_is_conditional_and_unwinds(self):
+        # Static dispatch stays acyclic: only the plugin condition adds the
+        # edge from package to extra, whose ordinary parent returns to package.
+        package = self.roles['package']
+        next(row for row in self.raw['dispatch'] if row['id'] == 'extra')[
+            'requires'] = ['root', package]
+        self.select('task', package, variant='plugin')
+        self.tasks('root', 'extra', package)
+        self.checks(package, 'package-scope plugin-specific')
+
+        proofs = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        gate = Gate(Routes(self.raw, self.bindings), self.s, proofs)
+        with self.assertRaisesRegex(Hold, 'missing or cyclic task'):
+            gate.check('pre')
+        self.assertEqual(gate.active, set())
+        self.assertEqual(gate.done, {'root': utc(WHEN)})
+        self.assertEqual(set(proofs.used), {'task/root'})
+
+        # A fresh base selection does not traverse the plugin-only edge.
+        self.select('task', package, variant='base')
+        self.tasks('root', package)
+        self.checks(package, 'package-scope')
+        proofs = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        gate = Gate(Routes(self.raw, self.bindings), self.s, proofs)
+        gate.check('pre')
+        self.assertEqual(set(proofs.used), {'check/' + package + '/package-scope',
+                                            'task/' + package})
+
+    def test_promotion_source_cycle_through_equivalent_request_unwinds(self):
+        promotion = self.roles['promotion']
+        # The selected source aliases to package. Its plugin condition adds
+        # extra, whose ordinary parent returns to promotion.
+        self.raw['equivalentRequests'] = {'source-alias': self.roles['package']}
+        self.raw['conditions'][promotion]['sourceAny'].extend(['source-alias', 'other'])
+        self.raw['dispatch'].append(dict(id='source-alias', requires=[]))
+        next(row for row in self.raw['dispatch'] if row['id'] == 'extra')[
+            'requires'] = [promotion]
+        next(row for row in self.raw['dispatch'] if row['id'] == promotion)[
+            'requires'] = ['root']
+        self.select('task', promotion, classes=['restart'], devices=[h('unit')],
+                    release=h('active'), source='source-alias', variant='plugin')
+        self.tasks('root', 'source-alias', 'extra', promotion)
+        tags = 'actual-matching-source fresh-confirmation scientific-decision verified-promotion'
+        self.device(promotion, tags)
+
+        proofs = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        gate = Gate(Routes(self.raw, self.bindings), self.s, proofs)
+        with self.assertRaisesRegex(Hold, 'missing or cyclic task'):
+            gate.check('pre')
+        self.assertEqual(gate.active, set())
+        self.assertEqual(gate.done, {'root': utc(WHEN)})
+        self.assertEqual(set(proofs.used), {'task/root'})
+
+        # A fresh selection choosing an independent source leaves that edge
+        # inactive and consumes exactly its task, promotion checks and task.
+        self.select('task', promotion, classes=['restart'], devices=[h('unit')],
+                    release=h('active'), source='other', variant='base')
+        self.tasks('root', 'other', promotion)
+        self.device(promotion, tags)
+        used = self.check()
+        expected = {'task/root', 'task/other', 'task/' + promotion} | {
+            'check/' + promotion + '/' + h('unit') + '/' + tag for tag in tags.split()
+        }
+        self.assertEqual(set(used), expected)
