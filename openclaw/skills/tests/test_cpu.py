@@ -687,6 +687,57 @@ class MainWatchdogTests(unittest.TestCase):
         self.assertEqual(wire.open_wire(raw), record)
         self.assert_watchdog_restored(calls, old)
 
+    def test_fragmented_output_is_one_complete_sealed_record(self):
+        class Fragmented(BytesIO):
+            def write(self, data):
+                return super().write(data[:7])
+
+        for args, source in ((['baseline'], BytesIO()),
+                             (['compare', '--candidate', 'cached'], BytesIO(CLITests.raw))):
+            with self.subTest(args=args):
+                output = Fragmented()
+                code, raw, err, calls, old = self.run_main(args, source, output)
+                record = wire.open_wire(raw)
+                self.assertEqual((code, err, raw.count(b'\n')), (0, b'', 1))
+                self.assertEqual(wire.seal(record), raw)
+                self.assert_watchdog_restored(calls, old)
+
+    def test_output_failures_stop_without_retry_and_restore_watchdog(self):
+        class Stalled(BytesIO):
+            def __init__(self, mode):
+                super().__init__(); self.mode = mode; self.writes = 0
+            def write(self, data):
+                self.writes += 1
+                if self.writes == 1:
+                    return super().write(data[:-1])
+                if self.mode == 'interrupt':
+                    raise KeyboardInterrupt('private write detail')
+                if self.mode == 'exception':
+                    raise OSError('private write detail')
+                if self.mode == 'flush':
+                    return super().write(data)
+                return 0
+            def flush(self):
+                if self.mode == 'flush':
+                    raise OSError('private flush detail')
+
+        for args in (['baseline'], ['compare', '--candidate', 'index']):
+            for mode in ('stall', 'interrupt', 'exception', 'flush'):
+                with self.subTest(args=args, mode=mode):
+                    output = Stalled(mode)
+                    source = BytesIO() if args == ['baseline'] else BytesIO(CLITests.raw)
+                    code, raw, err, calls, old = self.run_main(args, source, output)
+                    self.assertNotEqual(code, 0)
+                    self.assertEqual(raw.endswith(b'\n'), mode == 'flush')
+                    self.assertEqual(output.writes, 2)
+                    self.assertNotIn(b'private', err)
+                    error = json.loads(err)
+                    action = 'local_scan' if args == ['baseline'] else 'local_index'
+                    self.assertEqual((error['decision'], error['cleanup'], error['action'],
+                                      error['restoration']['status'], error['result'], error['grading']),
+                                     ('stop', 'released_no_persistence', action, 'match', None, None))
+                    self.assert_watchdog_restored(calls, old)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
