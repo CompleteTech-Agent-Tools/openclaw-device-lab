@@ -43,6 +43,9 @@ def prepare(base, space, mode, index, *, run, emit, deadline, build, state):
 
 def validate_route(header, records, events):
     route, plan = header['route'], header['plan']
+    require(type(route) is dict and set(route) == {
+        'selection', 'probes', 'device_index', 'initial_engine', 'engine_options'},
+        'routing_mismatch')
     base, space = dict(plan['base']), dict(plan['space'])
     if route['initial_engine'] is not None:
         base['engine'] = route['initial_engine']
@@ -57,7 +60,9 @@ def validate_route(header, records, events):
     for i, name in enumerate(check['probe_backends']):
         before, after = records[i * 2:i * 2 + 2]
         refused = route['probes'][name] == {'error': 'unsupported_visibility'}
-        require(before[0] == 'probe_begin' and
+        require(type(after[1]) is dict and set(after[1]) ==
+                {'backend', 'observation', 'elapsed_ns', 'started'} and
+                before[0] == 'probe_begin' and
                 canonical(before[1]) == canonical(dict(backend=name, device_index=index))
                 and after[0] == 'probe_end' and after[1]['backend'] == name
                 and canonical(after[1]['observation']) == canonical(route['probes'][name])

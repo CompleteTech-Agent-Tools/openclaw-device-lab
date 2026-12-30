@@ -67,6 +67,89 @@ class AdmissionTests(unittest.TestCase):
         self.assertNotIn(b'4,7', p.stdout + p.stderr)
         return p.stdout
 
+    def prepared_route(self, mode, engines, result_by_backend=None, index=1):
+        base = {'engine': 'dense', 'batch': 1}
+        space = {'engine': engines, 'batch': [1, 8]}
+        emitted = []
+        results = result_by_backend or {}
+
+        def run(request, timeout):
+            return copy.deepcopy(results[request['backend']])
+
+        initial, filtered, route = admission.prepare(
+            base, space, mode, index, run=run if result_by_backend is not None else None,
+            emit=lambda kind, data: emitted.append((kind, data)),
+            deadline=10**30, build='test-build', state={})
+        header = {'route': route, 'plan': {'base': initial, 'space': filtered}}
+        return header, emitted
+
+    @staticmethod
+    def good_probe(name):
+        return {'restored': True, 'elapsed_ns': 5, 'probe': {
+            'backend': name, 'device_key': 'a' * 64, 'free_bytes': 2**30,
+            'total_bytes': 2**31, 'reserve_bytes': 768 * 1024**2}}
+
+    def test_validate_route_accepts_prepare_record_shapes(self):
+        cases = [
+            self.prepared_route('cpu', ['dense', 'sparse'], index=None),
+            self.prepared_route('auto-cuda', ['dense', 'cuda-64'],
+                                {'cuda': self.good_probe('cuda')}),
+            self.prepared_route('auto-cuda', ['dense', 'cuda-64'],
+                                {'cuda': {'started': False,
+                                          'error': 'unsupported_visibility',
+                                          'elapsed_ns': 7}}),
+            self.prepared_route('auto', ['dense', 'cuda-64', 'rocm-64'], {
+                'cuda': self.good_probe('cuda'), 'rocm': {
+                    'restored': True, 'elapsed_ns': 9, 'probe': {
+                        'backend': 'rocm', 'device_key': 'b' * 64,
+                        'free_bytes': 2**30, 'total_bytes': 2**31,
+                        'reserve_bytes': 768 * 1024**2}}}),
+        ]
+        for header, records in cases:
+            with self.subTest(backends=header['route']['selection']['probe_backends']):
+                admission.validate_route(header, records, [])
+
+    def test_validate_route_rejects_each_extra_or_missing_probe_record_field(self):
+        probe = {'cuda': self.good_probe('cuda')}
+        header, records = self.prepared_route('auto-cuda', ['dense', 'cuda-64'], probe)
+        begin_fields = ('backend', 'device_index')
+        end_fields = ('backend', 'observation', 'elapsed_ns', 'started')
+        for kind, expected in (('probe_begin', begin_fields), ('probe_end', end_fields)):
+            for field in expected:
+                changed = copy.deepcopy(records)
+                record = next(data for name, data in changed if name == kind)
+                del record[field]
+                with self.subTest(kind=kind, operation='remove', field=field):
+                    with self.assertRaisesRegex(ValueError, '^probe_mismatch$'):
+                        admission.validate_route(header, changed, [])
+            changed = copy.deepcopy(records)
+            record = next(data for name, data in changed if name == kind)
+            injected = 'untrusted-diagnostic-marker'
+            record[injected] = 'attacker supplied detail'
+            with self.subTest(kind=kind, operation='add'):
+                with self.assertRaises(ValueError) as caught:
+                    admission.validate_route(header, changed, [])
+                self.assertEqual(str(caught.exception), 'probe_mismatch')
+                self.assertNotIn(injected, str(caught.exception))
+
+    def test_validate_route_rejects_each_extra_or_missing_route_field(self):
+        header, records = self.prepared_route('cpu', ['dense', 'sparse'], index=None)
+        route_fields = ('selection', 'probes', 'device_index', 'initial_engine',
+                        'engine_options')
+        for field in route_fields:
+            changed = copy.deepcopy(header)
+            del changed['route'][field]
+            with self.subTest(operation='remove', field=field):
+                with self.assertRaisesRegex(ValueError, '^routing_mismatch$'):
+                    admission.validate_route(changed, records, [])
+        changed = copy.deepcopy(header)
+        injected = 'untrusted-diagnostic-marker'
+        changed['route'][injected] = 'attacker supplied detail'
+        with self.assertRaises(ValueError) as caught:
+            admission.validate_route(changed, records, [])
+        self.assertEqual(str(caught.exception), 'routing_mismatch')
+        self.assertNotIn(injected, str(caught.exception))
+
     def test_detect_and_plan_never_initialize_gpu(self):
         self.kernels.write_text("raise AssertionError('imported during a passive plan')")
         detected = json.loads(self.invoke('detect'))
