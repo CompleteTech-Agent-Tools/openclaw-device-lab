@@ -492,6 +492,93 @@ class Checker(unittest.TestCase):
         del self.data['task/sample']
         self.held()
 
+    def test_reboot_retention_waits_for_prerequisites_and_boot_class(self):
+        retention = self.roles['retention']
+        promotion = self.roles['promotion']
+        devices = [h('unit'), h('second-unit')]
+        winner_tags = 'signed-winner verified-winner matching-readback'
+
+        def stamp(key, when):
+            self.add(key, issued=when)
+
+        def complete(boot_last=False, variant='reboot'):
+            self.select('task', retention, classes=['restart'], devices=devices,
+                        release=h('active'), source='sample', variant=variant)
+            # The retention task's ordinary source prerequisite is a complete
+            # promotion task, including its per-device evidence.
+            stamp('task/sample', '2001-01-01T00:00:00Z')
+            stamp('task/' + promotion, '2001-01-02T00:00:00Z' if boot_last else '2001-02-01T00:00:00Z')
+            for device in devices:
+                stamp('check/' + promotion + '/' + device + '/actual-matching-source', '2001-01-01T00:00:00Z')
+                stamp('check/' + promotion + '/' + device + '/fresh-confirmation', '2001-01-01T00:00:00Z')
+                stamp('check/' + promotion + '/' + device + '/scientific-decision', '2001-01-01T00:00:00Z')
+                stamp('check/' + promotion + '/' + device + '/verified-promotion', '2001-01-01T00:00:00Z')
+            # Both device treatment and boot-inverse receipts are present; the
+            # selected boot class can independently be the last prerequisite.
+            stamp('task/' + self.roles['operation'], '2001-01-03T00:00:00Z')
+            stamp('task/cold', '2001-02-01T00:00:00Z' if boot_last else '2001-01-04T00:00:00Z')
+            for device in devices:
+                for tag in SIMPLE['operation'].split():
+                    stamp('check/' + self.roles['operation'] + '/' + device + '/' + tag, '2001-01-02T00:00:00Z')
+                for tag in ('class-controls', 'actual-treatment', 'independent-readback',
+                            'recovery-reserve', 'operation-recheck', 'fresh-grant', 'fenced-lease', 'boot-inverse'):
+                    stamp('check/cold/' + device + '/' + tag, '2001-01-03T00:00:00Z')
+            cutoff = '2001-02-01T00:00:00Z'
+            for device in devices:
+                for tag in winner_tags.split():
+                    stamp('check/' + retention + '/' + device + '/' + tag, cutoff)
+            stamp('task/' + retention, '2001-02-02T00:00:00Z')
+            return cutoff
+
+        # Each winner receipt is independently checked at all three positions
+        # around the later prerequisite, with its catalog pin refreshed each time.
+        for boot_last in (False, True):
+            for tag in winner_tags.split():
+                for delta, should_hold in ((-1, True), (0, False), (1, False)):
+                    with self.subTest(boot_last=boot_last, tag=tag, delta=delta):
+                        cutoff = complete(boot_last=boot_last)
+                        # Keep these deliberately fixed UTC values so all other
+                        # selected prerequisites are earlier than this cutoff.
+                        adjacent = ('2001-01-31T23:59:59Z', '2001-02-01T00:00:00Z',
+                                    '2001-02-01T00:00:01Z')
+                        when = adjacent[delta + 1]
+                        for device in devices:
+                            stamp('check/' + retention + '/' + device + '/' + tag, when)
+                        if should_hold:
+                            self.held(reason='premature')
+                        else:
+                            self.check()
+
+        # Per-device checks are siblings: receipt arrival order has no effect.
+        for order in (devices, list(reversed(devices))):
+            with self.subTest(order=order):
+                complete(boot_last=True)
+                # Rebuild the per-device siblings in the requested arrival
+                # order while retaining the already complete prerequisites.
+                for device in devices:
+                    for tag in winner_tags.split():
+                        key = 'check/' + retention + '/' + device + '/' + tag
+                        del self.data[key]
+                        del self.catalog['receipts'][key]
+                for device in order:
+                    for tag in winner_tags.split():
+                        stamp('check/' + retention + '/' + device + '/' + tag,
+                              '2001-02-01T00:00:00Z')
+                self.check()
+                # Move second device readback beyond the accepted task. Its
+                # receipt is re-pinned, so the hold is solely its timestamp.
+                key = 'check/' + retention + '/' + order[1] + '/matching-readback'
+                stamp(key, '2001-02-03T00:00:00Z')
+                self.held(reason='premature')
+                stamp('task/' + retention, '2001-02-04T00:00:00Z')
+                self.check()
+
+        # Base retention uses the ordinary source prerequisite and does not
+        # wait for a reboot class receipt.
+        complete(boot_last=False, variant='base')
+        self.add('task/cold', issued='2001-03-01T00:00:00Z')
+        self.check()
+
     def test_combination_needs_distinct_actual_classes(self):
         self.live(self.roles['combine'], ['speed'])
         self.held(reason='distinct')
