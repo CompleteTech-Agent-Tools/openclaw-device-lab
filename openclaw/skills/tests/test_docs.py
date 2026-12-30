@@ -93,32 +93,57 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertEqual(len(blocks), 1)
         example = json.loads(blocks[0])
         intended = example["intended"]
-        self.assertEqual(set(intended), {"identity", "started_at"})
+        evidence_fields = {
+            "identity", "started_at", "start_precision", "time_basis",
+            "instance_evidence", "start_evidence",
+        }
+        self.assertEqual(set(intended), evidence_fields)
         self.assertTrue(intended["identity"].startswith("<synthetic-"))
         self.assertTrue(intended["started_at"].startswith("<synthetic-"))
+        self.assertEqual(intended["start_precision"], "<synthetic-minute-only>")
+        self.assertTrue(intended["time_basis"].startswith("<synthetic-verified"))
+        self.assertTrue(intended["instance_evidence"].startswith("<synthetic-"))
+        self.assertTrue(intended["start_evidence"].startswith("<synthetic-"))
 
         cases = example["cases"]
         expected_cases = {
             "normal_completion", "busy_interruption", "apparent_replacement"
         }
         self.assertEqual(set(cases), expected_cases)
-        for field in ("identity", "started_at"):
+        evidence_matches = (
+            "identity", "instance_evidence", "start_evidence", "time_basis"
+        )
+        for field in evidence_matches:
             self.assertEqual(cases["normal_completion"]["idle_evidence"][field], intended[field])
             self.assertEqual(cases["normal_completion"]["stopped_evidence"][field], intended[field])
             self.assertEqual(cases["busy_interruption"]["idle_evidence"][field], intended[field])
+        for observation in (
+            cases["normal_completion"]["idle_evidence"],
+            cases["normal_completion"]["stopped_evidence"],
+        ):
+            self.assertTrue(observation["start_precision"].startswith("<synthetic-sufficient"))
+            self.assertEqual(observation["started_at"], intended["started_at"])
 
         replacement = cases["apparent_replacement"]
         self.assertEqual(replacement["idle_evidence"]["identity"], intended["identity"])
         self.assertEqual(replacement["idle_evidence"]["started_at"], intended["started_at"])
         observed_instance = replacement["observed_instance"]
         self.assertEqual(observed_instance["identity"], intended["identity"])
-        self.assertNotEqual(observed_instance["started_at"], intended["started_at"])
-        self.assertTrue(observed_instance["started_at"].startswith("<synthetic-"))
+        self.assertEqual(observed_instance["started_at"], intended["started_at"])
+        self.assertNotEqual(observed_instance["instance_evidence"], intended["instance_evidence"])
+        self.assertNotEqual(observed_instance["start_evidence"], intended["start_evidence"])
+        self.assertEqual(observed_instance["time_basis"], intended["time_basis"])
+        self.assertTrue(observed_instance["start_precision"].startswith("<synthetic-sufficient"))
 
         outcomes = example["outcomes"]
         self.assertEqual(set(outcomes), expected_cases)
         self.assertIn("idle", outcomes["normal_completion"])
         self.assertIn("stopped", outcomes["normal_completion"])
+        self.assertIn("instance evidence", outcomes["normal_completion"])
+        self.assertIn("start evidence", outcomes["normal_completion"])
+        self.assertIn("known time basis", outcomes["normal_completion"])
+        self.assertIn("sufficient precision", outcomes["normal_completion"])
+        self.assertIn("label and minute alone are insufficient", outcomes["normal_completion"])
         self.assertIn("hold", outcomes["busy_interruption"])
         self.assertIn("reconciles", outcomes["busy_interruption"])
         self.assertIn("do not act", outcomes["apparent_replacement"])
@@ -135,6 +160,13 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertIn("Keep pinned", normalized_section)
         self.assertIn("Preserve pre-existing operator data", normalized_section)
         self.assertIn("preserve the unresolved evidence privately", normalized_section)
+        self.assertIn("label and minute alone are insufficient", normalized_section)
+        self.assertIn("do not claim verified shutdown", normalized_section)
+        procedure = models.split("### Review local operation before any prompt", 1)[1].split("\n### ", 1)[0]
+        self.assertIn("independent instance evidence", procedure)
+        self.assertIn("independent start evidence", procedure)
+        self.assertIn("known time basis", procedure)
+        self.assertIn("enough precision", procedure)
 
     def test_worked_offline_service_comparison_is_self_consistent(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
