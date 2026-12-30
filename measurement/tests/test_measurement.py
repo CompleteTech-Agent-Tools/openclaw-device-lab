@@ -279,6 +279,81 @@ class RecoveryTests(Synthetic):
         self.assertTrue(f.row()['recovered_abort'])
         self.assertEqual(f.view(f.review())['confirmed_frontier'], [])
 
+    def test_unknown_pre_snapshot_recovery_requires_independent_abort(self):
+        f = self.new()
+
+        def conflicting_lease(suffix):
+            mid = 'm-conflict-' + suffix
+            previous = None
+            for number, (kind, data) in enumerate((
+                    ('before', context()),
+                    ('decision', decision('measure_once')),
+                    ('authority', {'status': 'granted', 'proof': h('grant')})), 1):
+                event = f.event(kind, data, event_id=f'e-conflict-{suffix}-{number}',
+                                measurement_id=mid, cause=previous,
+                                clock_id='synthetic-conflict-clock',
+                                monotonic_ns=number * 1_000_000_000)
+                previous = f.j.append(event)
+            lease = f.event('lease', {'lease_id': 'l-conflict-' + suffix,
+                                      'target_id': 'synthetic-target',
+                                      'boot_id': 'synthetic-boot', 'fence': 90,
+                                      'proof': h('lease')},
+                            event_id='e-conflict-' + suffix + '-lease',
+                            measurement_id=mid, cause=previous,
+                            clock_id='synthetic-conflict-clock',
+                            monotonic_ns=4_000_000_000)
+            tip = f.j.verify()
+            with self.assertRaisesRegex(Invalid, 'unreconciled lease'):
+                f.j.append(lease)
+            self.assertEqual(f.j.verify(), tip)
+
+        f.begin()
+        f.request()
+        f.lease()
+        f.send('after', empty())
+        f.restore('unknown')
+        self.assertEqual(f.row()['stage'], 'quarantined')
+
+        f.j = Journal(f.base, f.realm)
+        conflicting_lease('quarantined')
+        tip = f.j.verify()
+        recovery = {'clearance': h('clearance'), 'readback': None, 'proof': h('restore')}
+        invalid_recoveries = (
+            {**recovery, 'readback': h('fabricated-entry')},
+            {**recovery, 'clearance': None},
+        )
+        for data in invalid_recoveries:
+            with self.subTest(recovery=data), self.assertRaises(Invalid):
+                f.send('recovery', data)
+            self.assertEqual(f.j.verify(), tip)
+        with self.assertRaises(Invalid):
+            f.send('recovery', recovery, producer='synthetic-controller')
+        self.assertEqual(f.j.verify(), tip)
+        with self.assertRaises(Invalid):
+            f.close('stop')
+        self.assertEqual(f.j.verify(), tip)
+
+        f.send('recovery', recovery)
+        recovered_tip = f.j.verify()
+        conflicting_lease('recovered')
+        recovered_tip = f.j.verify()
+        with self.assertRaises(Invalid):
+            f.close('next_candidate')
+        self.assertEqual(f.j.verify(), recovered_tip)
+        f.close('reject')
+
+        f.begin()
+        f.request()
+        f.lease()
+        row = f.row()
+        self.assertEqual(row['stage'], 'leased')
+        first = json.loads(Journal(f.base, f.realm).project())['history'][0]
+        self.assertTrue(first['recovered_abort'])
+        self.assertIsNone(first['occupied_ns'])
+        self.assertIsNone(first['peak_bytes'])
+        self.assertIsNone(first['grade'])
+        self.assertEqual(json.loads(Journal(f.base, f.realm).project())['confirmed_frontier'], [])
+
     def test_next_candidate_new_arm_fence_and_job(self):
         f = self.new()
         f.dispatch()
