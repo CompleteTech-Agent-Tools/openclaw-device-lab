@@ -164,6 +164,19 @@ def _effective_cases(model, groups, split, context):
     return selected, vocab
 
 
+def _validate_effective_options(model, config):
+    """Recheck live llama.cpp option readbacks at each scoring boundary."""
+    mp, cp = model.model_params, model.context_params
+    _need(_readback_integer(model.n_ctx(), config['n_ctx'])
+          and _readback_integer(model.n_batch, config['n_batch'])
+          and _readback_integer(cp.n_ctx, config['n_ctx'])
+          and _readback_integer(cp.n_batch, config['n_batch'])
+          and _readback_integer(cp.n_threads, config['n_threads'])
+          and _readback_integer(cp.n_threads_batch, config['n_threads'])
+          and _readback_integer(mp.n_gpu_layers, 0)
+          and _readback_mmap(mp.use_mmap, config['use_mmap']), 'unsupported_options')
+
+
 def measure(manifest, config, split, seed):
     variants = _validate(manifest)
     base, space = manifest['base'], manifest['space']
@@ -204,22 +217,17 @@ def measure(manifest, config, split, seed):
                     'general.file_type': str(variant['file_type'])}
         _need(type(md) is dict and all(md.get(k) == v for k, v in expected.items()), 'metadata_mismatch')
         _need(md.get('split.count', '1') == '1', 'unsupported_artifact')
-        mp, cp = model.model_params, model.context_params
-        _need(_readback_integer(model.n_ctx(), config['n_ctx'])
-              and _readback_integer(model.n_batch, config['n_batch'])
-              and _readback_integer(cp.n_ctx, config['n_ctx'])
-              and _readback_integer(cp.n_batch, config['n_batch'])
-              and _readback_integer(cp.n_threads, config['n_threads'])
-              and _readback_integer(cp.n_threads_batch, config['n_threads'])
-              and _readback_integer(mp.n_gpu_layers, 0)
-              and _readback_mmap(mp.use_mmap, config['use_mmap']), 'unsupported_options')
+        _validate_effective_options(model, config)
         data, vocab = _effective_cases(model, manifest['cases'], split, config['n_ctx'])
+        _validate_effective_options(model, config)
         case_digest = hashlib.sha256(json.dumps(data, separators=(',', ':')).encode('ascii')).hexdigest()
         correct = 0
         for tokens, expected_token in data:
             model.reset()
+            _validate_effective_options(model, config)
             _need(_readback_integer(model.n_tokens, 0), 'unsupported_options')
             model.eval(list(tokens))
+            _validate_effective_options(model, config)
             _need(_readback_integer(model.n_tokens, len(tokens)), 'unsupported_options')
             scores = model.scores[len(tokens) - 1]
             _need(not isinstance(scores, (str, bytes, bytearray, Mapping)), 'unsupported_options')
