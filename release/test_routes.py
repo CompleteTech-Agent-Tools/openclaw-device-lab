@@ -892,3 +892,95 @@ class Checker(unittest.TestCase):
             'check/' + promotion + '/' + h('unit') + '/' + tag for tag in tags.split()
         }
         self.assertEqual(set(used), expected)
+
+    def test_promotion_source_receipt_is_the_per_device_cutoff(self):
+        promotion = self.roles['promotion']
+        tags = 'actual-matching-source fresh-confirmation scientific-decision verified-promotion'
+        cutoff = '2001-02-10T00:00:00Z'
+        final = '2001-02-11T00:00:00Z'
+        devices = [h('unit'), h('second-unit')]
+
+        # Every catalog alternative is exercised with a claim class that is
+        # already declared for the synthetic route. Each selection gets fresh
+        # bindings and receipt pins through select/add.
+        for source, classes in (('sample', ['restart']), ('hot', ['speed']),
+                                ('cold', ['restart'])):
+            with self.subTest(source=source):
+                self.select('task', promotion, classes=classes, devices=devices,
+                            release=h('active'), source=source)
+                self.tasks('sample', 'hot', 'cold', promotion)
+                self.tasks(self.roles['operation'])
+                for device in devices:
+                    self.checks(self.roles['operation'] + '/' + device,
+                                SIMPLE['operation'])
+                if source in ('hot', 'cold'):
+                    self.treatment(source)
+                    if source == 'cold':
+                        self.device('cold', 'boot-inverse')
+                    source_tags = ('class-controls actual-treatment independent-readback '
+                                   'recovery-reserve operation-recheck fresh-grant fenced-lease' +
+                                   (' boot-inverse' if source == 'cold' else '')).split()
+                    for device in devices:
+                        for tag in source_tags:
+                            self.add('check/' + source + '/' + device + '/' + tag,
+                                     issued=cutoff)
+                self.add('task/' + self.roles['operation'], issued='2001-02-01T00:00:00Z')
+                self.add('task/' + source, issued=cutoff)
+                self.add('task/' + promotion, issued=final)
+                # A much later unselected source is present and pinned. It must
+                # neither stand in for the chosen source nor move its cutoff.
+                other = next(x for x in ('sample', 'hot', 'cold') if x != source)
+                self.add('task/' + other, issued='2001-02-12T00:00:00Z')
+                for device in devices:
+                    for tag in tags.split():
+                        self.add('check/' + promotion + '/' + device + '/' + tag,
+                                 issued=cutoff)
+                used = self.check()
+                expected = {'task/' + source, 'task/' + promotion} | {
+                    'check/' + promotion + '/' + d + '/' + tag
+                    for d in devices for tag in tags.split()
+                }
+                if source in ('hot', 'cold'):
+                    expected.add('task/' + self.roles['operation'])
+                    expected |= {'check/' + self.roles['operation'] + '/' + d + '/' + tag
+                                 for d in devices for tag in SIMPLE['operation'].split()}
+                    expected |= {'check/' + source + '/' + d + '/' + tag
+                                 for d in devices for tag in
+                                 ('class-controls actual-treatment independent-readback '
+                                  'recovery-reserve operation-recheck fresh-grant fenced-lease' +
+                                  (' boot-inverse' if source == 'cold' else '')).split()}
+                self.assertEqual(set(used), expected)
+                # Every promotion check on every device must meet the selected
+                # source acceptance cutoff. Equality passes; one tick early holds.
+                for device in devices:
+                    for tag in tags.split():
+                        key = 'check/' + promotion + '/' + device + '/' + tag
+                        self.add(key, issued='2001-02-09T23:59:59Z')
+                        self.held(reason='premature')
+                        self.add(key, issued=cutoff)
+                        self.check()
+
+        # A selected source's task receipt is required even when another
+        # declared source has complete, later evidence. Re-pin under this
+        # selection, but leave the chosen source absent.
+        self.select('task', promotion, classes=['speed', 'restart'], devices=devices,
+                    release=h('active'), source='sample')
+        self.tasks('hot', 'cold', promotion)
+        self.tasks(self.roles['operation'])
+        self.treatment('hot')
+        self.treatment('cold')
+        self.device('cold', 'boot-inverse')
+        self.add('task/hot', issued='2001-02-12T00:00:00Z')
+        self.add('task/cold', issued='2001-02-12T00:00:00Z')
+        self.add('task/' + promotion, issued=final)
+        for device in devices:
+            for tag in tags.split():
+                self.add('check/' + promotion + '/' + device + '/' + tag, issued=final)
+        self.held(reason='missing or unverified receipt')
+
+        # With the selected source present, one tick before its acceptance is
+        # too early on either device, even though the promotion task is later.
+        self.add('task/sample', issued=cutoff)
+        first_check = 'check/' + promotion + '/' + devices[0] + '/actual-matching-source'
+        self.add(first_check, issued='2001-02-09T23:59:59Z')
+        self.held(reason='premature')
