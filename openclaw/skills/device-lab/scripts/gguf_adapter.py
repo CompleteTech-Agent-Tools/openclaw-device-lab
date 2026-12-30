@@ -160,7 +160,7 @@ def _effective_cases(model, groups, split, context):
             _need(sequence not in seen, 'duplicate_token_sequence')
             seen.add(sequence)
             if group == split:
-                selected.append((ids, case['expected_token']))
+                selected.append((sequence, case['expected_token']))
     return selected, vocab
 
 
@@ -219,7 +219,7 @@ def measure(manifest, config, split, seed):
         for tokens, expected_token in data:
             model.reset()
             _need(_readback_integer(model.n_tokens, 0), 'unsupported_options')
-            model.eval(tokens)
+            model.eval(list(tokens))
             _need(_readback_integer(model.n_tokens, len(tokens)), 'unsupported_options')
             scores = model.scores[len(tokens) - 1]
             _need(not isinstance(scores, (str, bytes, bytearray, Mapping)), 'unsupported_options')
