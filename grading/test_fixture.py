@@ -514,6 +514,90 @@ class FixtureTests(unittest.TestCase):
         self.journal = Journal(self.base, 'fixture')
         self.journal.verify(expected_tip=tip)
 
+    def test_record_close_io_failures_leave_durable_unresolved_prefix(self):
+        """A close failure consumes the slot and never releases the paired lease."""
+        from unittest.mock import patch
+
+        def fresh(label):
+            root = self.base / label
+            root.mkdir()
+            return root, Journal.create(root, 'fixture')
+
+        def fail_close(label, target, split='development'):
+            root, journal = fresh(label)
+            original_append, original_put = journal.append, journal.put_raw
+
+            def append(event):
+                if event['kind'] == target:
+                    raise OSError('synthetic journal append failure')
+                return original_append(event)
+
+            def put_raw(blob):
+                if target == 'capture' and b'"synthetic":"observations"' in blob:
+                    raise OSError('synthetic capture persistence failure')
+                return original_put(blob)
+
+            with patch.object(journal, 'append', side_effect=append), \
+                    patch.object(journal, 'put_raw', side_effect=put_raw):
+                host = Fixture(journal, split=split)
+                tick = 0
+                for _ in range(15):
+                    data = scripted(host.prompt(), tick)
+                    tick = data['span'].end_ns
+                    host.record(**data)
+                data = scripted(host.prompt(), tick)
+                with self.assertRaisesRegex(OSError, 'synthetic .* failure'):
+                    host.record(**data)
+                for call in (host.prompt, host.report):
+                    with self.assertRaises(RuntimeError):
+                        call()
+                with self.assertRaises(RuntimeError):
+                    host.record(**data)
+
+            reopened = Journal(root, 'fixture')
+            reopened.verify(expected_tip=journal.verify())
+            view = json.loads(reopened.project())
+            self.assertEqual(len(view['history']), 1)
+            stage = {'capture': 'dispatched', 'after': 'dispatched',
+                     'restoration': 'restore_due', 'grade': 'assess'}[target]
+            self.assertEqual(view['history'][0]['stage'], stage)
+            self.assertIsNone(view['history'][0]['next_decision'])
+            kinds = [r['event']['kind'] for r in reopened.records()]
+            prefix_end = {'capture': 'action', 'after': 'action',
+                          'restoration': 'after', 'grade': 'restoration'}[target]
+            self.assertEqual(kinds[-1], prefix_end)
+            self.assertNotIn('grade', kinds)
+            if target == 'restoration':
+                self.assertIn('after', kinds)
+            if target == 'grade':
+                self.assertIn('restoration', kinds)
+            with self.assertRaises(PermissionError):
+                Fixture(reopened, split=split)
+            return [r['event']['kind'] for r in reopened.records()]
+
+        for label, target in (('capture-failure', 'capture'), ('after-failure', 'after'),
+                              ('restoration-failure', 'restoration'), ('grade-failure', 'grade')):
+            with self.subTest(point=target):
+                fail_close(label, target)
+
+        # The same scripted first observation closes normally when storage works.
+        root, journal = fresh('successful-control')
+        host = Fixture(journal)
+        tick = 0
+        for _ in range(32):
+            data = scripted(host.prompt(), tick)
+            tick = data['span'].end_ns
+            host.record(**data)
+        kinds = [r['event']['kind'] for r in journal.records()]
+        self.assertEqual(kinds[-4:], ['after', 'restoration', 'grade', 'next_decision'])
+        journal.verify()
+
+        # Confirmation is spent by its durable before record even if close IO fails.
+        fail_close('confirmation-failure', 'restoration', split='confirmation')
+        reopened = Journal(self.base / 'confirmation-failure', 'fixture')
+        with self.assertRaises(PermissionError):
+            Fixture(reopened, split='confirmation', run=9)
+
     def test_budget_history_across_runs_reopens_and_repeat_exports(self):
         first = Fixture(self.journal, run=12)
         tick = 0
