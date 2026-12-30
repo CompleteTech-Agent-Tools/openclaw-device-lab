@@ -289,6 +289,11 @@ class AdmissionTests(unittest.TestCase):
             bad = dict(valid, **{field: value})
             with self.subTest(field=field), self.assertRaises(ValueError):
                 admission.validate_dispatch(config, bad, 5)
+        one_dispatch = self.linear_proof(total=3, batch=3,
+                                         free=768 * 1024**2,
+                                         workspace=200 * 1024**2)
+        with self.assertRaises(ValueError):
+            admission.validate_dispatch(config, one_dispatch, 3)
 
     def test_route_rejects_wrong_positive_kernel_count(self):
         trace = self.invoke('baseline', '--backend', 'cuda', '--device-index', '1')

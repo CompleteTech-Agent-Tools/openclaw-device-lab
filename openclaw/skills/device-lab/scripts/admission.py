@@ -118,5 +118,6 @@ def validate_dispatch(config, details, total):
                 details['kernel_synchronized'] is True and
                 details['kernel_parity_verified'] is True and accounting and
                 reserve >= 768 * 1024 * 1024 and free >= reserve and
-                total_bytes >= free and workspace <= total_bytes - reserve,
+                total_bytes >= free and workspace <= total_bytes - reserve and
+                (details['kernel_dispatches'] != 1 or free >= reserve + workspace),
                 'missing_dispatch')
