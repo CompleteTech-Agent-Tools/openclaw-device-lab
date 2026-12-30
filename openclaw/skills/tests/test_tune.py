@@ -133,6 +133,11 @@ class InstalledTuning(unittest.TestCase):
         # The writer's header verifies successfully as historical evidence.
         self.assertEqual(json.loads(self.invoke('verify', data=raw))['status'], 'replayed')
 
+        # datetime.isoformat() omits fractional seconds when microseconds are zero.
+        evidence, tip = rechained(lambda h: h.__setitem__('utc', '2026-12-30T12:00:00+00:00'))
+        replay = json.loads(self.invoke('verify', '--tip', tip, data=evidence))
+        self.assertEqual(replay['status'], 'replayed')
+
         mutations = [
             lambda h: h.pop('controls'),
             lambda h: h.pop('masks_sha256'),

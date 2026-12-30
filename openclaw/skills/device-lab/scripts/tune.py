@@ -192,7 +192,7 @@ def validate_campaign_header(header):
             'invalid_python_version')
     stamp = header['utc']
     require(type(stamp) is str and
-            re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+00:00', stamp),
+            re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{6})?\+00:00', stamp),
             'invalid_utc')
     try:
         parsed = datetime.fromisoformat(stamp)
