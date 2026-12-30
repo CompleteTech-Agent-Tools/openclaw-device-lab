@@ -175,6 +175,62 @@ class InstalledTuning(unittest.TestCase):
                 self.assertNotIn(b'injected text', output)
                 self.assertEqual(output, b'')
 
+    def test_onnx_workload_axis_bounds_are_checked_offline(self):
+        # Exercise the validator replay calls directly with a synthetic header;
+        # no manifest or model artifact is opened by this path.
+        code = r'''
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import tune, admission
+h = json.load(sys.stdin)
+try:
+    admission.validate_route(h, [], [])
+    tune.validate_workload(h)
+except Exception as exc:
+    raise SystemExit(2)
+'''
+
+        def header(models, contexts):
+            space = {
+                'engine': ['onnxruntime'], 'model': models, 'context': contexts,
+                'padding': ['context'], 'memory': ['default'],
+                'affinity': [None], 'scheduler': ['other'],
+                'nice_delta': [0], 'address_mib': [0],
+            }
+            base = {key: values[0] for key, values in space.items()}
+            base.update(affinity=None, scheduler='other', nice_delta=0, address_mib=0)
+            selection = {'mode': 'cpu', 'provisional': False,
+                         'selected_baseline_backend': 'cpu',
+                         'permitted_backends': ['cpu'], 'reasons': {},
+                         'probe_backends': []}
+            return {
+                'workload': 'device-lab/onnx-classifier/1',
+                'plan': {'base': base, 'space': space},
+                'route': {'selection': selection, 'probes': {}, 'device_index': None,
+                          'initial_engine': 'onnxruntime',
+                          'engine_options': ['onnxruntime']},
+                'manifest_sha256': 'a' * 64, 'binding': 'b' * 64,
+                'runtimes': {'numpy': None, 'onnx': None, 'onnxruntime': None},
+                'missing_confirmations': [],
+            }
+
+        def validate(value, accepted):
+            result = subprocess.run(
+                [sys.executable, '-IB', '-c', code, str(self.script.parent)],
+                input=json.dumps(value).encode(), cwd=self.root,
+                capture_output=True, timeout=30,
+                env={'HOME': str(self.root), 'PATH': '/usr/bin:/bin'})
+            self.assertEqual(result.returncode, 0 if accepted else 2,
+                             result.stderr.decode(errors='replace') +
+                             result.stdout.decode(errors='replace'))
+
+        validate(header(['alpha'], [8]), True)
+        validate(header(['alpha', 'beta'], list(range(1, 17))), True)
+        # The added choice need not have appeared in any trial: shape validity
+        # applies to the complete searched axis, not just observed candidates.
+        validate(header(['alpha', 'beta', 'gamma'], [8]), False)
+        validate(header(['alpha'], list(range(1, 18))), False)
+
     def test_prior_schema_completed_streams_are_safe_holds(self):
         source = list(map(json.loads, self.invoke('baseline').splitlines()))
         sentinel = 'unchecked-archive-sentinel-7b21'
