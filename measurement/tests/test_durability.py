@@ -852,6 +852,97 @@ class DurabilityTests(Synthetic):
         self.assertEqual(Journal(f.base, f.realm).append(event), first)
         self.assertEqual(files(f.path), snapshot)
 
+    def test_zero_progress_after_prefix_at_each_write_boundary(self):
+        real_write = os.write
+
+        def exercise(stage):
+            f = self.new()
+            event = f.event('before', context())
+            old_head = f.j.verify()
+            expected_records = f.j.records()
+            blob = b'synthetic:zero-progress-raw'
+            old_tip = (f.path / 'tip.json').read_bytes()
+            raw_next = f.path / 'raw' / '.next'
+            log = f.path / 'events.jsonl'
+            root_next = f.path / '.next'
+            calls = 0
+            generations = {}
+
+            def stalled(fd, data):
+                nonlocal calls
+                st = os.fstat(fd)
+                if stage == 'raw':
+                    target = raw_next.exists() and os.path.samestat(st, raw_next.stat())
+                elif stage == 'append':
+                    target = os.path.samestat(st, log.stat())
+                else:
+                    target = root_next.exists() and os.path.samestat(st, root_next.stat())
+                if not target:
+                    return real_write(fd, data)
+                key = (st.st_dev, st.st_ino)
+                if key not in generations:
+                    generations[key] = len(generations) + 1
+                wanted = 2 if stage == 'final-checkpoint' else 1
+                if stage in ('prepare-tip', 'final-checkpoint') and generations[key] != wanted:
+                    return real_write(fd, data)
+                calls += 1
+                if calls == 1:
+                    return real_write(fd, data[:7])
+                if calls == 2:
+                    return 0
+                raise AssertionError('write retried after no progress')
+
+            with patch.object(os, 'write', stalled), self.assertRaisesRegex(OSError, 'no write progress'):
+                if stage == 'raw':
+                    f.j.put_raw(blob)
+                else:
+                    f.j.append(event)
+            self.assertEqual(calls, 2)
+            cold = Journal(f.base, f.realm)
+            if stage == 'raw':
+                key = sha256(blob).hexdigest()
+                self.assertFalse((f.path / 'raw' / key).exists())
+                self.assertEqual((f.path / 'raw' / '.next').read_bytes(), blob[:7])
+                self.assertEqual(cold.verify(), old_head)
+                self.assertEqual(cold.put_raw(blob), key)
+                self.assertEqual((f.path / 'raw' / key).read_bytes(), blob)
+                self.assertEqual(cold.verify(), old_head)
+                return
+
+            if stage == 'prepare-tip':
+                self.assertEqual((f.path / '.next').read_bytes(), b'{"body"')
+                self.assertEqual((f.path / 'tip.json').read_bytes(), old_tip)
+                self.assertEqual(cold.verify(), old_head)
+                self.assertEqual(cold.records(), ())
+                self.assertEqual((f.path / 'events.jsonl').read_bytes(), b'')
+                self.assertEqual(cold.append(event), cold.append(event))
+            else:
+                for read in (cold.verify, cold.records, cold.project):
+                    with self.assertRaises(Interrupted):
+                        read()
+                prepared = json.loads((f.path / 'tip.json').read_bytes())['body']['pending']
+                line = canonical(prepared) + b'\n'
+                tail = log.read_bytes()
+                self.assertTrue(line.startswith(tail))
+                before_recovery = len(tail)
+                recovered = cold.recover()
+                recovered_log = log.read_bytes()
+                self.assertEqual(recovered_log, tail + line[len(tail):])
+                self.assertEqual(len(recovered_log) - before_recovery, len(line) - len(tail))
+                if stage == 'final-checkpoint':
+                    self.assertEqual(tail, line)
+                    self.assertEqual(len(recovered_log) - before_recovery, 0)
+                self.assertEqual(len(cold.records()), len(expected_records) + 1)
+                self.assertEqual(cold.records()[:-1], expected_records)
+                self.assertEqual(cold.append(event), recovered)
+                self.assertEqual(len(cold.records()), 1)
+                self.assertEqual(cold.records()[0]['event'], event)
+                self.assertEqual(cold.verify(expected_tip=recovered), recovered)
+
+        for stage in ('raw', 'prepare-tip', 'append', 'final-checkpoint'):
+            with self.subTest(stage=stage):
+                exercise(stage)
+
     def test_append_requires_raw_directory_sync_before_prepare(self):
         f = self.new()
         f.begin()
