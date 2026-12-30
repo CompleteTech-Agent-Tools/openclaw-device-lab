@@ -540,6 +540,86 @@ class SearchTests(unittest.TestCase):
         altered['coverage']['engine']['attempted'] = [1]
         self.assertFalse(verify_report(altered))
 
+    def test_callbacks_and_reused_runner_data_cannot_change_search_report(self):
+        def clean_runner(config, split, seed, timeout):
+            original_x = config['x']
+            config['x'] = 999
+            return dict(elapsed_ns=80 if original_x == 3 else 100,
+                        correct=3 if original_x == 2 else 4, total=4,
+                        peak_bytes=100, effective={'x': original_x},
+                        case_digest=hashlib.sha256(split.encode()).hexdigest(),
+                        restored=True, details={'seen': original_x})
+
+        for strategy in ('classic', 'coverage'):
+            with self.subTest(strategy=strategy):
+                expected = search({'x': 1}, {'x': [1, 2, 3]}, clean_runner,
+                                  strategy=strategy, clock=Ticks(), max_trials=2)
+                shared_details = {'seen': None}
+                shared_result = {}
+                prior_refs = []
+
+                def reused_runner(config, split, seed, timeout):
+                    original_x = config['x']
+                    config['x'] = 999
+                    if prior_refs:
+                        prior_refs[-1]['details']['seen'] = 'later mutation'
+                        prior_refs[-1]['elapsed_ns'] = 7
+                    shared_details['seen'] = original_x
+                    shared_result.clear()
+                    shared_result.update(
+                        elapsed_ns=80 if original_x == 3 else 100,
+                        correct=3 if original_x == 2 else 4, total=4,
+                        peak_bytes=100, effective={'x': original_x},
+                        case_digest=hashlib.sha256(split.encode()).hexdigest(),
+                        restored=True, details=shared_details)
+                    prior_refs.append(shared_result)
+                    return shared_result
+
+                caller_space = {'x': [1, 2, 3]}
+                callback_refs = []
+
+                def observe(event):
+                    callback_refs.append(event)
+                    if event['kind'] == 'before':
+                        event['config']['x'] = 700
+                        caller_space['x'][:] = [1]
+                    elif event['kind'] == 'after' and event['result'] is not None:
+                        event['result']['details']['seen'] = 'callback mutation'
+                        event['result']['elapsed_ns'] = 2
+                    elif event['kind'] == 'decision':
+                        event['incumbent']['x'] = 800
+
+                actual = search({'x': 1}, caller_space, reused_runner,
+                                strategy=strategy, clock=Ticks(), on_event=observe,
+                                max_trials=2)
+                self.assertEqual(actual, expected)
+                self.assertEqual(actual['incumbent'], {'x': 3})
+                self.assertEqual([trial['reason'] for trial in actual['trials']],
+                                 ['quality_failed', 'confirmed_gain'])
+                self.assertEqual([trial['candidate'] for trial in actual['trials']],
+                                 [{'x': 2}, {'x': 3}])
+                self.assertEqual([sample['result']['effective']['x']
+                                  for sample in actual['trials'][0]['samples']],
+                                 [1, 2])
+                if strategy == 'coverage':
+                    self.assertEqual(actual['coverage']['x']['attempted'], [2, 3])
+                self.assertEqual([event['kind'] for event in actual['events']],
+                                 [event['kind'] for event in expected['events']])
+                self.assertTrue(verify_report(actual))
+
+                for event in callback_refs:
+                    if event['kind'] == 'before':
+                        event['config']['x'] = 901
+                    elif event['kind'] == 'after' and event['result'] is not None:
+                        event['result']['details']['seen'] = 'retained mutation'
+                    elif event['kind'] == 'decision':
+                        event['incumbent']['x'] = 902
+                for result in prior_refs:
+                    result['elapsed_ns'] = 3
+                    result['details']['seen'] = 'runner retained mutation'
+                self.assertEqual(actual, expected)
+                self.assertTrue(verify_report(actual))
+
     def test_run_one_and_unversioned_none_reports_keep_result_based_coverage(self):
         base = {'engine': 0, 'memory': 0}
         space = {'engine': [0, 1], 'memory': [0, 1]}
