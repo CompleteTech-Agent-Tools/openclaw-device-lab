@@ -4,6 +4,7 @@ import io
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -16,7 +17,7 @@ from unittest.mock import patch
 
 import control
 import evidence
-from common import Hold, decode, encode, now, save, sha
+from common import Hold, decode, encode, load, now, save, sha
 from control import BRANCH, HOOKS, Repo, checked_paths, message, scan
 
 
@@ -194,6 +195,97 @@ class Content(unittest.TestCase):
         for bad in (b'', b'update', b'fix: ', b'feat: title\nbody', b'feat: ' + b'x' * 80):
             with self.assertRaises(Hold):
                 message(bad)
+
+
+class PrivateFiles(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=os.environ['LAB_SCRATCH'], prefix='private-files-')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.root.chmod(0o700)
+
+    def test_save_and_load_exact_private_bytes(self):
+        value = {'z': 'café', 'a': [1, True]}
+        path = self.root / 'record.json'
+        expected = b'{"a":[1,true],"z":"caf\xc3\xa9"}\n'
+
+        fingerprint = save(path, value)
+
+        self.assertEqual(path.read_bytes(), expected)
+        info = path.lstat()
+        self.assertTrue(stat.S_ISREG(info.st_mode))
+        self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+        self.assertEqual(info.st_nlink, 1)
+        self.assertEqual(fingerprint, sha(expected))
+        self.assertEqual(decode(path.read_bytes()), value)
+        self.assertEqual(load(path, fingerprint), value)
+
+    def test_second_export_keeps_original_bytes(self):
+        path = self.root / 'record.json'
+        first = {'value': 'original'}
+        original = encode(first) + b'\n'
+        fingerprint = save(path, first)
+
+        with self.assertRaises(FileExistsError):
+            save(path, {'value': 'replacement'})
+
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(load(path, fingerprint), first)
+
+    def test_existing_symlink_is_refused_without_touching_target(self):
+        target = self.root / 'target.json'
+        target.write_bytes(b'keep this\n')
+        path = self.root / 'record.json'
+        path.symlink_to(target.name)
+
+        with self.assertRaises((Hold, OSError)):
+            save(path, {'value': 'no'})
+
+        self.assertEqual(target.read_bytes(), b'keep this\n')
+        self.assertTrue(path.is_symlink())
+
+    def test_load_refuses_hard_linked_input(self):
+        path = self.root / 'record.json'
+        fingerprint = save(path, {'value': 'private'})
+        alias = self.root / 'alias.json'
+        os.link(path, alias)
+
+        with self.assertRaises(Hold):
+            load(alias, fingerprint)
+
+    def test_save_refuses_destination_inside_git_worktree(self):
+        worktree = self.root / 'checkout'
+        worktree.mkdir()
+        subprocess.run(['git', 'init', '--quiet', str(worktree)], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        path = worktree / 'record.json'
+
+        with self.assertRaises(Hold):
+            save(path, {'value': 'no'})
+
+        self.assertFalse(path.exists())
+
+    def test_save_refuses_group_accessible_parent(self):
+        parent = self.root / 'shared'
+        parent.mkdir(mode=0o700)
+        parent.chmod(0o750)
+        path = parent / 'record.json'
+
+        with self.assertRaises(Hold):
+            save(path, {'value': 'no'})
+
+        self.assertFalse(path.exists())
+
+    def test_failed_file_sync_returns_no_fingerprint(self):
+        import common
+
+        path = self.root / 'uncertain.json'
+        with patch.object(common.os, 'fsync', side_effect=OSError('simulated sync failure')):
+            with self.assertRaises(OSError):
+                save(path, {'value': 'uncertain'})
+
+        # The possibly written file stays inside this disposable fixture for cleanup.
+        self.assertTrue(path.exists())
 
 
 # Unsigned disposable commits. Only verifier success is simulated, for the
