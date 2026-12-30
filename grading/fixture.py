@@ -271,9 +271,21 @@ class Fixture:
         if tuple(events) != stages or canonical(before['data']) != canonical(self._context(mid, lane)):
             raise IntegrityError('incompatible fixture history')
 
+        # Fixture events use one simulated clock per arbitrary run key. Setup
+        # records occur at lane entry; closure records occur after all work.
+        clock_id = mid.rpartition('.')[0] + '.simulated'
+        closing = {'after', 'restoration', 'grade', 'next_decision'}
+        for kind, record in events.items():
+            event = record['event']
+            if (event['clock_id'] != clock_id
+                    or (kind not in closing and event['monotonic_ns'] != start)):
+                raise IntegrityError('inconsistent fixture clock')
+
         result = data['result']
         occupied = result['resources']['occupied_ns']
+        resources = result['resources']
         reason = 'lane_budget' if failed else None
+        closing = ('after', 'restoration') + (() if failed else ('grade',)) + ('next_decision',)
         last = events['restoration' if failed else 'grade']['digest']
         prompts = before['data']['inputs']['prompts']
         expected_binding = _hash(canonical({
@@ -301,13 +313,17 @@ class Fixture:
         )
         if (data['outcome'] not in ('failed', 'completed') or data['origin'] != 'dry_run'
                 or data['reason'] != reason or result['readback'] != data['basis']
+                or any(resources[key] is not None for key in (
+                    'engine_ns', 'operator_ns', 'peak_bytes', 'energy_uj', 'energy_domain',
+                    'temperature_mc', 'tokens'))
                 or not expected_setup
                 or canonical(result['observed']) != canonical(_TREATMENT)
                 or action.get('job_id') != mid or action.get('binding') != expected_binding
                 or canonical(action.get('resolved')) != canonical(_TREATMENT)
                 or canonical(before['data']['requested']) != canonical(_TREATMENT)
                 or before['monotonic_ns'] != start or after['event']['monotonic_ns'] != start + occupied
-                or before['clock_id'] != mid.rpartition('.')[0] + '.simulated'
+                or any(events[kind]['event']['monotonic_ns'] != start + occupied
+                       for kind in closing)
                 or events['next_decision']['event']['data'] != {
                     'choice': 'hold', 'reason': reason or 'synthetic', 'inputs': [last]}):
             raise IntegrityError('unreconciled fixture attempt')
@@ -322,6 +338,7 @@ class Fixture:
             count, negatives = grade['verified_positive'], grade['negative_failures']
             positives = sum(case.positive for case in self._cases)
             if (occupied > self._budget_ns or grade['rubric'] != self._rubric
+                    or grade['uncertainty'] is not None
                     or type(count) is not int or not 0 <= count <= positives
                     or type(negatives) is not int or not 0 <= negatives <= len(self._cases) - positives):
                 raise IntegrityError('incomplete fixture grade')
@@ -338,6 +355,7 @@ class Fixture:
             'reported_confirmation': None, 'recovered_abort': False,
             'attempt_ns': occupied, 'occupied_ns': occupied, 'verified_positive': count,
             'negative_failures': negatives, 'vu_per_min_ratio': rate,
+            'peak_bytes': None, 'samples': None, 'relative_ppm': None,
         }
         if canonical({k: row[k] for k in expected}) != canonical(expected):
             raise IntegrityError('fixture projection mismatch')
