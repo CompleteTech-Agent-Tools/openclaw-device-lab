@@ -126,6 +126,45 @@ OLDER = {
 WIDER = ['grading/rubric.py', 'measurement/tests/test_clock.py', 'openclaw/adapter.py']
 
 
+def _assert_parents(entries):
+    dirs = {entry.rstrip('/') for entry in entries if entry.endswith('/')}
+    for entry in entries:
+        path = entry.rstrip('/')
+        parts = path.split('/')[:-1]
+        for i in range(1, len(parts) + 1):
+            assert '/'.join(parts[:i]) in dirs, f'missing parent for {entry}'
+
+
+def _gitignore_entries(lines):
+    entries = []
+    for line in lines:
+        if not line.startswith('!/'):
+            continue
+        entry = line[2:]
+        assert entry and not any(char in entry for char in '*?[]\\'), f'nonliteral entry: {line}'
+        entries.append(entry)
+    assert len(entries) == len(set(entries)), 'duplicate gitignore exception'
+    result = set(entries)
+    _assert_parents(result)
+    return result
+
+
+def _export_entries(lines):
+    entries = []
+    for line in lines:
+        fields = line.split()
+        if len(fields) == 2 and fields[1] == '-export-ignore':
+            entry = fields[0]
+            assert entry.startswith('/') and not any(char in entry for char in '*?[]\\'), f'nonliteral entry: {line}'
+            entries.append(entry[1:])
+    assert len(entries) == len(set(entries)), 'duplicate export exception'
+    raw = set(entries)
+    result = {entry + '/' if any(other.startswith(entry + '/') for other in raw) else entry
+              for entry in raw}
+    _assert_parents(result)
+    return result
+
+
 class OfflineGate(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(dir=os.environ['LAB_SCRATCH'], prefix='fixture-')
@@ -488,15 +527,54 @@ class OfflineGate(unittest.TestCase):
         self.gate('manifest', b'protected path')
 
     def test_archives_include_only_reviewed_source_files(self):
-        # Test the committed attribute rules in a disposable Git index. The
-        # source tree itself may have been unpacked from a GitHub download.
-        rules = (SOURCE_ROOT / '.gitignore').read_text().splitlines()
-        expected = {s[2:] for s in rules if s.startswith('!/') and not s.endswith('/')}
+        # Exercise the two independent source allowlists from a source tree
+        # that has no Git metadata. Keep directory entries in the comparison:
+        # Git needs every parent reopened before a literal child can be listed.
+        ignore = (SOURCE_ROOT / '.gitignore').read_text().splitlines()
+        attributes = (SOURCE_ROOT / '.gitattributes').read_text().splitlines()
+        git_entries = _gitignore_entries(ignore)
+        export_entries = _export_entries(attributes)
+        self.assertEqual(git_entries, export_entries)
+        expected = {entry for entry in git_entries if not entry.endswith('/')}
         self.assertIn('LICENSE', expected)
         self.assertIn('openclaw/skills/device-lab/SKILL.md', expected)
         self.assertIn('openclaw/skills/device-lab/scripts/tune.py', expected)
+
+        # Reject stale, incomplete, duplicated and broad rules without having
+        # to alter either production allowlist.
+        with self.assertRaises(AssertionError):
+            self.assertEqual(git_entries, _export_entries(attributes + ['/stale.txt -export-ignore']))
+        with self.assertRaises(AssertionError):
+            _assert_parents({e for e in git_entries if e != 'openclaw/skills/device-lab/'})
+        with self.assertRaises(AssertionError):
+            _gitignore_entries(ignore + ['!/README.md'])
+        with self.assertRaises(AssertionError):
+            _gitignore_entries(ignore + ['!/openclaw/skills/device-lab/*'])
+
         files = {name: (SOURCE_ROOT / name).read_bytes() for name in expected}
+        # Copy the ignore file into a disposable, metadata-free source tree and
+        # ask Git itself whether each synthetic source path is ignored.
+        self.write({'.gitignore': ('\n'.join(ignore) + '\n').encode()})
+        for name in expected:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+            check = subprocess.run(['git', 'check-ignore', '--no-index', name], cwd=self.root,
+                                   capture_output=True)
+            self.assertNotEqual(check.returncode, 0, name)
+        sibling = 'openclaw/skills/device-lab/unlisted-sibling.txt'
+        (self.root / sibling).touch()
+        check = subprocess.run(['git', 'check-ignore', '--no-index', sibling], cwd=self.root,
+                               capture_output=True)
+        self.assertEqual(check.returncode, 0, sibling)
+        broad = ignore + ['!/openclaw/skills/device-lab/*.txt']
+        self.write({'.gitignore': ('\n'.join(broad) + '\n').encode()})
+        check = subprocess.run(['git', 'check-ignore', '--no-index', sibling], cwd=self.root,
+                               capture_output=True)
+        self.assertNotEqual(check.returncode, 0, sibling)
+        self.write({'.gitignore': ('\n'.join(ignore) + '\n').encode()})
         self.write(files)
+        self.write({'.gitattributes': ('\n'.join(attributes) + '\n').encode()})
         self.git('add', '--', *sorted(expected))
         # Even an accidental tracked addition must stay out of a source ZIP.
         blob = self.git('rev-parse', ':README.md').decode().strip()
