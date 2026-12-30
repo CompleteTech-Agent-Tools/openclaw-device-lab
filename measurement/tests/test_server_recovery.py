@@ -137,7 +137,8 @@ class ScriptedService:
         return observation_matches(observation, self.EXPECTED)
 
 
-def choose_baseline_only(control, candidate, budget):
+def choose_baseline_only(control, candidate, budget, *, control_interrupt=False,
+                         candidate_interrupt=False):
     """Run an in-memory capacity decision using synthetic server records only."""
     control_ready = control.preflight()
     if control_ready:
@@ -152,23 +153,42 @@ def choose_baseline_only(control, candidate, budget):
                 'reason': 'control_shared_ram_exceeds_budget', 'paired_result': None}
 
     candidate_ready = candidate.preflight()
+
+    def run_control(decision, reason):
+        result = control.request(interrupt=control_interrupt)
+        history = [('control', result)]
+        if result['status'] != 'complete':
+            return {'history': history, 'decision': 'hold',
+                    'reason': f"control_request_held:{result['status']}",
+                    'paired_result': None}
+        return {'history': history, 'decision': decision, 'reason': reason,
+                'paired_result': None}
+
     if candidate_ready:
-        result = control.request()
-        return {'history': [('control', result)], 'decision': 'baseline_only',
-                'reason': f'candidate_not_ready:{candidate_ready}', 'paired_result': None}
+        return run_control('baseline_only', f'candidate_not_ready:{candidate_ready}')
 
     # Both records describe the same synthetic RAM domain while resident together.
     candidate_ram = candidate.record['steady_state']['server_ram_bytes']
     if type(candidate_ram) is not int:
-        return {'history': [], 'decision': 'hold', 'reason': 'missing_shared_ram_reading',
+        return run_control('baseline_only',
+                           'candidate_not_ready:missing_steady_state_server_ram_bytes')
+    if control_ram + candidate_ram > budget:
+        return run_control('baseline_only', 'combined_shared_ram_exceeds_budget')
+
+    control_result = control.request(interrupt=control_interrupt)
+    history = [('control', control_result)]
+    if control_result['status'] != 'complete':
+        return {'history': history, 'decision': 'hold',
+                'reason': f"control_request_held:{control_result['status']}",
                 'paired_result': None}
-    if control_ram + candidate_ram <= budget:
-        history = [('control', control.request()), ('candidate', candidate.request())]
-        return {'history': history, 'decision': 'paired', 'reason': None,
-                'paired_result': tuple(result['status'] for _, result in history)}
-    result = control.request()
-    return {'history': [('control', result)], 'decision': 'baseline_only',
-            'reason': 'combined_shared_ram_exceeds_budget', 'paired_result': None}
+    candidate_result = candidate.request(interrupt=candidate_interrupt)
+    history.append(('candidate', candidate_result))
+    if candidate_result['status'] != 'complete':
+        return {'history': history, 'decision': 'hold',
+                'reason': f"candidate_request_held:{candidate_result['status']}",
+                'paired_result': None}
+    return {'history': history, 'decision': 'paired', 'reason': None,
+            'paired_result': tuple(result['status'] for _, result in history)}
 
 
 class ServerRecoveryTests(unittest.TestCase):
@@ -368,6 +388,81 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertEqual(control.history, ['dispatch'])
         self.assertEqual(candidate.history, ['dispatch'])
         self.assertEqual(choice['paired_result'], ('complete', 'complete'))
+
+    def test_shared_fit_control_hold_prevents_candidate_dispatch(self):
+        control = ScriptedService(deadline=15, ticks=(10, 10, 20))
+        candidate = ScriptedService()
+        choice = choose_baseline_only(control, candidate, 20_000_000_000)
+        self.assertEqual(choice, {
+            'history': [('control', {'status': 'held_completion_deadline'})],
+            'decision': 'hold', 'reason': 'control_request_held:held_completion_deadline',
+            'paired_result': None,
+        })
+        self.assertEqual((control.requests, candidate.requests), (1, 0))
+        self.assertEqual(control.history, ['dispatch'])
+        self.assertEqual(candidate.history, [])
+
+    def test_candidate_hold_after_complete_control_preserves_both_lanes(self):
+        control = ScriptedService()
+        changed = dict(ScriptedService.EXPECTED, identity='changed-service')
+        candidate = ScriptedService(completion_observation=changed)
+        ticks = (10, 10, 10, 10, 10, 10)
+        control.clock = Clock(ticks)
+        candidate.clock = Clock(ticks)
+        choice = choose_baseline_only(control, candidate, 20_000_000_000)
+        self.assertEqual(choice, {
+            'history': [('control', {'status': 'complete'}),
+                        ('candidate', {'status': 'held_completion_state'})],
+            'decision': 'hold', 'reason': 'candidate_request_held:held_completion_state',
+            'paired_result': None,
+        })
+        self.assertEqual((control.requests, candidate.requests), (1, 1))
+        self.assertEqual(control.history, ['dispatch'])
+        self.assertEqual(candidate.history, ['dispatch'])
+
+    def test_dispatch_expiry_holds_control_without_candidate_or_retry(self):
+        control = ScriptedService(deadline=25, ticks=(10, 30, 40))
+        candidate = ScriptedService()
+        choice = choose_baseline_only(control, candidate, 20_000_000_000)
+        self.assertEqual(choice['history'], [('control', {'status': 'hold', 'reason': 'deadline'})])
+        self.assertEqual(choice['decision'], 'hold')
+        self.assertEqual(choice['reason'], 'control_request_held:hold')
+        self.assertIsNone(choice['paired_result'])
+        self.assertEqual((control.requests, candidate.requests), (0, 0))
+        self.assertEqual(control.history, [])
+        self.assertEqual(candidate.history, [])
+
+    def test_interruption_through_chooser_holds_without_candidate_dispatch(self):
+        control = ScriptedService()
+        candidate = ScriptedService()
+        choice = choose_baseline_only(control, candidate, 20_000_000_000,
+                                      control_interrupt=True)
+        self.assertEqual(choice['history'], [('control', {'status': 'held_interrupted'})])
+        self.assertEqual(choice['decision'], 'hold')
+        self.assertEqual(choice['reason'], 'control_request_held:held_interrupted')
+        self.assertIsNone(choice['paired_result'])
+        self.assertEqual((control.requests, candidate.requests), (1, 0))
+        self.assertEqual(control.history, ['dispatch'])
+        self.assertEqual(candidate.history, [])
+
+    def test_baseline_only_paths_hold_when_control_fails(self):
+        cases = (
+            ('candidate not ready',
+             ScriptedService(deadline=15, ticks=(10, 10, 20)),
+             ScriptedService(state=None), 20_000_000_000),
+            ('combined memory over budget',
+             ScriptedService(deadline=25, ticks=(10, 30, 40)),
+             ScriptedService(), 12_000_000_000),
+        )
+        for label, control, candidate, budget in cases:
+            with self.subTest(label=label):
+                choice = choose_baseline_only(control, candidate, budget)
+                self.assertEqual(choice['decision'], 'hold')
+                self.assertTrue(choice['reason'].startswith('control_request_held:'))
+                self.assertIsNone(choice['paired_result'])
+                self.assertEqual(control.requests, 1 if label == 'candidate not ready' else 0)
+                self.assertEqual(candidate.requests, 0)
+                self.assertEqual(candidate.history, [])
 
     def test_one_byte_over_shared_ram_budget_runs_control_only(self):
         control = ScriptedService(record=server_record(memory=6_000_000_000,
