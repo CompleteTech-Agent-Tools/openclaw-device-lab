@@ -152,6 +152,17 @@ def deadline(*_):
     raise TimeoutError('invocation_deadline')
 
 
+def write_record(stream, line):
+    """Write one complete sealed line, failing if the stream stops progressing."""
+    offset = 0
+    while offset < len(line):
+        count = stream.write(line[offset:])
+        if type(count) is not int or count <= 0 or count > len(line) - offset:
+            raise OSError('record_write_failed')
+        offset += count
+    stream.flush()
+
+
 def main(args):
     state = initial_state()
     if args in (['--help'], ['-h'], ['baseline', '--help'], ['compare', '--help']):
@@ -170,8 +181,7 @@ def main(args):
         try:
             signal.setitimer(signal.ITIMER_REAL, LIMITS['wall_seconds'])
             record = experiment(plan, sys.stdin.buffer, state)
-            sys.stdout.buffer.write(seal(record))
-            sys.stdout.buffer.flush()
+            write_record(sys.stdout.buffer, seal(record))
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, handler)

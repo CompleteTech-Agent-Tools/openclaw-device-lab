@@ -13,14 +13,27 @@ def identity(dest, ready, intent, turn, accepted):
             ready['scope'] == intent['scope'] == turn['scope'] and ready['emptyLocal'] is True and
             type(ready.get('remoteRefs')) is list and ready['remoteRefs'] == [])
     current, old, local = dest['current'], dest['preserved'], dest['local']
+    full_name = current.get('full_name') if type(current) is dict else None
+    organization = dest.get('organization') if type(dest) is dict else None
+    require(type(organization) is str and organization.isprintable() and organization.strip() and
+            organization == organization.strip() and '/' not in organization and
+            '\\' not in organization and not any(c in organization for c in '?#') and
+            organization not in ('.', '..'), 'invalid evidence')
+    require(type(full_name) is str and full_name.isprintable() and full_name == full_name.strip() and
+            '\\' not in full_name and not any(c in full_name for c in '?#'),
+            'invalid evidence')
+    components = full_name.split('/')
+    require(len(components) == 2 and all(part and part == part.strip() and
+            part not in ('.', '..') for part in components), 'invalid evidence')
     require(encode(current) == encode(ready['destination']) and
-            type(old['id']) is int and type(ready['original']) is int and type(current['id']) is int and
+            all(type(value) is int and value > 0 for value in
+                (old['id'], ready['original'], current['id'])) and
             old['id'] == ready['original'] != current['id'] and
             old['full_name'] == current['full_name'] + '-2' and
             old['private'] is True and old['verifiedByNameAndId'] is True)
-    require(type(dest['orgID']) is int and type(intent['owner']) is int and
+    require(all(type(value) is int and value > 0 for value in (dest['orgID'], intent['owner'])) and
             dest['orgID'] == intent['owner'] and
-            current['full_name'].split('/')[0] == dest['organization'] and
+            components[0] == organization and
             type(current['id']) is int and current['verifiedByNameAndId'] is True and
             current['private'] is True and current['visibility'] == 'private' and
             current['permissions']['admin'] is True and current['default_branch'] == 'main')
@@ -45,6 +58,7 @@ def bootstrap(routes, data, intent, reserved_kinds):
     turn = records[data['current']]
     require(turn['id'] == intent['oc'] and turn['plan'] == intent['plan'] and
             turn.get('status') == 'reserved' and intent['parent'] is None and
+            'parentOC' in turn and turn['parentOC'] == intent['parent'] and
             turn['model'] == intent['model'] and turn['remainingUSD'] > 0 and
             turn['concurrency'] == 1 and utc(turn['utc']) <= utc(intent['recorded']))
     graph, accepted = routes.graph, data['prerequisites']
@@ -60,7 +74,15 @@ def bootstrap(routes, data, intent, reserved_kinds):
             require(not row['paths'] and row['scope'] == data['records'][0]['scope'])
         if row.get('verdict'):
             v = row['verdict']
-            latest[v['appliesTo']] = v
+            decided = utc(v['time'])
+            require(complete(row) and utc(row['native']['end']) <= decided,
+                    'invalid review decision time')
+            plan = v['appliesTo']
+            prior = latest.get(plan)
+            if prior is None or utc(prior['time']) < decided:
+                latest[plan] = v
+            else:
+                require(utc(prior['time']) != decided, 'ambiguous review decisions')
             reviewers.add((row['actor'], row['model'], row['effort']))
         else:
             require(all(row[k] == turn[k] for k in ('actor', 'model', 'effort')))

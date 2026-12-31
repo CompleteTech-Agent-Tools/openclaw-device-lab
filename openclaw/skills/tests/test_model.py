@@ -13,6 +13,217 @@ spec.loader.exec_module(model)
 
 
 class ModelTests(unittest.TestCase):
+    def test_generated_cases_have_fresh_effective_inputs_and_ordered_digests(self):
+        from collections import Counter
+        from hashlib import sha256
+        import json
+
+        contexts = (16, 32, 64)
+        splits = ('baseline', 'dev', 'confirm-1', 'confirm-2', 'confirm-3')
+        seeds = (17, 29, 43)
+
+        def visible(case, context):
+            counts = Counter()
+            for token in case['text'].split()[:context]:
+                if token.startswith('t') and token[1:].isdigit():
+                    index = int(token[1:])
+                    if 0 <= index < model.FEATURES:
+                        counts[index] += 1
+            return tuple(sorted(counts.items()))
+
+        def independent_digest(cases):
+            encoded = json.dumps(cases, sort_keys=True,
+                                 separators=(',', ':')).encode('utf-8')
+            return sha256(encoded).hexdigest()
+
+        cohorts = {}
+        for split in splits:
+            for seed in seeds:
+                with self.subTest(split=split, seed=seed):
+                    cases = model._cases(split, seed)
+                    self.assertEqual(cases, model._cases(split, seed))
+                    self.assertEqual(len(cases), model.CASES)
+                    self.assertEqual([case['label'] for case in cases],
+                                     [i % model.CLASSES for i in range(model.CASES)])
+
+                    # The class's four signal IDs are all present in the
+                    # supported prefix, and no distractor is a class signal.
+                    for case in cases:
+                        words = case['text'].split()
+                        label = case['label']
+                        self.assertEqual(len(words), 65)
+                        self.assertTrue(words[-1].startswith('case-'))
+                        self.assertTrue(all(not word.startswith('case-')
+                                            for word in words[:64]))
+                        ids = [int(word[1:]) for word in words[:64]]
+                        signal_range = set(range(label * 8, label * 8 + 8))
+                        self.assertEqual(sum(token in signal_range for token in ids[:4]), 4)
+                        self.assertTrue(all(token not in signal_range for token in ids[4:]))
+                        self.assertTrue(all(32 <= token < model.FEATURES
+                                            for token in ids[4:]))
+
+                    vectors = {context: [visible(case, context) for case in cases]
+                               for context in contexts}
+                    for context, rows in vectors.items():
+                        # Templates repeat within a cohort and therefore retain
+                        # valid shared feature vectors despite unique names.
+                        self.assertLess(len(set(rows)), len(rows))
+                        self.assertEqual(len(set(rows)), 32)
+
+                    config = {'engine': 'dense', 'precision': 'i16',
+                              'context': 64, 'memory': 'stream', 'batch': 32}
+                    measured = model.measure(config, split, seed)
+                    self.assertEqual(measured['case_digest'], independent_digest(cases))
+                    self.assertEqual(measured['total'], len(cases))
+                    cohorts[(split, seed)] = vectors
+
+        # Every distinct cohort has fresh visible inputs at every supported
+        # context; identifiers live at word 65 and cannot cause that result.
+        for context in contexts:
+            representatives = [set(cohorts[key][context]) for key in cohorts]
+            for left in range(len(representatives)):
+                for right in range(left + 1, len(representatives)):
+                    self.assertTrue(representatives[left].isdisjoint(representatives[right]),
+                                    (context, left, right))
+
+        # Prove the overlap assertion rejects cohorts whose only difference is
+        # a fresh case name beyond every supported window.
+        negative = [
+            [{'text': 't1 t2 t3 t4 t5 case-a-' + str(i), 'label': i % 4}
+             for i in range(8)],
+            [{'text': 't1 t2 t3 t4 t5 case-b-' + str(i), 'label': i % 4}
+             for i in range(8)],
+        ]
+        for context in contexts:
+            left = {visible(case, context) for case in negative[0]}
+            right = {visible(case, context) for case in negative[1]}
+            self.assertFalse(left.isdisjoint(right))
+
+    def test_packing_known_signed_weights_and_row_boundary_nibbles(self):
+        weights = [[0] * model.FEATURES for _ in range(model.CLASSES)]
+        known = {0: -1, 1: 2, 1023: -3, 1024: 5, 1025: 7,
+                 1026: -8, 4095: -1}
+        for index, value in known.items():
+            weights[index // model.FEATURES][index % model.FEATURES] = value
+
+        expected_i16 = bytearray(model.CLASSES * model.FEATURES * 2)
+        for index, pair in {0: (0xff, 0xff), 1: (0x02, 0x00),
+                            1023: (0xfd, 0xff), 1024: (0x05, 0x00),
+                            1025: (0x07, 0x00), 1026: (0xf8, 0xff),
+                            4095: (0xff, 0xff)}.items():
+            expected_i16[index * 2:index * 2 + 2] = bytes(pair)
+        expected_i8 = bytearray(model.CLASSES * model.FEATURES)
+        for index, value in {0: 0xff, 1: 0x02, 1023: 0xfd, 1024: 0x05,
+                             1025: 0x07, 1026: 0xf8, 4095: 0xff}.items():
+            expected_i8[index] = value
+        expected_i4 = bytearray(model.CLASSES * model.FEATURES // 2)
+        for index, value in {0: 0x2f, 511: 0xd0, 512: 0x75, 513: 0x08,
+                             2047: 0xf0}.items():
+            expected_i4[index] = value
+
+        for precision, expected in (('i16', bytes(expected_i16)),
+                                    ('int8', bytes(expected_i8)),
+                                    ('int4', bytes(expected_i4))):
+            with self.subTest(precision=precision):
+                packed = model._pack(weights, precision)
+                self.assertEqual(packed, expected)
+                self.assertEqual(model._unpack(expected, precision), weights)
+
+    def test_unpack_rejects_short_and_extended_buffers_for_each_precision(self):
+        for precision, size in (('i16', 2 * model.CLASSES * model.FEATURES),
+                                ('int8', model.CLASSES * model.FEATURES),
+                                ('int4', model.CLASSES * model.FEATURES // 2)):
+            for data in (bytes(size - 1), bytes(size + 1)):
+                with self.subTest(precision=precision, size=len(data)):
+                    with self.assertRaises(ValueError):
+                        model._unpack(data, precision)
+
+    def test_truncated_pack_stops_cpu_measurement_before_scoring(self):
+        base, _ = model.plan()
+        pack = model._pack
+        with patch.object(model, '_pack', side_effect=lambda weights, precision:
+                          pack(weights, precision)[:-1]), \
+                patch.object(model, '_features') as features:
+            with self.assertRaises(ValueError):
+                model.measure(base, 'dev', 17)
+        features.assert_not_called()
+
+    def test_same_size_corrupt_packs_refuse_generated_and_operator_measurements(self):
+        base, _ = model.plan()
+        weights = [[0] * model.FEATURES for _ in range(model.CLASSES)]
+        for label in range(model.CLASSES):
+            weights[label][label] = 7
+            weights[label][50 + label] = -7
+        # Feature 900 is not present in any operator case. Changing it must
+        # still invalidate the packed matrix before a seemingly good score.
+        weights[0][900] = 1
+        manifest = {
+            'schema': 'device-lab/linear/1',
+            'weights': weights,
+            'cases': {
+                'baseline': [{'tokens': [0], 'label': 0},
+                             {'tokens': [1, 1], 'label': 1}],
+                'dev': [{'tokens': [2, 2], 'label': 2}],
+            },
+        }
+        manifest_before = copy.deepcopy(manifest)
+        generated_weights_before = copy.deepcopy(model._train())
+        operator_base, _ = model.private_plan(manifest)
+        original_pack = model._pack
+
+        def damaged_packer(weights_to_pack, precision):
+            packed = bytearray(original_pack(weights_to_pack, precision))
+            # Each precision changes a scored entry and the unused feature;
+            # int4 additionally changes the high nibble immediately before
+            # the class 0/1 row boundary and the first value across it.
+            if precision == 'i16':
+                offsets = (0, 900 * 2, model.FEATURES * 2)
+                masks = (1, 1, 1)
+            elif precision == 'int8':
+                offsets = (0, 900, model.FEATURES)
+                masks = (1, 1, 1)
+            else:
+                offsets = (0, 900 // 2, 1023 // 2, 1024 // 2)
+                masks = (0x01, 0x01, 0x10, 0x01)
+            expected_size = {'i16': 8192, 'int8': 4096, 'int4': 2048}[precision]
+            self.assertEqual(len(packed), expected_size)
+            original = copy.deepcopy(weights_to_pack)
+            for offset, mask in zip(offsets, masks):
+                packed[offset] ^= mask
+            corrupted = bytes(packed)
+            decoded = model._unpack(corrupted, precision)
+            self.assertNotEqual(decoded, original)
+            self.assertEqual(len(corrupted), expected_size)
+            return corrupted
+
+        for engine in ('dense', 'sparse'):
+            config = {**base, 'engine': engine}
+            operator_config = {**operator_base, 'engine': engine}
+            for precision in ('i16', 'int8', 'int4'):
+                with self.subTest(engine=engine, precision=precision, workload='generated'):
+                    with patch.object(model, '_pack', side_effect=damaged_packer), \
+                            patch.object(model, '_features') as features:
+                        with self.assertRaisesRegex(ValueError, 'quantization changed'):
+                            model.measure({**config, 'precision': precision}, 'dev', 17)
+                    features.assert_not_called()
+                    self.assertEqual(model._train(), generated_weights_before)
+                    result = model.measure({**config, 'precision': precision}, 'dev', 17)
+                    self.assertTrue(result['details']['quantization_verified'])
+
+                with self.subTest(engine=engine, precision=precision, workload='operator'):
+                    with patch.object(model, '_pack', side_effect=damaged_packer), \
+                            patch.object(model, 'Counter') as feature_counts:
+                        with self.assertRaisesRegex(ValueError, 'quantization changed'):
+                            model.private_measure(
+                                manifest, {**operator_config, 'precision': precision},
+                                'baseline', 17)
+                    feature_counts.assert_not_called()
+                    self.assertEqual(manifest, manifest_before)
+                    result = model.private_measure(
+                        manifest, {**operator_config, 'precision': precision},
+                        'baseline', 17)
+                    self.assertTrue(result['details']['quantization_verified'])
+
     def test_engines_and_quantization_agree(self):
         base, axes = model.plan()
         self.assertEqual(axes['engine'], ['dense', 'sparse'])

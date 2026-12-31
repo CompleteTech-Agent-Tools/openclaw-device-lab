@@ -8,6 +8,8 @@ import hashlib
 import json
 import math
 import numbers
+from decimal import Decimal
+from fractions import Fraction
 from collections.abc import Mapping, Set
 import os
 import stat
@@ -37,6 +39,18 @@ def _single_ort_output(result):
     """Accept only ORT's ordered one-output result list."""
     _need(type(result) is list and len(result) == 1, 'invalid_output')
     return result[0]
+
+
+def _single_openvino_output(result, port):
+    """Accept one mapping-style OpenVINO result for the declared output port."""
+    try:
+        keys = list(result.keys())
+        _need(len(keys) == 1 and any(key == port for key in keys), 'invalid_output')
+        return result[port]
+    except EngineError:
+        raise
+    except Exception:
+        raise EngineError('invalid_output') from None
 
 
 def plan(manifest):
@@ -112,10 +126,25 @@ def _artifact(spec):
 
 def _profile_interval(event):
     start, duration = event.get('ts'), event.get('dur')
-    _need(type(start) in (int, float) and type(duration) in (int, float) and
-          math.isfinite(start) and math.isfinite(duration) and duration >= 0 and
-          math.isfinite(start + duration), 'dispatch_unverified')
+    start = _profile_number(start)
+    duration = _profile_number(duration)
+    _need(duration >= 0, 'dispatch_unverified')
     return start, start + duration
+
+
+def _profile_number(value):
+    """Convert a bounded JSON number to an exact value for interval checks."""
+    if type(value) is int:
+        # The decoder also caps integer token length; keep this guard for direct callers.
+        _need(value.bit_length() <= 3402, 'dispatch_unverified')
+        return Fraction(value)
+    _need(type(value) is Decimal and value.is_finite(), 'dispatch_unverified')
+    _, digits, exponent = value.as_tuple()
+    # Decimal exponentiation and rational comparison must stay small and predictable.
+    _need(len(digits) <= 1024 and type(exponent) is int and abs(exponent) <= 1024,
+          'dispatch_unverified')
+    numerator, denominator = value.as_integer_ratio()
+    return Fraction(numerator, denominator)
 
 
 def _profile_json(raw):
@@ -127,9 +156,18 @@ def _profile_json(raw):
             result[key] = value
         return result
 
-    def finite_float(value):
-        number = float(value)
-        _need(math.isfinite(number), 'dispatch_unverified')
+    def bounded_int(value):
+        _need(len(value.lstrip('-')) <= 1024, 'dispatch_unverified')
+        return int(value)
+
+    def bounded_decimal(value):
+        _need(len(value) <= 2048, 'dispatch_unverified')
+        try:
+            number = Decimal(value)
+        except Exception:
+            raise EngineError('dispatch_unverified') from None
+        _need(number.is_finite(), 'dispatch_unverified')
+        _profile_number(number)
         return number
 
     def reject_constant(_value):
@@ -138,7 +176,8 @@ def _profile_json(raw):
     try:
         text = raw.decode('utf-8')
         return json.loads(text, object_pairs_hook=object_without_duplicates,
-                          parse_float=finite_float, parse_constant=reject_constant)
+                          parse_int=bounded_int, parse_float=bounded_decimal,
+                          parse_constant=reject_constant)
     except EngineError:
         raise
     except Exception:
@@ -249,10 +288,12 @@ def _open(engine, raw, memory):
             options.intra_op_num_threads = 1
             options.inter_op_num_threads = 1
             scratch = None
+            profile_prefix = None
             if cuda:
                 scratch = tempfile.TemporaryDirectory(prefix='ort-profile-')
                 options.enable_profiling = True
-                options.profile_file_prefix = os.path.join(scratch.name, 'profile')
+                profile_prefix = os.path.join(scratch.name, 'profile')
+                options.profile_file_prefix = profile_prefix
                 options.add_session_config_entry('session.disable_cpu_ep_fallback', '1')
             try:
                 session = ort.InferenceSession(raw, sess_options=options,
@@ -284,7 +325,7 @@ def _open(engine, raw, memory):
                       'profile_mismatch')
                 if cuda:
                     _need(type(actual.enable_profiling) is bool and actual.enable_profiling is True and
-                          actual.profile_file_prefix == options.profile_file_prefix and
+                          actual.profile_file_prefix == profile_prefix and
                           actual.get_session_config_entry('session.disable_cpu_ep_fallback') == '1',
                           'profile_mismatch')
 
@@ -299,7 +340,7 @@ def _open(engine, raw, memory):
                   'unsupported_model')
             _need(len(session.get_outputs()) == 1, 'unsupported_model')
             if cuda:
-                return _CudaPredictor(session, inputs, np, scratch, memory, options.profile_file_prefix)
+                return _CudaPredictor(session, inputs, np, scratch, memory, profile_prefix)
             def predict(ids, mask):
                 feed = {'input_ids': np.asarray([ids], dtype=np.int64), 'attention_mask': np.asarray([mask], dtype=np.int64)}
                 if len(inputs) == 3:
@@ -337,7 +378,7 @@ def _open(engine, raw, memory):
             check_openvino_state()
             result = compiled(feed)
             check_openvino_state()
-            return result[compiled.output(0)]
+            return _single_openvino_output(result, compiled.output(0))
         return predict
     except EngineError:
         if scratch is not None:

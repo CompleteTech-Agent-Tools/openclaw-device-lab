@@ -65,6 +65,10 @@ class FakeLlama:
 
     def close(self):
         self.closed = True
+        self.close_count = getattr(self, 'close_count', 0) + 1
+        callback = type(self).phase_mutations.get('close')
+        if callback:
+            callback(self)
 
 
 class GGUFTests(unittest.TestCase):
@@ -307,6 +311,120 @@ class GGUFTests(unittest.TestCase):
         self.assertEqual(len(FakeLlama.instances), 1)
         self.assertTrue(FakeLlama.instances[0].closed)
         self.assertEqual(len(FakeLlama.evaluated), 1)
+
+    def test_runtime_version_drift_at_runtime_boundaries_is_rejected(self):
+        # Exercise the loaded module attribute directly; distribution metadata
+        # is deliberately absent from this fake runtime.
+        original_version = self.fake.__version__
+
+        def drift(value):
+            if value is None:
+                if hasattr(self.fake, '__version__'):
+                    del self.fake.__version__
+            else:
+                self.fake.__version__ = value
+
+        boundaries = ('construct', 'tokenize', 'reset', 'eval', 'close')
+        readbacks = ('0.3.1', None, 'not a version')
+        for boundary in boundaries:
+            for readback in readbacks:
+                with self.subTest(boundary=boundary, readback=readback):
+                    self.fake.__version__ = original_version
+                    FakeLlama.instances = []
+                    FakeLlama.evaluated = []
+                    FakeLlama.mutation = None
+                    FakeLlama.phase_mutations = {}
+                    if boundary == 'construct':
+                        FakeLlama.mutation = staticmethod(lambda model, value=readback: drift(value))
+                    elif boundary == 'tokenize':
+                        FakeLlama.phase_mutations = {
+                            'tokenize': lambda model, prompt, value=readback: drift(value)}
+                    elif boundary == 'reset':
+                        FakeLlama.phase_mutations = {
+                            'reset': lambda model, value=readback: drift(value)}
+                    elif boundary == 'eval':
+                        FakeLlama.phase_mutations = {
+                            'eval': lambda model, count, value=readback: drift(value)}
+                    else:
+                        FakeLlama.phase_mutations = {
+                            'close': lambda model, value=readback: drift(value)}
+
+                    with self.assertRaisesRegex(gguf.GGUFError, '^unsupported_runtime$') as caught:
+                        self.measure()
+                    self.assertEqual(str(caught.exception), 'unsupported_runtime')
+                    self.assertNotIn(str(readback), str(caught.exception))
+                    self.assertEqual(len(FakeLlama.instances), 1)
+                    self.assertTrue(FakeLlama.instances[0].closed)
+                    self.assertEqual(FakeLlama.instances[0].close_count, 1)
+                    self.assertEqual(len(FakeLlama.evaluated), 1 if boundary in ('eval', 'close') else 0)
+        self.fake.__version__ = original_version
+        FakeLlama.mutation = None
+
+    def test_runtime_version_stays_module_value_without_distribution_lookup(self):
+        self.fake.__version__ = '0.3.0+local'
+        with mock.patch('importlib.metadata.version', side_effect=AssertionError('distribution lookup')):
+            result = self.measure()
+        self.assertEqual(result['details']['runtime_version'], '0.3.0+local')
+
+    def test_artifact_identity_rechecked_after_tokenize_eval_and_close(self):
+        original_cases = self.manifest['cases']
+
+        def drift(kind):
+            if kind == 'replace':
+                replacement = self.path + '.replacement'
+                with open(replacement, 'wb') as target:
+                    target.write(b'operator artifact')
+                os.replace(replacement, self.path)
+            elif kind == 'remove':
+                os.unlink(self.path)
+            else:
+                with open(self.path, 'r+b') as target:
+                    target.seek(0)
+                    target.write(b'changed artifact')
+                    target.truncate()
+
+        try:
+            self.manifest['cases'] = {
+                'baseline': [{'prompt': 'first baseline', 'expected_token': 2},
+                             {'prompt': 'second baseline', 'expected_token': 1}],
+                'dev': [{'prompt': 'dev only', 'expected_token': 3}],
+                'confirm-1': [{'prompt': 'confirm only', 'expected_token': 0}],
+            }
+            tokens = {b'first baseline': [0, 1], b'second baseline': [0, 2],
+                      b'dev only': [0, 3], b'confirm only': [1, 0]}
+            for use_mmap in (False, True):
+                for phase in ('tokenize', 'eval', 'close'):
+                    for kind in ('replace', 'remove', 'in_place'):
+                        with self.subTest(use_mmap=use_mmap, phase=phase, kind=kind):
+                            with open(self.path, 'wb') as target:
+                                target.write(b'operator artifact')
+                            FakeLlama.instances = []
+                            FakeLlama.evaluated = []
+                            FakeLlama.phase_mutations = {}
+
+                            if phase == 'eval':
+                                FakeLlama.phase_mutations = {
+                                    'eval': lambda model, count: drift(kind) if count == 2 else None}
+                            elif phase == 'close':
+                                FakeLlama.phase_mutations = {'close': lambda model: drift(kind)}
+
+                            config = dict(self.manifest['base'], use_mmap=use_mmap)
+                            def tokenize(model, raw, **kwargs):
+                                if phase == 'tokenize' and raw == b'second baseline':
+                                    drift(kind)
+                                return list(tokens[raw])
+
+                            with mock.patch.object(FakeLlama, 'tokenize', autospec=True,
+                                                   side_effect=tokenize):
+                                with self.assertRaisesRegex(gguf.GGUFError, '^artifact_changed$') as caught:
+                                    self.measure(config)
+                            self.assertNotIn(self.path, str(caught.exception))
+                            self.assertNotIn('baseline', str(caught.exception))
+                            self.assertEqual(len(FakeLlama.instances), 1)
+                            self.assertTrue(FakeLlama.instances[0].closed)
+                            self.assertEqual(FakeLlama.instances[0].close_count, 1)
+        finally:
+            self.manifest['cases'] = original_cases
 
     def test_multi_case_control_keeps_digest_stable(self):
         original = self.manifest['cases']

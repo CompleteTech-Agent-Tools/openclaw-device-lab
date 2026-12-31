@@ -63,8 +63,113 @@ class HistoricalIdentity(unittest.TestCase):
         with patch.object(evidence, 'now', return_value=datetime(2000, 1, 1, 0, 3, tzinfo=UTC)):
             evidence.identity(*fixture, accepted=datetime(2000, 1, 1, 0, 0, tzinfo=UTC))
 
+    def set_destination_name(self, fixture, full_name, organization=None):
+        dest, ready, intent, _turn = fixture
+        current = dest['current']
+        current['full_name'] = full_name
+        url = 'https://github.com/' + full_name + '.git' if type(full_name) is str else full_name
+        current['clone_url'] = current['intendedFetch'] = current['intendedPush'] = url
+        dest['preserved']['full_name'] = full_name + '-2' if type(full_name) is str else full_name
+        if organization is not None:
+            dest['organization'] = organization
+        ready['destination'] = copy.deepcopy(current)
+        intent['recheck']['destination'] = copy.deepcopy(current)
+
     def test_accepts_exact_120_seconds(self):
         self.audit(self.fixture())
+
+    def test_destination_identity_names_must_have_safe_two_component_shape(self):
+        malformed = (
+            None, 7, [], {}, '', '   ',
+            'empty', 'synthetic-example/', '/empty', 'synthetic-example//empty',
+            'synthetic-example/empty/extra', '../empty', './empty',
+            'synthetic-example/..', 'synthetic-example/.',
+            'synthetic\\example/empty', 'synthetic-example\\empty',
+            'synthetic-example/empty?query', 'synthetic-example/empty#fragment',
+            ' synthetic-example/empty', 'synthetic-example/empty ',
+            'synthetic-example /empty', 'synthetic-example/ empty',
+        )
+        for full_name in malformed:
+            fixture = self.fixture()
+            self.set_destination_name(fixture, full_name)
+            with self.subTest(full_name=type(full_name).__name__), \
+                    self.assertRaises(Hold) as caught:
+                self.audit(fixture)
+            self.assertEqual(str(caught.exception), 'invalid evidence')
+
+    def test_organization_must_be_printable_nonblank_text_and_match_owner(self):
+        for organization in (None, 7, [], {}, '', '   ', 'synthetic\nexample',
+                             'synthetic-example/other', 'other-org'):
+            fixture = self.fixture()
+            fixture[0]['organization'] = organization
+            with self.subTest(organization=type(organization).__name__), \
+                    self.assertRaises(Hold) as caught:
+                self.audit(fixture)
+            self.assertEqual(str(caught.exception), 'invalid evidence')
+
+    def test_destination_identity_accepts_valid_punctuation(self):
+        fixture = self.fixture()
+        self.set_destination_name(fixture, 'synthetic_org.example/repo-name.git',
+                                  'synthetic_org.example')
+        self.audit(fixture)
+
+    def test_malformed_destination_identity_hold_is_sanitized(self):
+        bad_name = 'hidden-name?query#fragment'
+        fixture = self.fixture()
+        self.set_destination_name(fixture, 'synthetic-example/' + bad_name)
+        with self.assertRaises(Hold) as caught:
+            self.audit(fixture)
+        self.assertEqual(str(caught.exception), 'invalid evidence')
+        self.assertNotIn(bad_name, str(caught.exception))
+
+    def test_blank_destination_claims_are_checked_independently(self):
+        # Keep the ready and intent recheck byte-identical to the current
+        # inspection for every mutation.  Each Hold therefore comes from the
+        # destination claim itself, rather than the separate recheck equality.
+        counter_cases = (
+            ('branches', 1), ('tags', 1), ('remoteRefCount', 1),
+            ('actions/workflows', 1), ('actions/runs?status=queued', 1),
+            ('actions/runs?status=in_progress', 1), ('size', 1), ('keys', 1),
+            ('hooks', 1), ('rulesets', 1), ('forks', 1),
+        )
+        cases = [(name, lambda f, key=name, value=value:
+                  f[0]['current'].__setitem__(key, value))
+                 for name, value in counter_cases]
+        cases.extend((
+            ('lost admin permission', lambda f: f[0]['current']['permissions'].__setitem__('admin', False)),
+            ('changed visibility', lambda f: f[0]['current'].__setitem__('visibility', 'public')),
+            ('changed default branch', lambda f: f[0]['current'].__setitem__('default_branch', 'trunk')),
+            ('archived', lambda f: f[0]['current'].__setitem__('archived', True)),
+            ('disabled', lambda f: f[0]['current'].__setitem__('disabled', True)),
+            ('forked', lambda f: f[0]['current'].__setitem__('fork', True)),
+            ('clone destination disagreement', lambda f: f[0]['current'].__setitem__(
+                'clone_url', 'https://github.com/synthetic-example/elsewhere.git')),
+            ('fetch destination disagreement', lambda f: f[0]['current'].__setitem__(
+                'intendedFetch', 'https://github.com/synthetic-example/elsewhere.git')),
+            ('push destination disagreement', lambda f: f[0]['current'].__setitem__(
+                'intendedPush', 'https://github.com/synthetic-example/elsewhere.git')),
+            ('preserved repository name', lambda f: f[0]['preserved'].__setitem__(
+                'full_name', 'synthetic-example/other-2')),
+            ('preserved privacy', lambda f: f[0]['preserved'].__setitem__('private', False)),
+            ('preserved identity', lambda f: f[0]['preserved'].__setitem__('id', 101)),
+            ('preserved identity verification', lambda f: f[0]['preserved'].__setitem__(
+                'verifiedByNameAndId', False)),
+        ))
+
+        self.audit(self.fixture())
+        for label, change in cases:
+            fixture = self.fixture()
+            change(fixture)
+            if label in {name for name, _ in counter_cases} or label in {
+                    'lost admin permission', 'changed visibility', 'changed default branch',
+                    'archived', 'disabled', 'forked', 'clone destination disagreement',
+                    'fetch destination disagreement', 'push destination disagreement'}:
+                destination = copy.deepcopy(fixture[0]['current'])
+                fixture[1]['destination'] = copy.deepcopy(destination)
+                fixture[2]['recheck']['destination'] = copy.deepcopy(destination)
+            with self.subTest(claim=label), self.assertRaises(Hold) as caught:
+                self.audit(fixture)
+            self.assertEqual(str(caught.exception), 'invalid evidence')
 
     def test_local_origin_evidence_must_be_printable_text(self):
         bad_values = (
@@ -193,6 +298,46 @@ class HistoricalIdentity(unittest.TestCase):
                 with self.assertRaises(Hold):
                     self.audit(fixture)
 
+    def test_repository_and_owner_ids_must_be_positive(self):
+        # Keep all copies of each identifier equal so the rejection reaches
+        # the identifier range check rather than the surrounding bindings.
+        def set_id(fixture, name, value):
+            dest, ready, intent, _turn = fixture
+            recheck = intent['recheck']
+            if name == 'preserved':
+                dest['preserved']['id'] = value
+                ready['original'] = recheck['original'] = value
+            elif name == 'current':
+                dest['current']['id'] = value
+                ready['destination']['id'] = recheck['destination']['id'] = value
+            elif name == 'owner':
+                dest['orgID'] = intent['owner'] = value
+            else:
+                raise AssertionError(name)
+
+        for name in ('preserved', 'current', 'owner'):
+            for value in (0, -1):
+                fixture = self.fixture()
+                set_id(fixture, name, value)
+                with self.subTest(identifier=name, value=value), self.assertRaises(Hold):
+                    self.audit(fixture)
+
+    def test_repository_and_owner_id_copies_must_remain_bound(self):
+        edits = (
+            ('preserved repository', lambda f: f[0]['preserved'].__setitem__('id', 203)),
+            ('original repository', lambda f: f[1].__setitem__('original', 203)),
+            ('current repository', lambda f: f[0]['current'].__setitem__('id', 102)),
+            ('rechecked current repository',
+             lambda f: f[2]['recheck']['destination'].__setitem__('id', 102)),
+            ('destination owner', lambda f: f[0].__setitem__('orgID', 304)),
+            ('intent owner', lambda f: f[2].__setitem__('owner', 304)),
+        )
+        for label, edit in edits:
+            fixture = self.fixture()
+            edit(fixture)
+            with self.subTest(copy=label), self.assertRaises(Hold):
+                self.audit(fixture)
+
     def test_rejects_stale_or_reversed_observation_times(self):
         for ready_time, intent_time in (
                 ('2000-01-01T00:00:00Z', '2000-01-01T00:02:01Z'),
@@ -312,12 +457,14 @@ class HistoricalOpenReservation(unittest.TestCase):
                 '--handoff', str(root), '--intent', str(root / 'intent.json'), '--pin', sha(b'intent'),
                 '--bindings', 'checks.json', '--bindings-pin', sha(b'checks')]
 
-        def run(head):
-            argv[argv.index('--head') + 1] = head
+        real_bootstrap = evidence.bootstrap
 
+        def run(head, database=db):
+            argv[argv.index('--head') + 1] = head
             def bootstrap_fixture(_routes, register, _intent, kinds):
                 self.assertEqual(kinds, {number(1): 'turn', number(2): 'review', number(3): 'turn'})
-                return 0
+                return real_bootstrap(_routes, register, _intent, kinds)
+            argv[argv.index('--db') + 1] = str(database)
             with patch.object(sys, 'argv', argv), \
                     patch.object(evidence, 'load', side_effect=loaded), \
                     patch.object(evidence, 'bootstrap', side_effect=bootstrap_fixture), \
@@ -364,6 +511,36 @@ class HistoricalOpenReservation(unittest.TestCase):
         with journal(db, head=reconciled_head) as log:
             self.assertEqual(log.head, reconciled_head)
             log.compare(data, pin)
+
+        # Build a second, internally consistent register and independent
+        # checkpoint for each legal earlier parent. The pinned handoff bytes,
+        # journal projection, and checkpoint all agree; only the intent's
+        # parentless claim disagrees with the current reservation.
+        original_hashes = copy.deepcopy(hashes)
+        original_intent_inputs = copy.deepcopy(intent['inputs'])
+        for index in (0, 1):
+            parented = copy.deepcopy(data)
+            parented['records'][-1]['parentOC'] = parented['records'][index]['id']
+            (root / 'register.json').unlink()
+            parented_pin = save(root / 'register.json', parented)
+            parented_db = root / f'ledger-parent-{index}.sqlite3'
+            with journal(parented_db, create=True) as log:
+                log.migrate(parented, parented_pin)
+                parented_head = log.head
+
+            parented_hashes = original_hashes | {'register.json': parented_pin}
+            files[str(root / 'register.json')] = parented
+            files[str(root / 'metadata-hashes.json')] = parented_hashes
+            intent['inputs'] = parented_hashes
+            with self.subTest(parent=parented['records'][index]['id']), self.assertRaises(Hold):
+                run(parented_head, parented_db)
+            with journal(parented_db, head=parented_head) as log:
+                self.assertEqual(log.head, parented_head)
+                log.compare(parented, parented_pin)
+
+        files[str(root / 'register.json')] = data
+        files[str(root / 'metadata-hashes.json')] = original_hashes
+        intent['inputs'] = original_intent_inputs
 
 
 class HistoricalBootstrap(unittest.TestCase):
@@ -427,6 +604,32 @@ class HistoricalBootstrap(unittest.TestCase):
     def test_actual_bootstrap_counts_exact_closure_and_accepts_ordering_equality(self):
         routes, data, intent = self.fixture()
         self.assertEqual(evidence.bootstrap(routes, data, intent, self.reservation_kinds(data)), 2)
+
+    def test_parentless_intent_must_match_current_reservation_parent(self):
+        # Both parents are completed ledger records. The historical intent
+        # still declares a first write with no parent, so neither link may be
+        # silently accepted for the current writer.
+        for parent_index in (2, 3):
+            routes, data, intent = self.fixture()
+            turn = data['records'][-1]
+            turn['parentOC'] = data['records'][parent_index]['id']
+            with self.subTest(parent=turn['parentOC']), self.assertRaises(Hold):
+                evidence.bootstrap(routes, data, intent, self.reservation_kinds(data))
+
+    def test_rejects_non_null_intent_and_matching_reservation_parent(self):
+        routes, data, intent = self.fixture()
+        parent = data['records'][2]['id']
+        data['records'][-1]['parentOC'] = parent
+        intent['parent'] = parent
+        with self.assertRaises(Hold):
+            evidence.bootstrap(routes, data, intent, self.reservation_kinds(data))
+
+    def test_rejects_absent_current_reservation_parent(self):
+        routes, data, intent = self.fixture()
+        kinds = self.reservation_kinds(data)
+        del data['records'][-1]['parentOC']
+        with self.assertRaises(Hold):
+            evidence.bootstrap(routes, data, intent, kinds)
 
     def test_rejects_missing_or_additional_prerequisite(self):
         for edit in ('missing', 'additional'):
@@ -505,6 +708,44 @@ class HistoricalBootstrap(unittest.TestCase):
         intent['recorded'] = '2001-01-01T00:10:00Z'
         with self.assertRaises(Hold):
             evidence.bootstrap(routes, data, intent, self.reservation_kinds(data))
+
+    def test_rejects_delayed_earlier_review_decision_after_later_acceptance(self):
+        for verdict in ('HOLD', 'REJECT', 'CHANGES REQUIRED'):
+            routes, data, intent = self.fixture()
+            records = data['records']
+            original, first_review, identity, identity_review, old_turn = records
+            first_review['verdict']['verdict'] = verdict
+            # The first review slot's decision arrives last. The later slot
+            # has an earlier decision, despite its later reservation position.
+            first_review['verdict']['time'] = '2001-01-01T00:06:00+00:00'
+            later = dict(id=oc(5), plan='work', parentOC=original['id'], actor='reviewer',
+                         utc='2001-01-01T00:02:00Z', model='review-model', effort='fixture',
+                         paths=[], scope='bootstrap', base_revision=None)
+            later['native'] = dict(sessionId='synthetic', session_key='synthetic', **{RUN_ID: 'later-work-review'},
+                model='review-model', effort='fixture', start='2001-01-01T00:02:00Z',
+                end='2001-01-01T00:03:00Z', requestCount=1, history_sha256=sha(b'later-work-review'),
+                response_sha256=sha(b'later-work-review-response'), terminalStop='stop',
+                client_sha256=sha(b'later-work-review-client'), finalLFomitted=True, costType='unknown')
+            later['verdict'] = first_review['verdict'] | {
+                'review': later['id'], 'target': original['id'],
+                'digest': original['native']['response_sha256'],
+                'reviewDigest': later['native']['response_sha256'], 'verdict': 'ACCEPT',
+                'time': '2001-01-01T00:05:00Z'}
+            identity['utc'] = '2001-01-01T00:06:30Z'
+            identity['native'] = identity['native'] | {
+                'start': '2001-01-01T00:06:30Z', 'end': '2001-01-01T00:07:30Z'}
+            identity_review['utc'] = '2001-01-01T00:07:30Z'
+            identity_review['native'] = identity_review['native'] | {
+                'start': '2001-01-01T00:07:30Z', 'end': '2001-01-01T00:08:30Z'}
+            identity_review['verdict']['time'] = '2001-01-01T00:08:45Z'
+            turn = old_turn | {'id': oc(6), 'utc': '2001-01-01T00:09:00Z'}
+            data['records'] = [original, first_review, later, identity, identity_review, turn]
+            data['current'] = turn['id']
+            data['prerequisites']['work'] = later['verdict']
+            intent['oc'] = turn['id']
+            intent['recorded'] = '2001-01-01T00:10:00Z'
+            with self.subTest(verdict=verdict), self.assertRaises(Hold):
+                evidence.bootstrap(routes, data, intent, self.reservation_kinds(data))
 
     def test_rejects_shared_reviewer_model(self):
         routes, data, intent = self.fixture()
@@ -1407,3 +1648,72 @@ class OfflineGate(unittest.TestCase):
         self.offer(self.commit(a))
         self.doc.write_bytes(self.after)
         self.gate('manifest', b'not the immediate')
+
+    def test_isolated_rejects_alternate_layout_without_touching_fixture(self):
+        isolation_env = {key: '' for key in (
+            'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_OBJECT_DIRECTORY', 'GIT_COMMON_DIR',
+            'GIT_NAMESPACE', 'GIT_GRAFT_FILE', 'GIT_SHALLOW_FILE', 'GIT_REPLACE_REF_BASE',
+            'GIT_INDEX_FILE')}
+        self.enterContext(patch.dict(os.environ))
+        for key in isolation_env:
+            os.environ.pop(key, None)
+        self.prepare()
+        index = self.root / '.git/index'
+        before_index = index.read_bytes()
+        before_worktree = {p: (self.root / p).read_bytes() for p in BASELINE}
+
+        cases = (
+            ('environment', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', str(self.lab)),
+            ('environment', 'GIT_OBJECT_DIRECTORY', str(self.lab / 'objects')),
+            ('environment', 'GIT_COMMON_DIR', str(self.root / '.git')),
+            ('environment', 'GIT_NAMESPACE', 'fixture'),
+            ('environment', 'GIT_GRAFT_FILE', str(self.lab / 'grafts')),
+            ('environment', 'GIT_SHALLOW_FILE', str(self.lab / 'shallow')),
+            ('environment', 'GIT_REPLACE_REF_BASE', 'refs/fixture/replace'),
+            ('redirected index', 'GIT_INDEX_FILE', str(self.lab / 'index')),
+            ('metadata', 'objects/info/alternates', str(self.lab / 'objects')),
+            ('metadata', 'commondir', '..'),
+            ('metadata', 'shallow', '0' * 40 + '\n'),
+            ('config', 'core.sparseCheckout', 'true'),
+            ('config', 'url.https://example.invalid/.insteadOf', 'https://github.com/'),
+        )
+
+        def assert_unchanged():
+            self.assertEqual(index.read_bytes(), before_index)
+            self.assertEqual({p: (self.root / p).read_bytes() for p in BASELINE}, before_worktree)
+
+        for kind, name, value in cases:
+            with self.subTest(kind=kind, setting=name):
+                if kind == 'environment':
+                    with patch.dict(os.environ, {name: value}):
+                        self.gate('manifest', b'')
+                        assert_unchanged()
+                elif kind == 'metadata':
+                    path = self.root / '.git' / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(value)
+                    try:
+                        self.gate('manifest', b'')
+                        assert_unchanged()
+                    finally:
+                        path.unlink()
+                else:
+                    key = name if kind == 'config' else None
+                    if kind == 'config':
+                        self.git('config', key, value)
+                    else:
+                        with patch.dict(os.environ, {name: value}):
+                            self.gate('manifest', b'')
+                            assert_unchanged()
+                        continue
+                    try:
+                        self.gate('manifest', b'')
+                        assert_unchanged()
+                    finally:
+                        self.git('config', '--unset', key)
+
+        # An explicit absolute path is accepted when it names the repository's
+        # normal index, and every rejected condition has been removed.
+        with patch.dict(os.environ, {'GIT_INDEX_FILE': str(index)}):
+            self.gate('manifest')
+        assert_unchanged()

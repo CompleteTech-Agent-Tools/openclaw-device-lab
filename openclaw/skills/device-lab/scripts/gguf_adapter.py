@@ -145,6 +145,18 @@ def _verify_file(path, expected):
         raise GGUFError('invalid_artifact') from None
 
 
+def _check_file_identity(path, expected):
+    """Confirm that a previously verified artifact still names the same file."""
+    try:
+        current = os.stat(path, follow_symlinks=False)
+    except (OSError, ValueError):
+        raise GGUFError('artifact_changed') from None
+    _need(stat.S_ISREG(current.st_mode), 'artifact_changed')
+    identity = (current.st_dev, current.st_ino, current.st_size,
+                current.st_mtime_ns, current.st_ctime_ns)
+    _need(identity == expected, 'artifact_changed')
+
+
 def _effective_cases(model, groups, split, context):
     """Check actual model inputs before scoring any one group."""
     seen, selected = set(), []
@@ -175,6 +187,16 @@ def _validate_effective_options(model, config):
           and _readback_integer(cp.n_threads_batch, config['n_threads'])
           and _readback_integer(mp.n_gpu_layers, 0)
           and _readback_mmap(mp.use_mmap, config['use_mmap']), 'unsupported_options')
+
+
+def _check_runtime_version(module, expected):
+    """Keep reported runtime identity bound to the loaded module throughout use."""
+    try:
+        version = getattr(module, '__version__', None)
+    except Exception:
+        version = None
+    _need(type(version) is str and re.fullmatch(r'[A-Za-z0-9.+_-]{1,64}', version) is not None
+          and version == expected, 'unsupported_runtime')
 
 
 def measure(manifest, config, split, seed):
@@ -208,8 +230,8 @@ def measure(manifest, config, split, seed):
                       n_ctx=config['n_ctx'], n_batch=config['n_batch'],
                       n_threads=config['n_threads'], n_threads_batch=config['n_threads'],
                       use_mmap=config['use_mmap'], seed=seed, verbose=False)
-        current = os.stat(variant['path'], follow_symlinks=False)
-        _need((current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns, current.st_ctime_ns) == identity, 'artifact_changed')
+        _check_runtime_version(llama_cpp, version)
+        _check_file_identity(variant['path'], identity)
         md = model.metadata
         expected = {'general.architecture': manifest['model']['family'],
                     'general.version': manifest['model']['revision'],
@@ -219,14 +241,20 @@ def measure(manifest, config, split, seed):
         _need(md.get('split.count', '1') == '1', 'unsupported_artifact')
         _validate_effective_options(model, config)
         data, vocab = _effective_cases(model, manifest['cases'], split, config['n_ctx'])
+        _check_runtime_version(llama_cpp, version)
+        # Tokenizers can mutate or replace the path after the constructor check.
+        _check_file_identity(variant['path'], identity)
         _validate_effective_options(model, config)
         case_digest = hashlib.sha256(json.dumps(data, separators=(',', ':')).encode('ascii')).hexdigest()
         correct = 0
         for tokens, expected_token in data:
             model.reset()
+            _check_runtime_version(llama_cpp, version)
             _validate_effective_options(model, config)
             _need(_readback_integer(model.n_tokens, 0), 'unsupported_options')
+            _check_runtime_version(llama_cpp, version)
             model.eval(list(tokens))
+            _check_runtime_version(llama_cpp, version)
             _validate_effective_options(model, config)
             _need(_readback_integer(model.n_tokens, len(tokens)), 'unsupported_options')
             scores = model.scores[len(tokens) - 1]
@@ -266,4 +294,8 @@ def measure(manifest, config, split, seed):
                 model.close()
             except Exception:
                 raise GGUFError('close_failed') from None
+    # Run after close so mutations made during teardown cannot escape in a
+    # successful measurement. This branch runs only when inference succeeded.
+    _check_file_identity(variant['path'], identity)
+    _check_runtime_version(llama_cpp, version)
     return result
