@@ -749,6 +749,114 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(r['incumbent'], {'x': 2})
         self.assertTrue(verify_report(r))
 
+    def test_coverage_mismatched_confirmation_retires_both_digests(self):
+        digest = lambda label: hashlib.sha256(label.encode()).hexdigest()
+        exposed = (digest('confirm-candidate'), digest('confirm-incumbent'))
+
+        def measured_for(reuse_digest=None, reuse_lane=None):
+            calls = []
+
+            def measured(config, split, seed, timeout):
+                calls.append((split, seed, config['x']))
+                result = runner(config, split, seed, timeout)
+                result['elapsed_ns'] = 80 if config['x'] != 1 else 100
+                if split == 'baseline':
+                    result['case_digest'] = digest('baseline')
+                elif split.startswith('confirm-') and seed == 101 and config['x'] == 2:
+                    result['case_digest'] = exposed[0]
+                elif split.startswith('confirm-') and seed == 101 and config['x'] == 1:
+                    result['case_digest'] = exposed[1]
+                elif (reuse_digest is not None and len(calls) > 9 and
+                      (split == reuse_lane or
+                       reuse_lane == 'confirm' and split.startswith('confirm-'))):
+                    if split == 'dev' and seed == 17 and config['x'] == 1:
+                        result['case_digest'] = reuse_digest
+                    elif split.startswith('confirm-') and seed == 101 and config['x'] == 3:
+                        result['case_digest'] = reuse_digest
+                    else:
+                        result['case_digest'] = digest(f'{split}:{seed}')
+                else:
+                    result['case_digest'] = digest(f'{split}:{seed}')
+                return result
+
+            return measured, calls
+
+        # A reversed confirmation pair with individually fresh cases is still
+        # rejected as a cohort mismatch, and both arms' cases are consumed.
+        for reuse_digest in exposed:
+            for reuse_lane in ('dev', 'confirm'):
+                with self.subTest(reuse_digest=reuse_digest[:8], reuse_lane=reuse_lane):
+                    measured, calls = measured_for(reuse_digest, reuse_lane)
+                    report = search({'x': 1}, {'x': [1, 2, 3]}, measured,
+                                    strategy='coverage', clock=SequenceClock(range(1, 1000)),
+                                    max_trials=2)
+                    first = [
+                        ('baseline', 17, 1),
+                        ('dev', 17, 1), ('dev', 17, 2),
+                        ('dev', 29, 2), ('dev', 29, 1),
+                        ('dev', 43, 1), ('dev', 43, 2),
+                        ('confirm-1', 101, 2), ('confirm-1', 101, 1),
+                    ]
+                    self.assertEqual(report['trials'][0]['reason'], 'cohort_mismatch')
+                    self.assertEqual(report['incumbent'], {'x': 1})
+                    self.assertEqual(calls[:len(first)], first)
+                    self.assertEqual([s['result']['case_digest'] for s in
+                                      report['trials'][0]['samples'][-2:]], list(exposed))
+                    self.assertEqual(report['trials'][1]['reason'], 'confirmation_not_fresh')
+                    self.assertEqual(report['incumbent'], {'x': 1})
+                    second = calls[len(first):]
+                    if reuse_lane == 'dev':
+                        self.assertEqual(second, [('dev', 17, 1)])
+                    else:
+                        self.assertEqual(second, [
+                            ('dev', 17, 1), ('dev', 17, 3),
+                            ('dev', 29, 3), ('dev', 29, 1),
+                            ('dev', 43, 1), ('dev', 43, 3),
+                            ('confirm-2', 101, 3),
+                        ])
+                    self.assertTrue(verify_report(json.loads(json.dumps(report))))
+                    changed = copy.deepcopy(report)
+                    changed['trials'][0]['decision'] = 'promote'
+                    self.assertFalse(verify_report(changed))
+                    omitted = copy.deepcopy(report)
+                    omitted['trials'][0]['samples'].pop()
+                    self.assertFalse(verify_report(omitted))
+
+        # Matching only the baseline digest is stale, while a later pair with
+        # a genuinely fresh matching digest can promote the next candidate.
+        def baseline_reused(config, split, seed, timeout):
+            result = runner(config, split, seed, timeout)
+            result['elapsed_ns'] = 80 if config['x'] != 1 else 100
+            result['case_digest'] = digest('baseline:17' if split == 'confirm-1' and config['x'] == 2
+                                           else f'{split}:{seed}')
+            return result
+
+        stale = search({'x': 1}, {'x': [1, 2]}, baseline_reused,
+                       strategy='coverage', clock=SequenceClock(range(1, 1000)))
+        self.assertEqual(stale['trials'][0]['reason'], 'confirmation_not_fresh')
+        self.assertEqual(stale['incumbent'], {'x': 1})
+        self.assertTrue(verify_report(json.loads(json.dumps(stale))))
+
+        def fresh_after_mismatch(config, split, seed, timeout):
+            result = runner(config, split, seed, timeout)
+            result['elapsed_ns'] = 80 if config['x'] != 1 else 100
+            if split == 'confirm-1' and config['x'] == 2:
+                result['case_digest'] = exposed[0]
+            elif split == 'confirm-1' and config['x'] == 1:
+                result['case_digest'] = exposed[1]
+            elif split.startswith('confirm-'):
+                result['case_digest'] = digest('fresh-confirm-2')
+            else:
+                result['case_digest'] = digest(f'{split}:{seed}')
+            return result
+
+        fresh = search({'x': 1}, {'x': [1, 2, 3]}, fresh_after_mismatch,
+                       strategy='coverage', clock=SequenceClock(range(1, 1000)), max_trials=2)
+        self.assertEqual([trial['reason'] for trial in fresh['trials']],
+                         ['cohort_mismatch', 'confirmed_gain'])
+        self.assertEqual(fresh['incumbent'], {'x': 3})
+        self.assertTrue(verify_report(json.loads(json.dumps(fresh))))
+
     def test_coverage_exact_gain_is_paired_per_seed_and_replays(self):
         # Each seed has its own incumbent duration and digest. Comparing pooled
         # durations or adjacent arms would not exercise the paired threshold.
