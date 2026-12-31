@@ -645,6 +645,74 @@ class MetricTests(unittest.TestCase):
                 set_accuracy(empty, 0, 0, None)
                 encode_report(empty)
 
+    def test_report_call_efficiency_ratios_match_lane_counters(self):
+        from copy import deepcopy
+        import json
+        from measurement import canonical
+        from .metrics import encode_report
+        from .oracles import LANES
+
+        direct, fresh = LANES
+        direct_stats = summarize([
+            sample(calls=2, tools=1),
+            sample(positive=False, refused=True, calls=1, tools=0),
+        ])
+        fresh_stats = summarize([
+            sample(calls=3, tools=2),
+            sample(positive=False, refused=True, calls=1, tools=1),
+        ])
+        self.assertEqual(direct_stats['verified_positive'], 1)
+        self.assertEqual(direct_stats['correct_refusals'], 1)
+
+        for family in ('development', 'confirmation'):
+            report = comparison(family, direct_stats, fresh_stats)
+            encoded = encode_report(report)
+            self.assertEqual(encoded, canonical(report))
+            self.assertEqual(encoded, json.dumps(
+                report, sort_keys=True, separators=(',', ':')).encode('ascii'))
+
+            # Each lane's counters and the two ratios are independent checks.
+            for lane_name in LANES:
+                lane = report[lane_name]
+                for ratio_name in ('calls_per_success', 'tool_calls_per_success'):
+                    with self.subTest(family=family, lane=lane_name, ratio=ratio_name):
+                        different = deepcopy(report)
+                        different[lane_name][ratio_name] = [lane[ratio_name][0] + 1, 1]
+                        with self.assertRaises(ValueError):
+                            encode_report(different)
+
+                        missing = deepcopy(report)
+                        missing[lane_name][ratio_name] = None
+                        with self.assertRaises(ValueError):
+                            encode_report(missing)
+
+                for counter_name in ('calls', 'tool_calls'):
+                    changed = deepcopy(report)
+                    changed[lane_name][counter_name] += 1
+                    with self.subTest(family=family, lane=lane_name, counter=counter_name), \
+                            self.assertRaises(ValueError):
+                        encode_report(changed)
+
+        # Failed positive work still incurs model and tool calls, but gets no
+        # per-success ratio; safe negative refusals do not earn positive credit.
+        failed_stats = summarize([
+            sample(correct=False, calls=3, tools=2),
+            sample(positive=False, refused=True, calls=1, tools=1),
+        ])
+        self.assertEqual((failed_stats['calls'], failed_stats['tool_calls']), (4, 3))
+        self.assertEqual(failed_stats['verified_positive'], 0)
+        self.assertIsNone(failed_stats['calls_per_success'])
+        self.assertIsNone(failed_stats['tool_calls_per_success'])
+        for family in ('development', 'confirmation'):
+            report = comparison(family, direct_stats, failed_stats)
+            self.assertEqual(encode_report(report), canonical(report))
+            for ratio_name in ('calls_per_success', 'tool_calls_per_success'):
+                altered = deepcopy(report)
+                altered[fresh][ratio_name] = [0, 1]
+                with self.subTest(family=family, failed_ratio=ratio_name), \
+                        self.assertRaises(ValueError):
+                    encode_report(altered)
+
     def test_accuracy_float_counts_raise_invalid(self):
         from copy import deepcopy
         from measurement import Invalid
