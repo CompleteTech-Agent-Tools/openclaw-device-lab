@@ -16,6 +16,121 @@ from unittest.mock import patch
 SKILL = Path(__file__).resolve().parents[1] / 'device-lab'
 
 
+class TuningArguments(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location('tune_arguments', SKILL / 'scripts' / 'tune.py')
+        cls.tune = importlib.util.module_from_spec(spec)
+        with patch.object(sys, 'path', sys.path.copy()):
+            spec.loader.exec_module(cls.tune)
+
+    def setUp(self):
+        self.stdin = self.enterContext(patch.object(sys, 'stdin'))
+        self.campaign = self.enterContext(patch.object(self.tune, 'campaign', return_value=0))
+        self.replay = self.enterContext(patch.object(self.tune, 'replay', return_value=0))
+
+    def invoke(self, *args):
+        with patch.object(sys, 'argv', ['tune.py', *args]):
+            return self.tune.main()
+
+    def assert_refused(self, *args):
+        with (patch.object(sys, 'stdout', io.StringIO()) as stdout,
+              patch.object(sys, 'stderr', io.StringIO()) as stderr,
+              patch.object(self.tune, 'emit') as emit,
+              patch.object(self.tune.profiles, 'read') as read,
+              patch.object(self.tune.profiles, 'plan') as plan,
+              patch.object(self.tune.hardware, 'probe') as probe,
+              patch.object(self.tune.admission, 'prepare') as prepare,
+              patch.object(self.tune.system, 'run_worker') as worker,
+              patch.object(self.tune, 'HostBridge') as bridge,
+              self.assertRaises(SystemExit) as raised):
+            self.invoke(*args)
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn('usage:', stderr.getvalue())
+        self.assertEqual(stdout.getvalue(), '')
+        self.assertEqual(self.stdin.mock_calls, [])
+        for entry in (self.campaign, self.replay, emit, read, plan, probe, prepare, worker, bridge):
+            entry.assert_not_called()
+        return stderr.getvalue()
+
+    def test_repeated_scalars_refused_before_dispatch(self):
+        common = {
+            '--backend': ('cpu', 'cuda'),
+            '--device-index': ('0', '1'),
+            '--seconds': ('60', '120'),
+            '--manifest-sha256': ('a' * 64, 'b' * 64),
+            '--peak-mib': ('512', '1024'),
+        }
+        tuning = {
+            '--trials': ('12', '3'),
+            '--plateau': ('10', '4'),
+            '--gain-pct': ('5', '8'),
+            '--axes': ('engine,context', 'precision,batch'),
+        }
+        verify = {'--tip': ('c' * 64, 'd' * 64)}
+        pin = 'e' * 64
+        for command, options in (('plan', common | tuning), ('baseline', common),
+                                 ('run', common | tuning), ('verify', verify)):
+            for option, (first, other) in options.items():
+                if option == '--tip':
+                    gap = []  # verify has no other scalar options
+                elif option == '--manifest-sha256':
+                    gap = ['--seconds=30']
+                else:
+                    gap = ['--manifest-sha256', pin]
+                for args in ([option, first, option, first],
+                             [f'{option}={first}', f'{option}={other}'],
+                             [option, first, *gap, f'{option}={other}'],
+                             [f'{option}={first}', *gap, option, first]):
+                    with self.subTest(command=command, args=args):
+                        diagnostic = self.assert_refused(command, *args)
+                        self.assertNotIn(pin, diagnostic)
+                        if option in ('--manifest-sha256', '--tip', '--axes'):
+                            self.assertNotIn(first, diagnostic)
+                            self.assertNotIn(other, diagnostic)
+
+    def test_exclusions_and_abbreviations(self):
+        for args in (('plan', '--backend=cpu', '--cuda'), ('run', '--cuda', '--backend', 'auto'),
+                     ('baseline', '--cuda'), ('plan', '--trial', '1'), ('run', '--back=cpu'),
+                     ('baseline', '--sec', '30'), ('verify', '--ti', 'abc')):
+            with self.subTest(args=args):
+                self.assert_refused(*args)
+
+    def test_campaign_defaults_and_single_options(self):
+        defaults = dict(backend=None, device_index=None, seconds=60, manifest_sha256=None,
+                        peak_mib=512, trials=12, plateau=10, gain_pct=5, axes=None,
+                        cuda=False, host_controls=False)
+        pin = 'a' * 64
+        for args, overrides in (
+                (['plan'], {}),
+                (['baseline'], dict(trials=0, plateau=1)),
+                (['run'], {}),
+                (['plan', '--cuda', '--axes=engine', '--trials', '3'],
+                 dict(cuda=True, axes='engine', trials=3)),
+                (['baseline', '--backend=cuda', '--device-index', '0', '--seconds=45',
+                  '--manifest-sha256', pin, '--peak-mib', '1024'],
+                 dict(trials=0, plateau=1, backend='cuda', device_index=0, seconds=45,
+                      manifest_sha256=pin, peak_mib=1024)),
+                (['run', '--backend', 'auto', '--plateau=2', '--gain-pct', '7', '--host-controls'],
+                 dict(backend='auto', plateau=2, gain_pct=7, host_controls=True))):
+            with self.subTest(args=args):
+                self.campaign.reset_mock()
+                self.assertEqual(self.invoke(*args), 0)
+                self.campaign.assert_called_once()
+                self.assertEqual(vars(self.campaign.call_args.args[0]),
+                                 dict(defaults, action=args[0], **overrides))
+                self.replay.assert_not_called()
+
+    def test_verify_optional_tip(self):
+        tip = 'b' * 64
+        for args, expected in (([], None), (['--tip', tip], tip), (['--tip=' + tip], tip)):
+            with self.subTest(args=args):
+                self.replay.reset_mock()
+                self.assertEqual(self.invoke('verify', *args), 0)
+                self.replay.assert_called_once_with(self.stdin.buffer, expected)
+                self.campaign.assert_not_called()
+
+
 class InstalledTuning(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
