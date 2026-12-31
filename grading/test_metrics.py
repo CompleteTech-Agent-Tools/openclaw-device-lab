@@ -293,6 +293,76 @@ class MetricTests(unittest.TestCase):
                                   (direct, 1000, 1), (fresh, 1000, 1)])
         return comparison('development', lane, lane) | {'comparison_history': history}
 
+    def test_history_requires_a_completed_attempt_and_consistent_failures(self):
+        from copy import deepcopy
+        from measurement import canonical
+        from .metrics import budget_history, encode_report
+        from .oracles import LANES
+
+        direct, fresh = LANES
+        lane = summarize([sample(correct=False)])
+        # Either lane may have stopped before the completed pair. Zero
+        # verified work still leaves a completed attempt in both lanes.
+        valid_histories = (
+            budget_history([(direct, 80_000_000_000, None), (direct, 1000, 0),
+                            (fresh, 1000, 0)]),
+            budget_history([(direct, 1000, 0), (fresh, 80_000_000_000, None),
+                            (fresh, 1000, 0)]),
+        )
+        for history in valid_histories:
+            report = comparison('development', lane, lane) | {'comparison_history': history}
+            self.assertEqual(encode_report(report), canonical(report))
+            self.assertNotEqual(history[direct]['attempts'], history[fresh]['attempts'])
+
+        base = comparison('development', lane, lane) | {
+            'comparison_history': valid_histories[0]}
+        # No history is allowed if neither lane failed its budget.
+        no_failures = deepcopy(base)
+        for lane_name in LANES:
+            row = no_failures['comparison_history'][lane_name]
+            row.update(budget_failures=0, failed_occupied_ns=0)
+        with self.assertRaises(ValueError):
+            encode_report(no_failures)
+
+        # Mutate one field at a time: each lane must retain one completed
+        # attempt, and failed time must match failure presence and leave time.
+        invalid_changes = (
+            (direct, 'attempts', 1),
+            (fresh, 'attempts', 0),
+            (direct, 'budget_failures', 2),
+            (direct, 'failed_occupied_ns', 0),
+            (direct, 'failed_occupied_ns', 80_000_001_000),
+        )
+        for lane_name, field, value in invalid_changes:
+            altered = deepcopy(base)
+            altered['comparison_history'][lane_name][field] = value
+            with self.subTest(lane=lane_name, field=field, value=value), \
+                    self.assertRaises(ValueError):
+                encode_report(altered)
+
+        # On a fresh-stop history, the fresh lane has both a failed and a
+        # completed attempt. Changing just its failure count or failed time
+        # must be rejected independently.
+        fresh_stop = comparison('development', lane, lane) | {
+            'comparison_history': valid_histories[1]}
+        for field, value in (('budget_failures', 2), ('failed_occupied_ns', 0)):
+            altered = deepcopy(fresh_stop)
+            altered['comparison_history'][fresh][field] = value
+            with self.subTest(lane=fresh, field=field, value=value), \
+                    self.assertRaises(ValueError):
+                encode_report(altered)
+
+        # Each stop direction independently rejects a lane whose every
+        # attempt is marked failed, including the lane that had a later stop.
+        for history, lane_name in ((valid_histories[0], direct),
+                                   (valid_histories[1], fresh)):
+            altered = comparison('development', lane, lane) | {
+                'comparison_history': deepcopy(history)}
+            row = altered['comparison_history'][lane_name]
+            row['budget_failures'] = row['attempts']
+            with self.subTest(all_failed_lane=lane_name), self.assertRaises(ValueError):
+                encode_report(altered)
+
     def test_report_rejects_mixed_or_unsupported_scopes(self):
         from .metrics import encode_report
 
