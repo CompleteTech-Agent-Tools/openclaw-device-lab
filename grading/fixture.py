@@ -105,17 +105,31 @@ class Fixture:
         # the same target or group remains pending until next_decision, even
         # after restoration or recovery. _start rechecks the single writer's pin.
         targets = {self._key + '.' + lane for lane in LANES}
+        event_ids = {mid + '.' + kind for mid in targets for kind in (
+            'before', 'decision', 'authority', 'lease', 'snapshot', 'action',
+            'after', 'restoration', 'grade', 'next_decision')}
         contexts, leases = {}, {}
+        lease_ids, job_ids = set(), set()
+        collisions = set()
         dispositions, corrections = set(), set()
         for record in journal.records():
             event = record['event']
             mid = event['measurement_id']
             if mid.startswith(self._key + '.'):
                 raise PermissionError('family reservation already spent')
+            if event['event_id'] in event_ids:
+                collisions.add('event_id')
             if event['kind'] == 'before':
                 contexts[mid] = event['data']
             elif event['kind'] == 'lease':
                 leases[mid] = event['data']['target_id']
+                if event['data']['lease_id'] in targets:
+                    lease_ids.add(event['data']['lease_id'])
+                if (event['data']['target_id'] in targets
+                        and event['data']['fence'] >= 1):
+                    collisions.add('target')
+            elif event['kind'] == 'action' and event['data']['job_id'] in targets:
+                job_ids.add(event['data']['job_id'])
             elif event['kind'] == 'next_decision':
                 dispositions.add(mid)
             elif event['kind'] == 'correction':
@@ -125,6 +139,8 @@ class Fixture:
                (contexts[mid]['device_group'] == _DEVICE_GROUP or target in targets)
                for mid, target in leases.items()):
             raise Invalid('unreconciled lease')
+        if collisions or lease_ids or job_ids:
+            raise Invalid('fixture identifier collision')
         # _check_attempt requires the original fixture grade for every lane in
         # this split. A new disposition clears the lease but cannot restore it.
         if any(_family(mid, contexts[mid]) == split for mid in corrections):
@@ -168,8 +184,7 @@ class Fixture:
 
     def _start(self):
         self._journal.verify(expected_tip=self._tip)
-        if self._summaries and _rubric() != self._rubric:
-            raise IntegrityError('fixture sources changed')
+        self._ensure_sources()
         self._lane = LANES[len(self._summaries)]
         self._mid = self._key + '.' + self._lane
         self._lane_start = self._now
@@ -201,8 +216,20 @@ class Fixture:
         if len(self._summaries) == len(LANES):
             return None
         self._journal.verify(expected_tip=self._tip)
+        self._ensure_sources()
         self._pending = self._cases[len(self._rows)].prompt(self._lane)
         return self._pending
+
+    def _ensure_sources(self):
+        """Permanently block this writer if its pinned source set is unavailable or changed."""
+        try:
+            current = _rubric()
+        except OSError as exc:
+            self._blocked = True
+            raise IntegrityError('fixture sources unreadable') from exc
+        if current != self._rubric:
+            self._blocked = True
+            raise IntegrityError('fixture sources changed')
 
     def record(self, reply, *, actions, readback, span):
         """Consume one observation without feedback, including no reply or expiry."""
@@ -218,6 +245,12 @@ class Fixture:
                     type(readback) is tuple and len(readback) == 3
                     and all(type(n) is int and -(2**63) <= n < 2**63 for n in readback)))):
             raise ValueError('invalid observer evidence')
+        closes_lane = (len(self._rows) + 1 == len(self._cases)
+                       or span.end_ns - self._lane_start >= self._budget_ns)
+        if closes_lane:
+            # Validate before consuming the observation or writing after/grade
+            # records, so a changed rubric cannot close under the old commitment.
+            self._ensure_sources()
         case = self._cases[len(self._rows)]
         verdict = check(case, reply, actions, readback)
         self._rows.append(Row(case.skill, case.variant, case.positive, verdict, span, len(actions)))
@@ -277,6 +310,7 @@ class Fixture:
         before = intent['event']
         mid, lane = before['measurement_id'], before['data']['lane']
         action = events['action']['event']['data']
+        decision = events['decision']['event']['data']
         authority = events['authority']['event']['data']
         lease = events['lease']['event']['data']
         snapshot = events['snapshot']['event']['data']
@@ -286,24 +320,36 @@ class Fixture:
         failed = data['outcome'] == 'failed'
         stages = ('before', 'decision', 'authority', 'lease', 'snapshot', 'action',
                   'after', 'restoration') + (() if failed else ('grade',)) + ('next_decision',)
-        if tuple(events) != stages or canonical(before['data']) != canonical(self._context(mid, lane)):
+        context = self._context(mid, lane)
+        if tuple(events) != stages or canonical(before['data']) != canonical(context):
             raise IntegrityError('incompatible fixture history')
 
-        # Fixture events use one simulated clock per arbitrary run key. Setup
-        # records occur at lane entry; closure records occur after all work.
-        clock_id = mid.rpartition('.')[0] + '.simulated'
-        closing = {'after', 'restoration', 'grade', 'next_decision'}
-        for kind, record in events.items():
-            event = record['event']
-            if (event['clock_id'] != clock_id
-                    or (kind not in closing and event['monotonic_ns'] != start)):
-                raise IntegrityError('inconsistent fixture clock')
+        # The projection retains only the initial choice. Reconcile the full
+        # journal event against the commitments derived for this lane so a
+        # valid but unrelated or reordered decision cannot pass as this run.
+        expected_decision = {
+            'choice': 'measure_once', 'reason': 'fixture',
+            'inputs': [context['inputs']['prompts'], context['inputs']['rubric']],
+        }
+        if decision != expected_decision:
+            raise IntegrityError('incompatible fixture decision')
 
         result = data['result']
         occupied = result['resources']['occupied_ns']
         resources = result['resources']
         reason = 'lane_budget' if failed else None
         closing = ('after', 'restoration') + (() if failed else ('grade',)) + ('next_decision',)
+        lane_end = start + occupied
+        # Every receipt in one durable lane belongs to the run's serial clock.
+        # Setup through action is written at the lane start. Closing receipts
+        # are written only after the occupied duration has elapsed.
+        clock_id = mid.rpartition('.')[0] + '.simulated'
+        closing_set = frozenset(closing)
+        for kind, record in events.items():
+            event = record['event']
+            expected_tick = lane_end if kind in closing_set else start
+            if event['clock_id'] != clock_id or event['monotonic_ns'] != expected_tick:
+                raise IntegrityError('inconsistent fixture clock')
         last = events['restoration' if failed else 'grade']['digest']
         prompts = before['data']['inputs']['prompts']
         expected_binding = _hash(canonical({
@@ -339,8 +385,8 @@ class Fixture:
                 or action.get('job_id') != mid or action.get('binding') != expected_binding
                 or canonical(action.get('resolved')) != canonical(_TREATMENT)
                 or canonical(before['data']['requested']) != canonical(_TREATMENT)
-                or before['monotonic_ns'] != start or after['event']['monotonic_ns'] != start + occupied
-                or any(events[kind]['event']['monotonic_ns'] != start + occupied
+                or before['monotonic_ns'] != start or after['event']['monotonic_ns'] != lane_end
+                or any(events[kind]['event']['monotonic_ns'] != lane_end
                        for kind in closing)
                 or events['next_decision']['event']['data'] != {
                     'choice': 'hold', 'reason': reason or 'synthetic', 'inputs': [last]}):
@@ -509,8 +555,7 @@ class Fixture:
         """Current pair, plus same-family all-attempt rates after any budget stop."""
         if self._blocked or len(self._summaries) != len(LANES):
             raise RuntimeError('incomplete evidence')
-        if _rubric() != self._rubric:
-            raise IntegrityError('fixture sources changed')
+        self._ensure_sources()
         try:
             history = self._check_pair(json.loads(self._journal.project()), self._journal.records())
         except (KeyError, TypeError, ValueError, IndexError) as exc:

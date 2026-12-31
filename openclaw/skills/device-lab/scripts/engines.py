@@ -11,6 +11,7 @@ import numbers
 from decimal import Decimal
 from fractions import Fraction
 from collections.abc import Mapping, Set
+from itertools import islice
 import os
 import stat
 import re
@@ -125,6 +126,12 @@ def _artifact(spec):
 
 
 def _profile_interval(event):
+    # ORT emits Chrome trace events. Only complete duration events establish
+    # interval evidence; older synthetic fixtures omitted `ph`, so keep that
+    # representation compatible while refusing every explicit non-duration or
+    # malformed phase for events considered here.
+    if 'ph' in event:
+        _need(type(event['ph']) is str and event['ph'] == 'X', 'dispatch_unverified')
     start, duration = event.get('ts'), event.get('dur')
     start = _profile_number(start)
     duration = _profile_number(duration)
@@ -186,8 +193,8 @@ def _profile_json(raw):
 
 class _CudaPredictor:
     """Collect private ORT node execution evidence and dispose of it on every path."""
-    def __init__(self, session, inputs, np, scratch, memory='default', profile_prefix=None):
-        self.session, self.inputs, self.np, self.scratch = session, inputs, np, scratch
+    def __init__(self, session, input_names, np, scratch, memory='default', profile_prefix=None):
+        self.session, self.input_names, self.np, self.scratch = session, input_names, np, scratch
         self.memory_optimized = memory == 'optimized'
         self.profile_prefix = profile_prefix
         self.runs = 0
@@ -208,7 +215,7 @@ class _CudaPredictor:
     def __call__(self, ids, mask):
         feed = {'input_ids': self.np.asarray([ids], dtype=self.np.int64),
                 'attention_mask': self.np.asarray([mask], dtype=self.np.int64)}
-        if len(self.inputs) == 3:
+        if 'token_type_ids' in self.input_names:
             feed['token_type_ids'] = self.np.zeros((1, len(ids)), dtype=self.np.int64)
         self._check()
         result = self.session.run(None, feed)
@@ -288,10 +295,12 @@ def _open(engine, raw, memory):
             options.intra_op_num_threads = 1
             options.inter_op_num_threads = 1
             scratch = None
+            profile_prefix = None
             if cuda:
                 scratch = tempfile.TemporaryDirectory(prefix='ort-profile-')
                 options.enable_profiling = True
-                options.profile_file_prefix = os.path.join(scratch.name, 'profile')
+                profile_prefix = os.path.join(scratch.name, 'profile')
+                options.profile_file_prefix = profile_prefix
                 options.add_session_config_entry('session.disable_cpu_ep_fallback', '1')
             try:
                 session = ort.InferenceSession(raw, sess_options=options,
@@ -323,25 +332,28 @@ def _open(engine, raw, memory):
                       'profile_mismatch')
                 if cuda:
                     _need(type(actual.enable_profiling) is bool and actual.enable_profiling is True and
-                          actual.profile_file_prefix == options.profile_file_prefix and
+                          actual.profile_file_prefix == profile_prefix and
                           actual.get_session_config_entry('session.disable_cpu_ep_fallback') == '1',
                           'profile_mismatch')
 
             check_ort_state()
-            inputs = session.get_inputs()
-            input_names = [i.name for i in inputs]
+            # Consume a bounded prefix once. Some runtime adapters expose one-shot
+            # collections, and retaining the runtime collection leaves feed shape
+            # decisions vulnerable to later mutation.
+            ports = tuple(islice(iter(session.get_inputs()), 4))
+            input_names = tuple(i.name for i in ports)
             _need(len(input_names) in (2, 3) and all(type(name) is str for name in input_names) and
                   len(set(input_names)) == len(input_names) and
                   set(input_names) in ({'input_ids', 'attention_mask'},
                                        {'input_ids', 'attention_mask', 'token_type_ids'}) and
-                  all(i.type == 'tensor(int64)' and len(i.shape) == 2 for i in inputs),
+                  all(i.type == 'tensor(int64)' and len(i.shape) == 2 for i in ports),
                   'unsupported_model')
             _need(len(session.get_outputs()) == 1, 'unsupported_model')
             if cuda:
-                return _CudaPredictor(session, inputs, np, scratch, memory, options.profile_file_prefix)
+                return _CudaPredictor(session, input_names, np, scratch, memory, profile_prefix)
             def predict(ids, mask):
                 feed = {'input_ids': np.asarray([ids], dtype=np.int64), 'attention_mask': np.asarray([mask], dtype=np.int64)}
-                if len(inputs) == 3:
+                if 'token_type_ids' in input_names:
                     feed['token_type_ids'] = np.zeros((1, len(ids)), dtype=np.int64)
                 check_ort_state()
                 result = session.run(None, feed)
@@ -406,6 +418,7 @@ def measure(manifest, config, split, seed):
     raw = _artifact(manifest['models'][config['model']])
     predict = _open(config['engine'], raw, config['memory'])
     correct = 0
+    class_count = None
     dispatch = None
     finished = False
     try:
@@ -416,6 +429,10 @@ def measure(manifest, config, split, seed):
             shape = logits.shape
             _need(len(shape) == 2 and type(shape[0]) is int and shape[0] == 1 and type(shape[1]) is int and
                   2 <= shape[1] <= 65536, 'invalid_output')
+            if class_count is None:
+                class_count = shape[1]
+            _need(shape[1] == class_count and type(row['expected']) is int and
+                  0 <= row['expected'] < class_count, 'invalid_output')
             values = logits[0]
             _need(not isinstance(values, (Mapping, Set, bytes, bytearray, str)), 'invalid_output')
             try:

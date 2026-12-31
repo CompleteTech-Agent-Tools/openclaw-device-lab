@@ -1,5 +1,6 @@
 """Index operations run only against disposable new repositories."""
 import copy
+import contextlib
 import io
 import os
 import shlex
@@ -17,7 +18,7 @@ from unittest.mock import patch
 
 import control
 import evidence
-from common import Hold, decode, encode, load, now, save, sha
+from common import MAX_FILE_BYTES, Hold, decode, encode, load, now, save, sha
 from control import BRANCH, HOOKS, Repo, checked_paths, message, scan
 
 
@@ -63,8 +64,64 @@ class HistoricalIdentity(unittest.TestCase):
         with patch.object(evidence, 'now', return_value=datetime(2000, 1, 1, 0, 3, tzinfo=UTC)):
             evidence.identity(*fixture, accepted=datetime(2000, 1, 1, 0, 0, tzinfo=UTC))
 
+    def set_destination_name(self, fixture, full_name, organization=None):
+        dest, ready, intent, _turn = fixture
+        current = dest['current']
+        current['full_name'] = full_name
+        url = 'https://github.com/' + full_name + '.git' if type(full_name) is str else full_name
+        current['clone_url'] = current['intendedFetch'] = current['intendedPush'] = url
+        dest['preserved']['full_name'] = full_name + '-2' if type(full_name) is str else full_name
+        if organization is not None:
+            dest['organization'] = organization
+        ready['destination'] = copy.deepcopy(current)
+        intent['recheck']['destination'] = copy.deepcopy(current)
+
     def test_accepts_exact_120_seconds(self):
         self.audit(self.fixture())
+
+    def test_destination_identity_names_must_have_safe_two_component_shape(self):
+        malformed = (
+            None, 7, [], {}, '', '   ',
+            'empty', 'synthetic-example/', '/empty', 'synthetic-example//empty',
+            'synthetic-example/empty/extra', '../empty', './empty',
+            'synthetic-example/..', 'synthetic-example/.',
+            'synthetic\\example/empty', 'synthetic-example\\empty',
+            'synthetic-example/empty?query', 'synthetic-example/empty#fragment',
+            ' synthetic-example/empty', 'synthetic-example/empty ',
+            'synthetic-example /empty', 'synthetic-example/ empty',
+        )
+        for full_name in malformed:
+            fixture = self.fixture()
+            self.set_destination_name(fixture, full_name)
+            with self.subTest(full_name=type(full_name).__name__), \
+                    self.assertRaises(Hold) as caught:
+                self.audit(fixture)
+            self.assertEqual(str(caught.exception), 'invalid evidence')
+
+    def test_organization_must_be_printable_nonblank_text_and_match_owner(self):
+        for organization in (None, 7, [], {}, '', '   ', 'synthetic\nexample',
+                             'synthetic-example/other', 'other-org'):
+            fixture = self.fixture()
+            fixture[0]['organization'] = organization
+            with self.subTest(organization=type(organization).__name__), \
+                    self.assertRaises(Hold) as caught:
+                self.audit(fixture)
+            self.assertEqual(str(caught.exception), 'invalid evidence')
+
+    def test_destination_identity_accepts_valid_punctuation(self):
+        fixture = self.fixture()
+        self.set_destination_name(fixture, 'synthetic_org.example/repo-name.git',
+                                  'synthetic_org.example')
+        self.audit(fixture)
+
+    def test_malformed_destination_identity_hold_is_sanitized(self):
+        bad_name = 'hidden-name?query#fragment'
+        fixture = self.fixture()
+        self.set_destination_name(fixture, 'synthetic-example/' + bad_name)
+        with self.assertRaises(Hold) as caught:
+            self.audit(fixture)
+        self.assertEqual(str(caught.exception), 'invalid evidence')
+        self.assertNotIn(bad_name, str(caught.exception))
 
     def test_blank_destination_claims_are_checked_independently(self):
         # Keep the ready and intent recheck byte-identical to the current
@@ -242,6 +299,46 @@ class HistoricalIdentity(unittest.TestCase):
                 with self.assertRaises(Hold):
                     self.audit(fixture)
 
+    def test_repository_and_owner_ids_must_be_positive(self):
+        # Keep all copies of each identifier equal so the rejection reaches
+        # the identifier range check rather than the surrounding bindings.
+        def set_id(fixture, name, value):
+            dest, ready, intent, _turn = fixture
+            recheck = intent['recheck']
+            if name == 'preserved':
+                dest['preserved']['id'] = value
+                ready['original'] = recheck['original'] = value
+            elif name == 'current':
+                dest['current']['id'] = value
+                ready['destination']['id'] = recheck['destination']['id'] = value
+            elif name == 'owner':
+                dest['orgID'] = intent['owner'] = value
+            else:
+                raise AssertionError(name)
+
+        for name in ('preserved', 'current', 'owner'):
+            for value in (0, -1):
+                fixture = self.fixture()
+                set_id(fixture, name, value)
+                with self.subTest(identifier=name, value=value), self.assertRaises(Hold):
+                    self.audit(fixture)
+
+    def test_repository_and_owner_id_copies_must_remain_bound(self):
+        edits = (
+            ('preserved repository', lambda f: f[0]['preserved'].__setitem__('id', 203)),
+            ('original repository', lambda f: f[1].__setitem__('original', 203)),
+            ('current repository', lambda f: f[0]['current'].__setitem__('id', 102)),
+            ('rechecked current repository',
+             lambda f: f[2]['recheck']['destination'].__setitem__('id', 102)),
+            ('destination owner', lambda f: f[0].__setitem__('orgID', 304)),
+            ('intent owner', lambda f: f[2].__setitem__('owner', 304)),
+        )
+        for label, edit in edits:
+            fixture = self.fixture()
+            edit(fixture)
+            with self.subTest(copy=label), self.assertRaises(Hold):
+                self.audit(fixture)
+
     def test_rejects_stale_or_reversed_observation_times(self):
         for ready_time, intent_time in (
                 ('2000-01-01T00:00:00Z', '2000-01-01T00:02:01Z'),
@@ -320,8 +417,9 @@ class HistoricalOpenReservation(unittest.TestCase):
                 '--handoff', str(root), '--intent', str(root / 'intent.json'), '--pin', sha(b'intent'),
                 '--bindings', 'checks.json', '--bindings-pin', sha(b'checks')]
 
-        def run(head):
+        def run(head, database=db):
             argv[argv.index('--head') + 1] = head
+            argv[argv.index('--db') + 1] = str(database)
             with patch.object(sys, 'argv', argv), \
                     patch.object(evidence, 'load', side_effect=loaded), \
                     patch.object(evidence, 'Routes', return_value=type('RoutesFixture', (), {
@@ -367,6 +465,169 @@ class HistoricalOpenReservation(unittest.TestCase):
         with journal(db, head=reconciled_head) as log:
             self.assertEqual(log.head, reconciled_head)
             log.compare(data, pin)
+
+        # Build a second, internally consistent register and independent
+        # checkpoint for each legal earlier parent. The pinned handoff bytes,
+        # journal projection, and checkpoint all agree; only the intent's
+        # parentless claim disagrees with the current reservation.
+        original_hashes = copy.deepcopy(hashes)
+        original_intent_inputs = copy.deepcopy(intent['inputs'])
+        for index in (0, 1):
+            parented = copy.deepcopy(data)
+            parented['records'][-1]['parentOC'] = parented['records'][index]['id']
+            (root / 'register.json').unlink()
+            parented_pin = save(root / 'register.json', parented)
+            parented_db = root / f'ledger-parent-{index}.sqlite3'
+            with journal(parented_db, create=True) as log:
+                log.migrate(parented, parented_pin)
+                parented_head = log.head
+
+            parented_hashes = original_hashes | {'register.json': parented_pin}
+            files[str(root / 'register.json')] = parented
+            files[str(root / 'metadata-hashes.json')] = parented_hashes
+            intent['inputs'] = parented_hashes
+            with self.subTest(parent=parented['records'][index]['id']), self.assertRaises(Hold):
+                run(parented_head, parented_db)
+            with journal(parented_db, head=parented_head) as log:
+                self.assertEqual(log.head, parented_head)
+                log.compare(parented, parented_pin)
+
+        files[str(root / 'register.json')] = data
+        files[str(root / 'metadata-hashes.json')] = original_hashes
+        intent['inputs'] = original_intent_inputs
+
+    def test_pinned_handoff_uses_real_files_and_fails_closed(self):
+        """The evidence CLI must preserve the complete pinned file chain."""
+        from ledger import journal, number
+
+        def fixture():
+            temp = tempfile.TemporaryDirectory(dir=os.environ['LAB_SCRATCH'], prefix='handoff-')
+            root = Path(temp.name)
+            db = root / 'ledger.sqlite3'
+            def row(i, plan, actor, model, at, parent=None):
+                return dict(id=number(i), plan=plan, parentOC=parent, actor=actor, utc=at,
+                            model=model, effort='fixture', prompt_sha256=sha((str(i) + ':p').encode()),
+                            source_sha256=sha((str(i) + ':s').encode()), scope='bootstrap', lease='none',
+                            base_revision=None, paths=[], seconds=10, concurrency=1, remainingUSD=1,
+                            privateReference='private-fixture-' + str(i))
+            native = dict(sessionId='synthetic', session_key='synthetic', runId='identity-run',
+                          model='synthetic', effort='fixture', start='1999-01-01T00:00:00Z',
+                          end='1999-01-01T00:01:00Z', requestCount=1, history_sha256=sha(b'history'),
+                          response_sha256=sha(b'response'), terminalStop='stop', client_sha256=sha(b'client'),
+                          finalLFomitted=True, costType='unknown')
+            identity = row(1, 'Z90', 'writer', 'synthetic', '1999-01-01T00:00:00Z') | {
+                'native': native, 'reportedUSD': None, 'tools': 0}
+            review_native = native | {RUN_ID: 'review-run', 'start': '1999-01-01T00:01:00Z',
+                                      'end': '1999-01-01T00:02:00Z', 'model': 'reviewer-model',
+                                      'response_sha256': sha(b'review-response')}
+            review = row(2, 'Z90', 'reviewer', 'reviewer-model', '1999-01-01T00:01:00Z',
+                         identity['id']) | {'native': review_native, 'reportedUSD': None, 'tools': 0}
+            review['verdict'] = dict(review=review['id'], target=identity['id'],
+                                     digest=native['response_sha256'],
+                                     reviewDigest=review_native['response_sha256'], verdict='ACCEPT',
+                                     appliesTo='Z90', operatorChecks='synthetic',
+                                     time='1999-01-01T00:03:00Z')
+            turn = row(3, 'Z91', 'writer', 'synthetic', '2000-01-01T00:01:30Z') | {'status': 'reserved'}
+            data = dict(source='synthetic-register', prerequisites={'Z90': review['verdict']},
+                        current=number(3), records=[identity, review, turn])
+            register_pin = save(root / 'register.json', data)
+            with journal(db, create=True) as log:
+                log.migrate(data, register_pin)
+                head = log.head
+            dest, ready, intent, _turn = HistoricalIdentity().fixture()
+            ready['oc'] = intent['oc'] = intent['recheck']['oc'] = number(3)
+            hashes = {'register.json': register_pin}
+            for name, value in (('routes.json', {}), ('destination.json', dest)):
+                hashes[name] = save(root / name, value)
+            ready_pin = save(root / 'ready.json', ready)
+            bindings_pin = save(root / 'checks.json', {})
+            metadata = save(root / 'metadata-hashes.json', hashes)
+            intent.update(metadata=metadata, ready=ready_pin, inputs=hashes,
+                plan='Z91', parent=None, model='synthetic')
+            intent_pin = save(root / 'intent.json', intent)
+            argv = ['evidence.py', '--db', str(db), '--head', head, '--handoff', str(root),
+                    '--intent', str(root / 'intent.json'), '--pin', intent_pin,
+                    '--bindings', str(root / 'checks.json'), '--bindings-pin', bindings_pin]
+            return temp, root, db, data, register_pin, head, hashes, intent, argv
+
+        def invoke(case):
+            _temp, _root, _db, _data, _regpin, head, _hashes, _intent, argv = case
+            output = io.StringIO()
+            with patch.object(sys, 'argv', argv), \
+                    patch.object(evidence, 'Routes', return_value=type('RoutesFixture', (), {
+                        'roles': {'identity': 'Z90'}, 'graph': {'Z90': [], 'Z91': ['Z90']},
+                        'conditions': {'Z90': 'identity'}})()), \
+                    patch.object(evidence, 'now', return_value=datetime(2001, 1, 1, 0, 3, tzinfo=UTC)), \
+                    contextlib.redirect_stdout(output):
+                evidence.cli(evidence.main)
+            return decode(output.getvalue().encode()), head
+
+        base = fixture()
+        self.addCleanup(base[0].cleanup)
+        result, head = invoke(base)
+        self.assertEqual(result['authority'], 'NONE')
+        self.assertEqual(result['current'], 'reserved')
+        self.assertEqual(result['candidate'], 'unborn')
+        from ledger import journal
+        with journal(base[2], head=head) as log:
+            self.assertEqual(log.head, head)
+        original = {p.name: p.read_bytes() for p in base[1].iterdir()
+                    if p.is_file() and p.name != 'ledger.sqlite3'}
+        for name in ('intent.json', 'metadata-hashes.json', 'register.json', 'routes.json',
+                     'destination.json', 'ready.json', 'checks.json'):
+            with self.subTest(changed=name):
+                path = base[1] / name
+                path.write_bytes(original[name] + b' ')
+                output = io.StringIO()
+                with self.assertRaises(SystemExit) as caught, contextlib.redirect_stdout(output):
+                    invoke(base)
+                self.assertIn('HOLD:', str(caught.exception))
+                self.assertEqual(output.getvalue(), '')
+                path.write_bytes(original[name])
+                with journal(base[2], head=head) as log:
+                    self.assertEqual(log.head, head)
+
+        # Re-pin swapped file contents with each other's pins; chain mismatch fails.
+        for name in ('routes.json', 'destination.json'):
+            (base[1] / name).write_bytes(original['destination.json' if name == 'routes.json'
+                                                     else 'routes.json'])
+        output = io.StringIO()
+        with self.assertRaises(SystemExit) as caught, contextlib.redirect_stdout(output):
+            invoke(base)
+        self.assertIn('HOLD:', str(caught.exception))
+        self.assertEqual(output.getvalue(), '')
+        with journal(base[2], head=head) as log:
+            self.assertEqual(log.head, head)
+        for name in ('routes.json', 'destination.json'):
+            (base[1] / name).write_bytes(original[name])
+
+        # Missing a required file is independently refused before success output.
+        (base[1] / 'ready.json').unlink()
+        output = io.StringIO()
+        with self.assertRaises(SystemExit) as caught, contextlib.redirect_stdout(output):
+            invoke(base)
+        self.assertIn('HOLD:', str(caught.exception))
+        self.assertEqual(output.getvalue(), '')
+        with journal(base[2], head=head) as log:
+            self.assertEqual(log.head, head)
+        (base[1] / 'ready.json').write_bytes(original['ready.json'])
+
+        # A fresh metadata pin cannot authorize inputs that differ from intent.inputs.
+        hashes = dict(base[6])
+        hashes['routes.json'], hashes['destination.json'] = hashes['destination.json'], hashes['routes.json']
+        (base[1] / 'metadata-hashes.json').write_bytes(encode(hashes) + b'\n')
+        changed_metadata_pin = sha((base[1] / 'metadata-hashes.json').read_bytes())
+        intent = dict(base[7], metadata=changed_metadata_pin)
+        (base[1] / 'intent.json').write_bytes(encode(intent) + b'\n')
+        argv = base[8]
+        argv[argv.index('--pin') + 1] = sha((base[1] / 'intent.json').read_bytes())
+        output = io.StringIO()
+        with self.assertRaises(SystemExit) as caught, contextlib.redirect_stdout(output):
+            invoke(base)
+        self.assertIn('HOLD:', str(caught.exception))
+        self.assertEqual(output.getvalue(), '')
+        with journal(base[2], head=head) as log:
+            self.assertEqual(log.head, head)
 
 
 class HistoricalBootstrap(unittest.TestCase):
@@ -421,6 +682,31 @@ class HistoricalBootstrap(unittest.TestCase):
     def test_actual_bootstrap_counts_exact_closure_and_accepts_ordering_equality(self):
         routes, data, intent = self.fixture()
         self.assertEqual(evidence.bootstrap(routes, data, intent), 2)
+
+    def test_parentless_intent_must_match_current_reservation_parent(self):
+        # Both parents are completed ledger records. The historical intent
+        # still declares a first write with no parent, so neither link may be
+        # silently accepted for the current writer.
+        for parent_index in (2, 3):
+            routes, data, intent = self.fixture()
+            turn = data['records'][-1]
+            turn['parentOC'] = data['records'][parent_index]['id']
+            with self.subTest(parent=turn['parentOC']), self.assertRaises(Hold):
+                evidence.bootstrap(routes, data, intent)
+
+    def test_rejects_non_null_intent_and_matching_reservation_parent(self):
+        routes, data, intent = self.fixture()
+        parent = data['records'][2]['id']
+        data['records'][-1]['parentOC'] = parent
+        intent['parent'] = parent
+        with self.assertRaises(Hold):
+            evidence.bootstrap(routes, data, intent)
+
+    def test_rejects_absent_current_reservation_parent(self):
+        routes, data, intent = self.fixture()
+        del data['records'][-1]['parentOC']
+        with self.assertRaises(Hold):
+            evidence.bootstrap(routes, data, intent)
 
     def test_rejects_missing_or_additional_prerequisite(self):
         for edit in ('missing', 'additional'):
@@ -500,6 +786,44 @@ class HistoricalBootstrap(unittest.TestCase):
         with self.assertRaises(Hold):
             evidence.bootstrap(routes, data, intent)
 
+    def test_rejects_delayed_earlier_review_decision_after_later_acceptance(self):
+        for verdict in ('HOLD', 'REJECT', 'CHANGES REQUIRED'):
+            routes, data, intent = self.fixture()
+            records = data['records']
+            original, first_review, identity, identity_review, old_turn = records
+            first_review['verdict']['verdict'] = verdict
+            # The first review slot's decision arrives last. The later slot
+            # has an earlier decision, despite its later reservation position.
+            first_review['verdict']['time'] = '2001-01-01T00:06:00+00:00'
+            later = dict(id=oc(5), plan='work', parentOC=original['id'], actor='reviewer',
+                         utc='2001-01-01T00:02:00Z', model='review-model', effort='fixture',
+                         paths=[], scope='bootstrap', base_revision=None)
+            later['native'] = dict(sessionId='synthetic', session_key='synthetic', **{RUN_ID: 'later-work-review'},
+                model='review-model', effort='fixture', start='2001-01-01T00:02:00Z',
+                end='2001-01-01T00:03:00Z', requestCount=1, history_sha256=sha(b'later-work-review'),
+                response_sha256=sha(b'later-work-review-response'), terminalStop='stop',
+                client_sha256=sha(b'later-work-review-client'), finalLFomitted=True, costType='unknown')
+            later['verdict'] = first_review['verdict'] | {
+                'review': later['id'], 'target': original['id'],
+                'digest': original['native']['response_sha256'],
+                'reviewDigest': later['native']['response_sha256'], 'verdict': 'ACCEPT',
+                'time': '2001-01-01T00:05:00Z'}
+            identity['utc'] = '2001-01-01T00:06:30Z'
+            identity['native'] = identity['native'] | {
+                'start': '2001-01-01T00:06:30Z', 'end': '2001-01-01T00:07:30Z'}
+            identity_review['utc'] = '2001-01-01T00:07:30Z'
+            identity_review['native'] = identity_review['native'] | {
+                'start': '2001-01-01T00:07:30Z', 'end': '2001-01-01T00:08:30Z'}
+            identity_review['verdict']['time'] = '2001-01-01T00:08:45Z'
+            turn = old_turn | {'id': oc(6), 'utc': '2001-01-01T00:09:00Z'}
+            data['records'] = [original, first_review, later, identity, identity_review, turn]
+            data['current'] = turn['id']
+            data['prerequisites']['work'] = later['verdict']
+            intent['oc'] = turn['id']
+            intent['recorded'] = '2001-01-01T00:10:00Z'
+            with self.subTest(verdict=verdict), self.assertRaises(Hold):
+                evidence.bootstrap(routes, data, intent)
+
     def test_rejects_shared_reviewer_model(self):
         routes, data, intent = self.fixture()
         data['records'][1]['model'] = 'writer-model'
@@ -540,8 +864,88 @@ class Staging(unittest.TestCase):
         self.assertEqual(staged, b'synthetic fixture\n')
         self.assertEqual(self.manifest['files'][0]['sha256'], sha(staged))
         scan(self.doc.name, staged)
+        # Both the initial staging and a later verification pass succeed when
+        # destination configuration remains unchanged.
+        self.repo.check(self.intent, self.pin, self.manifest, stage=False)
         with self.assertRaises(Hold):
             self.repo.check(self.intent, self.pin, self.manifest, stage=True)
+
+    def test_source_limit_is_measured_in_utf8_bytes_and_manifest_binds_bytes(self):
+        limit = 512 << 10
+        exact = b'x' * limit
+        self.doc.write_bytes(exact)
+        manifest = self.repo.snapshot(self.intent, self.pin)
+        row = manifest['files'][0]
+        self.assertEqual(row['bytes'], limit)
+        self.assertEqual(row['sha256'], sha(exact))
+
+        over = exact + b'x'
+        self.doc.write_bytes(over)
+        with self.assertRaises(Hold):
+            self.repo.snapshot(self.intent, self.pin)
+
+        # The character count fits the limit, but the encoded source does not.
+        unicode_source = 'é' * (limit // 2 + 1)
+        self.assertLessEqual(len(unicode_source), limit)
+        self.assertGreater(len(unicode_source.encode('utf-8')), limit)
+        self.doc.write_text(unicode_source, encoding='utf-8')
+        with self.assertRaises(Hold):
+            self.repo.snapshot(self.intent, self.pin)
+
+    def test_oversized_worktree_refusal_does_not_stage(self):
+        self.doc.write_bytes(b'x' * ((512 << 10) + 1))
+        with self.assertRaises(Hold):
+            self.repo.check(self.intent, self.pin, self.manifest, stage=True)
+        self.assertEqual(self.repo.git('ls-files', '-z'), b'')
+
+    def test_oversized_index_blob_is_rejected_after_size_check(self):
+        # Keep the checked-out file small and install the large object only in
+        # the disposable index, so clean snapshot comparison reaches Repo.blobs.
+        large = self.root / 'oversized-source'
+        large.write_bytes(b'x' * ((512 << 10) + 1))
+        oid = self.repo.git('hash-object', '-w', str(large)).decode().strip()
+        large.unlink()
+        self.repo.git('update-index', '--add', '--cacheinfo', '100644', oid, 'README.md')
+        calls = []
+        original = self.repo.git
+
+        def recording_git(*args):
+            calls.append(args)
+            return original(*args)
+
+        self.repo.git = recording_git
+        try:
+            with self.assertRaises(Hold):
+                self.repo.blobs()
+        finally:
+            self.repo.git = original
+        self.assertIn(('cat-file', '-s', oid), calls)
+        self.assertNotIn(('cat-file', 'blob', oid), calls)
+
+    def test_oversized_parent_blob_is_rejected_independently_of_index(self):
+        large = self.root / 'oversized-source'
+        large.write_bytes(b'x' * ((512 << 10) + 1))
+        oid = self.repo.git('hash-object', '-w', str(large)).decode().strip()
+        large.unlink()
+        self.repo.git('update-index', '--add', '--cacheinfo', '100644', oid, 'README.md')
+        tree = self.repo.git('write-tree').decode().strip()
+        self.repo.git('read-tree', '--empty')
+        self.assertEqual(self.repo.git('ls-files', '-z'), b'')
+        calls = []
+        original = self.repo.git
+
+        def recording_git(*args):
+            calls.append(args)
+            return original(*args)
+
+        self.repo.git = recording_git
+        try:
+            with self.assertRaises(Hold):
+                self.repo.blobs(tree)
+        finally:
+            self.repo.git = original
+        self.assertIn(('cat-file', '-s', oid), calls)
+        self.assertNotIn(('cat-file', 'blob', oid), calls)
 
     def test_tainted_blob_hidden_behind_clean_worktree(self):
         clean = self.doc.read_bytes()
@@ -568,6 +972,34 @@ class Staging(unittest.TestCase):
         with self.assertRaises(Hold):
             self.repo.check(self.intent, self.pin, self.manifest, stage=True)
         self.assertFalse(self.repo.git('ls-files'))
+
+    def test_unborn_destination_drift_after_index_comparison_holds(self):
+        calls = []
+        original = self.repo.git
+        injected = False
+
+        def git(*args):
+            nonlocal injected
+            calls.append(args)
+            result = original(*args)
+            if not injected and args[:2] == ('diff', '--cached'):
+                injected = True
+                self.repo.git = original
+                original('config', 'remote.origin.url', 'https://example.invalid/drift.git')
+                self.repo.git = git
+            return result
+
+        self.repo.git = git
+        try:
+            with self.assertRaises(Hold):
+                self.repo.check(self.intent, self.pin, self.manifest, stage=True)
+        finally:
+            self.repo.git = original
+        self.assertTrue(injected)
+        self.assertEqual(self.repo.git('config', '--get', 'remote.origin.url').decode().strip(),
+                         'https://example.invalid/drift.git')
+        self.assertEqual(self.repo.git('show', ':README.md'), b'synthetic fixture\n')
+        self.assertFalse(any(args and args[0] in ('fetch', 'push', 'ls-remote') for args in calls))
 
     def test_byte_drift_and_signing_setting(self):
         self.doc.write_bytes(b'changed\n')
@@ -608,6 +1040,98 @@ class Content(unittest.TestCase):
                 message(bad)
 
 
+class MessageCommands(unittest.TestCase):
+    """Run the same synthetic messages through both public message gates."""
+
+    def setUp(self):
+        scratch = Path(os.environ['LAB_SCRATCH'])
+        self.root = Path(tempfile.mkdtemp(dir=scratch, prefix='message-repo-'))
+        self.private = Path(tempfile.mkdtemp(dir=scratch, prefix='message-private-'))
+        self.addCleanup(shutil.rmtree, self.root)
+        self.addCleanup(shutil.rmtree, self.private)
+        self.repo = Repo(self.root)
+        url = 'https://github.com/synthetic-example/message-fixture.git'
+        self.repo.git('init', '-b', 'main', '--template=')
+        self.repo.git('remote', 'add', 'origin', url)
+        self.repo.git('config', 'commit.gpgsign', 'true')
+        self.doc = self.root / 'README.md'
+        self.doc.write_bytes(b'synthetic message fixture\n')
+        self.doc.chmod(0o644)
+        self.intent = dict(recorded='2000-01-01T00:00:00Z', parent=None,
+                           paths=['README.md'], recheck=dict(destination=dict(clone_url=url)))
+        self.intent_pin = save(self.private / 'intent.json', self.intent)
+        self.manifest = self.repo.snapshot(self.intent, self.intent_pin)
+        self.manifest_pin = save(self.private / 'manifest.json', self.manifest)
+        self.repo.git('add', '--', 'README.md')
+
+    def run_command(self, operation, path):
+        args = ['control.py', operation]
+        if operation == 'message':
+            args.append(str(path))
+        else:
+            args.extend(['--intent', str(self.private / 'intent.json'),
+                         '--intent-pin', self.intent_pin,
+                         '--manifest', str(self.private / 'manifest.json'),
+                         '--manifest-pin', self.manifest_pin,
+                         '--message-file', str(path)])
+        stdout, stderr = io.StringIO(), io.StringIO()
+        status = 0
+        with patch.object(sys, 'argv', args), patch.object(control, 'Repo', return_value=self.repo), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                control.cli(lambda: control.main(root=self.root))
+            except SystemExit as error:
+                status = error.code if type(error.code) is int else 1
+                if error.code:
+                    print(error.code, file=stderr)
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def index_state(self):
+        return (self.repo.git('ls-files', '--stage', '-z'),
+                self.repo.git('for-each-ref', '--format=%(refname) %(objectname) %(symref)'))
+
+    def test_message_and_index_commands_share_validation_and_preserve_repo_state(self):
+        # Assemble the forbidden marker at runtime so it is not itself a source
+        # literal that resembles the marker the scanner must reject.
+        forbidden_body = b'private body ' + b'api' + b'_key=' + b'X' * 32
+        exact_limit = b'feat: limit\n\n' + b'x' * ((512 << 10) - len(b'feat: limit\n\n'))
+        cases = (
+            ('subject at 72 characters', b'feat: ' + b'x' * 66, True, None),
+            ('subject over 72 characters', b'feat: ' + b'x' * 67, False, None),
+            ('scope and bang syntax', b'feat(core/api)!: break interface\n\nBody.\n', True, None),
+            ('scope capitalization', b'feat(Core): invalid scope', False, None),
+            ('missing blank separator', b'fix: title\nbody text', False, None),
+            ('multiline body', b'docs(readme): update guide\n\nFirst line.\nSecond line.\n', True, None),
+            ('malformed UTF-8', b'fix: invalid bytes\n\n' + bytes((0xff,)), False, None),
+            ('NUL byte', b'fix: nul\n\nprivate\0body', False, None),
+            ('runtime disallowed body marker', b'fix: reject marker\n\n' + forbidden_body, False,
+             forbidden_body.decode('ascii')),
+            ('source byte limit exact fit', exact_limit, True, None),
+            ('source byte limit plus one', exact_limit + b'x', False, None),
+        )
+        baseline = self.index_state()
+        for label, raw, accepted, private_text in cases:
+            with self.subTest(case=label):
+                message_file = self.private / 'message.txt'
+                message_file.write_bytes(raw)
+                for operation in ('message', 'index'):
+                    status, stdout, stderr = self.run_command(operation, message_file)
+                    if accepted:
+                        expected = ({'message': 'valid'} if operation == 'message' else
+                                    {'paths': 1, 'operation': 'index'})
+                        self.assertEqual(status, 0)
+                        self.assertEqual(decode(stdout.encode()), expected)
+                        self.assertEqual(stderr, '')
+                    else:
+                        self.assertNotEqual(status, 0)
+                        self.assertTrue(stderr.startswith('HOLD:'), stderr)
+                        if private_text is not None:
+                            self.assertNotIn(private_text, stdout + stderr)
+                        if label == 'malformed UTF-8':
+                            self.assertEqual(stderr, 'HOLD: invalid input, storage or tool failure\n')
+                    self.assertEqual(self.index_state(), baseline)
+
+
 class PrivateFiles(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(dir=os.environ['LAB_SCRATCH'], prefix='private-files-')
@@ -630,6 +1154,14 @@ class PrivateFiles(unittest.TestCase):
         self.assertEqual(fingerprint, sha(expected))
         self.assertEqual(decode(path.read_bytes()), value)
         self.assertEqual(load(path, fingerprint), value)
+
+    def test_private_file_limit_is_separate_from_source_blob_limit(self):
+        source_limit = 512 << 10
+        self.assertGreater(MAX_FILE_BYTES, source_limit)
+        raw = b'{"value":"' + b'x' * source_limit + b'"}\n'
+        path = self.root / 'large-private.json'
+        path.write_bytes(raw)
+        self.assertEqual(load(path, sha(raw)), {'value': 'x' * source_limit})
 
     def test_second_export_keeps_original_bytes(self):
         path = self.root / 'record.json'
@@ -915,6 +1447,68 @@ class OfflineGate(unittest.TestCase):
         self.gate('verify', b'will not mix')
         self.ref.write_bytes(self.git('write-tree'))
         self.hook('pre-commit', b'expected sole')
+
+    def test_successor_destination_drift_after_index_comparison_holds(self):
+        """A final local-isolation check catches config changed during index review."""
+        self.prepare()
+        manifest = self.snapshot()
+        expected = encode(manifest['files'])
+        drift = (
+            ('changed fetch URL', ('config', 'remote.origin.url',
+                                   'https://example.invalid/fetch.git')),
+            ('separate push URL', ('config', '--add', 'remote.origin.pushurl',
+                                   'https://example.invalid/push.git')),
+            ('another origin URL', ('config', '--add', 'remote.origin.url',
+                                    'https://example.invalid/extra.git')),
+            ('extra remote', ('remote', 'add', 'backup',
+                              'https://example.invalid/backup.git')),
+        )
+        for label, mutation in drift:
+            with self.subTest(drift=label):
+                self.git('reset', '--hard', self.parent)
+                self.write({p: self.source[p] for p in self.intent['changes']})
+                config_names = self.git('config', '--name-only', '--list').decode().lower().splitlines()
+                if 'remote.origin.pushurl' in config_names:
+                    self.git('config', '--unset-all', 'remote.origin.pushurl')
+                self.git('config', '--replace-all', 'remote.origin.url',
+                         self.intent['recheck']['destination']['clone_url'])
+                self.git('remote', 'remove', 'backup') if self.git('remote').splitlines() == [b'origin', b'backup'] else None
+                seen = []
+                original = self.repo.git
+                injected = False
+
+                def git(*args):
+                    nonlocal injected
+                    seen.append(args)
+                    result = original(*args)
+                    if not injected and args[:2] == ('diff', '--cached'):
+                        injected = True
+                        self.repo.git = original
+                        original(*mutation)
+                        self.repo.git = git
+                    return result
+
+                self.repo.git = git
+                try:
+                    with self.assertRaises(Hold):
+                        self.repo.check(self.intent, self.pin, manifest, stage=True)
+                finally:
+                    self.repo.git = original
+                self.assertTrue(injected)
+                self.assertEqual(encode(self.repo.blobs()), expected)
+                if label == 'changed fetch URL':
+                    self.assertEqual(self.repo.git('config', '--get', 'remote.origin.url').decode().strip(),
+                                     'https://example.invalid/fetch.git')
+                if label == 'separate push URL':
+                    self.assertEqual(self.repo.git('config', '--get', 'remote.origin.pushurl').decode().strip(),
+                                     'https://example.invalid/push.git')
+                if label == 'another origin URL':
+                    self.assertEqual(self.repo.git('config', '--get-all', 'remote.origin.url').decode().splitlines(),
+                                     [self.intent['recheck']['destination']['clone_url'],
+                                      'https://example.invalid/extra.git'])
+                if label == 'extra remote':
+                    self.assertIn(b'backup', self.repo.git('remote'))
+                self.assertFalse(any(args and args[0] in ('fetch', 'push', 'ls-remote') for args in seen))
 
     def test_external_transition_at_same_path(self):
         self.prepare(external=True)
@@ -1401,3 +1995,72 @@ class OfflineGate(unittest.TestCase):
         self.offer(self.commit(a))
         self.doc.write_bytes(self.after)
         self.gate('manifest', b'not the immediate')
+
+    def test_isolated_rejects_alternate_layout_without_touching_fixture(self):
+        isolation_env = {key: '' for key in (
+            'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_OBJECT_DIRECTORY', 'GIT_COMMON_DIR',
+            'GIT_NAMESPACE', 'GIT_GRAFT_FILE', 'GIT_SHALLOW_FILE', 'GIT_REPLACE_REF_BASE',
+            'GIT_INDEX_FILE')}
+        self.enterContext(patch.dict(os.environ))
+        for key in isolation_env:
+            os.environ.pop(key, None)
+        self.prepare()
+        index = self.root / '.git/index'
+        before_index = index.read_bytes()
+        before_worktree = {p: (self.root / p).read_bytes() for p in BASELINE}
+
+        cases = (
+            ('environment', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', str(self.lab)),
+            ('environment', 'GIT_OBJECT_DIRECTORY', str(self.lab / 'objects')),
+            ('environment', 'GIT_COMMON_DIR', str(self.root / '.git')),
+            ('environment', 'GIT_NAMESPACE', 'fixture'),
+            ('environment', 'GIT_GRAFT_FILE', str(self.lab / 'grafts')),
+            ('environment', 'GIT_SHALLOW_FILE', str(self.lab / 'shallow')),
+            ('environment', 'GIT_REPLACE_REF_BASE', 'refs/fixture/replace'),
+            ('redirected index', 'GIT_INDEX_FILE', str(self.lab / 'index')),
+            ('metadata', 'objects/info/alternates', str(self.lab / 'objects')),
+            ('metadata', 'commondir', '..'),
+            ('metadata', 'shallow', '0' * 40 + '\n'),
+            ('config', 'core.sparseCheckout', 'true'),
+            ('config', 'url.https://example.invalid/.insteadOf', 'https://github.com/'),
+        )
+
+        def assert_unchanged():
+            self.assertEqual(index.read_bytes(), before_index)
+            self.assertEqual({p: (self.root / p).read_bytes() for p in BASELINE}, before_worktree)
+
+        for kind, name, value in cases:
+            with self.subTest(kind=kind, setting=name):
+                if kind == 'environment':
+                    with patch.dict(os.environ, {name: value}):
+                        self.gate('manifest', b'')
+                        assert_unchanged()
+                elif kind == 'metadata':
+                    path = self.root / '.git' / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(value)
+                    try:
+                        self.gate('manifest', b'')
+                        assert_unchanged()
+                    finally:
+                        path.unlink()
+                else:
+                    key = name if kind == 'config' else None
+                    if kind == 'config':
+                        self.git('config', key, value)
+                    else:
+                        with patch.dict(os.environ, {name: value}):
+                            self.gate('manifest', b'')
+                            assert_unchanged()
+                        continue
+                    try:
+                        self.gate('manifest', b'')
+                        assert_unchanged()
+                    finally:
+                        self.git('config', '--unset', key)
+
+        # An explicit absolute path is accepted when it names the repository's
+        # normal index, and every rejected condition has been removed.
+        with patch.dict(os.environ, {'GIT_INDEX_FILE': str(index)}):
+            self.gate('manifest')
+        assert_unchanged()

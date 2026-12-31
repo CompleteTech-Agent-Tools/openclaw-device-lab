@@ -47,6 +47,32 @@ def score(weights, inputs, variant):
                         reserve_bytes=768*1024**2)
 """
 
+FAKE_ROCM = """
+import os
+class KernelError(ValueError):
+    pass
+def probe(name):
+    if name != 'rocm':
+        raise KernelError('backend_unavailable')
+    if (os.environ.get('ROCR_VISIBLE_DEVICES') != '7,4' or
+            os.environ.get('HIP_VISIBLE_DEVICES') != '0' or
+            os.environ.get('GPU_DEVICE_ORDINAL') is not None):
+        raise KernelError('invalid_mask')
+    return dict(backend=name, device_key='b'*64, free_bytes=2**30,
+                total_bytes=2**31, reserve_bytes=768*1024**2)
+def score(weights, inputs, variant):
+    if (os.environ.get('ROCR_VISIBLE_DEVICES') != '7,4' or
+            os.environ.get('HIP_VISIBLE_DEVICES') != '0' or
+            os.environ.get('GPU_DEVICE_ORDINAL') is not None):
+        raise KernelError('invalid_mask')
+    matrix = [[sum(a*b for a,b in zip(w,x)) for w in weights] for x in inputs]
+    return matrix, dict(backend='rocm', variant=variant, synchronized=True,
+                        block_size=int(variant.split('-')[1]), parity_verified=True,
+                        dispatches=1, elapsed_ns=1, free_bytes_before=2**30,
+                        total_bytes=2**31, workspace_bytes=4096,
+                        reserve_bytes=768*1024**2)
+"""
+
 
 class AdmissionTests(unittest.TestCase):
     def setUp(self):
@@ -59,11 +85,15 @@ class AdmissionTests(unittest.TestCase):
         self.kernels = self.script.with_name('kernels.py')
         self.kernels.write_text(FAKE)
 
-    def invoke(self, *args, raw=b'', code=0):
+    def invoke(self, *args, raw=b'', code=0, ambient=None):
+        env = {'HOME': str(self.root), 'PATH': '/usr/bin:/bin',
+               'CUDA_VISIBLE_DEVICES': '4,7'}
+        if ambient is not None:
+            env = {'HOME': str(self.root), 'PATH': '/usr/bin:/bin'}
+            env.update(ambient)
         p = subprocess.run([sys.executable, '-IB', str(self.script), *args], input=raw,
                            capture_output=True, timeout=30, cwd=self.root,
-                           env={'HOME': str(self.root), 'PATH': '/usr/bin:/bin',
-                                'CUDA_VISIBLE_DEVICES': '4,7'})
+                           env=env)
         self.assertEqual(p.returncode, code, p.stderr or p.stdout[-512:])
         self.assertNotIn(b'4,7', p.stdout + p.stderr)
         return p.stdout
@@ -457,6 +487,60 @@ class AdmissionTests(unittest.TestCase):
         after['result']['details']['kernel_dispatches'] = True
         events[-1]['data']['baseline']['details']['kernel_dispatches'] = True
         self.invoke('verify', raw=rechain(events), code=2)
+
+    def test_rocm_strict_pin_uses_reordered_visibility_and_replays_offline(self):
+        original_kernels = self.kernels.read_text()
+        self.kernels.write_text(FAKE_ROCM)
+        ambient = {'ROCR_VISIBLE_DEVICES': '7,4', 'HIP_VISIBLE_DEVICES': '1,0'}
+        trace = self.invoke('baseline', '--backend', 'rocm', '--device-index', '1',
+                            ambient=ambient)
+        events = [json.loads(line) for line in trace.splitlines()]
+        self.assertEqual([e['kind'] for e in events[:3]], ['probe_begin', 'probe_end', 'plan'])
+        self.assertEqual(events[0]['data'], {'backend': 'rocm', 'device_index': 1})
+        observation = events[1]['data']['observation']
+        self.assertEqual(observation['backend'], 'rocm')
+        self.assertEqual(observation['device_key'], 'b' * 64)
+        base = events[-1]['data']['baseline']
+        self.assertEqual(base['effective']['engine'], 'rocm-64')
+        self.assertEqual(base['details']['kernel_backend'], 'rocm')
+        self.assertEqual(events[2]['data']['route']['probes']['rocm']['device_key'],
+                         observation['device_key'])
+        self.kernels.write_text(original_kernels)
+        replay = json.loads(self.invoke('verify', raw=trace,
+                                        ambient={'ROCR_VISIBLE_DEVICES': '4',
+                                                 'HIP_VISIBLE_DEVICES': '0',
+                                                 'GPU_DEVICE_ORDINAL': '2'}, code=3))
+        self.assertEqual(replay['status'], 'installation_hold')
+        self.assertIsNone(replay['selected_backend'])
+        self.assertEqual(replay['selection']['selected_baseline_backend'], 'rocm')
+        self.assertNotIn(b'7,4', trace)
+        self.assertNotIn(b'1,0', trace)
+
+    def test_rocm_refusal_records_no_started_probe_and_auto_falls_back(self):
+        self.kernels.write_text(FAKE_ROCM)
+        for backend, index, ambient in (
+                ('rocm', 2, {'ROCR_VISIBLE_DEVICES': '7,4', 'HIP_VISIBLE_DEVICES': '1,0'}),
+                ('rocm', 0, {'ROCR_VISIBLE_DEVICES': '7,4', 'GPU_DEVICE_ORDINAL': '4'})):
+            with self.subTest(backend=backend, index=index, ambient=ambient):
+                trace = self.invoke('run', '--backend', backend, '--device-index', str(index),
+                                    '--trials', '0', code=3, ambient=ambient)
+                events = [json.loads(line) for line in trace.splitlines()]
+                self.assertNotIn(b'"kind":"before"', trace)
+                end = next(e['data'] for e in events if e['kind'] == 'probe_end')
+                self.assertFalse(end['started'])
+                self.assertEqual(end['observation'], {'error': 'unsupported_visibility'})
+                self.assertNotIn(b'7,4', trace)
+                self.assertNotIn(b'1,0', trace)
+        ambiguous = {'ROCR_VISIBLE_DEVICES': '17,42', 'HIP_VISIBLE_DEVICES': '1,0',
+                     'GPU_DEVICE_ORDINAL': '0'}
+        trace = self.invoke('run', '--backend', 'auto', '--device-index', '0', '--trials', '0',
+                            ambient=ambiguous)
+        replay = json.loads(self.invoke('verify', raw=trace,
+                                        ambient={'ROCR_VISIBLE_DEVICES': '9'}))
+        self.assertEqual(replay['selected_backend'], 'cpu')
+        self.assertEqual(replay['selection']['reasons']['rocm'], 'unsupported_visibility')
+        self.assertNotIn(b'7,4', trace)
+        self.assertNotIn(b'17,42', trace)
 
     def test_onnx_dispatch_binds_counts_and_instrumentation(self):
         config = {'engine': 'onnxruntime-cuda'}

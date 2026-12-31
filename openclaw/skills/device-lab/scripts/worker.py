@@ -20,7 +20,9 @@ def measure(payload):
     common = {'controls', 'build', 'backend', 'device_index', 'kind'}
     if payload['kind'] == 'probe':
         require(set(payload) == common and target in ('cuda', 'rocm'), 'invalid_probe')
-        return {'probe': kernels.probe(target)}
+        result = {'probe': kernels.probe(target)}
+        require(payload['build'] == build_digest(), 'build_changed')
+        return result
     require(payload['kind'] == 'arm' and set(payload) == common | {
         'config', 'split', 'seed', 'device_key', 'profile', 'binding',
         'runtimes'}, 'invalid_request')
@@ -54,6 +56,7 @@ def measure(payload):
     result['effective'].update(settings)
     result['details']['controls_sha256'] = digest(observed)
     result['peak_bytes'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+    require(payload['build'] == build_digest(), 'build_changed')
     return result
 
 
@@ -78,7 +81,17 @@ def main():
         result = {'error': 'worker_memory_limit'}
     except Exception:
         result = {'error': 'measurement_failed'}
-    sys.stdout.buffer.write(canonical(result) + b'\n')
+    reply = canonical(result) + b'\n'
+    try:
+        offset = 0
+        while offset < len(reply):
+            written = sys.stdout.buffer.write(reply[offset:])
+            if type(written) is not int or written <= 0 or written > len(reply) - offset:
+                return 2
+            offset += written
+        sys.stdout.buffer.flush()
+    except Exception:
+        return 2
     return 0
 
 

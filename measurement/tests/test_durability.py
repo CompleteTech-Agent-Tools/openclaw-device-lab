@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 import os
 import select
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -16,7 +17,7 @@ from measurement import (IntegrityError, Interrupted, Invalid, Journal, SCHEMA_D
 from measurement import journal as storage
 from measurement import schema
 from measurement.schema import MAX_EVENT
-from .support import Synthetic, context, decision, empty, grade, h, treatment
+from .support import Flow, Synthetic, context, decision, empty, grade, h, treatment
 
 
 _REBUILD = '''
@@ -102,6 +103,180 @@ def files(path):
 
 
 class DurabilityTests(Synthetic):
+    def test_sibling_checkpoint_pins_and_file_substitution(self):
+        source = self.new()
+        source.begin()
+        checkpoint = source.j.verify()
+
+        branches = {}
+        for name, reason in (('left', 'left-branch'), ('right', 'rght-branch')):
+            base = self.area / f'sibling-{name}'
+            base.mkdir(mode=0o700)
+            shutil.copytree(source.path, base / 'fixture')
+            journal = Journal(base, 'fixture')
+            event = source.event('decision', decision('measure_once'))
+            event['data']['reason'] = reason
+            head = journal.append(event)
+            branches[name] = (base, journal, head)
+
+        left_base, left, left_head = branches['left']
+        right_base, right, right_head = branches['right']
+        left = Journal(left_base, 'fixture')
+        right = Journal(right_base, 'fixture')
+        self.assertEqual(left_head, left.verify())
+        self.assertEqual(right_head, right.verify())
+        self.assertNotEqual(left_head, right_head)
+        self.assertEqual((left_base / 'fixture' / 'events.jsonl').stat().st_size,
+                         (right_base / 'fixture' / 'events.jsonl').stat().st_size)
+        self.assertEqual(left.records()[-1]['seq'], right.records()[-1]['seq'])
+        self.assertEqual(left.verify(expected_tip=left_head), left_head)
+        self.assertEqual(right.verify(expected_tip=right_head), right_head)
+        with self.assertRaises(IntegrityError):
+            left.verify(expected_tip=right_head)
+        with self.assertRaises(IntegrityError):
+            right.verify(expected_tip=left_head)
+
+        # A complete sibling snapshot is internally valid, but it cannot satisfy
+        # an independently retained checkpoint from the other branch.
+        sibling = self.area / 'sibling-complete-snapshot'
+        sibling.mkdir(mode=0o700)
+        shutil.copytree(right_base / 'fixture', sibling / 'fixture')
+        complete = Journal(sibling, 'fixture')
+        self.assertEqual(complete.verify(), right_head)
+        with self.assertRaises(IntegrityError):
+            complete.verify(expected_tip=left_head)
+
+        # Replacing just one file from the sibling makes each operation fail
+        # closed and leave the substituted pair exactly as it was.
+        for exchanged in ('tip.json', 'events.jsonl'):
+            with self.subTest(exchanged=exchanged):
+                base = self.area / f'sibling-only-{exchanged.replace(".", "-")}'
+                base.mkdir(mode=0o700)
+                shutil.copytree(left_base / 'fixture', base / 'fixture')
+                root = base / 'fixture'
+                shutil.copyfile(right_base / 'fixture' / exchanged, root / exchanged)
+                cold = Journal(base, 'fixture')
+                before = files(root)
+                for operation in (cold.verify, cold.project, cold.recover):
+                    with self.assertRaises(IntegrityError):
+                        operation()
+                    self.assertEqual(files(root), before)
+
+    def test_prepared_branch_rejects_conflicting_sibling_suffix_and_matching_control(self):
+        common = self.new()
+        common.begin()
+        checkpoint = common.j.verify()
+        branches = {}
+        for name, reason in (('prepared', 'left-branch'), ('control', 'rght-branch')):
+            base = self.area / f'prepared-sibling-{name}'
+            base.mkdir(mode=0o700)
+            shutil.copytree(common.path, base / 'fixture')
+            journal = Journal(base, 'fixture')
+            event = common.event('decision', decision('measure_once'))
+            event['data']['reason'] = reason
+            branches[name] = (base, journal, event)
+
+        prepared_base, prepared, pending = branches['prepared']
+        sibling_base, sibling, sibling_event = branches['control']
+        self.assertEqual(len(canonical(pending)), len(canonical(sibling_event)))
+        sibling.append(sibling_event)
+        self.child(_CRASH, prepared_base, 'prepared', stdin=canonical(pending), expected=73)
+        prepared_root = prepared_base / 'fixture'
+        (prepared_root / 'events.jsonl').write_bytes(
+            (sibling_base / 'fixture' / 'events.jsonl').read_bytes())
+        before = files(prepared_root)
+        recovering = Journal(prepared_base, 'fixture')
+        for operation in (recovering.verify, recovering.project, recovering.recover):
+            with self.assertRaises(IntegrityError):
+                operation()
+            self.assertEqual(files(prepared_root), before)
+
+        # The same prepare paired with its own matching suffix is recoverable.
+        control_base = self.area / 'prepared-sibling-matching-control'
+        control_base.mkdir(mode=0o700)
+        shutil.copytree(common.path, control_base / 'fixture')
+        matching = Journal(control_base, 'fixture')
+        self.child(_CRASH, control_base, 'prepared', stdin=canonical(pending), expected=73)
+        result = matching.recover()
+        self.assertEqual(matching.verify(expected_tip=result), result)
+        self.assertNotEqual(result, checkpoint)
+
+    def test_next_files_are_never_authoritative_and_writes_replace_only_their_own(self):
+        f = self.new(seed_proofs=False)
+        head = f.begin()
+        other = self.new(seed_proofs=False)
+        other.begin()
+        alternative = (other.path / 'tip.json').read_bytes()
+        root_next, raw_next = f.path / '.next', f.path / 'raw' / '.next'
+        raw_scratch = b'synthetic:unrelated-raw-scratch'
+        root_next.write_bytes(alternative)
+        raw_next.write_bytes(raw_scratch)
+        cold = Journal(f.base, f.realm)
+        self.assertEqual(cold.verify(), head)
+        self.assertEqual(cold.records()[-1]['digest'], head)
+        self.assertEqual(root_next.read_bytes(), alternative)
+        self.assertEqual(raw_next.read_bytes(), raw_scratch)
+
+        event = f.event('decision', decision('abstain', head))
+        appended = cold.append(event)
+        self.assertFalse(root_next.exists())
+        self.assertEqual(raw_next.read_bytes(), raw_scratch)
+        self.assertEqual(Journal(f.base, f.realm).verify(), appended)
+
+        pending = self.new(seed_proofs=False)
+        pending.begin()
+        pending_event = pending.event('decision', decision('abstain', pending.last))
+        self.child(_CRASH, pending.base, 'partial', stdin=canonical(pending_event), expected=73)
+        pending_root, pending_raw = pending.path / '.next', pending.path / 'raw' / '.next'
+        pending_root.write_bytes(alternative)
+        pending_raw.write_bytes(raw_scratch)
+        reopening = Journal(pending.base, pending.realm)
+        with self.assertRaises(Interrupted):
+            reopening.verify()
+        with self.assertRaises(Interrupted):
+            reopening.records()
+        recovered = reopening.recover()
+        self.assertEqual(reopening.verify(), recovered)
+        self.assertEqual(reopening.records()[-1]['event'], pending_event)
+        self.assertFalse(pending_root.exists())
+        self.assertEqual(pending_raw.read_bytes(), raw_scratch)
+
+        evidence = b'synthetic:missing-evidence-bytes'
+        evidence_key = sha256(evidence).hexdigest()
+        evidence_flow = self.new(seed_proofs=False)
+        evidence_flow.begin()
+        evidence_flow.send('decision', decision('measure_once', evidence_flow.last))
+        evidence_flow.j.put_raw(evidence)
+        evidence_flow.send('authority', {'status': 'granted', 'proof': evidence_key})
+        (evidence_flow.path / 'raw' / evidence_key).unlink()
+        evidence_raw, evidence_root = evidence_flow.path / 'raw' / '.next', evidence_flow.path / '.next'
+        evidence_raw.write_bytes(evidence)
+        evidence_root.write_bytes(alternative)
+        missing = Journal(evidence_flow.base, evidence_flow.realm)
+        with self.assertRaises(IntegrityError):
+            missing.verify()
+        with self.assertRaises(IntegrityError):
+            missing._read_raw(evidence_key)
+        self.assertEqual(missing.put_raw(evidence), evidence_key)
+        self.assertEqual((evidence_flow.path / 'raw' / evidence_key).read_bytes(), evidence)
+        self.assertFalse(evidence_raw.exists())
+        self.assertEqual(evidence_root.read_bytes(), alternative)
+        self.assertEqual(missing.verify(), evidence_flow.j.verify())
+
+        for damage in ('absent', 'corrupt'):
+            with self.subTest(damage=damage):
+                broken = self.new(seed_proofs=False)
+                broken.begin()
+                original = (broken.path / 'tip.json').read_bytes()
+                named = broken.path / 'tip.json'
+                if damage == 'absent':
+                    named.unlink()
+                else:
+                    named.write_bytes(b'{broken')
+                (broken.path / '.next').write_bytes(original)
+                with self.assertRaises(IntegrityError):
+                    Journal(broken.base, broken.realm).verify()
+
     def test_create_failure_boundaries_leave_uninitialized_realms(self):
         # Each initialization gets its own base. Faults are matched by inode so
         # unrelated file and directory syncs cannot accidentally trigger them.
@@ -464,6 +639,37 @@ class DurabilityTests(Synthetic):
         with self.assertRaises(IntegrityError):
             f.j.verify(expected_tip=f.last)
 
+    def test_external_pin_requires_plain_lowercase_sha256_without_side_effects(self):
+        f = self.new()
+        earlier = f.begin()
+        f.request()
+        current = f.last
+
+        class PermissiveString(str):
+            def __eq__(self, other):
+                return True
+
+        class PermissiveComparator:
+            def __eq__(self, other):
+                return True
+
+        rejected = (
+            PermissiveString('not a checkpoint'),
+            PermissiveComparator(),
+            '', 'a' * 63, 'a' * 65, 'g' * 64, current.upper(),
+            earlier,  # A well-formed pin for an earlier tip is still a mismatch.
+        )
+        byte_paths = (f.path / 'events.jsonl', f.path / 'tip.json')
+        for journal in (f.j, Journal(f.base, f.realm)):
+            snapshot = tuple(path.read_bytes() for path in byte_paths)
+            for pin in rejected:
+                with self.subTest(pin_type=type(pin).__name__, pin=repr(pin)[:70]):
+                    with self.assertRaises(IntegrityError):
+                        journal.verify(expected_tip=pin)
+                    self.assertEqual(tuple(path.read_bytes() for path in byte_paths), snapshot)
+            self.assertEqual(journal.verify(expected_tip=current), current)
+            self.assertEqual(tuple(path.read_bytes() for path in byte_paths), snapshot)
+
     def test_missing_or_corrupt_tip_cannot_reset(self):
         f = self.new()
         f.begin()
@@ -493,6 +699,196 @@ class DurabilityTests(Synthetic):
         with self.assertRaises(IntegrityError):
             f.j.put_raw(b'synthetic:readback')
         self.assertEqual(raw.read_bytes(), b'synthetic:tamper')
+
+    def test_identical_raw_digest_is_isolated_between_realms(self):
+        base = self.area / 'shared-private-base'
+        base.mkdir(mode=0o700)
+        fixture = Flow(base, 'fixture', seed_proofs=False)
+        live = Flow(base, 'live', seed_proofs=False)
+        blob = b'synthetic:shared-grant-proof'
+        key = sha256(blob).hexdigest()
+        for flow in (fixture, live):
+            for tag in ('lease', 'entry', 'armed', 'binding', 'basis', 'readback',
+                        'restore', 'grade', 'long_run', 'confirm'):
+                flow.j.put_raw(('synthetic:' + tag).encode())
+
+        # Start each attempt and prove that an object in the neighboring realm
+        # does not satisfy append. A refused append leaves the log and tip alone.
+        for flow in (fixture, live):
+            flow.begin()
+            flow.send('decision', decision('measure_once', flow.last))
+        fixture.j.put_raw(blob)
+        self.assertEqual(fixture.j._read_raw(key), blob)
+        fixture_state = files(fixture.path)
+        live_state = files(live.path)
+        with self.assertRaises(Invalid):
+            live.send('authority', {'status': 'granted', 'proof': key})
+        self.assertEqual(files(fixture.path), fixture_state)
+        self.assertEqual(files(live.path), live_state)
+
+        # Give both journals independent copies of the exact same bytes, then
+        # complete valid attempts and capture their distinct durable heads.
+        fixture.j.put_raw(blob)
+        live.j.put_raw(blob)
+        self.assertEqual(fixture.j._read_raw(key), blob)
+        self.assertEqual(live.j._read_raw(key), blob)
+        for flow in (fixture, live):
+            flow.send('authority', {'status': 'granted', 'proof': key})
+            flow.lease()
+            flow.arm_snapshot()
+            flow.action()
+            flow.send('after', flow.result())
+            flow.restore()
+            flow.send('grade', grade())
+            flow.confirm()
+            flow.close('retain')
+
+        heads = {flow.realm: flow.j.verify() for flow in (fixture, live)}
+        self.assertNotEqual(heads['fixture'], heads['live'])
+        projections = {flow.realm: flow.j.project() for flow in (fixture, live)}
+        histories = {flow.realm: flow.j.records() for flow in (fixture, live)}
+        fixture_object = fixture.path / 'raw' / key
+        live_object = live.path / 'raw' / key
+        self.assertNotEqual(fixture_object.stat().st_ino, live_object.stat().st_ino)
+        live_bytes = live_object.read_bytes()
+
+        # Removal is realm local: raw lookup and projection report the missing
+        # proof only for that realm, while the neighbor remains verifiable.
+        fixture_object.unlink()
+        with self.assertRaises(IntegrityError):
+            Journal(base, 'fixture').verify(expected_tip=heads['fixture'])
+        self.assertTrue(json.loads(Journal(base, 'fixture').project())['history'][-1]['missing_raw'])
+        with self.assertRaises(IntegrityError):
+            Journal(base, 'fixture')._read_raw(key)
+        self.assertEqual(Journal(base, 'fixture').records(), histories['fixture'])
+        healthy = Journal(base, 'live')
+        self.assertEqual(healthy.verify(expected_tip=heads['live']), heads['live'])
+        self.assertEqual(healthy.project(), projections['live'])
+        self.assertEqual(healthy._read_raw(key), blob)
+        self.assertEqual(healthy.records(), histories['live'])
+
+        # Wrong bytes are corruption rather than absence. Restore the exact
+        # fixture object and reopen both journals at their original heads.
+        fixture.j.put_raw(blob)
+        fixture_object.write_bytes(b'synthetic:corrupt-shared-proof')
+        with self.assertRaises(IntegrityError):
+            Journal(base, 'fixture').verify(expected_tip=heads['fixture'])
+        with self.assertRaises(IntegrityError):
+            Journal(base, 'fixture').project()
+        with self.assertRaises(IntegrityError):
+            Journal(base, 'fixture')._read_raw(key)
+        self.assertEqual(healthy.verify(expected_tip=heads['live']), heads['live'])
+        self.assertEqual(healthy._read_raw(key), blob)
+        self.assertEqual(live_object.read_bytes(), live_bytes)
+        with self.assertRaises(IntegrityError):
+            fixture.j.put_raw(blob)  # never repairs a corrupt named object
+        self.assertEqual(fixture_object.read_bytes(), b'synthetic:corrupt-shared-proof')
+        fixture_object.unlink()
+        self.assertEqual(fixture.j.put_raw(blob), key)
+        reopened_fixture = Journal(base, 'fixture')
+        reopened_live = Journal(base, 'live')
+        self.assertEqual(reopened_fixture.verify(expected_tip=heads['fixture']), heads['fixture'])
+        self.assertEqual(reopened_live.verify(expected_tip=heads['live']), heads['live'])
+        self.assertEqual(reopened_fixture.project(), projections['fixture'])
+        self.assertEqual(reopened_live.project(), projections['live'])
+        self.assertEqual(reopened_fixture.records(), histories['fixture'])
+        self.assertEqual(reopened_live.records(), histories['live'])
+        self.assertEqual(reopened_fixture._read_raw(key), blob)
+        self.assertEqual(reopened_live._read_raw(key), blob)
+    def test_multiblock_private_proof_reads_fail_closed_and_retry_exactly(self):
+        # Exercise both sides of the block edge through the ordinary fixture
+        # flow, then reopen and read the exact proof bytes back.
+        for size in (65535, 65536, 65537):
+            with self.subTest(boundary_size=size):
+                boundary_proof = bytes((i * 13 + 5) % 256 for i in range(size))
+                boundary = self.new()
+                boundary_key = boundary.j.put_raw(boundary_proof)
+                boundary.begin()
+                boundary.send('decision', decision('measure_once', boundary.last))
+                boundary.send('authority', {'status': 'granted', 'proof': boundary_key})
+                reopened = Journal(boundary.base, boundary.realm)
+                self.assertEqual(reopened._read_raw(boundary_key), boundary_proof)
+
+        # Distinct blocks make a later-block mutation observable, and the short
+        # tail exercises EOF handling after more than one successful read.
+        first = bytes((i * 17 + 3) % 256 for i in range(65536))
+        second = bytes((i * 29 + 11) % 256 for i in range(65536))
+        proof = first + second + b'synthetic-private-tail'
+        key = sha256(proof).hexdigest()
+
+        f = self.new()
+        self.assertEqual(f.j.put_raw(proof), key)
+        f.begin()
+        f.send('decision', decision('measure_once', f.last))
+        pinned = f.send('authority', {'status': 'granted', 'proof': key})
+        cold = Journal(f.base, f.realm)
+        obj = f.path / 'raw' / key
+        original_stat = obj.stat()
+
+        # Limit only reads of this proof descriptor. Both presence checking and
+        # byte retrieval must loop until EOF, even when every read is short.
+        read = os.read
+
+        def short_proof_reads(fd, count):
+            if os.path.samestat(os.fstat(fd), original_stat):
+                count = min(count, 997)
+            return read(fd, count)
+
+        with patch.object(os, 'read', short_proof_reads):
+            self.assertEqual(cold._read_raw(key), proof)
+            self.assertEqual(cold.verify(expected_tip=pinned), pinned)
+            self.assertEqual(cold.put_raw(proof), key)
+        self.assertEqual(obj.read_bytes(), proof)
+
+        # Each damaged form is tested from the same committed, pinned history.
+        mutations = {
+            'later block': first + b'X' + second[1:] + proof[131072:],
+            'truncated tail': proof[:-1],
+        }
+        for damage, broken in mutations.items():
+            with self.subTest(damage=damage):
+                obj.write_bytes(broken)
+                bad_stat = obj.stat()
+                for action in (lambda: cold._read_raw(key),
+                               lambda: cold.verify(expected_tip=pinned), cold.project):
+                    with self.assertRaises(IntegrityError):
+                        action()
+                # Retrying the original hash must refuse the corrupt existing
+                # name and leave its bytes untouched.
+                with self.assertRaises(IntegrityError):
+                    cold.put_raw(proof)
+                self.assertEqual(obj.read_bytes(), broken)
+                self.assertTrue(os.path.samestat(bad_stat, obj.stat()))
+                obj.write_bytes(proof)
+                self.assertEqual(cold.verify(expected_tip=pinned), pinned)
+                self.assertEqual(cold._read_raw(key), proof)
+
+        # A read error after one complete block cannot be mistaken for a valid
+        # prefix by either reader. Scope the injected error to the proof inode.
+        successful = 0
+        raw_read = os.read
+
+        def fail_after_first_block(fd, count):
+            nonlocal successful
+            if os.path.samestat(os.fstat(fd), obj.stat()):
+                if successful:
+                    raise OSError(errno.EIO, 'synthetic later proof read failure')
+                successful += 1
+                return raw_read(fd, count)
+            return raw_read(fd, count)
+
+        with patch.object(os, 'read', fail_after_first_block):
+            for action in (lambda: cold._read_raw(key),
+                           lambda: cold.verify(expected_tip=pinned), cold.project):
+                successful = 0
+                with self.assertRaises(IntegrityError):
+                    action()
+        self.assertEqual(cold.verify(expected_tip=pinned), pinned)
+        self.assertEqual(cold._read_raw(key), proof)
+        self.assertEqual(obj.read_bytes(), proof)
+        projection = cold.project()
+        self.assertNotIn(b'synthetic-private-tail', projection)
+        self.assertNotIn(proof, projection)
 
     def test_raw_retry_requires_directory_sync(self):
         f = self.new()
@@ -727,6 +1123,99 @@ class DurabilityTests(Synthetic):
         self.child(_CRASH, f.base, stage, stdin=canonical(action), expected=73)
         return f, action
 
+    def test_crash_while_recording_armed_snapshot_recovers_exact_receipts(self):
+        for stage in ('prepared', 'partial', 'synced'):
+            with self.subTest(stage=stage):
+                f = self.new()
+                f.begin()
+                f.request()
+                f.lease()
+                lease_tip = f.last
+
+                # The snapshot names two separate, already durable private
+                # receipts. Recovery must commit the journal line only.
+                entry_blob = b'synthetic:private-entry-receipt'
+                armed_blob = b'synthetic:private-armed-receipt'
+                entry = f.j.put_raw(entry_blob)
+                armed = f.j.put_raw(armed_blob)
+                self.assertNotEqual(entry, armed)
+                snapshot_event = f.event('snapshot', {'entry': entry, 'armed': armed})
+                prefix = (f.path / 'events.jsonl').read_bytes()
+                raw_before = {entry: (f.path / 'raw' / entry).read_bytes(),
+                              armed: (f.path / 'raw' / armed).read_bytes()}
+                self.child(_CRASH, f.base, stage, stdin=canonical(snapshot_event),
+                           expected=73)
+
+                cold = Journal(f.base, f.realm)
+                files_before = files(f.path)
+                for operation in (cold.verify, cold.records, cold.project,
+                                  lambda: cold.append(snapshot_event),
+                                  lambda: cold.put_raw(b'synthetic:must-not-be-written')):
+                    with self.assertRaises(Interrupted):
+                        operation()
+                    self.assertEqual(files(f.path), files_before)
+
+                recovered = cold.recover()
+                records = cold.records()
+                snapshot_records = [r for r in records if r['event'] == snapshot_event]
+                self.assertEqual(len(snapshot_records), 1)
+                record = snapshot_records[0]
+                self.assertEqual(record['event']['cause'], lease_tip)
+                self.assertEqual(record['seq'], records[-2]['seq'] + 1)
+                self.assertEqual(record['digest'], recovered)
+                self.assertEqual(cold.verify(expected_tip=recovered), recovered)
+                self.assertEqual(cold.recover(), recovered)
+                self.assertEqual(cold.append(snapshot_event), recovered)
+                self.assertEqual(sum(r['event'] == snapshot_event for r in cold.records()), 1)
+                # The child committed the snapshot at the fixture's current
+                # event counter; advance before constructing later events.
+                f.n += 1
+                self.assertEqual((f.path / 'events.jsonl').read_bytes(),
+                                 prefix + canonical(record) + b'\n')
+                for key, blob in raw_before.items():
+                    self.assertEqual((f.path / 'raw' / key).read_bytes(), blob)
+                    self.assertEqual(cold._read_raw(key), blob)
+                projection = json.loads(cold.project())
+                self.assertEqual(projection['history'][0]['stage'], 'armed')
+
+                # Reusing the event ID with changed content, or linking an
+                # action directly to the earlier lease, cannot move the tip.
+                conflicting = {**snapshot_event,
+                               'data': {'entry': entry, 'armed': h('different-armed')}}
+                before_conflicts = files(f.path)
+                with self.assertRaises(Invalid):
+                    cold.append(conflicting)
+                stale_action = f.event('action', {'job_id': 'stale-job',
+                                                   'binding': h('binding'),
+                                                   'resolved': treatment()}, cause=lease_tip)
+                with self.assertRaises(Invalid):
+                    cold.append(stale_action)
+                self.assertEqual(cold.verify(), recovered)
+                self.assertEqual(files(f.path), before_conflicts)
+
+                # A distinct synthetic interruption can follow the recovered
+                # cause and be independently restored from the entry receipt.
+                action = f.event('action', {'job_id': 'recovered-job',
+                                             'binding': h('binding'),
+                                             'resolved': treatment()}, cause=recovered)
+                action_tip = cold.append(action)
+                f.last = action_tip
+                f.n += 1
+                interruption = f.event('after', {'outcome': 'interrupted',
+                                                   'origin': 'unknown',
+                                                   'reason': 'synthetic-interruption',
+                                                   'basis': None, 'result': None})
+                interrupted_tip = cold.append(interruption)
+                f.last = interrupted_tip
+                f.n += 1
+                restored = f.event('restoration', {'status': 'match',
+                                                    'readback': entry,
+                                                    'proof': h('restore')})
+                restored_tip = cold.append(restored)
+                f.last = restored_tip
+                self.assertEqual(cold.verify(), restored_tip)
+                self.assertEqual(json.loads(cold.project())['history'][0]['stage'], 'assess')
+
     def test_process_exit_at_three_write_boundaries(self):
         for stage in ('prepared', 'partial', 'synced'):
             with self.subTest(stage=stage):
@@ -811,6 +1300,187 @@ class DurabilityTests(Synthetic):
         warm = f.j.project()
         self.assertEqual(self.child(_REBUILD, f.base, f.j.verify()), warm)
 
+    def test_pending_after_outcome_recovery_preserves_costs_and_retry_identity(self):
+        cases = (
+            ('failed', 'partial', True, 6_000_000_000),
+            ('interrupted', 'synced', True, 6_000_000_000),
+            ('interrupted', 'partial', False, None),
+        )
+        for outcome, stage, known, elapsed in cases:
+            with self.subTest(outcome=outcome, stage=stage, known=known):
+                f = self.new()
+                f.dispatch()
+                if known:
+                    result = f.result()['result']
+                    result['resources']['occupied_ns'] = 1_500_000_000
+                    result['resources']['engine_ns'] = 80
+                    after = {'outcome': outcome, 'origin': 'dry_run',
+                             'reason': 'synthetic-interruption', 'basis': h('basis'),
+                             'result': result}
+                else:
+                    after = {'outcome': 'interrupted', 'origin': 'unknown',
+                             'reason': 'synthetic-interruption', 'basis': None,
+                             'result': None}
+                overrides = ({'clock_id': 'synthetic-next-epoch', 'monotonic_ns': 1}
+                             if not known else {})
+                event = f.event('after', after, **overrides)
+                before = f.j.verify()
+                self.child(_CRASH, f.base, stage, stdin=canonical(event), expected=73)
+
+                cold = Journal(f.base, f.realm)
+                snapshot = files(f.path)
+                for operation in (cold.verify, cold.records, cold.project):
+                    with self.assertRaises(Interrupted):
+                        operation()
+                    self.assertEqual(files(f.path), snapshot)
+
+                after_digest = cold.recover()
+                self.assertNotEqual(after_digest, before)
+                self.assertEqual(cold.append(event), after_digest)
+                records = cold.records()
+                self.assertEqual(records[-1]['event'], event)
+                self.assertEqual(sum(r['event']['kind'] == 'action' for r in records), 1)
+                self.assertEqual(sum(r['event']['kind'] == 'after' for r in records), 1)
+                row = json.loads(cold.project())['history'][0]
+                self.assertEqual(row['outcome'], outcome)
+                self.assertEqual(row['attempt_ns'], elapsed)
+                self.assertEqual(row['occupied_ns'], 1_500_000_000 if known else None)
+                self.assertEqual(row['stage'], 'restore_due')
+
+                f.last = after_digest
+                f.n += 1
+                changed = {**event, 'data': {**after, 'reason': 'different-outcome'}}
+                history = files(f.path)
+                with self.assertRaises(Invalid):
+                    cold.append(changed)
+                self.assertEqual(files(f.path), history)
+
+                f.restore()
+                f.close('stop')
+                reopened = Journal(f.base, f.realm)
+                reopened.verify(expected_tip=f.last)
+                final = json.loads(reopened.project())
+                self.assertEqual(final['history'][0]['occupied_ns'],
+                                 1_500_000_000 if known else None)
+                self.assertEqual(final['confirmed_frontier'], [])
+    def test_lease_append_crash_boundaries_recover_reservations(self):
+        # A lease is a reservation as soon as its exact prepared line is
+        # recovered. Every boundary must hold the same target and group.
+        for stage in ('prepared', 'partial', 'synced'):
+            with self.subTest(stage=stage):
+                f = self.new()
+                f.begin()
+                f.request()
+                event = f.event('lease', {'lease_id': 'crash-lease',
+                                          'target_id': 'synthetic-target',
+                                          'boot_id': 'synthetic-boot', 'fence': 1,
+                                          'proof': h('lease')})
+                self.child(_CRASH, f.base, stage, stdin=canonical(event), expected=73)
+
+                cold = Journal(f.base, f.realm)
+                before = files(f.path)
+                competitor = f.event('before', {**context(), 'device_group': 'disjoint-group'})
+                with self.assertRaises(Interrupted):
+                    cold.append(competitor)
+                self.assertEqual(files(f.path), before)
+
+                recovered = cold.recover()
+                records = cold.records()
+                record_count = len(records)
+                record_digests = tuple(r['digest'] for r in records)
+                durable_log = (f.path / 'events.jsonl').read_bytes()
+                self.assertEqual(records[-1]['event'], event)
+                self.assertEqual(cold.recover(), recovered)
+                self.assertEqual(cold.append(event), recovered)
+                final_records = cold.records()
+                self.assertEqual(len(final_records), record_count)
+                self.assertEqual(tuple(r['digest'] for r in final_records), record_digests)
+                self.assertEqual((f.path / 'events.jsonl').read_bytes(), durable_log)
+
+                f.last = recovered
+                f.n += 1
+                for group, target in (('synthetic-group', 'other-target'),
+                                      ('other-group', 'synthetic-target')):
+                    f.begin(device_group=group)
+                    f.request()
+                    snapshot = files(f.path)
+                    with self.assertRaisesRegex(Invalid, 'unreconciled lease'):
+                        f.lease(target_id=target)
+                    self.assertEqual(files(f.path), snapshot)
+
+                # A different target and group remain usable while the
+                # recovered reservation is outstanding.
+                f.begin(device_group='disjoint-group')
+                f.request()
+                f.lease(target_id='disjoint-target')
+                reopened = Journal(f.base, f.realm)
+                tip = reopened.verify()
+                self.assertEqual(reopened.project(), f.j.project())
+                self.assertEqual(reopened.records()[-1]['event']['data']['target_id'],
+                                 'disjoint-target')
+                self.assertEqual(reopened.verify(expected_tip=tip), tip)
+
+    def test_next_decision_crash_after_restoration_releases_recovered_lease(self):
+        for stage in ('prepared', 'partial', 'synced'):
+            with self.subTest(stage=stage):
+                f = self.new()
+                f.dispatch()
+                f.send('after', f.result())
+                f.restore('match')
+                restored_measurement = f.arm
+                restored_tip = f.last
+
+                # Restoration by itself does not release a lease reservation.
+                for group, target in (('synthetic-group', 'other-target'),
+                                      ('other-group', 'synthetic-target')):
+                    f.begin(device_group=group)
+                    f.request()
+                    snapshot = files(f.path)
+                    with self.assertRaisesRegex(Invalid, 'unreconciled lease'):
+                        f.lease(target_id=target)
+                    self.assertEqual(files(f.path), snapshot)
+                probe_end_arm = f.arm
+
+                # The disposition append is separately interrupted after the
+                # restoration; only recovery of these exact bytes releases it.
+                f.arm = restored_measurement
+                f.last = restored_tip
+                event = f.event('next_decision', decision('next_candidate', f.last))
+                self.child(_CRASH, f.base, stage, stdin=canonical(event), expected=73)
+                cold = Journal(f.base, f.realm)
+                before = files(f.path)
+                with self.assertRaises(Interrupted):
+                    cold.append(f.event('before', context()))
+                self.assertEqual(files(f.path), before)
+
+                recovered = cold.recover()
+                records = cold.records()
+                record_count = len(records)
+                digests = tuple(r['digest'] for r in records)
+                durable_log = (f.path / 'events.jsonl').read_bytes()
+                self.assertEqual(records[-1]['event'], event)
+                self.assertEqual(cold.recover(), recovered)
+                self.assertEqual(cold.append(event), recovered)
+                final_records = cold.records()
+                self.assertEqual(len(final_records), record_count)
+                self.assertEqual(tuple(r['digest'] for r in final_records), digests)
+                self.assertEqual((f.path / 'events.jsonl').read_bytes(), durable_log)
+
+                f.last = recovered
+                f.n += 1
+                f.arm = probe_end_arm
+                f.begin()
+                f.request()
+                f.lease(fence=2)
+                reopened = Journal(f.base, f.realm)
+                tip = reopened.verify()
+                self.assertEqual(reopened.project(), f.j.project())
+                history = json.loads(reopened.project())['history']
+                self.assertEqual(history[0]['stage'], 'closed')
+                self.assertEqual(history[0]['next_decision'], 'next_candidate')
+                self.assertEqual(reopened.records()[-1]['event']['data']['fence'], 2)
+                self.assertEqual(reopened.verify(expected_tip=tip), tip)
+
     def test_damaged_prepared_record_with_empty_tail_is_integrity_failure(self):
         # Each mutation is made after a real durable prepare and before any
         # bytes of that record reach the committed log. Re-sealing the tip
@@ -867,6 +1537,77 @@ class DurabilityTests(Synthetic):
         self.assertEqual(cold.append(event), recovered)
         self.assertEqual(files(f.path), committed)
         self.assertEqual(len(cold.records()), 2)
+
+    def test_prepared_record_rejects_every_surplus_tail(self):
+        f = self.new()
+        f.begin()
+        pending_event = f.event('decision', decision('measure_once', f.last))
+        self.child(_CRASH, f.base, 'prepared', stdin=canonical(pending_event), expected=73)
+
+        log = f.path / 'events.jsonl'
+        tip_path = f.path / 'tip.json'
+        prepared_tip_bytes = tip_path.read_bytes()
+        prepared_tip = json.loads(prepared_tip_bytes)['body']
+        pending = prepared_tip['pending']
+        pending_line = canonical(pending) + b'\n'
+        committed_prefix = log.read_bytes()
+        self.assertEqual(len(committed_prefix), prepared_tip['size'])
+
+        # Obtain a coherent successor from the same journal's ordinary append
+        # path, then graft only that successor line onto disposable prepared copies.
+        completed_base = self.area / 'completed-copy'
+        shutil.copytree(f.base, completed_base)
+        completed = Journal(completed_base, f.realm)
+        self.assertEqual(completed.recover(), pending['digest'])
+        successor_event = f.event('authority', {'status': 'denied', 'proof': h('denial')},
+                                  event_id='e2', cause=pending['digest'], monotonic_ns=3_000_000_000)
+        successor_digest = completed.append(successor_event)
+        completed_log = (completed_base / f.realm / 'events.jsonl').read_bytes()
+        successor_line = completed_log[len(committed_prefix) + len(pending_line):]
+        self.assertTrue(successor_line)
+        self.assertEqual(successor_line, canonical(completed.records()[-1]) + b'\n')
+        self.assertEqual(completed.records()[-1]['digest'], successor_digest)
+
+        cases = {
+            'extra newline': b'\n',
+            'duplicate pending line': pending_line,
+            'coherent successor': successor_line,
+        }
+        for label, surplus in cases.items():
+            with self.subTest(tail=label):
+                base = self.area / ('surplus-' + label.replace(' ', '-'))
+                shutil.copytree(f.base, base)
+                path = base / f.realm
+                tail_log = path / 'events.jsonl'
+                with tail_log.open('ab') as out:
+                    out.write(pending_line + surplus)
+                journal = Journal(base, f.realm)
+                snapshot = {name: (path / name).read_bytes()
+                            for name in ('events.jsonl', 'tip.json')}
+                self.assertEqual(snapshot['tip.json'], prepared_tip_bytes)
+                for operation in (journal.verify, journal.records, journal.project,
+                                  journal.recover, lambda: journal.append(pending_event)):
+                    with self.assertRaises(IntegrityError):
+                        operation()
+                    self.assertEqual({name: (path / name).read_bytes()
+                                      for name in ('events.jsonl', 'tip.json')}, snapshot)
+                    with self.assertRaises(IntegrityError):
+                        operation()
+                    self.assertEqual({name: (path / name).read_bytes()
+                                      for name in ('events.jsonl', 'tip.json')}, snapshot)
+
+        # Exact pending bytes are the sole accepted tail and recover to one copy.
+        control_base = self.area / 'exact-pending-control'
+        shutil.copytree(f.base, control_base)
+        control_path = control_base / f.realm
+        with (control_path / 'events.jsonl').open('ab') as out:
+            out.write(pending_line)
+        control = Journal(control_base, f.realm)
+        recovered = control.recover()
+        self.assertEqual(recovered, pending['digest'])
+        self.assertEqual((control_path / 'events.jsonl').read_bytes(), committed_prefix + pending_line)
+        self.assertEqual(control.verify(expected_tip=pending['digest']), pending['digest'])
+        self.assertEqual(len(control.records()), 2)
 
     def test_prepared_raw_evidence_is_not_recreated_by_recovery(self):
         # Exercise all three tails of one prepared authority record. Recovery
@@ -927,6 +1668,92 @@ class DurabilityTests(Synthetic):
         cold = self.child(_REBUILD, f.base, tip)
         self.assertEqual(cold, j.project())
         self.assertEqual([r['revoked'] for r in json.loads(cold)['history']], [True, True])
+
+    def test_interrupted_prepared_revoke_after_used_grant_stays_sticky(self):
+        for stage in ('prepared', 'partial', 'synced'):
+            with self.subTest(stage=stage):
+                f = self.new()
+                # First close a use of the shared grant, then complete an
+                # independent grant control before leaving the shared grant's
+                # second use armed.
+                f.complete()
+                independent_proof = f.j.put_raw(b'synthetic:independent-grant')
+                f.begin()
+                f.send('decision', decision('measure_once'))
+                f.send('authority', {'status': 'granted', 'proof': independent_proof})
+                f.lease()
+                f.arm_snapshot()
+                f.action()
+                f.send('after', f.result())
+                f.restore()
+                f.send('grade', grade())
+                f.confirm()
+                f.close('retain')
+
+                # The last row shares the already used grant and remains armed
+                # while its withdrawal is interrupted.
+                f.begin()
+                f.send('decision', decision('measure_once'))
+                f.send('authority', {'status': 'granted', 'proof': h('grant')})
+                f.lease()
+                f.arm_snapshot()
+
+                # The revoke is on this armed shared-grant attempt. Its record
+                # must recover exactly once across every log write boundary.
+                revoke = f.event('revoke', {'reason': 'withdrawn', 'proof': h('revoked')})
+                prefix = (f.path / 'events.jsonl').read_bytes()
+                self.child(_CRASH, f.base, stage, stdin=canonical(revoke), expected=73)
+                cold = Journal(f.base, f.realm)
+                pending_files = files(f.path)
+                for operation in (cold.verify, cold.records, cold.project,
+                                  lambda: cold.append(revoke),
+                                  lambda: cold.put_raw(b'synthetic:blocked-by-pending-revoke')):
+                    with self.assertRaises(Interrupted):
+                        operation()
+                    self.assertEqual(files(f.path), pending_files)
+
+                tip = cold.recover()
+                records = cold.records()
+                self.assertEqual(sum(r['event'] == revoke for r in records), 1)
+                self.assertEqual(records[-1]['event'], revoke)
+                self.assertEqual(cold.recover(), tip)
+                self.assertEqual(cold.verify(expected_tip=tip), tip)
+                committed_files = files(f.path)
+                self.assertEqual(cold.append(revoke), tip)
+                self.assertEqual(files(f.path), committed_files)
+                self.assertEqual((f.path / 'events.jsonl').read_bytes(),
+                                 prefix + canonical(records[-1]) + b'\n')
+
+                view = json.loads(cold.project())
+                self.assertEqual([row['revoked'] for row in view['history']],
+                                 [True, False, True])
+                # Reopening preserves sticky invalidation and the distinct grant.
+                reopened = Journal(f.base, f.realm)
+                self.assertEqual(reopened.verify(expected_tip=tip), tip)
+                self.assertEqual([row['revoked'] for row in json.loads(reopened.project())['history']],
+                                 [True, False, True])
+
+                # A revoked armed attempt cannot dispatch. It can record the
+                # truthful no-run and match restoration, then close safely.
+                f.j = reopened
+                f.last = tip
+                f.n += 1
+                with self.assertRaises(Invalid):
+                    f.action()
+                f.send('after', empty('no_run'))
+                f.restore()
+                f.close('stop')
+                final = Journal(f.base, f.realm)
+                self.assertEqual(final.verify(), f.last)
+                rows = json.loads(final.project())['history']
+                self.assertEqual([row['revoked'] for row in rows], [True, False, True])
+                self.assertEqual(rows[1]['stage'], 'closed')
+                self.assertEqual(rows[2]['stage'], 'closed')
+                tail = [record['event'] for record in final.records()[-3:]]
+                self.assertEqual([event['kind'] for event in tail],
+                                 ['after', 'restoration', 'next_decision'])
+                self.assertEqual(tail[0]['data']['outcome'], 'no_run')
+                self.assertEqual(tail[1]['data']['status'], 'match')
 
     def test_another_interruption_during_recovery(self):
         f, action = self.crash('partial')
@@ -1029,6 +1856,83 @@ class DurabilityTests(Synthetic):
                 self.assertEqual(log.read_bytes(), committed_log)
                 self.assertEqual(reopened.verify(expected_tip=head), head)
                 self.assertEqual(len(reopened.records()), 1)
+
+    def test_recovery_sync_failures_are_bound_to_each_recovery_phase(self):
+        # Each pending shape gets an isolated journal. Match the descriptor by
+        # inode and fail only after the crash fixture has finished preparing it,
+        # so setup syncs cannot accidentally satisfy the injected fault.
+        fsync = os.fsync
+        for state in ('prepared', 'partial', 'synced'):
+            for phase in ('log', 'checkpoint', 'directory'):
+                with self.subTest(state=state, phase=phase):
+                    f, event = self.crash(state)
+                    root = f.path
+                    log = root / 'events.jsonl'
+                    root_next = root / '.next'
+                    failed = 0
+
+                    # The flow fixture already seeded private proof objects;
+                    # recovery must leave all of them intact.
+                    private_before = files(root / 'raw')
+                    cold = Journal(f.base, f.realm)
+                    with self.assertRaises(Interrupted):
+                        cold.verify()
+                    pending = json.loads((root / 'tip.json').read_bytes())['body']['pending']
+                    self.assertIsNotNone(pending)
+                    expected = pending['digest']
+                    expected_line = canonical(pending) + b'\n'
+                    if state == 'synced':
+                        self.assertTrue(log.read_bytes().endswith(expected_line))
+
+                    def fail_recovery_target(fd):
+                        nonlocal failed
+                        target = {'log': log, 'checkpoint': root_next,
+                                  'directory': root}[phase]
+                        try:
+                            matched = os.path.samestat(os.fstat(fd), target.stat())
+                        except FileNotFoundError:
+                            matched = False
+                        if matched and failed == 0:
+                            failed += 1
+                            raise OSError(errno.EIO, f'synthetic recovery {phase} sync failure')
+                        fsync(fd)
+
+                    with patch.object(os, 'fsync', fail_recovery_target), self.assertRaisesRegex(
+                            OSError, f'recovery {phase} sync failure'):
+                        cold.recover()
+                    self.assertEqual(failed, 1)
+
+                    # Reopen after the failed call. Failed log/file sync leaves
+                    # the prepared tip pending; a failed directory sync follows
+                    # publication, so its pending-free tip is already visible.
+                    reopened = Journal(f.base, f.realm)
+                    visible = json.loads((root / 'tip.json').read_bytes())['body']
+                    if phase == 'directory':
+                        self.assertIsNone(visible['pending'])
+                        self.assertEqual(visible['digest'], expected)
+                        self.assertEqual(reopened.verify(expected_tip=expected), expected)
+                    else:
+                        self.assertIsNotNone(visible['pending'])
+                        self.assertEqual(visible['pending']['digest'], expected)
+                        with self.assertRaises(Interrupted):
+                            reopened.verify()
+
+                    self.assertEqual(reopened.recover(), expected)
+                    self.assertEqual(reopened.recover(), expected)
+                    self.assertEqual(reopened.append(event), expected)
+                    self.assertEqual(reopened.verify(expected_tip=expected), expected)
+                    self.assertEqual(len(reopened.records()), 6)
+                    self.assertEqual(reopened.records()[-1]['event'], event)
+                    lines = log.read_bytes().splitlines(keepends=True)
+                    self.assertEqual(lines.count(expected_line), 1)
+                    self.assertEqual(files(root / 'raw'), private_before)
+
+                    projection = reopened.project()
+                    self.assertEqual(files(root / 'raw'), private_before)
+                    further_cold = Journal(f.base, f.realm)
+                    self.assertEqual(further_cold.verify(expected_tip=expected), expected)
+                    self.assertEqual(further_cold.project(), projection)
+                    self.assertEqual(further_cold.records()[-1]['event'], event)
 
     def test_short_writes_and_lost_acknowledgement(self):
         f = self.new()
@@ -1258,3 +2162,87 @@ class DurabilityTests(Synthetic):
         self.assertEqual(*outputs)
         print('Synthetic reviewed projection, both orders:', len(outputs[0]), 'bytes, sha256',
               sha256(outputs[0]).hexdigest())
+
+
+class CanonicalEncodingTests(Synthetic):
+    """Decoded equality never substitutes for the journal's canonical wire bytes."""
+
+    def alternate(self, blob):
+        obj = json.loads(blob)
+        text = blob.decode().rstrip('\n')
+        reversed_obj = dict(reversed(list(obj.items())))
+        reordered = json.dumps(reversed_obj, separators=(',', ':'), ensure_ascii=False).encode()
+        self.assertEqual(json.loads(reordered), obj)
+        self.assertEqual(len(reordered), len(text))
+        variants = [reordered]
+        if 'fixture' in text:
+            escaped = text.replace('fixture', r'\u0066ixture', 1).encode()
+            self.assertEqual(json.loads(escaped), obj)
+            variants.append(escaped)
+        key = min(obj, key=lambda name: len(json.dumps(name)) +
+                  len(json.dumps(obj[name], separators=(',', ':'))))
+        # An equal duplicate is accepted by ordinary JSON decoding, but is not canonical.
+        duplicate_text = text.replace('{', '{' + json.dumps(key) + ':' +
+                                      json.dumps(obj[key], separators=(',', ':')) + ',', 1)
+        duplicate = duplicate_text.encode()
+        self.assertEqual(json.loads(duplicate), obj)
+        self.assertLessEqual(len(duplicate), storage._LIMIT)
+        variants.append(duplicate)
+        variants.append(text.encode() + b'\r\n')
+        self.assertEqual(json.loads(variants[-1]), obj)
+        self.assertTrue(all(len(variant) <= storage._LIMIT for variant in variants))
+        return variants
+
+    def reject_unchanged(self, journal, root):
+        snapshot = {str(path.relative_to(root)): path.read_bytes()
+                    for path in root.rglob('*') if path.is_file()}
+        for operation in (journal.verify, journal.records, journal.project, journal.recover):
+            with self.assertRaises(IntegrityError):
+                operation()
+            self.assertEqual({str(path.relative_to(root)): path.read_bytes()
+                              for path in root.rglob('*') if path.is_file()}, snapshot)
+
+    def test_alternate_record_encodings_are_rejected_without_repair(self):
+        f = self.new()
+        f.begin()
+        path = f.path / 'events.jsonl'
+        original = path.read_bytes()
+        record = json.loads(original)
+        for variant in self.alternate(original):
+            with self.subTest(variant=variant[:24]):
+                path.write_bytes(variant + (b'\n' if not variant.endswith(b'\n') else b''))
+                self.assertEqual(json.loads(path.read_bytes()), record)
+                self.reject_unchanged(Journal(f.base, 'fixture'), f.path)
+        path.write_bytes(original)
+        self.assertEqual(f.j.verify(), f.last)
+
+    def test_alternate_clean_and_prepared_tip_encodings_are_rejected(self):
+        f = self.new()
+        f.begin()
+        tip_path = f.path / 'tip.json'
+        original = tip_path.read_bytes()
+        for variant in self.alternate(original):
+            with self.subTest(kind='clean', variant=variant[:24]):
+                tip_path.write_bytes(variant + b'\n')
+                self.assertEqual(json.loads(tip_path.read_bytes()), json.loads(original))
+                self.reject_unchanged(Journal(f.base, 'fixture'), f.path)
+        tip_path.write_bytes(original)
+        self.assertEqual(f.j.verify(), f.last)
+
+        pending = self.new()
+        pending.begin()
+        self.child(_CRASH, pending.base, 'prepared',
+                   stdin=canonical(pending.event('decision', decision('abstain'))), expected=73)
+        ptip = pending.path / 'tip.json'
+        prepared_original = ptip.read_bytes()
+        for variant in self.alternate(prepared_original):
+            with self.subTest(kind='prepared', variant=variant[:24]):
+                ptip.write_bytes(variant + b'\n')
+                self.reject_unchanged(Journal(pending.base, 'fixture'), pending.path)
+        ptip.write_bytes(prepared_original)
+        expected_receipt = json.loads(prepared_original)['body']['pending']['digest']
+        cold = Journal(pending.base, 'fixture')
+        recovered = cold.recover()
+        self.assertEqual(recovered, expected_receipt)
+        self.assertEqual(cold.verify(), recovered)
+        self.assertEqual(cold.records()[-1]['event']['kind'], 'decision')

@@ -43,7 +43,10 @@ def _matrix(value, *, allow_empty=False):
 
 
 def _memory(backend, required):
-    free, total = backend.memory_info()
+    counters = backend.memory_info()
+    if type(counters) not in (tuple, list) or len(counters) != 2:
+        _fail('invalid_memory_info')
+    free, total = counters
     if (type(free) is not int or type(total) is not int or free < 0 or total <= 0
             or free > _MAX_MEMORY_BYTES or total > _MAX_MEMORY_BYTES or free > total):
         _fail('invalid_memory_info')
@@ -118,7 +121,10 @@ class _CuPyBackend:
             _fail('backend_unavailable')
 
     def memory_info(self):
-        return tuple(self.cp.cuda.runtime.memGetInfo())
+        counters = self.cp.cuda.runtime.memGetInfo()
+        if type(counters) not in (tuple, list) or len(counters) != 2:
+            _fail('invalid_memory_info')
+        return tuple(counters)
 
     def execute(self, weights, inputs, block_size, workspace):
         cp = self.cp
@@ -201,8 +207,13 @@ def score(weights, inputs, variant, *, backend=None):
             _fail('unverified_device')
         free, total = _memory(adapter, workspace)
         start = time.monotonic_ns()
+        if type(start) is not int or start < 0:
+            _fail('invalid_clock')
         actual, proof = adapter.execute(weights, inputs, block, workspace)
-        elapsed = time.monotonic_ns() - start
+        finish = time.monotonic_ns()
+        if type(finish) is not int or finish < start:
+            _fail('invalid_clock')
+        elapsed = finish - start
         if (type(proof) is not dict or set(proof) != {'dispatches', 'synchronized', 'block_size'}
                 or type(proof['dispatches']) is not int or proof['dispatches'] != 1
                 or proof['synchronized'] is not True or type(proof['block_size']) is not int
