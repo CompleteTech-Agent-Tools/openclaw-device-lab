@@ -105,6 +105,143 @@ def files(path):
 
 
 class DurabilityTests(Synthetic):
+    def test_record_snapshots_and_append_inputs_are_isolated(self):
+        f = self.new()
+        f.arm = 1  # This hand-built opening event is the first attempt.
+        inputs = []
+        receipts = []
+
+        def append(kind, data):
+            event = f.event(kind, data)
+            receipt = f.j.append(event)
+            f.last = receipt
+            f.n += 1
+            f.hashes[kind] = receipt
+            return event, receipt
+
+        before_data = context()
+        before_data['requested'] = {'profile': 'synthetic-private',
+                                    'parameters': {'threads': 2}}
+        before, before_receipt = append('before', before_data)
+        inputs.append(before)
+        receipts.append(before_receipt)
+        decision_event, decision_receipt = append(
+            'decision', decision('measure_once', before_receipt))
+        inputs.append(decision_event)
+        receipts.append(decision_receipt)
+        f.send('authority', {'status': 'granted', 'proof': h('grant')})
+        f.lease()
+        f.arm_snapshot()
+        f.action()
+
+        result_data = f.result()
+        result, result_receipt = append('after', result_data)
+        inputs.append(result)
+        receipts.append(result_receipt)
+        f.restore()
+
+        grade_data = grade()
+        grade_event, grade_receipt = append('grade', grade_data)
+        inputs.append(grade_event)
+        receipts.append(grade_receipt)
+        f.confirm()
+        f.close('retain')
+
+        committed_tip = f.last
+        first_snapshot = f.j.records()
+        committed_projection = f.j.project()
+        pristine_inputs = json.loads(canonical(inputs))
+
+        # The append arguments are independent of both the persisted bytes and
+        # every decoded read, including nested maps and lists.
+        before['data']['requested']['parameters']['threads'] = 99
+        decision_event['data']['inputs'].append(h('edited-input'))
+        result['data']['result']['observed']['parameters']['threads'] = 99
+        result['data']['result']['resources']['peak_bytes'] = 999
+        grade_event['data']['uncertainty']['samples'] = 99
+        for original, receipt in zip(pristine_inputs, receipts):
+            self.assertEqual(f.j.append(original), receipt)
+
+        # Mutating one decoded read cannot change another read or the journal.
+        first_before = next(record for record in first_snapshot
+                            if record['event']['kind'] == 'before')
+        first_result = next(record for record in first_snapshot
+                            if record['event']['kind'] == 'after')
+        first_grade = next(record for record in first_snapshot
+                           if record['event']['kind'] == 'grade')
+        first_before['event']['data']['requested']['parameters']['threads'] = 77
+        first_decision = next(record for record in first_snapshot
+                              if record['event']['kind'] == 'decision')
+        first_decision['event']['data']['inputs'].append(h('mutated-snapshot'))
+        first_result['event']['data']['result']['observed']['parameters']['threads'] = 77
+        first_result['event']['data']['result']['resources']['peak_bytes'] = 777
+        first_grade['event']['data']['uncertainty']['samples'] = 77
+        edited_snapshot_bytes = canonical(list(first_snapshot))
+        fresh = f.j.records()
+        self.assertEqual(f.j.verify(expected_tip=committed_tip), committed_tip)
+        self.assertEqual(f.j.project(), committed_projection)
+        self.assertEqual(next(r for r in fresh if r['event']['kind'] == 'before')['event'],
+                         pristine_inputs[0])
+        self.assertEqual(next(r for r in fresh if r['event']['kind'] == 'decision')['event'],
+                         pristine_inputs[1])
+        self.assertEqual(next(r for r in fresh if r['event']['kind'] == 'after')['event'],
+                         pristine_inputs[2])
+        self.assertEqual(next(r for r in fresh if r['event']['kind'] == 'grade')['event'],
+                         pristine_inputs[3])
+
+        # An edited copy under an acknowledged event ID is a conflict and has
+        # no filesystem side effects.
+        edited = json.loads(canonical(pristine_inputs[0]))
+        edited['data']['requested']['parameters']['threads'] = 100
+        before_files = files(f.path)
+        with self.assertRaises(Invalid):
+            f.j.append(edited)
+        self.assertEqual(files(f.path), before_files)
+
+        # Later transitions and a grade correction leave prior decoded values
+        # stable. Both old snapshots and the new reads remain independently
+        # mutable; none is a live view into the journal.
+        saved_old = f.j.records()
+        saved_old_bytes = canonical(list(saved_old))
+        corrected = grade(verified_positive=8, proof=h('corrected'))
+        f.send('correction', {'supersedes': f.hashes['grade'], 'reason': 'synthetic-correction',
+                              'grade': corrected})
+        self.assertEqual(canonical(list(saved_old)), saved_old_bytes)
+        self.assertEqual(canonical(list(first_snapshot)), edited_snapshot_bytes)
+        f.begin()
+        f.request('denied')
+        f.send('after', empty('denied'))
+        f.close('stop')
+        self.assertEqual(canonical(list(saved_old)), saved_old_bytes)
+        self.assertEqual(canonical(list(first_snapshot)), edited_snapshot_bytes)
+        reopened = Journal(f.base, f.realm)
+        later_tip = f.last
+        later_records = reopened.records()
+        later_projection = reopened.project()
+        saved_later = canonical(list(later_records))
+        reopened_before = next(record for record in later_records
+                               if record['event']['kind'] == 'before')
+        reopened_decision = next(record for record in later_records
+                                 if record['event']['kind'] == 'decision')
+        reopened_after = next(record for record in later_records
+                              if record['event']['kind'] == 'after')
+        reopened_grade = next(record for record in later_records
+                              if record['event']['kind'] == 'grade')
+        reopened_before['event']['data']['requested']['parameters']['threads'] = 123
+        reopened_decision['event']['data']['inputs'].append(h('reopened-mutation'))
+        reopened_after['event']['data']['result']['resources']['peak_bytes'] = 123
+        reopened_grade['event']['data']['uncertainty']['samples'] = 123
+        self.assertEqual(reopened.verify(expected_tip=later_tip), later_tip)
+        self.assertEqual(reopened.project(), later_projection)
+        self.assertEqual(canonical(list(reopened.records())), saved_later)
+        self.assertEqual(reopened.append(pristine_inputs[0]), before_receipt)
+        self.assertEqual(reopened.project(), f.j.project())
+        self.assertEqual(canonical(list(first_snapshot)), edited_snapshot_bytes)
+        self.assertEqual(canonical(list(saved_old)), saved_old_bytes)
+        self.assertEqual(reopened.records()[-1]['event']['kind'], 'next_decision')
+        self.assertEqual(len(later_records), len(saved_old) + 6)
+
+
     def test_transient_tip_and_log_read_errors_are_integrity_failures(self):
         real_fdopen = os.fdopen
 
@@ -792,6 +929,63 @@ class DurabilityTests(Synthetic):
         with self.assertRaises(FileExistsError):
             Journal.create(f.base, 'fixture')
         self.assertFalse(tip.exists())
+
+    def test_intact_checkpoint_with_inconsistent_committed_metadata_is_rejected(self):
+        f = self.new()
+        first_head = f.begin()
+        first_checkpoint = (f.path / 'tip.json').read_bytes()
+        f.send('decision', decision('measure_once', first_head))
+        head = f.last
+        journal = Journal(f.base, f.realm)
+        log_path, tip_path = f.path / 'events.jsonl', f.path / 'tip.json'
+        original_log, original_tip = log_path.read_bytes(), tip_path.read_bytes()
+        projection = journal.project()
+        first_boundary = len(original_log.splitlines(keepends=True)[0])
+
+        def checkpoint(mutator):
+            wrapper = json.loads(original_tip)
+            mutator(wrapper['body'])
+            wrapper['checksum'] = digest(wrapper['body'])
+            return canonical(wrapper) + b'\n'
+
+        mutations = {
+            'size inside a line': checkpoint(lambda body: body.__setitem__('size', body['size'] - 1)),
+            'size at earlier record boundary with later tail': checkpoint(
+                lambda body: body.__setitem__('size', first_boundary)),
+            'size past EOF': checkpoint(
+                lambda body: body.__setitem__('size', len(original_log) + 1)),
+            'incorrect sequence': checkpoint(
+                lambda body: body.__setitem__('seq', body['seq'] + 1)),
+            'mismatched header': checkpoint(
+                lambda body: body['header'].__setitem__('realm', 'live')),
+            'unexpected body member': checkpoint(
+                lambda body: body.__setitem__('unexpected', 'synthetic')),
+            # This is a valid old tip body and checksum, but the journal has
+            # since acquired another committed record.
+            'stale earlier checkpoint over longer log': first_checkpoint,
+        }
+        for name, damaged_tip in mutations.items():
+            with self.subTest(checkpoint=name):
+                tip_path.write_bytes(damaged_tip)
+                before = (log_path.read_bytes(), tip_path.read_bytes())
+                cold = Journal(f.base, f.realm)
+                valid_event = f.event('decision', decision('abstain', head))
+                operations = (
+                    cold.verify,
+                    cold.records,
+                    cold.project,
+                    cold.recover,
+                    lambda: cold.append(valid_event),
+                )
+                for operation in operations:
+                    with self.assertRaises(IntegrityError):
+                        operation()
+                    self.assertEqual((log_path.read_bytes(), tip_path.read_bytes()), before)
+
+                log_path.write_bytes(original_log)
+                tip_path.write_bytes(original_tip)
+                self.assertEqual(cold.verify(expected_tip=head), head)
+                self.assertEqual(cold.project(), projection)
 
     def test_raw_corruption_not_overwritten_or_exported(self):
         f = self.new('live')
