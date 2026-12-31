@@ -115,7 +115,7 @@ def _hierarchy(src, controller):
         # The unified membership has one exact spelling. In particular,
         # "0:cpu:..." is a malformed legacy membership, not a v2 record.
         if hierarchy == '0' and raw_ctrls == '':
-            memberships.append((True, _absolute(path)))
+            memberships.append((True, '0', _absolute(path)))
             continue
 
         raw_tokens = raw_ctrls.split(',')
@@ -131,7 +131,7 @@ def _hierarchy(src, controller):
                                      for token in raw_tokens)
                     or len(raw_tokens) != len(set(raw_tokens))):
                 raise ValueError('invalid cgroup controller list')
-            memberships.append((False, _absolute(path)))
+            memberships.append((False, hierarchy, _absolute(path)))
     mounts = []
     for line in src.read('/proc/self/mountinfo').splitlines():
         before, sep, after = line.partition(' - ')
@@ -142,7 +142,7 @@ def _hierarchy(src, controller):
         if unified or (tail[0] == 'cgroup' and controller in tail[2].split(',')):
             mounts.append((unified, _absolute(_unescape(fields[3])), _absolute(_unescape(fields[4]))))
     matches = []
-    for unified, member in memberships:
+    for unified, hierarchy, member in memberships:
         for mount_unified, root, mount in mounts:
             if unified != mount_unified:
                 continue
@@ -150,10 +150,11 @@ def _hierarchy(src, controller):
                 relative = member.relative_to(root)
             except ValueError:
                 continue
-            matches.append((unified, mount, relative, root == PurePosixPath('/')))
+            matches.append((unified, hierarchy, member, root, mount, relative,
+                            root == PurePosixPath('/')))
     if len(matches) != 1:
         raise ValueError('ambiguous cgroup')
-    unified, mount, relative, apparent_root = matches[0]
+    unified, hierarchy, member, root, mount, relative, apparent_root = matches[0]
     current = mount / relative
     paths = []
     while True:
@@ -161,6 +162,17 @@ def _hierarchy(src, controller):
         if current == mount:
             break
         current = current.parent
+    # Preserve just this controller's membership and matching mount in the
+    # signature. Unrelated mount table changes do not invalidate the reading.
+    mapping = (unified, hierarchy, str(member), str(root), str(mount))
+    return unified, paths, apparent_root, mapping
+
+
+def _confirm_hierarchy(src, controller, mapping):
+    """Reject observations spanning a changed or unreadable hierarchy map."""
+    unified, paths, apparent_root, current = _hierarchy(src, controller)
+    if current != mapping:
+        raise ValueError('cgroup mapping changed')
     return unified, paths, apparent_root
 
 
@@ -181,7 +193,7 @@ def _v2_missing_is_unconstrained(src, paths, index, controller, apparent_root):
 
 
 def _memory_cgroup(src):
-    unified, paths, apparent_root = _hierarchy(src, 'memory')
+    unified, paths, apparent_root, mapping = _hierarchy(src, 'memory')
     limits, headrooms = [], []
     for index, path in enumerate(paths):
         try:
@@ -210,11 +222,12 @@ def _memory_cgroup(src):
             headrooms.append(max(0, limit - current))
         elif current > _MAX_INT:
             raise ValueError('memory cgroup out of range')
+    _confirm_hierarchy(src, 'memory', mapping)
     return min(limits, default=None), min(headrooms, default=None)
 
 
 def _cpu_cgroup(src):
-    unified, paths, apparent_root = _hierarchy(src, 'cpu')
+    unified, paths, apparent_root, mapping = _hierarchy(src, 'cpu')
     quotas = []
     for index, path in enumerate(paths):
         if unified:
@@ -240,6 +253,7 @@ def _cpu_cgroup(src):
             quotas.append(Fraction(quota, period))
         elif (unified and quota != 'max') or (not unified and quota != '-1'):
             raise ValueError('invalid unlimited quota')
+    _confirm_hierarchy(src, 'cpu', mapping)
     value = min(quotas, default=None)
     if value is not None and (value.numerator > _MAX_INT or value.denominator > _MAX_INT):
         raise ValueError('cpu quota out of range')
