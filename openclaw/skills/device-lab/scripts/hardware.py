@@ -35,6 +35,10 @@ class Source:
     def physical_memory(self):
         return os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
 
+    def page_size(self):
+        """Return the kernel base page size used for cgroup v1 sentinels."""
+        return os.sysconf('SC_PAGE_SIZE')
+
     def address_limit(self):
         import resource
         value = resource.getrlimit(resource.RLIMIT_AS)[0]
@@ -99,9 +103,27 @@ def _hierarchy(src, controller):
         parts = line.split(':', 2)
         if len(parts) != 3:
             raise ValueError('invalid cgroup')
-        ctrls = parts[1].split(',') if parts[1] else []
-        if (controller in ctrls) or (parts[0] == '0' and not ctrls):
-            memberships.append((not ctrls, _absolute(parts[2])))
+        hierarchy, raw_ctrls, path = parts
+        # The unified membership has one exact spelling. In particular,
+        # "0:cpu:..." is a malformed legacy membership, not a v2 record.
+        if hierarchy == '0' and raw_ctrls == '':
+            memberships.append((True, _absolute(path)))
+            continue
+
+        raw_tokens = raw_ctrls.split(',')
+        relevant = controller in raw_tokens
+        # Reject malformed lists that name the requested controller. Empty or
+        # repeated tokens otherwise make it unclear which v1 hierarchy owns
+        # the controller, so they cannot be used to select a limit path.
+        if relevant:
+            if (not hierarchy.isascii() or not hierarchy.isdecimal()
+                    or int(hierarchy) <= 0):
+                raise ValueError('invalid cgroup hierarchy')
+            if (not raw_ctrls or any(not re.fullmatch(r'[a-z][a-z0-9_]*', token)
+                                     for token in raw_tokens)
+                    or len(raw_tokens) != len(set(raw_tokens))):
+                raise ValueError('invalid cgroup controller list')
+            memberships.append((False, _absolute(path)))
     mounts = []
     for line in src.read('/proc/self/mountinfo').splitlines():
         before, sep, after = line.partition(' - ')
@@ -160,10 +182,18 @@ def _memory_cgroup(src):
             if unified and _v2_missing_is_unconstrained(src, paths, index, 'memory', apparent_root):
                 continue
             raise
-        # cgroup v1 expresses unlimited as a page-aligned near-LONG_MAX sentinel.
+        # cgroup v1 expresses unlimited as LONG_MAX rounded down to a base-page
+        # boundary. Only that exact value is the sentinel; nearby values remain
+        # finite. A missing or invalid page size makes the observation ambiguous.
         limit = None if unified and limit_text == 'max' else _number(limit_text)
-        if not unified and limit >= 0x7ffffffffffff000:
-            limit = None
+        if not unified and limit >= 0x7fffffffffe00000:
+            page_size = src.page_size()
+            if type(page_size) is not int or page_size <= 0 or page_size & (page_size - 1):
+                raise ValueError('invalid page size')
+            long_max = 0x7fffffffffffffff
+            sentinel = long_max - (long_max % page_size)
+            if limit == sentinel:
+                limit = None
         current = _number(src.read(path + ('/memory.current' if unified else '/memory.usage_in_bytes')))
         if limit is not None:
             limits.append(limit)
@@ -238,16 +268,23 @@ def _gpu(src, root, drm=False):
     entries = [entry for entry in entries if re.fullmatch(r'card[0-9]+', entry)] if drm else entries
     if not entries:
         return {'status': 'unknown', 'counts': None}
+    seen = {}
     for entry in entries:
         if '/' in entry or entry in ('.', '..'):
             raise ValueError('invalid entry')
+        if entry in seen:
+            if drm or seen[entry]:
+                raise ValueError('duplicate device entry')
+            continue
         base = root + '/' + entry + ('/device' if drm else '')
         if not drm:
             cls = src.read(base + '/class').strip().lower()
             if not re.fullmatch(r'0x[0-9a-f]{6}', cls):
                 raise ValueError('invalid PCI class')
             if not cls.startswith('0x03'):
+                seen[entry] = False
                 continue
+        seen[entry] = True
         vendor = src.read(base + '/vendor').strip().lower()
         if not re.fullmatch(r'0x[0-9a-f]{4}', vendor):
             raise ValueError('invalid vendor')
@@ -405,6 +442,8 @@ def validate_inventory(inventory):
                     'address_limit_bytes', 'cgroup_status'))
     total, available = memory['total_bytes'], memory['available_bytes']
     require(optional_int(total, 1) and optional_int(available))
+    if os_name == 'linux':
+        require((total is None) == (available is None))
     require(available is None or total is not None)
     if available is not None:
         require(available <= total)

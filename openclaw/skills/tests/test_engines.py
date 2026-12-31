@@ -854,6 +854,86 @@ class ContractTests(unittest.TestCase):
                         engines._open('onnxruntime-cuda', b'model', 'default')
                     self.assertFalse(os.path.exists(Session.profile_dir))
 
+    def test_cuda_profile_prefix_is_checked_against_requested_value(self):
+        class Options:
+            def __init__(self):
+                self.enable_mem_pattern = False
+                self.enable_cpu_mem_arena = False
+                self.intra_op_num_threads = 1
+                self.inter_op_num_threads = 1
+                self.enable_profiling = False
+                self.profile_file_prefix = None
+            def add_session_config_entry(self, key, value): pass
+            def get_session_config_entry(self, key): return '1'
+
+        class Session:
+            constructor_rewrite = False
+            drift_after_run = False
+            profile_dir = None
+            option_reads = 0
+            run_calls = 0
+            def __init__(self, raw, sess_options, providers):
+                self.options = sess_options
+                Session.profile_dir = os.path.dirname(sess_options.profile_file_prefix)
+                if Session.constructor_rewrite:
+                    sess_options.profile_file_prefix += '-rewritten'
+            def disable_fallback(self): pass
+            def get_providers(self):
+                return ['CUDAExecutionProvider', 'CPUExecutionProvider']
+            def get_provider_options(self):
+                return {'CUDAExecutionProvider': {'device_id': '0'}}
+            def get_session_options(self):
+                Session.option_reads += 1
+                # Return a distinct effective options object. In the constructor
+                # mutation case it reflects the rewritten value, which must not
+                # become the value this request is authorized to use.
+                actual = Options()
+                actual.enable_profiling = True
+                actual.profile_file_prefix = self.options.profile_file_prefix
+                if Session.drift_after_run and Session.option_reads >= 3:
+                    actual.profile_file_prefix += '-drift'
+                return actual
+            def get_inputs(self):
+                return [types.SimpleNamespace(name=name, type='tensor(int64)', shape=[1, None])
+                        for name in ('input_ids', 'attention_mask')]
+            def get_outputs(self): return [object()]
+            def run(self, _, feed):
+                Session.run_calls += 1
+                return [Logits([[0, 1]])]
+            def end_profiling(self): return None
+
+        ort = types.SimpleNamespace(SessionOptions=Options, InferenceSession=Session,
+            get_available_providers=lambda: ['CUDAExecutionProvider', 'CPUExecutionProvider'])
+        numpy = types.SimpleNamespace(asarray=lambda value, **kwargs: value, int64=object())
+        with patch.dict(sys.modules, {'onnxruntime': ort, 'numpy': numpy}):
+            # A constructor rewrite and an independent readback object both
+            # report the replacement. The original requested prefix is still
+            # the authority, so construction must refuse before inference.
+            Session.constructor_rewrite = True
+            Session.drift_after_run = False
+            Session.option_reads = Session.run_calls = 0
+            with self.assertRaisesRegex(engines.EngineError, '^profile_mismatch$') as caught:
+                engines._open('onnxruntime-cuda', b'model', 'default')
+            self.assertEqual(Session.run_calls, 0)
+            self.assertNotIn(Session.profile_dir, str(caught.exception))
+            self.assertFalse(os.path.exists(Session.profile_dir))
+
+            # With an unchanged constructor readback succeeds. A later
+            # independent readback drift after run must discard the measurement
+            # and remove its profiler scratch directory.
+            Session.constructor_rewrite = False
+            Session.drift_after_run = True
+            Session.option_reads = Session.run_calls = 0
+            m = manifest()
+            m['space']['engine'].append('onnxruntime-cuda')
+            cfg = {**m['baseline'], 'engine': 'onnxruntime-cuda'}
+            with patch.object(engines, '_artifact', return_value=b'model'):
+                with self.assertRaisesRegex(engines.EngineError, '^profile_mismatch$') as caught:
+                    engines.measure(m, cfg, 'baseline', 1)
+            self.assertEqual(Session.run_calls, 1)
+            self.assertNotIn(Session.profile_dir, str(caught.exception))
+            self.assertFalse(os.path.exists(Session.profile_dir))
+
     def test_adapter_input_ports_are_complete_unique_and_name_driven(self):
         class Port:
             def __init__(self, name):
