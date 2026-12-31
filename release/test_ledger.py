@@ -96,6 +96,114 @@ class LedgerTests(unittest.TestCase):
             self.assertEqual(len(log.records), 5)
             self.assertEqual(len(log.refs), 5)
 
+    def test_competing_decisions_commit_once_and_bind_exact_responses(self):
+        def completed_review(log, target, tag):
+            review = log.append('reserve', request(tag, 'review', target))
+            log.append('outcome', dict(id=review, value=outcome(tag, reviewer=True)))
+            return review
+
+        for winning_verdict in ('ACCEPT', 'CHANGES REQUIRED'):
+            with self.subTest(winning_verdict=winning_verdict):
+                db = self.root / ('race-' + winning_verdict.lower().replace(' ', '-'))
+                with journal(db, create=True) as log:
+                    log.migrate(self.data, self.pin)
+                    target = log.append('reserve', request('race-target'))
+                    log.append('outcome', dict(id=target, value=outcome('race-target')))
+                    review = completed_review(log, target, 'race-review')
+                    other_target = log.append('reserve', request('other-target'))
+                    log.append('outcome', dict(id=other_target,
+                                               value=outcome('other-target')))
+                    other_review = completed_review(log, other_target, 'other-review')
+                    checkpoint = log.head
+
+                verdicts = {
+                    value: dict(target=target, digest=h('race-target:response'), review=review,
+                                reviewDigest=h('race-review:response'), verdict=value,
+                                appliesTo='Z90', operatorChecks='synthetic concurrent review',
+                                time=WHEN)
+                    for value in ('ACCEPT', 'CHANGES REQUIRED')
+                }
+                start = threading.Barrier(2)
+                winner_done = threading.Event()
+
+                def writer(value):
+                    start.wait(5)
+                    if value != winning_verdict:
+                        if not winner_done.wait(5):
+                            return value, 'winner timed out'
+                    try:
+                        with journal(db, head=checkpoint, write=True) as log:
+                            log.append('decision', dict(id=review, value=verdicts[value]))
+                            new_head = log.head
+                        if value == winning_verdict:
+                            winner_done.set()
+                        return value, new_head
+                    except Hold as exc:
+                        return value, exc
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    futures = [pool.submit(writer, value)
+                               for value in ('ACCEPT', 'CHANGES REQUIRED')]
+                    results = [future.result(timeout=10) for future in futures]
+                winner_result = next(result for result in results if result[0] == winning_verdict)
+                loser_result = next(result for result in results if result[0] != winning_verdict)
+                self.assertIsInstance(winner_result[1], str)
+                self.assertIsInstance(loser_result[1], Hold)
+                self.assertIn('stale', str(loser_result[1]))
+
+                # Retrying the losing decision at the new head is still a duplicate.
+                committed_head = winner_result[1]
+                with self.assertRaises(Hold), journal(db, head=committed_head, write=True) as log:
+                    log.append('decision', dict(id=review,
+                                                value=verdicts[loser_result[0]]))
+                with journal(db, head=committed_head) as log:
+                    self.assertEqual(log.head, committed_head)
+                    self.assertEqual(log.records[review]['verdict'], verdicts[winning_verdict])
+                    self.assertEqual(log.records[review]['verdict']['digest'],
+                                     h('race-target:response'))
+                    self.assertEqual(log.records[review]['verdict']['reviewDigest'],
+                                     h('race-review:response'))
+                    self.assertEqual(log.seq, 16)
+                    with sqlite3.connect(db) as connection:
+                        self.assertEqual(connection.execute('SELECT COUNT(*) FROM events').fetchone()[0], 16)
+                    log.compare(self.data, self.pin)
+                    self.assertEqual(log.imported, self.data)
+                    self.assertEqual(log.index()['entries'][-1],
+                                     dict(position=7, kind='review', state='completed',
+                                          prompt='recorded'))
+
+                correction = request('race-correction', 'correction', review)
+                correction['utc'] = WHEN
+                if winning_verdict == 'CHANGES REQUIRED':
+                    with journal(db, head=committed_head, write=True) as log:
+                        correction_id = log.append('reserve', correction)
+                    with journal(db, head=log.head) as log:
+                        self.assertEqual(log.records[correction_id]['parentOC'], review)
+                else:
+                    with self.assertRaises(Hold), journal(db, head=committed_head, write=True) as log:
+                        log.append('reserve', correction)
+                    with journal(db, head=committed_head) as log:
+                        self.assertEqual(log.head, committed_head)
+
+                # The unrelated completed review gets its own exact, valid decision.
+                second = dict(target=other_target, digest=h('other-target:response'),
+                              review=other_review, reviewDigest=h('other-review:response'),
+                              verdict='ACCEPT', appliesTo='Z90',
+                              operatorChecks='synthetic independent review', time=WHEN)
+                with journal(db, head=log.head if winning_verdict == 'CHANGES REQUIRED'
+                             else committed_head, write=True) as writer_log:
+                    writer_log.append('decision', dict(id=other_review, value=second))
+                    final_head = writer_log.head
+                with journal(db, head=final_head) as log:
+                    self.assertEqual(log.records[review]['verdict'], verdicts[winning_verdict])
+                    self.assertEqual(log.records[other_review]['verdict'], second)
+                    self.assertEqual(log.seq, 17 if winning_verdict == 'ACCEPT' else 18)
+                    with sqlite3.connect(db) as connection:
+                        self.assertEqual(connection.execute('SELECT COUNT(*) FROM events').fetchone()[0],
+                                         log.seq)
+                    log.compare(self.data, self.pin)
+                    self.assertEqual(log.imported, self.data)
+
     def test_process_death_after_reservation_does_not_recycle(self):
         script = '''import os, sys
 from ledger import journal
