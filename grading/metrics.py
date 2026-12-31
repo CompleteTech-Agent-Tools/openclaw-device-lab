@@ -403,6 +403,27 @@ def encode_report(report):
         fields['comparison_history'] = history
     canonical(fields)  # Keep all other wire type, depth and range checks.
 
+    # Failure counters are case populations, except false_actions, which is an
+    # attempt count. Causes may overlap, so reconcile each population against
+    # the incorrect cases without requiring the causes to add up to them.
+    for name in LANES:
+        lane = fields[name]
+        incorrect = lane['cases'] - lane['correct']
+        expired = lane['expired']
+        expired_before_call = lane['expired_before_call']
+        false_cases = lane['false_action_cases']
+        false_actions = lane['false_actions']
+        missing = lane['missing_readbacks']
+        mismatches = lane['state_mismatches']
+        if (expired > lane['cases'] or expired_before_call > expired
+                or missing + mismatches > lane['cases']):
+            raise ValueError('inconsistent failure counters')
+        if (expired > incorrect or false_cases > incorrect
+                or missing + mismatches > incorrect):
+            raise ValueError('failure cases exceed incorrect population')
+        if false_actions < false_cases or (false_cases == 0 and false_actions != 0):
+            raise ValueError('inconsistent false action counters')
+
     # Ratios are claims about the counters above, not independent report
     # fields. Check them only after canonical has applied the established wire
     # type and range rules. History's occupied total already includes failed
