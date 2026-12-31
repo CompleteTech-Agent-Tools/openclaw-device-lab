@@ -835,6 +835,99 @@ class DurabilityTests(Synthetic):
         self.child(_CRASH, f.base, stage, stdin=canonical(action), expected=73)
         return f, action
 
+    def test_crash_while_recording_armed_snapshot_recovers_exact_receipts(self):
+        for stage in ('prepared', 'partial', 'synced'):
+            with self.subTest(stage=stage):
+                f = self.new()
+                f.begin()
+                f.request()
+                f.lease()
+                lease_tip = f.last
+
+                # The snapshot names two separate, already durable private
+                # receipts. Recovery must commit the journal line only.
+                entry_blob = b'synthetic:private-entry-receipt'
+                armed_blob = b'synthetic:private-armed-receipt'
+                entry = f.j.put_raw(entry_blob)
+                armed = f.j.put_raw(armed_blob)
+                self.assertNotEqual(entry, armed)
+                snapshot_event = f.event('snapshot', {'entry': entry, 'armed': armed})
+                prefix = (f.path / 'events.jsonl').read_bytes()
+                raw_before = {entry: (f.path / 'raw' / entry).read_bytes(),
+                              armed: (f.path / 'raw' / armed).read_bytes()}
+                self.child(_CRASH, f.base, stage, stdin=canonical(snapshot_event),
+                           expected=73)
+
+                cold = Journal(f.base, f.realm)
+                files_before = files(f.path)
+                for operation in (cold.verify, cold.records, cold.project,
+                                  lambda: cold.append(snapshot_event),
+                                  lambda: cold.put_raw(b'synthetic:must-not-be-written')):
+                    with self.assertRaises(Interrupted):
+                        operation()
+                    self.assertEqual(files(f.path), files_before)
+
+                recovered = cold.recover()
+                records = cold.records()
+                snapshot_records = [r for r in records if r['event'] == snapshot_event]
+                self.assertEqual(len(snapshot_records), 1)
+                record = snapshot_records[0]
+                self.assertEqual(record['event']['cause'], lease_tip)
+                self.assertEqual(record['seq'], records[-2]['seq'] + 1)
+                self.assertEqual(record['digest'], recovered)
+                self.assertEqual(cold.verify(expected_tip=recovered), recovered)
+                self.assertEqual(cold.recover(), recovered)
+                self.assertEqual(cold.append(snapshot_event), recovered)
+                self.assertEqual(sum(r['event'] == snapshot_event for r in cold.records()), 1)
+                # The child committed the snapshot at the fixture's current
+                # event counter; advance before constructing later events.
+                f.n += 1
+                self.assertEqual((f.path / 'events.jsonl').read_bytes(),
+                                 prefix + canonical(record) + b'\n')
+                for key, blob in raw_before.items():
+                    self.assertEqual((f.path / 'raw' / key).read_bytes(), blob)
+                    self.assertEqual(cold._read_raw(key), blob)
+                projection = json.loads(cold.project())
+                self.assertEqual(projection['history'][0]['stage'], 'armed')
+
+                # Reusing the event ID with changed content, or linking an
+                # action directly to the earlier lease, cannot move the tip.
+                conflicting = {**snapshot_event,
+                               'data': {'entry': entry, 'armed': h('different-armed')}}
+                before_conflicts = files(f.path)
+                with self.assertRaises(Invalid):
+                    cold.append(conflicting)
+                stale_action = f.event('action', {'job_id': 'stale-job',
+                                                   'binding': h('binding'),
+                                                   'resolved': treatment()}, cause=lease_tip)
+                with self.assertRaises(Invalid):
+                    cold.append(stale_action)
+                self.assertEqual(cold.verify(), recovered)
+                self.assertEqual(files(f.path), before_conflicts)
+
+                # A distinct synthetic interruption can follow the recovered
+                # cause and be independently restored from the entry receipt.
+                action = f.event('action', {'job_id': 'recovered-job',
+                                             'binding': h('binding'),
+                                             'resolved': treatment()}, cause=recovered)
+                action_tip = cold.append(action)
+                f.last = action_tip
+                f.n += 1
+                interruption = f.event('after', {'outcome': 'interrupted',
+                                                   'origin': 'unknown',
+                                                   'reason': 'synthetic-interruption',
+                                                   'basis': None, 'result': None})
+                interrupted_tip = cold.append(interruption)
+                f.last = interrupted_tip
+                f.n += 1
+                restored = f.event('restoration', {'status': 'match',
+                                                    'readback': entry,
+                                                    'proof': h('restore')})
+                restored_tip = cold.append(restored)
+                f.last = restored_tip
+                self.assertEqual(cold.verify(), restored_tip)
+                self.assertEqual(json.loads(cold.project())['history'][0]['stage'], 'assess')
+
     def test_process_exit_at_three_write_boundaries(self):
         for stage in ('prepared', 'partial', 'synced'):
             with self.subTest(stage=stage):
