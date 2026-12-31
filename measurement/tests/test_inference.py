@@ -2,6 +2,7 @@
 from copy import deepcopy
 from fractions import Fraction
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -1339,13 +1340,18 @@ class CliTests(Synthetic):
     def test_closed_stdout_pipe_exits_without_traceback(self):
         root = Path(__file__).resolve().parents[2]
         script = ('import os,runpy,sys; sys.path.insert(0,sys.argv[1]); '
-                  'del sys.argv[1]; os.close(1); '
+                  'del sys.argv[1]; '
                   'runpy.run_module("measurement.inference",run_name="__main__",alter_sys=True)')
-        child = subprocess.run([sys.executable, '-IB', '-c', script, str(root)],
-                               input=canonical(fixture()), capture_output=True, timeout=15)
-        self.assertNotEqual(child.returncode, 0)
-        self.assertNotIn(b'Traceback', child.stderr)
-        self.assertNotIn(b'BrokenPipeError', child.stderr)
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            child = subprocess.run([sys.executable, '-IB', '-c', script, str(root)],
+                                   input=canonical(fixture()), stdout=write_fd,
+                                   stderr=subprocess.PIPE, pass_fds=(write_fd,), timeout=15)
+        finally:
+            os.close(write_fd)
+        self.assertEqual(child.returncode, 1)
+        self.assertEqual(child.stderr, b'inference: output delivery failed\n')
 
     def test_valid_decisions_through_module_entry_point(self):
         cases = []

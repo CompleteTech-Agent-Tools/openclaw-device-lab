@@ -8,6 +8,7 @@ See measurement/README.md for the wire contract and stock-interpreter CLI.
 from dataclasses import dataclass
 from fractions import Fraction
 import json
+import os
 import re
 import sys
 
@@ -323,6 +324,17 @@ def _deliver(payload):
 
 def _output_failure():
     # Keep diagnostics fixed and independent of input and exception details.
+    # A failed buffered write is retried by Python during interpreter shutdown.
+    # Send that retry to the null device so it cannot add a raw exception or
+    # change the CLI's exit status after this function reports the failure.
+    try:
+        fd = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(fd, sys.stdout.fileno())
+        finally:
+            os.close(fd)
+    except (OSError, AttributeError, ValueError):
+        pass
     try:
         sys.stderr.write('inference: output delivery failed\n')
         sys.stderr.flush()
