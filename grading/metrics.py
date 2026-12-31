@@ -109,6 +109,7 @@ def _accuracy(rows):
 
 
 def summarize(rows):
+    rows = list(rows)
     if not rows:
         raise ValueError('no evidence')
     positive = [r for r in rows if r.positive]
@@ -258,6 +259,22 @@ def encode_report(report):
         for name in ('refusal_accuracy', 'unnecessary_refusal_rate', 'false_action_rate',
                      'calls_per_success', 'tool_calls_per_success'):
             ratio(lane[name], name)
+        # Call-efficiency ratios describe these lane counters, with verified
+        # positive successes as their denominator. A canonical fraction alone
+        # does not establish that it matches the measured totals.
+        success = lane['verified_positive']
+        for field, counter in (('calls_per_success', 'calls'),
+                               ('tool_calls_per_success', 'tool_calls')):
+            reported = lane[field]
+            if type(success) is int and success == 0:
+                if reported is not None:
+                    raise ValueError(f'invalid {field}')
+            elif type(success) is int and success > 0:
+                if reported is None:
+                    raise ValueError(f'invalid {field}')
+                if type(lane[counter]) is int:
+                    if Fraction(*reported) != Fraction(lane[counter], success):
+                        raise ValueError(f'invalid {field}')
         exact_keys(lane['phases'], PHASES, 'phases')
         for name in PHASES:
             integer(lane['phases'][name], name)
@@ -352,5 +369,24 @@ def encode_report(report):
                 raise ValueError('invalid comparison history totals')
         fields['comparison_history'] = history
     canonical(fields)  # Keep all other wire type, depth and range checks.
+
+    # Ratios are claims about the counters above, not independent report
+    # fields. Check them only after canonical has applied the established wire
+    # type and range rules. History's occupied total already includes failed
+    # budget attempts, so its full occupied_ns is the denominator exactly once.
+    def checked_vu_rate(row):
+        occupied = row['occupied_ns']
+        verified = row['verified_positive']
+        if occupied <= 0:
+            raise ValueError('invalid occupied duration')
+        expected = vu_rate(verified, occupied)
+        if row['vu_per_min_ratio'] != expected:
+            raise ValueError('invalid vu_per_min_ratio')
+
+    for name in LANES:
+        checked_vu_rate(fields[name])
+    if 'comparison_history' in fields:
+        for name in LANES:
+            checked_vu_rate(fields['comparison_history'][name])
     return json.dumps(report, sort_keys=True, separators=(',', ':'),
                       ensure_ascii=True, allow_nan=False).encode('ascii')

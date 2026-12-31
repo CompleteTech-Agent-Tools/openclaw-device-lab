@@ -21,14 +21,33 @@ def _object(pairs):
     return obj
 
 
+def _read_bytes(stream, allowance):
+    chunk = stream.read(allowance)
+    # Binary streams signal EOF with b''. Other false values cannot establish
+    # that a stream is empty, and oversized replies break the read bound.
+    require(type(chunk) is bytes and len(chunk) <= allowance, 'manifest_read_invalid')
+    return chunk
+
+
 def read(stream, pin):
     if pin is None:
-        require(stream.isatty() or not stream.read(1), 'manifest_pin_required')
+        if stream.isatty():
+            return None
+        require(not _read_bytes(stream, 1), 'manifest_pin_required')
         return None
     require(re.fullmatch('[0-9a-f]{64}', pin), 'pin_invalid')
-    raw = stream.read(MAX_INPUT + 1)
-    require(len(raw) <= MAX_INPUT and
-            hmac.compare_digest(sha256(raw).hexdigest(), pin), 'manifest_mismatch')
+    chunks = []
+    size = 0
+    while size <= MAX_INPUT:
+        allowance = MAX_INPUT + 1 - size
+        chunk = _read_bytes(stream, allowance)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size += len(chunk)
+    require(size <= MAX_INPUT, 'manifest_mismatch')
+    raw = b''.join(chunks)
+    require(hmac.compare_digest(sha256(raw).hexdigest(), pin), 'manifest_mismatch')
     data = json.loads(raw.decode('utf-8'), object_pairs_hook=_object)
     require(type(data) is dict and len(canonical(data)) <= MAX_INPUT, 'invalid_manifest')
     return data
