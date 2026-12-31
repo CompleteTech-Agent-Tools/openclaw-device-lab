@@ -92,6 +92,76 @@ class ContractTests(unittest.TestCase):
         self.assertEqual((a['correct'], a['total'], wrong['correct']), (1, 1, 0))
         self.assertEqual(b['effective']['padding'], 'bucket')
 
+    def test_mixed_length_padding_preserves_order_digest_and_score(self):
+        m = manifest()
+        m['pad_id'] = 11
+        m['space']['context'].append(10)
+        # Input IDs, expected class, bucket width in deliberately unsorted order.
+        # Only the nine-token row reaches the cap, by rounding up.
+        cases = [
+            ([1, 11, 3, 4, 5], 1, 8),
+            ([0, 2], 0, 2),
+            ([1, 2, 3, 4, 5, 6, 7, 8, 9], 1, 10),
+            ([0], 0, 1),
+            ([1, 2, 3, 4], 1, 4),
+            ([0, 2, 3, 4, 5, 6, 7], 0, 8),
+            ([0, 3, 11], 1, 4),  # Real trailing pad_id and one deliberate miss.
+            ([1, 2, 3, 4, 5, 6, 7, 8], 1, 8),
+        ]
+        rows = [{'input_ids': ids, 'expected': label} for ids, label, _ in cases]
+        m['cases']['dev'] = copy.deepcopy(rows)
+        encoded = json.dumps(rows, sort_keys=True, separators=(',', ':')).encode('ascii')
+        digest = sha256(encoded).hexdigest()
+
+        def predict(ids, mask):
+            observed.append((ids[:], mask[:]))
+            return Logits([[1.0, 0.0] if ids[0] == 0 else [0.0, 1.0]])
+
+        for policy, extrema in (('context', (10, 10)), ('bucket', (1, 10))):
+            cfg = {**m['baseline'], 'context': 10, 'padding': policy}
+            observed = []
+            with self.subTest(padding=policy), \
+                    patch.object(engines, '_artifact', return_value=b'model'), \
+                    patch.object(engines, '_open', return_value=predict):
+                result = engines.measure(m, dict(cfg), 'dev', 1)
+                self.assertEqual(len(observed), len(cases))
+                for (ids, _, bucket_width), (padded, mask) in zip(cases, observed):
+                    with self.subTest(length=len(ids)):
+                        extra = (10 if policy == 'context' else bucket_width) - len(ids)
+                        self.assertEqual(padded, ids + [11] * extra)
+                        self.assertEqual(mask, [1] * len(ids) + [0] * extra)
+                details = result['details']
+                self.assertEqual(details['cases'], len(cases))
+                self.assertEqual((details['padded_min'], details['padded_max']), extrema)
+                self.assertEqual(result['case_digest'], digest)
+                self.assertEqual(m['cases']['dev'], rows)
+                self.assertEqual((result['correct'], result['total']), (7, 8))
+                self.assertEqual(result['effective'], cfg)
+
+    def test_overlong_final_row_rejects_whole_split_before_artifact(self):
+        m = manifest()
+        m['cases']['dev'].extend([
+            {'input_ids': [1, 2, 3, 4], 'expected': 0},
+            {'input_ids': [1, 2, 3, 4, 5], 'expected': 1},
+        ])
+        for policy in ('context', 'bucket'):
+            cfg = {**m['baseline'], 'padding': policy}
+            with self.subTest(padding=policy), \
+                    patch.object(engines, '_artifact', side_effect=AssertionError), \
+                    patch.object(engines, '_open', side_effect=AssertionError), \
+                    self.assertRaisesRegex(engines.EngineError, '^context_overflow$'):
+                engines.measure(m, cfg, 'dev', 1)
+
+    def test_bucket_requires_a_full_window_in_the_selected_split(self):
+        m = manifest()
+        m['cases']['baseline'].append({'input_ids': list(range(8)), 'expected': 1})
+        m['cases']['dev'].append({'input_ids': [1, 2, 3, 4], 'expected': 0})
+        cfg = {**m['baseline'], 'context': 8, 'padding': 'bucket'}
+        with patch.object(engines, '_artifact', side_effect=AssertionError), \
+                patch.object(engines, '_open', side_effect=AssertionError), \
+                self.assertRaisesRegex(engines.EngineError, '^inert_context$'):
+            engines.measure(m, cfg, 'dev', 1)
+
     def test_refusals_before_artifact(self):
         m = manifest()
         for cfg, split, seed, code in [
