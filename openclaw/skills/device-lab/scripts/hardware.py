@@ -35,6 +35,10 @@ class Source:
     def physical_memory(self):
         return os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
 
+    def page_size(self):
+        """Return the kernel base page size used for cgroup v1 sentinels."""
+        return os.sysconf('SC_PAGE_SIZE')
+
     def address_limit(self):
         import resource
         value = resource.getrlimit(resource.RLIMIT_AS)[0]
@@ -178,10 +182,18 @@ def _memory_cgroup(src):
             if unified and _v2_missing_is_unconstrained(src, paths, index, 'memory', apparent_root):
                 continue
             raise
-        # cgroup v1 expresses unlimited as a page-aligned near-LONG_MAX sentinel.
+        # cgroup v1 expresses unlimited as LONG_MAX rounded down to a base-page
+        # boundary. Only that exact value is the sentinel; nearby values remain
+        # finite. A missing or invalid page size makes the observation ambiguous.
         limit = None if unified and limit_text == 'max' else _number(limit_text)
-        if not unified and limit >= 0x7ffffffffffff000:
-            limit = None
+        if not unified and limit >= 0x7fffffffffe00000:
+            page_size = src.page_size()
+            if type(page_size) is not int or page_size <= 0 or page_size & (page_size - 1):
+                raise ValueError('invalid page size')
+            long_max = 0x7fffffffffffffff
+            sentinel = long_max - (long_max % page_size)
+            if limit == sentinel:
+                limit = None
         current = _number(src.read(path + ('/memory.current' if unified else '/memory.usage_in_bytes')))
         if limit is not None:
             limits.append(limit)
