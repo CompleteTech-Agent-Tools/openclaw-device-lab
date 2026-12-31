@@ -165,6 +165,25 @@ class RecordingStream(BytesIO):
         return False
 
 
+class ScriptedStream:
+    """Return instrumented probe results, including invalid stream responses."""
+
+    def __init__(self, *results, terminal=False):
+        self.results = list(results)
+        self.read_sizes = []
+        self.terminal = terminal
+
+    def read(self, size=-1):
+        self.read_sizes.append(size)
+        result = self.results.pop(0)
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+    def isatty(self):
+        return self.terminal
+
+
 class ProfileRead(unittest.TestCase):
     def pin(self, raw):
         return sha256(raw).hexdigest()
@@ -255,6 +274,44 @@ class ProfileRead(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'manifest_pin_required'):
             profiles.read(supplied, None)
         self.assertEqual(supplied.read_sizes, [1])
+
+    def test_unpinned_probe_requires_definite_empty_bytes(self):
+        for result in (None, '', False, 0, b'xx'):
+            with self.subTest(result_type=type(result).__name__, result=result):
+                stream = ScriptedStream(result, b'private-data')
+                with self.assertRaisesRegex(ValueError, 'manifest_pin_required') as raised:
+                    profiles.read(stream, None)
+                self.assertEqual(stream.read_sizes, [1])
+                self.assertNotIn('private-data', str(raised.exception))
+
+    def test_unpinned_probe_io_failure_is_rejected(self):
+        stream = ScriptedStream(OSError('read failed'))
+        with self.assertRaisesRegex(OSError, 'read failed'):
+            profiles.read(stream, None)
+        self.assertEqual(stream.read_sizes, [1])
+
+    def test_unpinned_genuine_eof_selects_generated_sentinel(self):
+        stream = ScriptedStream(b'')
+        self.assertIsNone(profiles.read(stream, None))
+        self.assertEqual(stream.read_sizes, [1])
+
+    def test_unpinned_terminal_shortcut_does_not_read(self):
+        stream = ScriptedStream(b'private-data', terminal=True)
+        self.assertIsNone(profiles.read(stream, None))
+        self.assertEqual(stream.read_sizes, [])
+
+    def test_rejected_unpinned_probe_cannot_reach_generated_plan_or_measure(self):
+        for result in (None, '', False, 0, b'xx'):
+            with self.subTest(result_type=type(result).__name__, result=result):
+                stream = ScriptedStream(result, b'private-data')
+                with patch.object(profiles.model, 'plan') as generated_plan, \
+                        patch.object(profiles.model, 'measure') as generated_measure:
+                    with self.assertRaisesRegex(ValueError, 'manifest_pin_required'):
+                        profile = profiles.read(stream, None)
+                        profiles.plan(profile, cuda=False)
+                        profiles.measure(profile, {}, 'dev', 17)
+                    generated_plan.assert_not_called()
+                    generated_measure.assert_not_called()
 
     def test_rejected_private_input_cannot_select_generated_workload(self):
         prefix = b'{"schema":"device-lab/linear/1"}'

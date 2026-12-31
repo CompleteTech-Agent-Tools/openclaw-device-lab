@@ -23,7 +23,10 @@ def _object(pairs):
 
 def read(stream, pin):
     if pin is None:
-        require(stream.isatty() or not stream.read(1), 'manifest_pin_required')
+        if stream.isatty():
+            return None
+        probe = stream.read(1)
+        require(type(probe) is bytes and probe == b'', 'manifest_pin_required')
         return None
     require(re.fullmatch('[0-9a-f]{64}', pin), 'pin_invalid')
     chunks = []
