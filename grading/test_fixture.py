@@ -239,6 +239,70 @@ class FixtureTests(unittest.TestCase):
         self._run_with_resource_fault({'_grade_uncertainty': {
             'samples': 1, 'method': 'synthetic', 'relative_ppm': 0}})
 
+    def _run_with_decision_fault(self, field, *, historical=False, lane=None):
+        """Change a valid decision receipt while preserving the journal chain."""
+        from unittest.mock import patch
+
+        append = self.journal.append
+        changed = False
+
+        def append_fault(event):
+            nonlocal changed
+            if (event['kind'] == 'decision' and not changed
+                    and (lane is None or event['measurement_id'].endswith('.' + lane))):
+                event = dict(event)
+                data = dict(event['data'])
+                if field == 'reason':
+                    data['reason'] = 'synthetic-alternate'
+                elif field == 'omitted':
+                    data['inputs'] = [data['inputs'][0]]
+                elif field == 'swapped':
+                    data['inputs'] = list(reversed(data['inputs']))
+                else:
+                    data['inputs'] = [data['inputs'][0], digest('unrelated-valid-input')]
+                event['data'] = data
+                changed = True
+            return append(event)
+
+        run = 12 if historical else 1
+        with patch.object(self.journal, 'append', side_effect=append_fault):
+            first = self._complete(run)
+        self.assertTrue(changed)
+        if historical:
+            self._reopen()
+            host = self._complete(3)
+        else:
+            host = first
+        tip = self.journal.verify()
+        records = self.journal.records()
+        with self.assertRaises(IntegrityError):
+            host.report()
+        self.assertEqual(self.journal.verify(), tip)
+        self.assertEqual(self.journal.records(), records)
+
+    def test_export_rejects_altered_initial_decision_inputs_and_reason(self):
+        for lane in LANES:
+            for field in ('swapped', 'omitted', 'unrelated', 'reason'):
+                with self.subTest(lane=lane, field=field):
+                    self.setUp()
+                    self._run_with_decision_fault(field, lane=lane)
+
+    def test_export_rejects_altered_initial_decision_in_reopened_history(self):
+        for lane in LANES:
+            for field in ('swapped', 'omitted', 'unrelated', 'reason'):
+                with self.subTest(lane=lane, field=field):
+                    self.setUp()
+                    self._run_with_decision_fault(field, historical=True, lane=lane)
+
+    def test_intact_initial_decision_exports_current_and_reopened_history(self):
+        first = self._complete(12)
+        self.assertEqual(first.report(), first.report())
+        self._reopen()
+        current = self._complete(3)
+        report = json.loads(current.report())
+        self.assertEqual(report['family'], 'development')
+        self.assertEqual(current.report(), current.report())
+
     def _run_with_clock_fault(self, kind, mode, *, historical=False, occurrence=1,
                               budget_failure=False):
         from unittest.mock import patch
@@ -1075,7 +1139,8 @@ class FixtureTests(unittest.TestCase):
         first, *pair = view['history']
         for k, value in (('outcome', 'completed'), ('verified_positive', 0), ('grade', 'fail'),
                          ('occupied_ns', 80_000_000_000), ('attempt_ns', 1), ('ordinal', True),
-                         ('missing_raw', True), ('revoked', True), ('next_decision', 'stop')):
+                         ('missing_raw', True), ('revoked', True), ('next_decision', 'stop'),
+                         ('samples', 1), ('relative_ppm', 0)):
             changed = view | {'history': [first | {k: value}, *pair]}
             with self.subTest(field=k), patch.object(self.journal, 'project', return_value=canonical(changed)):
                 with self.assertRaises(IntegrityError):
@@ -1225,6 +1290,73 @@ class FixtureTests(unittest.TestCase):
         history = json.loads(self._complete(2).report())['comparison_history']
         self.assertEqual(history[LANES[0]]['failed_occupied_ns'], 80_000_000_000)
         self.assertEqual(json.loads(exercise(self.journal, split='confirmation'))['family'], 'confirmation')
+
+    def _unrelated_closed_history(self, collision, value):
+        """Create a valid, closed P99 attempt with one selected colliding identifier."""
+        from measurement.tests.support import Flow, context, grade
+
+        root = self.base / ('history-' + collision.replace('.', '-'))
+        root.mkdir()
+        flow = Flow(root, 'fixture')
+        before = {'device_group': 'unrelated-device-group'}
+        lease, action = {}, {}
+        if collision == 'event_id':
+            flow.arm += 1
+            flow.last = None
+            flow.hashes = {}
+            flow.send('before', {**context(), **before}, event_id=value)
+        else:
+            flow.begin(**before)
+            if collision == 'target_id':
+                lease['target_id'] = value
+            elif collision == 'lease_id':
+                lease['lease_id'] = value
+            elif collision == 'job_id':
+                action['job_id'] = value
+        flow.request()
+        flow.lease(**lease)
+        flow.arm_snapshot()
+        flow.action(**action)
+        flow.send('after', flow.result())
+        flow.restore()
+        flow.send('grade', grade())
+        flow.close()
+        flow.j.verify()
+        self.base = root
+        self.journal = flow.j
+
+    def test_closed_unrelated_history_identifier_collisions_are_atomic(self):
+        """Every durable identifier is checked before either fixture lane starts."""
+        from measurement import Invalid
+
+        # The fresh-lane-only cases prove that preflight examines both lanes
+        # before the direct lane can spend records or raw proof objects.
+        candidates = tuple(
+            (field, f'p18.dev.2.{lane}' + ('.before' if field == 'event_id' else ''))
+            for field in ('target_id', 'lease_id', 'job_id', 'event_id')
+            for lane in LANES)
+        for field, value in candidates:
+            with self.subTest(field=field, value=value):
+                self.setUp()
+                self._unrelated_closed_history(field, value)
+                self._reopen()
+                tip = self.journal.verify()
+                records = self.journal.records()
+                raw = self.base / 'fixture' / 'raw'
+                objects = set(raw.iterdir())
+                with self.assertRaises((Invalid, IntegrityError, PermissionError)):
+                    Fixture(self.journal, run=2)
+                self.assertEqual(self.journal.verify(), tip)
+                self.assertEqual(self.journal.records(), records)
+                self.assertEqual(set(raw.iterdir()), objects)
+
+    def test_closed_unrelated_disjoint_history_allows_pair(self):
+        self._unrelated_closed_history('job_id', 'unrelated-job-id')
+        host = Fixture(self.journal, run=2)
+        while (packet := host.prompt()) is not None:
+            data = scripted(packet, host._now)
+            host.record(**data)
+        self.assertEqual(json.loads(host.report())['direct_tool']['cases'], 16)
 
     def test_corrected_disposition_preflight_spends_nothing_until_closed(self):
         exercise(self.journal)
