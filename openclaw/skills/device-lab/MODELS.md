@@ -510,9 +510,9 @@ Select a native target only from capabilities verified for the exact local build
 
 Use the help available from the pinned local build to determine whether its documented operation can remain offline, enforce strict model matching, and reject overlong input. Record the relevant help text or local documentation reference and the tested build revision. Do not invent flags or assume that a feature exists. If any requirement cannot be verified, leave it unknown and stop before sending prompts.
 
-For an authorized run, require a dedicated loopback-only service, one text slot, and drafting disabled. Set context to 8192 tokens only when the pinned build supports that setting and the operator has verified it is affordable; otherwise record the supported affordable limit or leave it unknown and do not proceed. Before the first prompt, verify and record the exact service identity, start time, version, loaded model, context size, and idle status. If any value differs from the worksheet or cannot be confirmed, do not send prompts.
+For an authorized run, require a dedicated loopback-only service, one text slot, and drafting disabled. Set context to 8192 tokens only when the pinned build supports that setting and the operator has verified it is affordable; otherwise record the supported affordable limit or leave it unknown and do not proceed. Before the first prompt, verify and record the exact service identity, start time, version, loaded model, context size, and idle status. When displayed start precision or time basis cannot distinguish candidate starts, also record independent instance evidence and independent start evidence with a known time basis and enough precision. If identity or start cannot be established from this evidence, do not send prompts.
 
-Agree on an interruption path before starting. On interruption, stop the workload. Verify that the original service instance is idle, then have the authorized operator use the locally verified shutdown procedure and independently verify that this same instance is stopped. Idle evidence and stopped evidence are separate observations. Only after verified closeout, privately remove disposable run files under the operator's local handling rules. Preserve unresolved evidence privately for operator reconciliation. Do not publish private paths, endpoints, model data, or outputs in this worksheet.
+Agree on an interruption path before starting. On interruption, stop the workload. Verify that the original service instance is idle, then have the authorized operator use the locally verified shutdown procedure and independently verify that this same instance is stopped. Idle evidence and stopped evidence are separate observations. For both observations, require the intended instance evidence and start evidence, with a known time basis and enough precision to distinguish candidate starts; matching a label and minute alone does not establish the intended instance. If that evidence is missing or unresolved, hold and do not claim verified shutdown. Only after verified closeout, privately remove disposable run files under the operator's local handling rules. Preserve unresolved evidence privately for operator reconciliation. Do not publish private paths, endpoints, model data, or outputs in this worksheet.
 
 ### Worked context ceiling reconciliation
 
@@ -632,7 +632,9 @@ options, client protocol, revision, or live command.
     "version": "<synthetic-version-a>",
     "model": "<synthetic-model-a>",
     "identity": "<synthetic-service-a>",
-    "started_at": "<synthetic-time-a>"
+    "started_at": "<synthetic-minute-a>",
+    "instance_evidence": "<synthetic-instance-record-a>",
+    "start_evidence": "<synthetic-start-record-a>"
   },
   "observations": {
     "matching": {
@@ -646,7 +648,9 @@ options, client protocol, revision, or live command.
       "version": "<synthetic-version-a>",
       "model": "<synthetic-model-a>",
       "identity": "<synthetic-service-a>",
-      "started_at": "<synthetic-time-a>",
+      "started_at": "<synthetic-minute-a>",
+      "instance_evidence": "<synthetic-instance-record-a>",
+      "start_evidence": "<synthetic-start-record-a>",
       "available_service_memory_gib": 6.0,
       "busy": false
     },
@@ -661,7 +665,11 @@ options, client protocol, revision, or live command.
       "version": "<synthetic-version-a>",
       "model": "<synthetic-model-a>",
       "identity": "<synthetic-service-a>",
-      "started_at": "<synthetic-time-b>",
+      "started_at": "<synthetic-minute-a>",
+      "start_precision": "<synthetic-minute-only>",
+      "time_basis": "<synthetic-unknown-time-basis>",
+      "instance_evidence": null,
+      "start_evidence": null,
       "available_service_memory_gib": 6.0,
       "busy": false
     },
@@ -676,7 +684,9 @@ options, client protocol, revision, or live command.
       "version": "<synthetic-version-a>",
       "model": "<synthetic-model-a>",
       "identity": "<synthetic-service-a>",
-      "started_at": "<synthetic-time-a>",
+      "instance_evidence": "<synthetic-instance-record-a>",
+      "start_evidence": "<synthetic-start-record-a>",
+      "started_at": "<synthetic-minute-a>",
       "available_service_memory_gib": 6.0,
       "busy": false
     },
@@ -691,7 +701,9 @@ options, client protocol, revision, or live command.
       "version": "<synthetic-version-a>",
       "model": "<synthetic-model-a>",
       "identity": "<synthetic-service-a>",
-      "started_at": "<synthetic-time-a>",
+      "instance_evidence": "<synthetic-instance-record-a>",
+      "start_evidence": "<synthetic-start-record-a>",
+      "started_at": "<synthetic-minute-a>",
       "available_service_memory_gib": 6.0,
       "busy": true
     },
@@ -706,7 +718,9 @@ options, client protocol, revision, or live command.
       "version": "<synthetic-version-a>",
       "model": "<synthetic-model-a>",
       "identity": "<synthetic-service-a>",
-      "started_at": "<synthetic-time-a>",
+      "instance_evidence": "<synthetic-instance-record-a>",
+      "start_evidence": "<synthetic-start-record-a>",
+      "started_at": "<synthetic-minute-a>",
       "available_service_memory_gib": 5.9,
       "busy": false
     },
@@ -721,18 +735,62 @@ options, client protocol, revision, or live command.
       "version": "<synthetic-version-a>",
       "model": "<synthetic-model-a>",
       "identity": "<synthetic-service-a>",
-      "started_at": "<synthetic-time-a>",
+      "instance_evidence": "<synthetic-instance-record-a>",
+      "start_evidence": "<synthetic-start-record-a>",
+      "started_at": "<synthetic-minute-a>",
       "available_service_memory_gib": null,
       "busy": false
     }
   },
+  "restart_ambiguity": {
+    "original_observation": {
+      "version": "<synthetic-version-a>",
+      "model": "<synthetic-model-a>",
+      "identity_label": "<synthetic-service-a>",
+      "displayed_start": "<synthetic-minute-a>",
+      "available_precision": "<synthetic-minute-only>",
+      "time_basis": "<synthetic-unknown-time-basis>"
+    },
+    "second_observation": {
+      "version": "<synthetic-version-a>",
+      "model": "<synthetic-model-a>",
+      "identity_label": "<synthetic-service-a>",
+      "displayed_start": "<synthetic-minute-a>",
+      "available_precision": "<synthetic-minute-only>",
+      "time_basis": "<synthetic-unknown-time-basis>"
+    },
+    "independent_instance_evidence": null,
+    "independent_start_evidence": null,
+    "confirmed_replacement": {
+      "identity_evidence": "<synthetic-distinct-instance-record>",
+      "start_evidence": "<synthetic-distinct-start-record>",
+      "time_basis": "<synthetic-verified-time-basis>"
+    },
+    "interruption": {
+      "pinned_observation": "original_observation",
+      "service_busy": true,
+      "decision": "hold; do not send prompts, infer shutdown, or transfer evidence to the second observation"
+    },
+    "closeout": {
+      "pinned_observation": "original_observation",
+      "identity_resolved": false,
+      "idle_evidence": null,
+      "stopped_evidence": null,
+      "decision": "hold; do not claim verified shutdown or close out until identity is resolved"
+    }
+  },
   "outcomes": {
     "matching": "allow only after all fields match, idle is verified, and available_service_memory_gib is at least 6.0; otherwise stop or lower the context",
-    "restarted": "stop: started_at differs; recheck the new instance",
+    "restarted": "hold: matching displayed minute, version, and model cannot establish the same start or instance",
     "unknown_capability": "stop: reject_overlong_input is unknown",
     "busy": "stop: service is busy; wait and recheck",
     "below_budget": "stop: 5.9 GiB is below the 6.0 GiB requirement; lower context only after a new fit check",
     "unknown_memory": "stop: available service memory is unknown; establish capacity before proceeding"
+  },
+  "restart_outcomes": {
+    "fully_matched_control": "allow only after the independent instance and start evidence match the pinned observation, all required controls match, idle is verified, and memory is sufficient",
+    "unresolved_same_minute": "hold; the displayed minute has insufficient precision and the time basis is unknown",
+    "confirmed_replacement": "hold and reconcile the replacement; do not send prompts or treat it as the pinned instance"
   }
 }
 ```
@@ -742,14 +800,23 @@ identity, start time, controls, and affordable context, and records 6.0 GiB
 available to the service. It passes this worksheet's pre-prompt gate only
 when idle is independently confirmed and the recorded available memory is
 at least 6.0 GiB. If less memory is available, stop or lower the context and
-recheck affordability before proceeding. The restarted observation has
-otherwise identical fields but a new start time; stop because it is a
-different service instance and compare its evidence again. Unknown is not
-verified true, so stop at the missing overlong-input check. A busy service
-also stops at the gate; wait until it is idle and repeat the comparison. The
-below-budget observation changes only available memory and is below the 6.0
-GiB requirement; the unknown-memory observation changes only that reading to
-unknown. Both stop before prompts. Do not send prompts for any stopped case.
+recheck affordability before proceeding. The restarted observation displays
+the same minute, version, and model as the original. That minute does not
+distinguish two starts, and the time basis is unknown; it does not prove either
+continuity or replacement. Keep the original observation pinned through
+interruption and closeout. Resolve the ambiguity using independent
+instance-scoped evidence (for example, a locally recorded instance identifier
+tied to the observed service) and independent start evidence with a known
+basis and enough precision to distinguish the candidate starts. Preserve the
+provenance of both records privately. If that evidence confirms a replacement,
+treat it as a different instance even when the label, displayed minute,
+version, and model match. Until identity is resolved, hold, withhold prompts,
+and make no claim that shutdown was verified. Unknown is not verified true,
+so stop at the missing overlong-input check. A busy service also stops at the
+gate; wait until it is idle and repeat the comparison. The below-budget
+observation changes only available memory and is below the 6.0 GiB requirement;
+the unknown-memory observation changes only that reading to unknown. Both stop
+before prompts. Do not send prompts for any stopped case.
 
 Lowering context changes the memory requirement, so the prior 6.0 GiB fit
 calculation cannot establish affordability for the new setting. Recalculate
@@ -861,15 +928,18 @@ still reports 8192, stop without prompts.
 ### Worked service closeout
 
 Closeout applies only to the instance admitted by the pre-prompt check. Keep
-its identity and start-time pair together in the private record. The
-authorized operator first verifies that this exact instance is idle, then
-requests shutdown using the locally verified procedure. The idle check must
-match both identity and start time. Idle evidence is not stop evidence. After
-the request, independently observe whether that same pair is stopped. A
-missing observation, a still-running observation, or a stopped observation
-for another start time leaves closeout unresolved. A later confirmation for
-the intended pair can resolve a delay; it cannot make an observation about a
-different generation relevant.
+its identity, instance evidence, and start evidence together in the private
+record. The authorized operator first verifies that this exact instance is
+idle, then requests shutdown using the locally verified procedure. Both the
+idle and stopped observations must match the identity, instance evidence, and
+start evidence, with a known time basis and enough precision to distinguish
+candidate starts. Matching a label and displayed minute alone is insufficient.
+Idle evidence is not stop evidence. After the request, independently observe
+whether the same instance is stopped. A missing observation, a still-running
+observation, or an observation that lacks or conflicts with the required
+evidence leaves closeout unresolved. A delayed confirmation resolves a delay
+only when it matches all of the required evidence; it cannot make an
+observation about a different generation relevant.
 
 The examples use synthetic placeholders only. A null evidence value means
 that observation has not been established. Keep unresolved evidence private
@@ -882,35 +952,93 @@ instance.
 {
   "intended": {
     "identity": "<synthetic-service-a>",
-    "started_at": "<synthetic-time-a>"
+    "started_at": "<synthetic-minute-a>",
+    "start_precision": "<synthetic-minute-only>",
+    "time_basis": "<synthetic-verified-time-basis>",
+    "instance_evidence": "<synthetic-instance-record-a>",
+    "start_evidence": "<synthetic-start-record-a>"
   },
   "cases": {
+    "normal_completion": {
+      "workload_complete": true,
+      "idle_evidence": {
+        "identity": "<synthetic-service-a>",
+        "started_at": "<synthetic-minute-a>",
+        "instance_evidence": "<synthetic-instance-record-a>",
+        "start_evidence": "<synthetic-start-record-a>",
+        "start_precision": "<synthetic-sufficient-precision>",
+        "time_basis": "<synthetic-verified-time-basis>",
+        "busy": false
+      },
+      "stopped_evidence": {
+        "identity": "<synthetic-service-a>",
+        "started_at": "<synthetic-minute-a>",
+        "instance_evidence": "<synthetic-instance-record-a>",
+        "start_evidence": "<synthetic-start-record-a>",
+        "start_precision": "<synthetic-sufficient-precision>",
+        "time_basis": "<synthetic-verified-time-basis>",
+        "stopped": true
+      }
+    },
+    "busy_interruption": {
+      "workload_complete": false,
+      "idle_evidence": {
+        "identity": "<synthetic-service-a>",
+        "started_at": "<synthetic-minute-a>",
+        "instance_evidence": "<synthetic-instance-record-a>",
+        "start_evidence": "<synthetic-start-record-a>",
+        "start_precision": "<synthetic-sufficient-precision>",
+        "time_basis": "<synthetic-verified-time-basis>",
+        "busy": true
+      },
+      "stopped_evidence": null
+    },
+    "apparent_replacement": {
+      "idle_evidence": {
+        "identity": "<synthetic-service-a>",
+        "started_at": "<synthetic-minute-a>",
+        "instance_evidence": "<synthetic-instance-record-a>",
+        "start_evidence": "<synthetic-start-record-a>",
+        "start_precision": "<synthetic-sufficient-precision>",
+        "time_basis": "<synthetic-verified-time-basis>",
+        "busy": false
+      },
+      "observed_instance": {
+        "identity": "<synthetic-service-a>",
+        "started_at": "<synthetic-minute-a>",
+        "instance_evidence": "<synthetic-distinct-instance-record>",
+        "start_evidence": "<synthetic-distinct-start-record>",
+        "start_precision": "<synthetic-sufficient-precision>",
+        "time_basis": "<synthetic-verified-time-basis>",
+        "busy": false
+      },
+      "stopped_evidence": null
+    },
     "missing_stop_evidence": {
-      "idle_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "busy": false},
-      "stopped_evidence": null,
-      "decision": {"idle_matches_intended": true, "stopped_matches_intended": false, "closed_out": false}
+      "idle_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-minute-a>", "instance_evidence": "<synthetic-instance-record-a>", "start_evidence": "<synthetic-start-record-a>", "start_precision": "<synthetic-sufficient-precision>", "time_basis": "<synthetic-verified-time-basis>", "busy": false},
+      "stopped_evidence": null
     },
     "still_running": {
-      "idle_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "busy": false},
-      "stopped_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "stopped": false},
-      "decision": {"idle_matches_intended": true, "stopped_matches_intended": false, "closed_out": false}
+      "idle_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-minute-a>", "instance_evidence": "<synthetic-instance-record-a>", "start_evidence": "<synthetic-start-record-a>", "start_precision": "<synthetic-sufficient-precision>", "time_basis": "<synthetic-verified-time-basis>", "busy": false},
+      "stopped_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-minute-a>", "instance_evidence": "<synthetic-instance-record-a>", "start_evidence": "<synthetic-start-record-a>", "start_precision": "<synthetic-sufficient-precision>", "time_basis": "<synthetic-verified-time-basis>", "stopped": false}
     },
     "different_generation": {
-      "idle_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "busy": false},
-      "stopped_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-b>", "stopped": true},
-      "decision": {"idle_matches_intended": true, "stopped_matches_intended": false, "closed_out": false}
+      "idle_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-minute-a>", "instance_evidence": "<synthetic-instance-record-a>", "start_evidence": "<synthetic-start-record-a>", "start_precision": "<synthetic-sufficient-precision>", "time_basis": "<synthetic-verified-time-basis>", "busy": false},
+      "stopped_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-minute-a>", "instance_evidence": "<synthetic-distinct-instance-record>", "start_evidence": "<synthetic-distinct-start-record>", "start_precision": "<synthetic-sufficient-precision>", "time_basis": "<synthetic-verified-time-basis>", "stopped": true}
     },
     "delayed_confirmation": {
-      "idle_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "busy": false},
-      "stopped_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "stopped": true},
-      "decision": {"idle_matches_intended": true, "stopped_matches_intended": true, "closed_out": true}
+      "idle_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-minute-a>", "instance_evidence": "<synthetic-instance-record-a>", "start_evidence": "<synthetic-start-record-a>", "start_precision": "<synthetic-sufficient-precision>", "time_basis": "<synthetic-verified-time-basis>", "busy": false},
+      "stopped_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-minute-a>", "instance_evidence": "<synthetic-instance-record-a>", "start_evidence": "<synthetic-start-record-a>", "start_precision": "<synthetic-sufficient-precision>", "time_basis": "<synthetic-verified-time-basis>", "stopped": true}
     }
   },
   "outcomes": {
+    "normal_completion": "record idle, then shutdown and verify stopped; close out only when both observations match the intended identity, instance evidence, and start evidence with known time basis and sufficient precision; label and minute alone are insufficient; otherwise hold and do not claim verified shutdown",
+    "busy_interruption": "hold; operator reconciles interrupted work and obtains fresh evidence; do not claim shutdown",
+    "apparent_replacement": "hold for operator reconciliation; do not act on the apparent replacement or use its idle state as evidence about the intended instance",
     "missing_stop_evidence": "hold: stop is unconfirmed; preserve private evidence and wait before removing disposable run files",
     "still_running": "hold: the intended instance is still running; preserve private evidence and wait before removing disposable run files",
     "different_generation": "hold: a different generation was observed stopped; preserve private evidence and do not act on the replacement",
-    "delayed_confirmation": "close out after delayed confirmation: both observations match the intended identity and start time"
+    "delayed_confirmation": "close out after delayed confirmation: both observations match the intended identity, instance evidence, and start evidence with known time basis and sufficient precision"
   },
   "cleanup_categories": {
     "disposable_run_files": ["<temporary-prompts>", "<run-outputs>", "<run-logs>", "<scratch-files>"],
@@ -920,16 +1048,26 @@ instance.
 }
 ```
 
-After the authorized operator finishes the workload, verifies the intended
-instance is idle, and requests shutdown, verify it is stopped using both
-identity fields.
+After the authorized operator finishes the workload, verify the intended
+instance is idle, then request shutdown and verify it is stopped. If an
+interrupted service is busy, hold for operator reconciliation; do not infer
+that shutdown succeeded or remove evidence needed to understand the
+interruption. The idle and stopped observations must match the intended
+identity, instance evidence, and start evidence, with a known time basis and
+enough precision to distinguish candidate starts. A different start, or
+independent evidence identifying a different start even though the displayed
+minute matches, is a different instance even when its identity label matches.
+Do not send work to it, shut it down, or count its state toward closeout. The
+operator must reconcile the instance change from private evidence before
+proceeding.
 If stop evidence is missing or says the intended instance is still running,
 hold closeout. If the stopped observation has another start time, it belongs
 to another generation even if the identity label matches; do not act on that
 instance or count its state toward closeout. A delayed stopped confirmation
-for the original identity and start time is valid evidence for that intended
-instance. An interrupted busy service still requires operator reconciliation
-and fresh evidence.
+counts only when it matches the original identity, independent instance
+evidence, and independent start evidence with a known time basis and enough
+precision to distinguish candidate starts. An interrupted busy service still
+requires operator reconciliation and fresh evidence.
 
 After verified closeout, remove only disposable run files confirmed as
 created for this run, under local handling rules. Until then, keep those

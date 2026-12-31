@@ -357,66 +357,102 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertEqual(len(blocks), 1)
         example = json.loads(blocks[0])
         intended = example["intended"]
-        self.assertEqual(set(intended), {"identity", "started_at"})
+        evidence_fields = {
+            "identity", "started_at", "start_precision", "time_basis",
+            "instance_evidence", "start_evidence",
+        }
+        self.assertEqual(set(intended), evidence_fields)
         self.assertTrue(intended["identity"].startswith("<synthetic-"))
         self.assertTrue(intended["started_at"].startswith("<synthetic-"))
+        self.assertEqual(intended["start_precision"], "<synthetic-minute-only>")
+        self.assertTrue(intended["time_basis"].startswith("<synthetic-verified"))
+        self.assertTrue(intended["instance_evidence"].startswith("<synthetic-"))
+        self.assertTrue(intended["start_evidence"].startswith("<synthetic-"))
 
         cases = example["cases"]
         expected_cases = {
+            "normal_completion", "busy_interruption", "apparent_replacement",
             "missing_stop_evidence", "still_running", "different_generation",
             "delayed_confirmation",
         }
         self.assertEqual(set(cases), expected_cases)
-        derived_decisions = {}
+        match_fields = ("identity", "started_at", "instance_evidence", "start_evidence", "time_basis")
+
+        def matches_intended(observation, state_field, state_value):
+            if not isinstance(observation, dict):
+                return False
+            for field in match_fields:
+                self.assertIs(type(observation[field]), str, field)
+            precision = observation["start_precision"]
+            self.assertIs(type(precision), str)
+            self.assertIs(type(observation[state_field]), bool)
+            return (
+                all(observation[field] == intended[field] for field in match_fields)
+                and observation["time_basis"].startswith("<synthetic-verified")
+                and precision.startswith("<synthetic-sufficient")
+                and observation[state_field] is state_value
+            )
+
+        expected_matches = {
+            "normal_completion": (True, True),
+            "busy_interruption": (False, False),
+            "apparent_replacement": (True, False),
+            "missing_stop_evidence": (True, False),
+            "still_running": (True, False),
+            "different_generation": (True, False),
+            "delayed_confirmation": (True, True),
+        }
+        derived_matches = {}
         for case_name, case in cases.items():
             idle = case["idle_evidence"]
-            self.assertEqual(idle["identity"], intended["identity"])
-            self.assertEqual(idle["started_at"], intended["started_at"])
-            self.assertIs(type(idle["busy"]), bool)
-            stop = case["stopped_evidence"]
-            idle_matches = (
-                idle["identity"] == intended["identity"]
-                and idle["started_at"] == intended["started_at"]
-                and idle["busy"] is False
-            )
-            stop_matches = (
-                isinstance(stop, dict)
-                and stop.get("identity") == intended["identity"]
-                and stop.get("started_at") == intended["started_at"]
-                and stop.get("stopped") is True
-            )
-            decision = case["decision"]
-            self.assertEqual(set(decision), {
-                "idle_matches_intended", "stopped_matches_intended", "closed_out"
-            })
-            self.assertIs(type(decision["idle_matches_intended"]), bool)
-            self.assertIs(type(decision["stopped_matches_intended"]), bool)
-            self.assertIs(type(decision["closed_out"]), bool)
-            self.assertEqual(decision["idle_matches_intended"], idle_matches, case_name)
-            self.assertEqual(decision["stopped_matches_intended"], stop_matches, case_name)
-            self.assertEqual(decision["closed_out"], idle_matches and stop_matches, case_name)
-            derived_decisions[case_name] = idle_matches and stop_matches
+            idle_matches = matches_intended(idle, "busy", False)
+            stopped = case["stopped_evidence"]
+            stopped_matches = matches_intended(stopped, "stopped", True)
+            derived_matches[case_name] = (idle_matches, stopped_matches)
+            self.assertEqual(derived_matches[case_name], expected_matches[case_name], case_name)
+            if "workload_complete" in case:
+                self.assertIs(type(case["workload_complete"]), bool)
 
+        self.assertIs(cases["normal_completion"]["workload_complete"], True)
+        self.assertIs(cases["busy_interruption"]["workload_complete"], False)
+
+        replacement = cases["apparent_replacement"]
+        self.assertEqual(replacement["idle_evidence"]["identity"], intended["identity"])
+        self.assertEqual(replacement["idle_evidence"]["started_at"], intended["started_at"])
+        observed_instance = replacement["observed_instance"]
+        self.assertEqual(observed_instance["identity"], intended["identity"])
+        self.assertEqual(observed_instance["started_at"], intended["started_at"])
+        self.assertNotEqual(observed_instance["instance_evidence"], intended["instance_evidence"])
+        self.assertNotEqual(observed_instance["start_evidence"], intended["start_evidence"])
+        self.assertEqual(observed_instance["time_basis"], intended["time_basis"])
+        self.assertTrue(observed_instance["start_precision"].startswith("<synthetic-sufficient"))
+
+        outcomes = example["outcomes"]
+        self.assertEqual(set(outcomes), expected_cases)
+        self.assertIn("idle", outcomes["normal_completion"])
+        self.assertIn("stopped", outcomes["normal_completion"])
+        self.assertIn("instance evidence", outcomes["normal_completion"])
+        self.assertIn("start evidence", outcomes["normal_completion"])
+        self.assertIn("known time basis", outcomes["normal_completion"])
+        self.assertIn("sufficient precision", outcomes["normal_completion"])
+        self.assertIn("label and minute alone are insufficient", outcomes["normal_completion"])
+        self.assertIn("hold", outcomes["busy_interruption"])
+        self.assertIn("reconciles", outcomes["busy_interruption"])
+        self.assertIn("do not act", outcomes["apparent_replacement"])
         self.assertIsNone(cases["missing_stop_evidence"]["stopped_evidence"])
-        self.assertFalse(derived_decisions["missing_stop_evidence"])
         running = cases["still_running"]["stopped_evidence"]
         self.assertEqual(running["identity"], intended["identity"])
         self.assertEqual(running["started_at"], intended["started_at"])
         self.assertIs(running["stopped"], False)
-        self.assertFalse(derived_decisions["still_running"])
         replacement = cases["different_generation"]["stopped_evidence"]
         self.assertEqual(replacement["identity"], intended["identity"])
-        self.assertNotEqual(replacement["started_at"], intended["started_at"])
-        self.assertTrue(replacement["started_at"].startswith("<synthetic-"))
-        self.assertFalse(derived_decisions["different_generation"])
+        self.assertEqual(replacement["started_at"], intended["started_at"])
+        self.assertNotEqual(replacement["instance_evidence"], intended["instance_evidence"])
+        self.assertNotEqual(replacement["start_evidence"], intended["start_evidence"])
         delayed = cases["delayed_confirmation"]["stopped_evidence"]
         self.assertEqual(delayed["identity"], intended["identity"])
         self.assertEqual(delayed["started_at"], intended["started_at"])
         self.assertIs(delayed["stopped"], True)
-        self.assertTrue(derived_decisions["delayed_confirmation"])
-
-        outcomes = example["outcomes"]
-        self.assertEqual(set(outcomes), expected_cases)
         self.assertIn("hold", outcomes["missing_stop_evidence"].lower())
         self.assertIn("hold", outcomes["still_running"].lower())
         self.assertIn("do not act", outcomes["different_generation"].lower())
@@ -435,6 +471,28 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertIn("Keep pinned", normalized_section)
         self.assertIn("Preserve pre-existing operator data", normalized_section)
         self.assertIn("preserve the unresolved evidence privately", normalized_section)
+        self.assertIn("label and minute alone are insufficient", normalized_section)
+        self.assertIn("do not claim verified shutdown", normalized_section)
+        self.assertNotIn("valid evidence for that intended instance", normalized_section)
+        self.assertNotIn("the intended pair", normalized_section)
+        for phrase in (
+            "the idle and stopped observations must match",
+            "instance evidence", "start evidence", "known time basis",
+            "enough precision", "delayed confirmation resolves a delay",
+        ):
+            self.assertIn(phrase, normalized_section)
+        self.assertNotIn("valid evidence for that intended instance", normalized_section)
+        for phrase in (
+            "counts only when it matches the original identity",
+            "independent instance evidence", "independent start evidence",
+            "known time basis", "enough precision to distinguish candidate starts",
+        ):
+            self.assertIn(phrase, normalized_section)
+        procedure = models.split("### Review local operation before any prompt", 1)[1].split("\n### ", 1)[0]
+        self.assertIn("independent instance evidence", procedure)
+        self.assertIn("independent start evidence", procedure)
+        self.assertIn("known time basis", procedure)
+        self.assertIn("enough precision", procedure)
 
     def test_worked_offline_service_comparison_is_self_consistent(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
@@ -446,11 +504,11 @@ class DocumentationLinkTests(unittest.TestCase):
         example = json.loads(blocks[0])
 
         intended = example["intended"]
-        self.assertEqual(set(example), {"intended", "observations", "outcomes"})
+        self.assertEqual(set(example), {"intended", "observations", "outcomes", "restart_ambiguity", "restart_outcomes"})
         self.assertEqual(set(intended), {
             "offline", "strict_model", "reject_overlong_input", "bind_scope",
             "text_slots", "drafting", "context_tokens", "version", "model",
-            "identity", "started_at",
+            "identity", "started_at", "instance_evidence", "start_evidence",
         })
         expected_types = {
             "offline": bool,
@@ -464,6 +522,8 @@ class DocumentationLinkTests(unittest.TestCase):
             "model": str,
             "identity": str,
             "started_at": str,
+            "instance_evidence": str,
+            "start_evidence": str,
         }
         self.assertEqual({key: type(value) for key, value in intended.items()}, expected_types)
         self.assertTrue(intended["offline"])
@@ -483,20 +543,24 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertEqual(set(observations), expected_cases)
         matching = observations["matching"]
         restarted = observations["restarted"]
-        observation_fields = set(intended) | {"available_service_memory_gib", "busy"}
+        observation_fields = set(intended) | {"instance_evidence", "start_evidence", "available_service_memory_gib", "busy"}
         matching_expected = dict(intended)
-        matching_expected.update(available_service_memory_gib=6.0, busy=False)
+        matching_expected.update(instance_evidence="<synthetic-instance-record-a>",
+                                 start_evidence="<synthetic-start-record-a>",
+                                 available_service_memory_gib=6.0, busy=False)
         self.assertEqual(set(matching), observation_fields)
         self.assertEqual(matching, matching_expected)
         self.assertEqual({key: type(value) for key, value in matching.items()}, {
-            **expected_types, "available_service_memory_gib": float, "busy": bool,
+            **expected_types, "instance_evidence": str, "start_evidence": str,
+            "available_service_memory_gib": float, "busy": bool,
         })
 
         def assert_only_changes(case_name, changed_fields, replacements):
             observation = observations[case_name]
             self.assertEqual(set(observation), observation_fields, case_name)
             expected_case_types = {
-                **expected_types, "available_service_memory_gib": float, "busy": bool,
+                **expected_types, "instance_evidence": str, "start_evidence": str,
+                "available_service_memory_gib": float, "busy": bool,
             }
             expected_case_types.update({key: type(value) for key, value in replacements.items()})
             self.assertEqual({key: type(value) for key, value in observation.items()},
@@ -510,9 +574,11 @@ class DocumentationLinkTests(unittest.TestCase):
                 case_name,
             )
 
-        assert_only_changes("restarted", {"started_at"}, {
-            "started_at": "<synthetic-time-b>",
-        })
+        self.assertEqual(restarted["started_at"], matching["started_at"])
+        self.assertEqual(restarted["start_precision"], "<synthetic-minute-only>")
+        self.assertEqual(restarted["time_basis"], "<synthetic-unknown-time-basis>")
+        self.assertIsNone(restarted["instance_evidence"])
+        self.assertIsNone(restarted["start_evidence"])
         assert_only_changes("unknown_capability", {"reject_overlong_input"}, {
             "reject_overlong_input": "unknown",
         })
@@ -525,7 +591,6 @@ class DocumentationLinkTests(unittest.TestCase):
         })
 
         self.assertEqual(intended["context_tokens"], 8192)
-        self.assertNotEqual(matching["started_at"], restarted["started_at"])
         self.assertEqual(matching["context_tokens"], intended["context_tokens"])
         for field in ("offline", "strict_model", "reject_overlong_input"):
             self.assertTrue(matching[field])
@@ -535,6 +600,43 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertFalse(matching["busy"])
         self.assertFalse(restarted["busy"])
 
+        ambiguity = example["restart_ambiguity"]
+        original = ambiguity["original_observation"]
+        second = ambiguity["second_observation"]
+        for field in ("version", "model", "identity_label", "displayed_start", "available_precision", "time_basis"):
+            self.assertEqual(original[field], second[field], field)
+        self.assertEqual(original["displayed_start"], "<synthetic-minute-a>")
+        self.assertEqual(original["available_precision"], "<synthetic-minute-only>")
+        self.assertEqual(original["time_basis"], "<synthetic-unknown-time-basis>")
+        self.assertIsNone(ambiguity["independent_instance_evidence"])
+        self.assertIsNone(ambiguity["independent_start_evidence"])
+
+        replacement = ambiguity["confirmed_replacement"]
+        self.assertTrue(replacement["identity_evidence"].startswith("<synthetic-"))
+        self.assertTrue(replacement["start_evidence"].startswith("<synthetic-"))
+        self.assertNotEqual(replacement["identity_evidence"], matching["instance_evidence"])
+        self.assertNotEqual(replacement["start_evidence"], matching["start_evidence"])
+        self.assertTrue(replacement["time_basis"].startswith("<synthetic-verified"))
+
+        interruption = ambiguity["interruption"]
+        closeout = ambiguity["closeout"]
+        self.assertEqual(interruption["pinned_observation"], "original_observation")
+        self.assertEqual(closeout["pinned_observation"], "original_observation")
+        self.assertTrue(interruption["service_busy"])
+        self.assertFalse(closeout["identity_resolved"])
+        self.assertIsNone(closeout["idle_evidence"])
+        self.assertIsNone(closeout["stopped_evidence"])
+        self.assertIn("do not send prompts", interruption["decision"])
+        self.assertIn("infer shutdown", interruption["decision"])
+        self.assertIn("do not claim verified shutdown", closeout["decision"])
+
+        restart_outcomes = example["restart_outcomes"]
+        self.assertIn("independent instance and start evidence", restart_outcomes["fully_matched_control"])
+        self.assertIn("hold", restart_outcomes["unresolved_same_minute"])
+        self.assertIn("unknown", restart_outcomes["unresolved_same_minute"])
+        self.assertIn("do not send prompts", restart_outcomes["confirmed_replacement"])
+        self.assertIn("pinned instance", restart_outcomes["confirmed_replacement"])
+
         outcomes = example["outcomes"]
         self.assertEqual(set(outcomes), expected_cases)
         self.assertTrue(all(type(outcome) is str for outcome in outcomes.values()))
@@ -542,16 +644,23 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertIn("available_service_memory_gib", outcomes["matching"])
         self.assertIn("at least 6.0", outcomes["matching"])
         self.assertIn("lower the context", outcomes["matching"])
+        self.assertIn("hold", outcomes["restarted"].lower())
+        self.assertIn("matching displayed minute", outcomes["restarted"].lower())
         self.assertIn("new fit check", section.lower())
         self.assertIn("matching observation", section.lower())
-        self.assertIn("stop", outcomes["restarted"].lower())
-        self.assertIn("start", outcomes["restarted"].lower())
         self.assertIn("stop", outcomes["unknown_capability"].lower())
         self.assertIn("unknown", outcomes["unknown_capability"].lower())
         self.assertIn("stop", outcomes["busy"].lower())
         self.assertIn("busy", outcomes["busy"].lower())
         self.assertIn("stop", outcomes["below_budget"].lower())
         self.assertIn("stop", outcomes["unknown_memory"].lower())
+        normalized_section = " ".join(section.split())
+        self.assertIn("instance-scoped evidence", normalized_section)
+        self.assertIn("independent start evidence", normalized_section)
+        self.assertIn("known basis", normalized_section)
+        self.assertIn("provenance", normalized_section)
+        self.assertIn("withhold prompts", normalized_section)
+        self.assertIn("make no claim that shutdown was verified", normalized_section)
         self.assertIn("shutdown", section.lower())
         self.assertIn("cleanup", section.lower())
 
