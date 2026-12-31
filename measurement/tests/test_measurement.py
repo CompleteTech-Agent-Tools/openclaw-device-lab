@@ -1,7 +1,7 @@
 """Synthetic schema, lifecycle, grading and export acceptance cases."""
 
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 from math import gcd
 
@@ -10,6 +10,7 @@ from measurement.projection import render
 from measurement.replay import History
 from measurement.schema import ORIGINS
 from .support import Synthetic, context, decision, empty, grade, h, treatment
+from .test_durability import _REBUILD_REVIEWED
 
 
 class ContractTests(Synthetic):
@@ -468,6 +469,107 @@ class ContractTests(Synthetic):
         observed.add(other.row()['origin'])
         self.assertEqual(observed, set(ORIGINS))
         self.assertEqual(f.view()['confirmed_frontier'], [])
+
+    def _reject_report_event(self, f, kind, data):
+        # A schema-valid rejection must leave the same event ID and cause usable.
+        event = f.event(kind, data)
+        validate(event)
+        tip, records, projection = f.j.verify(), f.j.records(), f.j.project()
+        with self.assertRaises(Invalid):
+            f.j.append(event)
+        self.assertEqual(f.j.verify(expected_tip=tip), tip)
+        self.assertEqual(f.j.records(), records)
+        self.assertEqual(f.j.project(), projection)
+
+    def test_report_requires_report_decision(self):
+        for choice in ('abstain', 'measure_once'):
+            with self.subTest(choice=choice):
+                f = self.new('live')
+                f.begin()
+                f.send('decision', decision(choice, f.last))
+                report = {**f.result(), 'outcome': 'reported', 'origin': 'measured_elsewhere'}
+                self._reject_report_event(f, 'after', report)
+                f.send('after', empty('no_run'))
+                f.close()
+                self.assertEqual(f.row()['outcome'], 'no_run')
+                self.assertEqual(f.j.verify(), f.last)
+
+    def test_report_origins_through_grading_and_cold_review(self):
+        f = self.new('live')  # Exercise admission with synthetic evidence in the live format.
+        # Origin, reported occupied ns, peak bytes, exact rate for seven positives.
+        cases = (
+            ('source_verified', None, None, None),
+            ('source_verified', 1_000_000_000, 300, [420, 1]),
+            ('estimated', 1_500_000_000, 400, [280, 1]),
+            ('measured_elsewhere', 4_500_000_000, 500, [280, 3]),
+        )
+        confirmations = set()
+        for origin, occupied, peak, _ in cases:
+            with self.subTest(origin=origin, occupied=occupied):
+                f.begin()
+                f.send('decision', decision('report', f.last))
+                report = {**f.result(occupied_ns=occupied, peak_bytes=peak),
+                          'outcome': 'reported', 'origin': origin}
+                if occupied is None:
+                    report['result'] = None
+                if origin == 'estimated':
+                    self._reject_report_event(f, 'after', report)
+                    report['result'].update(observed=None, readback=None)
+                if origin != 'source_verified':
+                    self._reject_report_event(f, 'after', {**report, 'result': None})
+
+                for basis in (None, h('absent-basis')):
+                    with self.subTest(basis=basis):
+                        self._reject_report_event(f, 'after', {**report, 'basis': basis})
+                for local in ('measured_here', 'dry_run'):
+                    with self.subTest(substitution=local):
+                        self._reject_report_event(f, 'after', {**report, 'origin': local})
+                f.send('after', report)
+                if occupied is None:
+                    self._reject_report_event(f, 'grade', grade())
+                    f.close('stop')
+                else:
+                    f.send('grade', grade(verified_positive=7))
+                    f.confirm()
+                    confirmations.add(f.last)
+                    f.close('retain')
+
+        review = f.review()
+        self.assertEqual(review.tip, f.last)
+        self.assertEqual(review.confirmations, confirmations)
+        warm = f.j.project(review)
+        view = json.loads(warm)
+        self.assertEqual(view['confirmed_frontier'], [])
+        for row, (origin, occupied, peak, rate) in zip(view['history'], cases, strict=True):
+            with self.subTest(origin=origin, occupied=occupied):
+                self.assertEqual(row['stage'], 'closed')
+                self.assertEqual(row['decision'], 'report')
+                self.assertEqual(row['outcome'], 'reported')
+                self.assertEqual(row['origin'], origin)
+                self.assertEqual(row['attempt_ns'], 2_000_000_000)
+                self.assertEqual(row['occupied_ns'], occupied)
+                self.assertEqual(row['peak_bytes'], peak)
+                self.assertEqual(row['vu_per_min_ratio'], rate)
+                if origin == 'measured_elsewhere':
+                    self.assertGreater(row['occupied_ns'], row['attempt_ns'])
+                graded = occupied is not None
+                self.assertEqual(row['grade'], 'pass' if graded else None)
+                self.assertEqual(row['verified_positive'], 7 if graded else None)
+                self.assertEqual(row['negative_failures'], 0 if graded else None)
+                self.assertEqual(row['reported_confirmation'], 'confirmed' if graded else None)
+                self.assertEqual(row['next_decision'], 'retain' if graded else 'stop')
+                self.assertIsNone(row['authority'])
+                self.assertIsNone(row['restoration'])
+                for flag in ('action_recorded', 'missing_raw', 'revoked', 'eligible'):
+                    self.assertIs(row[flag], False, flag)
+
+        # Reopen in a fresh interpreter with the same independently supplied review.
+        snapshot = asdict(review)
+        for key in ('confirmations', 'revoked'):
+            snapshot[key] = sorted(snapshot[key])
+        cold = self.child(_REBUILD_REVIEWED, f.base, stdin=canonical(snapshot))
+        self.assertEqual(cold, warm)
+        self.assertEqual(f.j.verify(expected_tip=review.tip), review.tip)
 
     def test_duration_never_uses_utc_or_another_clock(self):
         f = self.new()
