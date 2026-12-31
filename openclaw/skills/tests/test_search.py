@@ -6,7 +6,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'device-lab' / 'scripts'))
-from search import search, verify_report
+from search import _search, search, verify_report
 from tune import summary
 
 
@@ -648,6 +648,7 @@ class SearchTests(unittest.TestCase):
         self.assertFalse(verify_report(old))
         self.assertTrue(verify_report(old, allow_legacy=True))
         old['plan']['cohort_policy'] = 'run/1'
+        self.assertFalse(verify_report(old))
         self.assertFalse(verify_report(old, allow_legacy=True))
         with self.assertRaises(ValueError):
             self.run_search(strategy='coverage', cohort_policy='unknown')
@@ -1167,32 +1168,75 @@ class SearchTests(unittest.TestCase):
                 self.assertEqual(actual, expected)
                 self.assertTrue(verify_report(actual))
 
-    def test_run_one_and_unversioned_none_reports_keep_result_based_coverage(self):
-        base = {'engine': 0, 'memory': 0}
-        space = {'engine': [0, 1], 'memory': [0, 1]}
+    def test_legacy_coverage_formats_require_archival_opt_in_and_replay_separately(self):
+        base = {'x': 1}
+        space = {'x': [1, 2, 3]}
 
-        def measured(config, split, seed, timeout):
-            if config['engine'] == 1 and split == 'dev':
-                return None
-            return dict(elapsed_ns=100, correct=1, total=1, peak_bytes=1,
-                        effective=config,
-                        case_digest=hashlib.sha256(split.encode()).hexdigest(),
-                        restored=True, details={})
-
-        current = search(base, space, measured, strategy='coverage',
-                         seconds=1, max_trials=1, clock=Ticks())
-        for versioned in (True, False):
-            historical = copy.deepcopy(current)
-            historical['coverage']['engine']['attempted'] = []
-            historical['coverage']['engine']['deferred'] = [
-                {'value': 1, 'reason': 'quarantine'}]
+        def historical(measured, versioned):
+            report = _search(base, space, measured, max_trials=2, seconds=1,
+                             plateau=6, min_gain_pct=5, max_peak_bytes=100,
+                             clock=Ticks(), legacy_coverage=not versioned,
+                             strategy='coverage', cohort_policy='run/1')
             if versioned:
-                historical['plan']['cohort_policy'] = 'run/1'
-            else:
-                historical['plan'].pop('cohort_policy')
-            self.assertTrue(verify_report(historical, allow_legacy=True))
-            if not versioned:
-                self.assertFalse(verify_report(historical))
+                report['plan']['cohort_policy'] = 'run/1'
+            return report
+
+        def dispatched_null(config, split, seed, timeout):
+            if config['x'] == 2 and split == 'dev':
+                return None
+            return runner(config, split, seed, timeout)
+
+        def faster(config, split, seed, timeout):
+            result = runner(config, split, seed, timeout)
+            result['elapsed_ns'] = 80 if config['x'] != 1 else 100
+            return result
+
+        reused_for_confirmation = hashlib.sha256(b'confirm-1').hexdigest()
+        def reused_dev(config, split, seed, timeout):
+            result = faster(config, split, seed, timeout)
+            if split == 'dev' and config['x'] == 2:
+                result['case_digest'] = reused_for_confirmation
+                result['elapsed_ns'] = 100
+            return result
+
+        for versioned in (True, False):
+            with self.subTest(versioned=versioned):
+                for measured in (dispatched_null, faster, reused_dev):
+                    report = historical(measured, versioned)
+                    self.assertFalse(verify_report(report))
+                    self.assertTrue(verify_report(report, allow_legacy=True))
+                    if measured is dispatched_null:
+                        self.assertEqual(report['trials'][0]['reason'], 'quarantine')
+                        self.assertIsNone(report['trials'][0]['samples'][1]['result'])
+                    elif measured is faster:
+                        self.assertEqual(report['incumbent'], {'x': 2})
+                        self.assertEqual(report['trials'][0]['decision'], 'promote')
+                    else:
+                        self.assertEqual(len(report['trials']), 2)
+                        self.assertEqual(report['trials'][0]['reason'], 'cohort_mismatch')
+                        self.assertEqual(report['trials'][1]['decision'], 'promote')
+
+                    altered = copy.deepcopy(report)
+                    altered['coverage']['x']['candidate_count'] += 1
+                    self.assertFalse(verify_report(altered, allow_legacy=True))
+                    altered = copy.deepcopy(report)
+                    next(event for event in altered['events'] if event['kind'] == 'decision')['reason'] = 'invented'
+                    self.assertFalse(verify_report(altered, allow_legacy=True))
+
+        for versioned in (True, False):
+            unknown = historical(faster, versioned)
+            unknown['plan']['cohort_policy'] = 'run/99'
+            self.assertFalse(verify_report(unknown, allow_legacy=True))
+
+        current = search(base, space, faster, strategy='coverage',
+                         seconds=1, max_trials=2, clock=Ticks())
+        self.assertTrue(verify_report(current))
+        self.assertTrue(verify_report(current, allow_legacy=True))
+        classic = search(base, space, faster, strategy='classic',
+                         seconds=1, max_trials=2, clock=Ticks())
+        self.assertTrue(verify_report(classic))
+        self.assertTrue(verify_report(classic, allow_legacy=True))
+        self.assertNotIn('coverage', classic)
 
     def test_deadline_after_runner_return_preserves_result_and_stops(self):
         # The final completion check can expire after the runner has already
