@@ -313,6 +313,21 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertIn("preserve the unresolved evidence privately", normalized_section)
         self.assertIn("label and minute alone are insufficient", normalized_section)
         self.assertIn("do not claim verified shutdown", normalized_section)
+        self.assertNotIn("valid evidence for that intended instance", normalized_section)
+        self.assertNotIn("the intended pair", normalized_section)
+        for phrase in (
+            "the idle and stopped observations must match",
+            "instance evidence", "start evidence", "known time basis",
+            "enough precision", "delayed confirmation resolves a delay",
+        ):
+            self.assertIn(phrase, normalized_section)
+        self.assertNotIn("valid evidence for that intended instance", normalized_section)
+        for phrase in (
+            "counts only when it matches the original identity",
+            "independent instance evidence", "independent start evidence",
+            "known time basis", "enough precision to distinguish candidate starts",
+        ):
+            self.assertIn(phrase, normalized_section)
         procedure = models.split("### Review local operation before any prompt", 1)[1].split("\n### ", 1)[0]
         self.assertIn("independent instance evidence", procedure)
         self.assertIn("independent start evidence", procedure)

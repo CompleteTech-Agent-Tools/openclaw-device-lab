@@ -837,15 +837,18 @@ still reports 8192, stop without prompts.
 ### Worked service closeout
 
 Closeout applies only to the instance admitted by the pre-prompt check. Keep
-its identity and start-time pair together in the private record. The
-authorized operator first verifies that this exact instance is idle, then
-requests shutdown using the locally verified procedure. The idle check must
-match both identity and start time. Idle evidence is not stop evidence. After
-the request, independently observe whether that same pair is stopped. A
-missing observation, a still-running observation, or a stopped observation
-for another start time leaves closeout unresolved. A later confirmation for
-the intended pair can resolve a delay; it cannot make an observation about a
-different generation relevant.
+its identity, instance evidence, and start evidence together in the private
+record. The authorized operator first verifies that this exact instance is
+idle, then requests shutdown using the locally verified procedure. Both the
+idle and stopped observations must match the identity, instance evidence, and
+start evidence, with a known time basis and enough precision to distinguish
+candidate starts. Matching a label and displayed minute alone is insufficient.
+Idle evidence is not stop evidence. After the request, independently observe
+whether the same instance is stopped. A missing observation, a still-running
+observation, or an observation that lacks or conflicts with the required
+evidence leaves closeout unresolved. A delayed confirmation resolves a delay
+only when it matches all of the required evidence; it cannot make an
+observation about a different generation relevant.
 
 The examples use synthetic placeholders only. A null evidence value means
 that observation has not been established. Keep unresolved evidence private
@@ -970,9 +973,10 @@ If stop evidence is missing or says the intended instance is still running,
 hold closeout. If the stopped observation has another start time, it belongs
 to another generation even if the identity label matches; do not act on that
 instance or count its state toward closeout. A delayed stopped confirmation
-for the original identity and start time is valid evidence for that intended
-instance. An interrupted busy service still requires operator reconciliation
-and fresh evidence.
+counts only when it matches the original identity, independent instance
+evidence, and independent start evidence with a known time basis and enough
+precision to distinguish candidate starts. An interrupted busy service still
+requires operator reconciliation and fresh evidence.
 
 After verified closeout, remove only disposable run files confirmed as
 created for this run, under local handling rules. Until then, keep those
