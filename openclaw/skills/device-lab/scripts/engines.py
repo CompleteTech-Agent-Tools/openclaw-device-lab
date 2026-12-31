@@ -408,23 +408,32 @@ def measure(manifest, config, split, seed):
     """Run one deterministic ordered split; execution limits belong to the caller."""
     _, space = plan(manifest)
     _need(type(config) is dict and set(config) == set(space), 'invalid_config')
+    config = config.copy()
     _need(all(type(config[k]) is type(space[k][0]) and config[k] in space[k] for k in space), 'invalid_config')
     _need(type(split) is str and split in manifest['cases'], 'split_missing')
     _need(_integer(seed, 0, 2**64-1), 'invalid_seed')
-    rows = manifest['cases'][split]
+
+    # Detach the selected workload before any loader or predictor can change it.
+    model = manifest['models'][config['model']].copy()
+    pad_id = manifest['pad_id']
+    rows = [{'input_ids': row['input_ids'].copy(), 'expected': row['expected']}
+            for row in manifest['cases'][split]]
     _need(all(len(row['input_ids']) <= config['context'] for row in rows), 'context_overflow')
     lengths = [config['context'] if config['padding'] == 'context' else min(config['context'], 1 << (len(row['input_ids'])-1).bit_length()) for row in rows]
     _need(config['padding'] != 'bucket' or max(lengths) == config['context'], 'inert_context')
-    raw = _artifact(manifest['models'][config['model']])
+    case_digest = _hash(rows)
+    details = {'cases': len(rows), 'artifact_sha256': model['sha256'], 'runtime': config['engine'],
+               'padded_min': min(lengths), 'padded_max': max(lengths)}
+    cuda = config['engine'] == 'onnxruntime-cuda'
+    raw = _artifact(model)
     predict = _open(config['engine'], raw, config['memory'])
     correct = 0
     class_count = None
-    dispatch = None
     finished = False
     try:
         for row, length in zip(rows, lengths):
             ids = row['input_ids']
-            padded = ids + [manifest['pad_id']] * (length - len(ids))
+            padded = ids + [pad_id] * (length - len(ids))
             logits = predict(padded, [1] * len(ids) + [0] * (length - len(ids)))
             shape = logits.shape
             _need(len(shape) == 2 and type(shape[0]) is int and shape[0] == 1 and type(shape[1]) is int and
@@ -456,18 +465,20 @@ def measure(manifest, config, split, seed):
             highest = max(scores)
             _need(scores.count(highest) == 1, 'ambiguous_output')
             correct += scores.index(highest) == row['expected']
-        if config['engine'] == 'onnxruntime-cuda':
+        if cuda:
             finished = True
             dispatch = predict.finish()
+            if dispatch is not None:
+                details['dispatch'] = dispatch
     except EngineError:
         raise
     except Exception:
         raise EngineError('inference_failed') from None
     finally:
-        if config['engine'] == 'onnxruntime-cuda' and not finished:
+        if cuda and not finished:
             try:
                 predict.finish(verify=False)
             except Exception:
                 pass
-    return {'correct': correct, 'total': len(rows), 'effective': dict(config),
-            'case_digest': _hash(rows), 'details': {'cases': len(rows), 'artifact_sha256': manifest['models'][config['model']]['sha256'], 'runtime': config['engine'], 'padded_min': min(lengths), 'padded_max': max(lengths), **({'dispatch': dispatch} if dispatch is not None else {})}}
+    return {'correct': correct, 'total': len(rows), 'effective': config,
+            'case_digest': case_digest, 'details': details}
