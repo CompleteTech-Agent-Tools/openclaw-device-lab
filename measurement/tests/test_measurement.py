@@ -176,6 +176,83 @@ class ContractTests(Synthetic):
 
 
 class RecoveryTests(Synthetic):
+    def test_granted_no_run_after_lease_requires_snapshot_specific_restoration(self):
+        # A granted lease is an administrative interval, even when cancellation wins
+        # before physical dispatch. Reopen each case to exercise journal replay.
+        for armed in (False, True):
+            f = self.new()
+            f.begin()
+            f.request()
+            f.lease()
+            if armed:
+                f.arm_snapshot()
+            f.send('after', empty('no_run'))
+            reopened = Journal(f.base, f.realm)
+            f.j = reopened
+            f.last = reopened.records()[-1]['digest']
+            row = f.row()
+            self.assertEqual(row['stage'], 'restore_due')
+            self.assertIsNone(row['occupied_ns'])
+            self.assertIsNone(row['peak_bytes'])
+            self.assertIsNone(row['grade'])
+            self.assertFalse(row['action_recorded'])
+            self.assertIsNone(row['vu_per_min_ratio'])
+            self.assertEqual(f.view()['confirmed_frontier'], [])
+
+            tip = f.j.verify()
+            with self.assertRaises(Invalid):
+                f.close('stop')
+            self.assertEqual(f.j.verify(), tip)
+            with self.assertRaises(Invalid):
+                f.send('grade', grade())
+            self.assertEqual(f.j.verify(), tip)
+            # A second attempt cannot occupy the same target while this lease is open.
+            first_arm = f.arm
+            first_cause = f.last
+            f.begin()
+            f.request()
+            tip = f.j.verify()
+            with self.assertRaisesRegex(Invalid, 'unreconciled lease'):
+                f.lease()
+            self.assertEqual(f.j.verify(), tip)
+            f.arm, f.last = first_arm, first_cause
+
+            # Without an entry, restoration proves unchanged state with null readback;
+            # after arming, it must match the recorded entry digest.
+            rejected = (({'status': 'match', 'readback': None, 'proof': h('restore')},
+                         {'status': 'unchanged', 'readback': h('entry'),
+                          'proof': h('restore')}) if not armed else
+                        ({'status': 'unchanged', 'readback': None, 'proof': h('restore')},
+                         {'status': 'match', 'readback': h('readback'),
+                          'proof': h('restore')}))
+            for evidence in rejected:
+                tip = f.j.verify()
+                with self.subTest(armed=armed, evidence=evidence), self.assertRaises(Invalid):
+                    f.send('restoration', evidence)
+                self.assertEqual(f.j.verify(), tip)
+            f.restore('match' if armed else 'unchanged')
+            f.close('stop')
+            # The rejected competing attempt was not committed as a lease, but its
+            # intent ID remains occupied; continue with the next fresh measurement ID.
+            f.arm = first_arm + 1
+            projection = f.view()
+            row = projection['history'][0]
+            self.assertEqual((row['outcome'], row['stage'], row['restoration']),
+                             ('no_run', 'closed', 'match' if armed else 'unchanged'))
+            self.assertTrue(row['attempt_ns'] > 0)
+            for key in ('occupied_ns', 'peak_bytes', 'verified_positive',
+                        'vu_per_min_ratio', 'grade'):
+                self.assertIsNone(row[key])
+            self.assertFalse(row['action_recorded'])
+            self.assertEqual(projection['confirmed_frontier'], [])
+
+            # Reopen again: reconciled disposition frees the target, with a new fence.
+            f.j = Journal(f.base, f.realm)
+            f.begin()
+            f.request()
+            f.lease()
+            self.assertEqual(f.row()['stage'], 'leased')
+
     def test_interruption_before_decision_and_before_snapshot(self):
         f = self.new()
         f.begin()
