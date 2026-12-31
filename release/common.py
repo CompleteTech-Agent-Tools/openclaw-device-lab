@@ -120,7 +120,12 @@ def save(path, value):
     require(len(data) <= MAX_FILE_BYTES, 'unsafe file')
     p = private(path, write=True)
     with os.fdopen(os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600), 'wb') as f:
-        f.write(data)
+        remaining = memoryview(data)
+        while remaining:
+            count = f.write(remaining)
+            if type(count) is not int or not 0 < count <= len(remaining):
+                raise OSError('invalid write count')
+            remaining = remaining[count:]
         f.flush()
         os.fsync(f.fileno())
     directory_fd = os.open(p.parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
