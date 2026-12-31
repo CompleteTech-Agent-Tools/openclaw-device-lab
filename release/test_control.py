@@ -1726,6 +1726,55 @@ class OfflineGate(unittest.TestCase):
         (self.tools / 'git').unlink()
         self.gate('manifest', b'signed parent verification failed')
 
+    def test_proof_freshness_boundaries(self):
+        self.prepare()
+        issued = datetime(2001, 1, 1, tzinfo=UTC)
+        exact = self.proof | {'issued': issued.isoformat(),
+                              'expires': (issued + timedelta(seconds=120)).isoformat()}
+        with patch.object(control, 'now', return_value=issued):
+            control.current(exact)
+        with patch.object(control, 'now', return_value=issued + timedelta(seconds=120)):
+            with self.assertRaisesRegex(Hold, 'stale parent'):
+                control.current(exact)
+        overlong = exact | {'expires': (issued + timedelta(seconds=120, microseconds=1)).isoformat()}
+        with patch.object(control, 'now', return_value=issued):
+            with self.assertRaisesRegex(Hold, 'stale parent'):
+                control.current(overlong)
+
+    def test_proof_expiring_during_tree_inspection_holds_before_staging(self):
+        self.prepare()
+        manifest = self.snapshot()
+        issued = datetime(2001, 1, 1, tzinfo=UTC)
+        expires = issued + timedelta(seconds=120)
+        self.proof.update(issued=issued.isoformat(), expires=expires.isoformat())
+        self.repo.proof = self.proof
+        before = self.repo.git('ls-files', '--stage', '-z')
+        # current() runs for successor verification and after the tree walk;
+        # the intent timestamp check sits between them.
+        with patch.object(control, 'now', side_effect=(issued, issued, expires)):
+            with self.assertRaisesRegex(Hold, 'stale parent'):
+                self.repo.check(self.intent, self.pin, manifest, stage=True)
+        self.assertEqual(self.repo.git('ls-files', '--stage', '-z'), before)
+
+    def test_proof_expiring_during_index_comparison_holds_without_rollback(self):
+        self.prepare()
+        manifest = self.snapshot()
+        issued = datetime(2001, 1, 1, tzinfo=UTC)
+        expires = issued + timedelta(seconds=120)
+        self.proof.update(issued=issued.isoformat(), expires=expires.isoformat())
+        self.repo.proof = self.proof
+        with patch.object(control, 'now', side_effect=(issued, issued, issued, expires)):
+            with self.assertRaisesRegex(Hold, 'stale parent'):
+                self.repo.check(self.intent, self.pin, manifest, stage=True)
+        self.assertEqual(encode(self.repo.blobs()), encode(manifest['files']))
+        # A fresh proof for the same intent and tree allows the identical check.
+        fresh = issued + timedelta(seconds=1)
+        proof = self.proof | {'issued': fresh.isoformat(),
+                              'expires': (fresh + timedelta(seconds=120)).isoformat()}
+        self.repo.proof = proof
+        with patch.object(control, 'now', return_value=fresh):
+            self.repo.check(self.intent, self.pin, manifest)
+
     def test_identity_destination_branch_hooks_and_verifier_drift(self):
         self.prepare()
         for change in (dict(branch='refs/heads/topic'), dict(refs={}), dict(parent='main'),
