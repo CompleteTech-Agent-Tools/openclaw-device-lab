@@ -8,6 +8,7 @@ See measurement/README.md for the wire contract and stock-interpreter CLI.
 from dataclasses import dataclass
 from fractions import Fraction
 import json
+import os
 import re
 import sys
 
@@ -306,6 +307,41 @@ def _pairs(items):
     return values
 
 
+def _deliver(payload):
+    """Write one complete CLI line, returning false on any output failure."""
+    view = memoryview(payload)
+    try:
+        while view:
+            count = sys.stdout.buffer.write(view)
+            if type(count) is not int or not 1 <= count <= len(view):
+                return False
+            view = view[count:]
+        sys.stdout.buffer.flush()
+    except Exception:
+        return False
+    return True
+
+
+def _output_failure():
+    # Keep diagnostics fixed and independent of input and exception details.
+    # A failed buffered write is retried by Python during interpreter shutdown.
+    # Send that retry to the null device so it cannot add a raw exception or
+    # change the CLI's exit status after this function reports the failure.
+    try:
+        fd = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(fd, sys.stdout.fileno())
+        finally:
+            os.close(fd)
+    except (OSError, AttributeError, ValueError):
+        pass
+    try:
+        sys.stderr.write('inference: output delivery failed\n')
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
 def main():
     """One bounded JSON document on stdin, one JSON verdict/error on stdout."""
     try:
@@ -315,10 +351,16 @@ def main():
         result = verify(json.loads(raw.decode('utf-8'), object_pairs_hook=_pairs))
     except (ValueError, RecursionError, OSError) as exc:
         code = str(exc) if type(exc) is Invalid else 'invalid_json_or_input'
-        print(canonical({'schema': VERDICT, 'error': code}).decode('ascii'))
-        return 2
-    print(canonical(result).decode('ascii'))
-    return 0
+        payload = canonical({'schema': VERDICT, 'error': code}) + b'\n'
+        if _deliver(payload):
+            return 2
+        _output_failure()
+        return 1
+    payload = canonical(result) + b'\n'
+    if _deliver(payload):
+        return 0
+    _output_failure()
+    return 1
 
 
 if __name__ == '__main__':
