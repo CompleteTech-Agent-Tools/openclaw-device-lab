@@ -142,6 +142,87 @@ class ContractTests(unittest.TestCase):
             result = engines.measure(m, m['baseline'], 'baseline', 1)
         self.assertEqual((result['correct'], result['total']), (1, 1))
 
+    def test_onnx_classifier_requires_one_class_space_for_the_split(self):
+        m = manifest()
+        m['cases']['baseline'] = [
+            {'input_ids': [1], 'expected': 0},
+            {'input_ids': [2, 3, 4], 'expected': 1},
+        ]
+        # Different bucket padding lengths are allowed when the classifier
+        # keeps the same output class count.
+        outputs = iter([Logits([[2.0, 1.0]]), Logits([[0.0, 3.0]])])
+        observed = []
+        def stable_predict(ids, mask):
+            observed.append(len(ids))
+            return next(outputs)
+
+        with patch.object(engines, '_artifact', return_value=b'model'), \
+                patch.object(engines, '_open', return_value=stable_predict):
+            result = engines.measure(m, {**m['baseline'], 'padding': 'bucket'}, 'baseline', 1)
+        self.assertEqual((result['correct'], result['total']), (2, 2))
+        self.assertEqual(observed, [1, 4])
+
+        for first_width, later_width in ((2, 3), (3, 2)):
+            with self.subTest(first_width=first_width, later_width=later_width):
+                first_scores = [3.0, 1.0] + ([0.0] if first_width == 3 else [])
+                later_scores = [3.0, 2.0] + ([1.0] if later_width == 3 else [])
+                outputs = iter([Logits([first_scores]), Logits([later_scores])])
+                def changing_predict(_ids, _mask):
+                    return next(outputs)
+                with patch.object(engines, '_artifact', return_value=b'model'), \
+                        patch.object(engines, '_open', return_value=changing_predict), \
+                        self.assertRaisesRegex(engines.EngineError, '^invalid_output$'):
+                    engines.measure(m, m['baseline'], 'baseline', 1)
+
+    def test_onnx_classifier_checks_late_expected_index_and_width_endpoints(self):
+        m = manifest()
+        m['cases']['baseline'].append({'input_ids': [9], 'expected': 2})
+        calls = []
+        def late_bad_label(ids, mask):
+            calls.append(ids)
+            return Logits([[1.0, 2.0]])
+        with patch.object(engines, '_artifact', return_value=b'model'), \
+                patch.object(engines, '_open', return_value=late_bad_label), \
+                self.assertRaisesRegex(engines.EngineError, '^invalid_output$'):
+            engines.measure(m, m['baseline'], 'baseline', 1)
+        self.assertEqual(len(calls), 2)
+
+        m = manifest()
+        for width in (2, 65536):
+            with self.subTest(width=width):
+                scores = [0.0] * width
+                scores[1] = 1.0
+                with patch.object(engines, '_artifact', return_value=b'model'), \
+                        patch.object(engines, '_open', return_value=lambda *_: Logits([scores])):
+                    result = engines.measure(m, m['baseline'], 'baseline', 1)
+                self.assertEqual((result['correct'], result['total']), (1, 1))
+
+    def test_late_class_space_failure_discards_cuda_arm_and_finishes_profile(self):
+        m = manifest()
+        m['space']['engine'].append('onnxruntime-cuda')
+        cfg = {**m['baseline'], 'engine': 'onnxruntime-cuda'}
+        m['cases']['baseline'].append({'input_ids': [9], 'expected': 1})
+
+        class ProfiledPredictor:
+            def __init__(self):
+                self.calls = 0
+                self.finish_calls = []
+            def __call__(self, *_):
+                self.calls += 1
+                width = 2 if self.calls == 1 else 3
+                return Logits([[1.0, 2.0] + ([0.0] if width == 3 else [])])
+            def finish(self, verify=True):
+                self.finish_calls.append(verify)
+                return {'verified': verify}
+
+        predictor = ProfiledPredictor()
+        with patch.object(engines, '_artifact', return_value=b'model'), \
+                patch.object(engines, '_open', return_value=predictor), \
+                self.assertRaisesRegex(engines.EngineError, '^invalid_output$'):
+            engines.measure(m, cfg, 'baseline', 1)
+        self.assertEqual(predictor.calls, 2)
+        self.assertEqual(predictor.finish_calls, [False])
+
     def test_cpu_logits_snapshots_one_array_like_row_before_scoring(self):
         m = manifest()
         m['cases']['baseline'][0]['expected'] = 0
@@ -502,6 +583,112 @@ class ContractTests(unittest.TestCase):
                         predictor.finish()
                 self.assertFalse(os.path.exists(scratch.name))
 
+    def test_cuda_profile_requires_complete_explicit_interval_phases(self):
+        class Options:
+            def __init__(self):
+                self.entries = {}
+            def add_session_config_entry(self, key, value):
+                self.entries[key] = value
+            def get_session_config_entry(self, key):
+                return self.entries[key]
+
+        class Session:
+            events = None
+            last_dir = None
+            def __init__(self, raw, sess_options, providers):
+                self.options = sess_options
+                Session.last_dir = os.path.dirname(sess_options.profile_file_prefix)
+            def disable_fallback(self):
+                pass
+            def get_providers(self):
+                return ['CUDAExecutionProvider', 'CPUExecutionProvider']
+            def get_provider_options(self):
+                return {'CUDAExecutionProvider': {'device_id': '0'}}
+            def get_session_options(self):
+                return self.options
+            def get_inputs(self):
+                return [types.SimpleNamespace(name=n, type='tensor(int64)', shape=[1, None])
+                        for n in ('input_ids', 'attention_mask')]
+            def get_outputs(self):
+                return [object()]
+            def run(self, _, feed):
+                return [Logits([[0, 1]])]
+            def end_profiling(self):
+                path = self.options.profile_file_prefix + '.json'
+                with open(path, 'w') as f:
+                    json.dump(Session.events, f)
+                return path
+
+        ort = types.SimpleNamespace(SessionOptions=Options, InferenceSession=Session,
+            get_available_providers=lambda: ['CPUExecutionProvider', 'CUDAExecutionProvider'])
+        numpy = types.SimpleNamespace(asarray=lambda value, **kwargs: value,
+                                      zeros=lambda shape, **kwargs: [[0] * shape[1]],
+                                      int64=object())
+        m = manifest()
+        m['space']['engine'].append('onnxruntime-cuda')
+        cfg = {**m['baseline'], 'engine': 'onnxruntime-cuda'}
+
+        def run(ts, phase_marker=...):
+            event = {'cat': 'Session', 'name': 'model_run', 'ts': ts, 'dur': 3}
+            if phase_marker is not ...:
+                event['ph'] = phase_marker
+            return event
+
+        def node(ts, phase_marker=...):
+            event = {'cat': 'Node', 'name': 'x_kernel_time', 'ts': ts, 'dur': 1,
+                     'args': {'provider': 'CUDAExecutionProvider'}}
+            if phase_marker is not ...:
+                event['ph'] = phase_marker
+            return event
+
+        # Each profile has exactly the number of interval events needed for its
+        # inference calls. Explicit X and legacy phase-less events both work.
+        profiles = [
+            ('single explicit complete', [run(0, 'X'), node(1, 'X')], 1, True),
+            ('single phase-less compatibility', [run(0), node(1)], 1, True),
+            ('single instant run beside valid kernel',
+             [run(0, 'i'), node(1)], 1, False),
+            ('single counter run', [run(0, 'C'), node(1)], 1, False),
+            ('single unmatched run begin', [run(0, 'B'), node(1)], 1, False),
+            ('single malformed run phase', [run(0, ['X']), node(1)], 1, False),
+            ('single conflicting kernel beside valid kernel',
+             [run(0), node(1), node(2, 'E')], 1, False),
+            ('multiple complete explicit intervals',
+             [run(0, 'X'), run(4, 'X'), node(1, 'X'), node(5, 'X')], 2, True),
+            ('multiple phase-less compatibility',
+             [run(0), run(4), node(1), node(5)], 2, True),
+            ('multiple node instant beside valid kernel',
+             [run(0, 'X'), run(4, 'X'), node(1, 'i'), node(5, 'X')], 2, False),
+            ('multiple second run unmatched end',
+             [run(0), run(4, 'E'), node(1), node(5)], 2, False),
+            ('metadata and fences are not interval evidence',
+             [{'cat': 'Metadata', 'name': 'trace_header', 'ph': 'B'},
+              run(0, 'X'), run(4, 'X'),
+              {'cat': 'Node', 'name': 'x_fence_before', 'ph': 'i'},
+              node(1, 'X'), {'cat': 'Node', 'name': 'x_fence_after', 'ph': 'C'},
+              node(5, 'X')], 2, True),
+        ]
+
+        with patch.dict(sys.modules, {'onnxruntime': ort, 'numpy': numpy}), \
+                patch.object(engines, '_artifact', return_value=b'model'):
+            for label, events, calls, valid in profiles:
+                with self.subTest(profile=label):
+                    Session.events = events
+                    m['cases']['baseline'] = [
+                        {'input_ids': [1 + index], 'expected': 1}
+                        for index in range(calls)]
+                    if valid:
+                        result = engines.measure(m, cfg, 'baseline', 1)
+                        self.assertEqual(result['correct'], calls)
+                        self.assertEqual(result['details']['dispatch']['inference_runs'], calls)
+                        self.assertEqual(result['details']['dispatch']['cuda_node_events'], calls)
+                    else:
+                        with self.assertRaisesRegex(engines.EngineError,
+                                                    '^dispatch_unverified$') as caught:
+                            engines.measure(m, cfg, 'baseline', 1)
+                        self.assertEqual(caught.exception.args, ('dispatch_unverified',))
+                    self.assertFalse(os.path.exists(Session.last_dir))
+
     def test_cuda_profile_raw_json_must_be_unambiguous(self):
         import tempfile
 
@@ -606,6 +793,87 @@ class ContractTests(unittest.TestCase):
                         predictor.finish()
                     self.assertEqual(caught.exception.args, ('dispatch_unverified',))
                 self.assertFalse(os.path.exists(scratch.name))
+
+    def test_cuda_profile_file_lifecycle_and_size_limit(self):
+        import tempfile
+
+        limit = 16 * 1024 * 1024
+        profile = (b'[{"cat":"Session","name":"model_run","ts":0,"dur":3},'
+                   b'{"cat":"Node","name":"x_kernel_time","ts":1,"dur":1,'
+                   b'"args":{"provider":"CUDAExecutionProvider"}}]')
+
+        def run_case(kind):
+            scratch = tempfile.TemporaryDirectory()
+            path = os.path.join(scratch.name, 'profile.json')
+            outside = None
+            if kind in ('limit', 'oversize'):
+                raw = profile + b' ' * (limit + (kind == 'oversize') - len(profile))
+                with open(path, 'wb') as stream:
+                    stream.write(raw)
+            elif kind == 'missing':
+                pass
+            elif kind == 'directory':
+                os.mkdir(path)
+            elif kind == 'symlink':
+                target = os.path.join(scratch.name, 'target.json')
+                with open(target, 'wb') as stream:
+                    stream.write(profile)
+                os.symlink(target, path)
+            elif kind == 'outside':
+                outside = tempfile.NamedTemporaryFile(delete=False)
+                outside.write(profile)
+                outside.close()
+                path = outside.name
+            def end_profiling():
+                if kind == 'end_error':
+                    raise RuntimeError('private profiler detail')
+                return path
+            predictor = engines._CudaPredictor(
+                types.SimpleNamespace(end_profiling=end_profiling), [], None, scratch)
+            predictor.runs = 1
+            try:
+                if kind == 'limit':
+                    result = predictor.finish()
+                    self.assertEqual(result, {
+                        'dispatch_verified': True, 'backend': 'CUDAExecutionProvider',
+                        'cuda_node_events': 1, 'inference_runs': 1, 'instrumented': True})
+                else:
+                    with self.assertRaisesRegex(engines.EngineError, '^dispatch_unverified$') as caught:
+                        predictor.finish()
+                    self.assertEqual(caught.exception.args, ('dispatch_unverified',))
+                    self.assertNotIn(scratch.name, str(caught.exception))
+                    self.assertNotIn('private profiler detail', str(caught.exception))
+            finally:
+                if outside is not None:
+                    os.unlink(outside.name)
+            self.assertFalse(os.path.exists(scratch.name))
+
+        for kind in ('limit', 'oversize', 'missing', 'directory', 'symlink', 'outside', 'end_error'):
+            with self.subTest(profile=kind):
+                run_case(kind)
+
+    def test_cuda_prediction_failure_survives_profiler_cleanup_failure(self):
+        m = manifest()
+        m['space']['engine'].append('onnxruntime-cuda')
+        cfg = {**m['baseline'], 'engine': 'onnxruntime-cuda'}
+
+        class BrokenPredictor:
+            def __init__(self):
+                self.finish_calls = []
+            def __call__(self, *_):
+                raise engines.EngineError('invalid_output')
+            def finish(self, verify=True):
+                self.finish_calls.append(verify)
+                raise RuntimeError('private profiler detail')
+
+        predictor = BrokenPredictor()
+        with patch.object(engines, '_artifact', return_value=b'model'), \
+                patch.object(engines, '_open', return_value=predictor), \
+                self.assertRaisesRegex(engines.EngineError, '^invalid_output$') as caught:
+            engines.measure(m, cfg, 'baseline', 1)
+        self.assertEqual(caught.exception.args, ('invalid_output',))
+        self.assertNotIn('private profiler detail', str(caught.exception))
+        self.assertEqual(predictor.finish_calls, [False])
 
     def test_non_regular_and_inert_context_refused(self):
         import os
@@ -854,6 +1122,86 @@ class ContractTests(unittest.TestCase):
                         engines._open('onnxruntime-cuda', b'model', 'default')
                     self.assertFalse(os.path.exists(Session.profile_dir))
 
+    def test_cuda_profile_prefix_is_checked_against_requested_value(self):
+        class Options:
+            def __init__(self):
+                self.enable_mem_pattern = False
+                self.enable_cpu_mem_arena = False
+                self.intra_op_num_threads = 1
+                self.inter_op_num_threads = 1
+                self.enable_profiling = False
+                self.profile_file_prefix = None
+            def add_session_config_entry(self, key, value): pass
+            def get_session_config_entry(self, key): return '1'
+
+        class Session:
+            constructor_rewrite = False
+            drift_after_run = False
+            profile_dir = None
+            option_reads = 0
+            run_calls = 0
+            def __init__(self, raw, sess_options, providers):
+                self.options = sess_options
+                Session.profile_dir = os.path.dirname(sess_options.profile_file_prefix)
+                if Session.constructor_rewrite:
+                    sess_options.profile_file_prefix += '-rewritten'
+            def disable_fallback(self): pass
+            def get_providers(self):
+                return ['CUDAExecutionProvider', 'CPUExecutionProvider']
+            def get_provider_options(self):
+                return {'CUDAExecutionProvider': {'device_id': '0'}}
+            def get_session_options(self):
+                Session.option_reads += 1
+                # Return a distinct effective options object. In the constructor
+                # mutation case it reflects the rewritten value, which must not
+                # become the value this request is authorized to use.
+                actual = Options()
+                actual.enable_profiling = True
+                actual.profile_file_prefix = self.options.profile_file_prefix
+                if Session.drift_after_run and Session.option_reads >= 3:
+                    actual.profile_file_prefix += '-drift'
+                return actual
+            def get_inputs(self):
+                return [types.SimpleNamespace(name=name, type='tensor(int64)', shape=[1, None])
+                        for name in ('input_ids', 'attention_mask')]
+            def get_outputs(self): return [object()]
+            def run(self, _, feed):
+                Session.run_calls += 1
+                return [Logits([[0, 1]])]
+            def end_profiling(self): return None
+
+        ort = types.SimpleNamespace(SessionOptions=Options, InferenceSession=Session,
+            get_available_providers=lambda: ['CUDAExecutionProvider', 'CPUExecutionProvider'])
+        numpy = types.SimpleNamespace(asarray=lambda value, **kwargs: value, int64=object())
+        with patch.dict(sys.modules, {'onnxruntime': ort, 'numpy': numpy}):
+            # A constructor rewrite and an independent readback object both
+            # report the replacement. The original requested prefix is still
+            # the authority, so construction must refuse before inference.
+            Session.constructor_rewrite = True
+            Session.drift_after_run = False
+            Session.option_reads = Session.run_calls = 0
+            with self.assertRaisesRegex(engines.EngineError, '^profile_mismatch$') as caught:
+                engines._open('onnxruntime-cuda', b'model', 'default')
+            self.assertEqual(Session.run_calls, 0)
+            self.assertNotIn(Session.profile_dir, str(caught.exception))
+            self.assertFalse(os.path.exists(Session.profile_dir))
+
+            # With an unchanged constructor readback succeeds. A later
+            # independent readback drift after run must discard the measurement
+            # and remove its profiler scratch directory.
+            Session.constructor_rewrite = False
+            Session.drift_after_run = True
+            Session.option_reads = Session.run_calls = 0
+            m = manifest()
+            m['space']['engine'].append('onnxruntime-cuda')
+            cfg = {**m['baseline'], 'engine': 'onnxruntime-cuda'}
+            with patch.object(engines, '_artifact', return_value=b'model'):
+                with self.assertRaisesRegex(engines.EngineError, '^profile_mismatch$') as caught:
+                    engines.measure(m, cfg, 'baseline', 1)
+            self.assertEqual(Session.run_calls, 1)
+            self.assertNotIn(Session.profile_dir, str(caught.exception))
+            self.assertFalse(os.path.exists(Session.profile_dir))
+
     def test_adapter_input_ports_are_complete_unique_and_name_driven(self):
         class Port:
             def __init__(self, name):
@@ -994,6 +1342,150 @@ class ContractTests(unittest.TestCase):
             with self.assertRaisesRegex(engines.EngineError, '^unsupported_model$'):
                 engines._open('onnxruntime-cuda', b'model', 'default')
         self.assertFalse(os.path.exists(CudaSession.profile_dir))
+
+    def test_ort_input_signature_is_stable_after_session_open(self):
+        class Port:
+            def __init__(self, name, port_type='tensor(int64)', shape=None):
+                self.name = name
+                self.type = port_type
+                self.shape = [1, None] if shape is None else shape
+
+        class Options:
+            enable_mem_pattern = False
+            enable_cpu_mem_arena = False
+            intra_op_num_threads = 1
+            inter_op_num_threads = 1
+
+        class Numpy:
+            int64 = object()
+            @staticmethod
+            def asarray(value, **kwargs): return value
+            @staticmethod
+            def zeros(shape, **kwargs): return [[0] * shape[1] for _ in range(shape[0])]
+
+        for names in (('attention_mask', 'input_ids'),
+                      ('token_type_ids', 'attention_mask', 'input_ids')):
+            with self.subTest(names=names):
+                ports = [Port(name) for name in names]
+                observed = []
+                class Session:
+                    input_reads = 0
+                    def get_providers(self): return ['CPUExecutionProvider']
+                    def get_session_options(self): return Options()
+                    def get_inputs(self):
+                        Session.input_reads += 1
+                        return ports
+                    def get_outputs(self): return [object()]
+                    def run(self, _, feed):
+                        observed.append(feed)
+                        return [Logits([[0, 1]])]
+
+                ort = types.SimpleNamespace(SessionOptions=Options,
+                    InferenceSession=lambda *args, **kwargs: Session(),
+                    get_available_providers=lambda: ['CPUExecutionProvider'])
+                with patch.dict(sys.modules, {'onnxruntime': ort, 'numpy': Numpy}):
+                    predict = engines._open('onnxruntime', b'model', 'default')
+                    # Mutate the exact collection returned by the session after
+                    # opening and again between calls. The validated signature
+                    # must continue to determine both feeds.
+                    ports[:] = [Port('input_ids')]
+                    predict([3, 4], [1, 1])
+                    ports[:] = [Port('input_ids'), Port('attention_mask'), Port('extra')]
+                    predict([5, 6], [1, 1])
+
+                self.assertEqual(Session.input_reads, 1)
+                self.assertEqual(len(observed), 2)
+                for feed, ids in zip(observed, ([[3, 4]], [[5, 6]])):
+                    self.assertEqual(set(feed), set(names))
+                    self.assertEqual(feed['input_ids'], ids)
+                    self.assertEqual(feed['attention_mask'], [[1, 1]])
+                    if 'token_type_ids' in names:
+                        self.assertEqual(feed['token_type_ids'], [[0, 0]])
+
+        # The profiled CUDA predictor uses the same captured signature. Its
+        # temporary directory is explicitly disposed after these predictions.
+        class CudaOptions(Options):
+            def __init__(self):
+                self.enable_mem_pattern = False
+                self.enable_cpu_mem_arena = False
+                self.intra_op_num_threads = 1
+                self.inter_op_num_threads = 1
+                self.enable_profiling = False
+                self.profile_file_prefix = None
+            def add_session_config_entry(self, key, value): pass
+            def get_session_config_entry(self, key): return '1'
+
+        names = ('token_type_ids', 'attention_mask', 'input_ids')
+        ports = [Port(name) for name in names]
+        observed = []
+        class CudaSession:
+            profile_dir = None
+            input_reads = 0
+            def __init__(self, raw, sess_options, providers):
+                self.options = sess_options
+                CudaSession.profile_dir = os.path.dirname(sess_options.profile_file_prefix)
+            def disable_fallback(self): pass
+            def get_providers(self): return ['CUDAExecutionProvider', 'CPUExecutionProvider']
+            def get_provider_options(self): return {'CUDAExecutionProvider': {'device_id': '0'}}
+            def get_session_options(self): return self.options
+            def get_inputs(self):
+                CudaSession.input_reads += 1
+                return ports
+            def get_outputs(self): return [object()]
+            def run(self, _, feed):
+                observed.append(feed)
+                return [Logits([[0, 1]])]
+            def end_profiling(self): return ''
+
+        ort = types.SimpleNamespace(SessionOptions=CudaOptions,
+            InferenceSession=lambda *args, **kwargs: CudaSession(*args, **kwargs),
+            get_available_providers=lambda: ['CUDAExecutionProvider', 'CPUExecutionProvider'])
+        with patch.dict(sys.modules, {'onnxruntime': ort, 'numpy': Numpy}):
+            predict = engines._open('onnxruntime-cuda', b'model', 'default')
+            ports[:] = [Port('input_ids')]
+            predict([7, 8], [1, 1])
+            ports[:] = [Port('input_ids'), Port('attention_mask')]
+            predict([9, 10], [1, 1])
+            predict.finish(verify=False)
+        self.assertEqual(CudaSession.input_reads, 1)
+        self.assertEqual([set(feed) for feed in observed], [set(names), set(names)])
+        self.assertEqual([feed['token_type_ids'] for feed in observed], [[[0, 0]], [[0, 0]]])
+        self.assertFalse(os.path.exists(CudaSession.profile_dir))
+
+    def test_ort_single_pass_input_signatures_validate_type_and_rank(self):
+        class Options:
+            enable_mem_pattern = False
+            enable_cpu_mem_arena = False
+            intra_op_num_threads = 1
+            inter_op_num_threads = 1
+
+        class Port:
+            def __init__(self, name, port_type='tensor(int64)', shape=None):
+                self.name = name
+                self.type = port_type
+                self.shape = [1, None] if shape is None else shape
+
+        for label, bad_port in (
+                ('type', Port('attention_mask', 'tensor(float)')),
+                ('rank', Port('attention_mask', shape=[None]))):
+            with self.subTest(label=label):
+                calls = []
+                ports = [Port('input_ids'), bad_port]
+                class Session:
+                    def get_providers(self): return ['CPUExecutionProvider']
+                    def get_session_options(self): return Options()
+                    def get_inputs(self): return iter(ports)
+                    def get_outputs(self): return [object()]
+                    def run(self, *_): calls.append('run')
+
+                ort = types.SimpleNamespace(SessionOptions=Options,
+                    InferenceSession=lambda *args, **kwargs: Session(),
+                    get_available_providers=lambda: ['CPUExecutionProvider'])
+                with patch.dict(sys.modules, {'onnxruntime': ort,
+                                               'numpy': types.SimpleNamespace()}):
+                    with self.assertRaisesRegex(engines.EngineError, '^unsupported_model$'):
+                        engines._open('onnxruntime', b'model', 'default')
+                self.assertEqual(calls, [])
 
     def test_ort_options_are_rechecked_before_and_after_each_prediction(self):
         class Options:

@@ -2,6 +2,7 @@
 from copy import deepcopy
 from fractions import Fraction
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -9,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from measurement import Invalid, canonical, digest
-from measurement.inference import LIMIT, PAIR, VERDICT, MeasurementPins, verify
+from measurement.inference import LIMIT, PAIR, VERDICT, MeasurementPins, main, verify
 from measurement.tests.support import Synthetic, h
 
 
@@ -358,6 +359,60 @@ class PairTests(unittest.TestCase):
         p = fixture(requested='cuda', accelerator='cuda', observed='cpu')
         self.rebind(p, candidate_setting=('cpu', 2))
         self.held(p, 'candidate_observed_profile_mismatch')
+
+    def test_probe_captures_are_setting_specific_and_not_benchmark_captures(self):
+        # A direct candidate profile cannot reuse evidence also claimed by a
+        # different setting, even when both readbacks match the known answer.
+        p = fixture()
+        cpu = next(row for row in p['capability']['profiles']
+                   if (row['backend'], row['batch']) == ('cpu', 2))
+        cuda = next(row for row in p['capability']['profiles']
+                    if (row['backend'], row['batch']) == ('cuda', 2))
+        cpu['probe_capture_sha256'] = cuda['probe_capture_sha256']
+        result = self.held(self.rebind(p, candidate_setting=('cuda', 2)),
+                           'candidate_profile_shared_probe_capture')
+        self.assertEqual(result['support'], {
+            'status': 'insufficient_evidence', 'backend': None,
+            'reasons': ['requested_shared_probe_capture', 'cpu_shared_probe_capture']})
+        self.assertNotIn(cuda['probe_capture_sha256'], json.dumps(result))
+
+        # The same independence check applies when the aliased setting is the
+        # incumbent's baseline qualification profile.
+        p = fixture(requested='cpu', observed='cpu')
+        incumbent = next(row for row in p['capability']['profiles']
+                         if (row['backend'], row['batch']) == ('cpu', 1))
+        other = next(row for row in p['capability']['profiles']
+                     if (row['backend'], row['batch']) == ('cuda', 2))
+        incumbent['probe_capture_sha256'] = other['probe_capture_sha256']
+        result = self.held(self.rebind(p, baseline_setting=('cpu', 1),
+                                       candidate_setting=('cpu', 2)),
+                           'baseline_profile_shared_probe_capture')
+        self.assertNotIn(other['probe_capture_sha256'], json.dumps(result))
+
+        # A run cannot claim the capture that qualified its observed profile.
+        for lane, setting in (('baseline', ('cpu', 1)), ('candidate', ('cuda', 2))):
+            with self.subTest(lane=lane):
+                p = fixture()
+                profile = next(row for row in p['capability']['profiles']
+                               if (row['backend'], row['batch']) == setting)
+                run = p['baseline'] if lane == 'baseline' else p['candidate']['run']
+                run['result']['capture_sha256'] = profile['probe_capture_sha256']
+                self.rebind(p, baseline_setting=('cpu', 1), candidate_setting=('cuda', 2))
+                result = self.held(p, lane + '_benchmark_probe_capture_reuse')
+                self.assertNotIn(profile['probe_capture_sha256'], json.dumps(result))
+
+        # Sharing a qualified setting across both arms is allowed when their
+        # benchmark captures remain distinct.
+        p = fixture(requested='cpu', observed='cpu')
+        cpu_two = next(row for row in p['capability']['profiles']
+                       if (row['backend'], row['batch']) == ('cpu', 2))
+        p['baseline']['result']['capture_sha256'] = h('distinct baseline capture')
+        p['baseline']['result']['profile_sha256'] = digest(cpu_two)
+        p = self.rebind(p, baseline_setting=('cpu', 2), candidate_setting=('cpu', 2))
+        result = verify(p)
+        self.assertEqual((result['decision'], result['support']),
+                         ('prefer_candidate', {'status': 'supported', 'backend': 'cpu',
+                                               'reasons': ['requested_probe_match']}))
 
     def test_incumbent_probe_and_contract_batch_are_qualified(self):
         for mutation in ('absent_answer', 'absent_capture', 'incompatible', 'above_batch_limit'):
@@ -956,6 +1011,84 @@ class PairTests(unittest.TestCase):
         with self.assertRaisesRegex(Invalid, 'fabricated_measurement'):
             verify(p)
 
+    def test_every_inference_object_requires_its_closed_member_set(self):
+        # Walk each object schema, including both run arms and the CUDA profile
+        # selected by the request plus CPU batch 2, which selection would skip.
+        paths = {
+            'packet': [()],
+            'contract': [('contract',)],
+            'case': [('contract', 'cases', 0)],
+            'capability': [('capability',)],
+            'profile': [('capability', 'profiles', 0), ('capability', 'profiles', 1),
+                        ('capability', 'profiles', 2)],
+            'request': [('candidate',)],
+            'run': [('baseline',), ('candidate', 'run')],
+            'result': [('baseline', 'result'), ('candidate', 'run', 'result')],
+            'sample': [('baseline', 'result', 'samples', 0),
+                       ('candidate', 'run', 'result', 'samples', 0)],
+        }
+        members = {
+            'packet': 'schema realm contract capability baseline candidate',
+            'contract': ('context_sha256 workload_sha256 model_sha256 rubric_sha256 seed units cases '
+                         'max_latency_ns max_occupied_ns max_peak_bytes max_batch'),
+            'case': 'input_sha256 expected_sha256 positive',
+            'capability': 'machine_sha256 environment_sha256 contract_sha256 origin profiles',
+            'profile': ('backend batch target_sha256 runtime_sha256 probe_capture_sha256 '
+                        'probe_answer_sha256'),
+            'request': 'backend batch baseline_sha256 run',
+            'run': 'origin outcome contract_sha256 capability_sha256 result',
+            'result': 'profile_sha256 capture_sha256 occupied_ns time_error_ns peak_bytes samples',
+            'sample': 'input_sha256 answer_sha256 latency_ns',
+        }
+
+        def at(packet, path):
+            value = packet
+            for key in path:
+                value = value[key]
+            return value
+
+        for kind, objects in paths.items():
+            for path in objects:
+                for member in members[kind].split():
+                    with self.subTest(kind=kind, path=path, missing=member):
+                        packet = fixture()
+                        del at(packet, path)[member]
+                        with self.assertRaisesRegex(Invalid, 'invalid_fields'):
+                            verify(packet)
+
+        # A private marker is rejected independently of missing-member checks.
+        marker_paths = {kind: paths[kind] for kind in paths}
+        for kind, objects in marker_paths.items():
+            for path in objects:
+                with self.subTest(kind=kind, path=path, unexpected='private_marker'):
+                    packet = fixture()
+                    at(packet, path)['private_marker'] = 'must never be accepted'
+                    with self.assertRaisesRegex(Invalid, 'invalid_fields'):
+                        verify(packet)
+
+    def test_denied_run_requires_explicit_null_result_and_shape_validation_precedes_holds(self):
+        packet = fixture()
+        packet['baseline'].update(origin='unknown', outcome='denied', result=None)
+        packet['candidate']['baseline_sha256'] = digest(packet['baseline'])
+        self.assertEqual(verify(packet)['reasons'], ['baseline_denied'])
+
+        omitted = deepcopy(packet)
+        del omitted['baseline']['result']
+        with self.assertRaisesRegex(Invalid, 'invalid_fields'):
+            verify(omitted)
+
+        # The baseline denial would return a hold, but malformed candidate
+        # content is still rejected during the complete shape pass first.
+        malformed_other_arm = deepcopy(packet)
+        del malformed_other_arm['candidate']['run']['result']['samples'][0]['latency_ns']
+        with self.assertRaisesRegex(Invalid, 'invalid_fields'):
+            verify(malformed_other_arm)
+
+        malformed_denied_arm = deepcopy(packet)
+        del malformed_denied_arm['baseline']['outcome']
+        with self.assertRaisesRegex(Invalid, 'invalid_fields'):
+            verify(malformed_denied_arm)
+
     def test_complete_fixture_control_keeps_simulation_semantics(self):
         p = fixture()
         result = verify(p)
@@ -1126,6 +1259,180 @@ class PairTests(unittest.TestCase):
 
 
 class CliTests(Synthetic):
+    def test_output_delivery_handles_short_writes_and_flushes_each_document(self):
+        class ShortSink:
+            def __init__(self, width):
+                self.width = width
+                self.data = bytearray()
+                self.flushes = 0
+
+            def write(self, data):
+                count = min(self.width, len(data))
+                self.data.extend(data[:count])
+                return count
+
+            def flush(self):
+                self.flushes += 1
+
+        packets = [fixture(), fixture(accel_probe='missing')]
+        documents = [verify(packets[0]), verify(packets[1]),
+                     {'schema': VERDICT, 'error': 'invalid_json_or_input'}]
+        raw_inputs = [canonical(packets[0]), canonical(packets[1]), b'bad input']
+        for width in (1, 7, 4096):
+            with self.subTest(width=width):
+                for raw, document, status in zip(raw_inputs, documents, (0, 0, 2)):
+                    sink = ShortSink(width)
+                    fake_stdin = type('Input', (), {'buffer': type('Buffer', (), {
+                        'read': lambda self, size, data=raw: data})()})()
+                    fake_stdout = type('Output', (), {'buffer': sink})()
+                    with patch('measurement.inference.sys.stdin', fake_stdin), \
+                         patch('measurement.inference.sys.stdout', fake_stdout), \
+                         patch('measurement.inference.sys.argv', ['inference']):
+                        self.assertEqual(main(), status)
+                    self.assertEqual(bytes(sink.data), canonical(document) + b'\n')
+                    self.assertEqual(sink.flushes, 1)
+
+    def test_output_failures_stop_without_a_second_document_or_exception_text(self):
+        class BadSink:
+            def __init__(self, behavior):
+                self.behavior = behavior
+                self.data = bytearray()
+                self.flushes = 0
+                self.calls = 0
+
+            def write(self, data):
+                self.calls += 1
+                if self.behavior == 'stalled':
+                    return 0
+                if self.behavior == 'impossible':
+                    return len(data) + 1
+                if self.behavior == 'broken':
+                    raise BrokenPipeError('PRIVATE sink diagnostic')
+                if self.behavior == 'partial-stall' and self.calls > 1:
+                    return 0
+                self.data.extend(data[:1])
+                return 1
+
+            def flush(self):
+                self.flushes += 1
+                if self.behavior == 'flush':
+                    raise OSError('PRIVATE flush diagnostic')
+
+        cases = [('stalled', fixture()), ('impossible', fixture(accel_probe='missing')),
+                 ('partial-stall', b'bad input'), ('broken', b'bad input'), ('flush', fixture())]
+        for behavior, packet in cases:
+            with self.subTest(behavior=behavior):
+                raw = canonical(packet) if type(packet) is dict else packet
+                sink = BadSink(behavior)
+                fake_stdin = type('Input', (), {'buffer': type('Buffer', (), {
+                    'read': lambda self, size, data=raw: data})()})()
+                fake_stdout = type('Output', (), {'buffer': sink})()
+                with patch('measurement.inference.sys.stdin', fake_stdin), \
+                     patch('measurement.inference.sys.stdout', fake_stdout), \
+                     patch('measurement.inference.sys.argv', ['inference']), \
+                     patch('measurement.inference.sys.stderr') as stderr:
+                    self.assertEqual(main(), 1)
+                self.assertNotIn(b'PRIVATE', sink.data)
+                self.assertNotIn('PRIVATE', str(stderr.write.call_args_list))
+                self.assertLessEqual(sink.flushes, 1)
+                self.assertLessEqual(sink.calls, LIMIT + 1)
+
+    def test_closed_stdout_pipe_exits_without_traceback(self):
+        root = Path(__file__).resolve().parents[2]
+        script = ('import os,runpy,sys; sys.path.insert(0,sys.argv[1]); '
+                  'del sys.argv[1]; '
+                  'runpy.run_module("measurement.inference",run_name="__main__",alter_sys=True)')
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            child = subprocess.run([sys.executable, '-IB', '-c', script, str(root)],
+                                   input=canonical(fixture()), stdout=write_fd,
+                                   stderr=subprocess.PIPE, pass_fds=(write_fd,), timeout=15)
+        finally:
+            os.close(write_fd)
+        self.assertEqual(child.returncode, 1)
+        self.assertEqual(child.stderr, b'inference: output delivery failed\n')
+
+    def test_valid_decisions_through_module_entry_point(self):
+        cases = []
+        rebind = PairTests().rebind
+
+        tie = fixture()
+        tie['candidate']['run']['result']['occupied_ns'] = tie['baseline']['result']['occupied_ns']
+        rebind(tie)
+        cases.append(('tie', tie, 'keep_incumbent', ['no_useful_rate_gain'],
+                      {'status': 'supported', 'backend': 'cuda',
+                       'reasons': ['requested_probe_match']}, 'fixture_only', True))
+
+        overlap = fixture()
+        overlap['baseline']['result'].update(occupied_ns=2 * SECOND, time_error_ns=7)
+        overlap['candidate']['run']['result'].update(occupied_ns=2 * SECOND - 10, time_error_ns=3)
+        rebind(overlap)
+        cases.append(('uncertainty overlap', overlap, 'keep_incumbent', ['gain_within_uncertainty'],
+                      {'status': 'supported', 'backend': 'cuda',
+                       'reasons': ['requested_probe_match']}, 'fixture_only', True))
+
+        negative = fixture()
+        negative['candidate']['run']['result']['occupied_ns'] = SECOND // 2
+        negative['candidate']['run']['result']['samples'][1]['answer_sha256'] = h('wrong negative control')
+        rebind(negative)
+        cases.append(('faster candidate fails negative control', negative, 'reject_candidate',
+                      ['candidate_quality_failed'], {'status': 'supported', 'backend': 'cuda',
+                                                       'reasons': ['requested_probe_match']},
+                      'fixture_only', True))
+
+        incumbent = fixture()
+        profile = next(row for row in incumbent['capability']['profiles']
+                       if (row['backend'], row['batch']) == ('cpu', 1))
+        profile['probe_capture_sha256'] = None
+        rebind(incumbent)
+        cases.append(('unqualified incumbent', incumbent, 'hold', ['baseline_profile_unqualified'],
+                      {'status': 'supported', 'backend': 'cuda',
+                       'reasons': ['requested_probe_match']},
+                      'inadmissible', False))
+
+        denied = fixture()
+        denied['candidate']['run'].update(origin='unknown', outcome='denied', result=None)
+        rebind(denied, candidate_setting=None)
+        cases.append(('denied run', denied, 'hold', ['candidate_denied'],
+                      {'status': 'not_evaluated', 'backend': None, 'reasons': []},
+                      'inadmissible', False))
+
+        fallback = fixture(requested='cuda', accelerator=None, observed='cpu')
+        rebind(fallback, candidate_setting=('cpu', 2))
+        cases.append(('qualified same-batch CPU fallback', fallback, 'prefer_candidate',
+                      ['bounded_correct_work_gain'], {'status': 'cpu_fallback', 'backend': 'cpu',
+                                                       'reasons': ['requested_profile_missing', 'cpu_probe_match']},
+                      'fixture_only', True))
+
+        root = Path(__file__).resolve().parents[2]
+        argv = [sys.executable, '-IB', '-c',
+                'import sys,runpy; sys.path.insert(0,sys.argv[1]); del sys.argv[1]; '
+                'runpy.run_module("measurement.inference",run_name="__main__",alter_sys=True)', str(root)]
+        for label, packet, decision, reasons, support, admissibility, has_metrics in cases:
+            with self.subTest(case=label):
+                expected = verify(packet)
+                self.assertEqual((expected['decision'], expected['reasons']), (decision, reasons))
+                self.assertEqual(expected['support'], support)
+                self.assertEqual(expected['benchmark_admissibility'], admissibility)
+                self.assertEqual(expected['metrics'] is not None, has_metrics)
+                self.assertEqual((expected['action'], expected['device_authority'],
+                                  expected['restoration'], expected['confirmation']),
+                                 ('none', 'none', 'not_verified', 'not_verified'))
+                if has_metrics:
+                    self.assertEqual(expected['metrics']['baseline']['vu_per_min_ratio'], [30, 1])
+                    if label == 'faster candidate fails negative control':
+                        self.assertEqual(expected['metrics']['candidate']['negative_failures'], 1)
+                    else:
+                        self.assertEqual(expected['metrics']['candidate']['negative_failures'], 0)
+                    self.assertEqual(expected['benchmark_admissibility'], 'fixture_only')
+                self.assertEqual(packet['capability']['origin'], 'dry_run')
+                child = subprocess.run(argv, input=canonical(packet), cwd=self.area,
+                                       capture_output=True, timeout=15)
+                self.assertEqual((child.returncode, child.stdout, child.stderr),
+                                 (0, canonical(expected) + b'\n', b''))
+                self.assertEqual(list(self.area.iterdir()), [])
+
     def test_two_cold_rebuilds_from_empty_cwd_and_read_only_failure(self):
         root = Path(__file__).resolve().parents[2]
         argv = [sys.executable, '-IB', '-c', 'import sys,runpy; sys.path.insert(0,sys.argv[1]); del sys.argv[1]; '
@@ -1180,6 +1487,27 @@ class CliTests(Synthetic):
         expected = canonical({'schema': VERDICT, 'error': 'usage_read_json_from_stdin'}) + b'\n'
         self.assertEqual((child.returncode, child.stdout, child.stderr), (2, expected, b''))
         self.assertEqual(list(self.area.iterdir()), [])
+
+    def test_stdin_nested_closed_shape_failures_have_exact_sanitized_envelope(self):
+        root = Path(__file__).resolve().parents[2]
+        argv = [sys.executable, '-IB', '-c', 'import sys,runpy; sys.path.insert(0,sys.argv[1]); del sys.argv[1]; '
+                'runpy.run_module("measurement.inference",run_name="__main__",alter_sys=True)', str(root)]
+        malformed = []
+        sample = fixture()
+        del sample['candidate']['run']['result']['samples'][0]['latency_ns']
+        malformed.append(sample)
+        skipped_profile = fixture()
+        skipped_profile['capability']['profiles'][1]['private_marker'] = 'synthetic only'
+        malformed.append(skipped_profile)
+        expected = canonical({'schema': VERDICT, 'error': 'invalid_fields'}) + b'\n'
+        for packet in malformed:
+            with self.subTest(shape='nested'):
+                child = subprocess.run(argv, input=canonical(packet), cwd=self.area,
+                                       capture_output=True, timeout=15)
+                self.assertEqual((child.returncode, child.stdout, child.stderr), (2, expected, b''))
+                self.assertNotIn(b'private_marker', child.stdout)
+                self.assertNotIn(b'synthetic only', child.stdout)
+                self.assertEqual(list(self.area.iterdir()), [])
 
     def test_stock_module_stdin_holds_live_claims_and_reports_bad_json(self):
         argv = [sys.executable, '-BEs', '-m', 'measurement.inference']

@@ -3,6 +3,7 @@
 No model is opened by plan().  Cases contain UTF-8 prompts and integer token IDs;
 expected IDs must come from the operator's pinned tokenizer, not this benchmark.
 """
+import copy
 import hashlib
 import json
 import math
@@ -210,9 +211,15 @@ def _check_runtime_version(module, expected):
 
 
 def measure(manifest, config, split, seed):
+    # Runtime callbacks are outside this module's control. Freeze the complete
+    # validated input before importing or invoking any of them so later
+    # mutations of caller-owned dictionaries cannot alter grading or evidence.
+    _validate(manifest)
+    manifest = copy.deepcopy(manifest)
     variants = _validate(manifest)
     base, space = manifest['base'], manifest['space']
     _need(_keys(config, base), 'invalid_config')
+    config = dict(config)
     for key, value in config.items():
         allowed = [base[key], *space.get(key, [])]
         _need(any(type(value) is type(v) and value == v for v in allowed), 'invalid_config')
@@ -270,9 +277,18 @@ def measure(manifest, config, split, seed):
             _validate_effective_options(model, config)
             _need(_readback_integer(model.n_tokens, len(tokens)), 'unsupported_options')
             _check_vocabulary(model, vocab)
-            scores = model.scores[len(tokens) - 1]
-            _need(not isinstance(scores, (str, bytes, bytearray, Mapping)), 'unsupported_options')
             try:
+                score_rows = model.scores
+                row_index = len(tokens) - 1
+                # The outer scores object must use numeric positions for token
+                # rows. Capacity-sized buffers are valid, so only require the
+                # actual final prompt position to exist.
+                _need(not isinstance(score_rows, (str, bytes, bytearray, Mapping)),
+                      'unsupported_options')
+                _need(len(score_rows) > row_index, 'unsupported_options')
+                scores = score_rows[row_index]
+                _need(not isinstance(scores, (str, bytes, bytearray, Mapping)),
+                      'unsupported_options')
                 _need(len(scores) == vocab, 'unsupported_options')
                 numeric_scores = []
                 # A logits row is meaningful only when each vocabulary token has

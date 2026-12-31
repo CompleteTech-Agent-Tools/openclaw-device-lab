@@ -226,6 +226,67 @@ Use one row per source, build input, model, and tokenizer. Replace every example
 | Prompt template | `<template-revision-or-none>` | `<template-digest-or-record>` |
 | Built artifacts | `<artifact-identifiers>` | `<artifact-byte-digests>` |
 
+### Worked model bundle comparison
+
+This small synthetic example checks the model, tokenizer, quantization, and
+chat template as one intended bundle. The byte strings and revision labels
+below are invented fixtures. Their SHA-256 values are fixed so an operator can
+check the comparison logic without obtaining or using artifacts. In a real
+record, keep each intended revision and digest from an independent source;
+hash the exact local bytes and compare both the revision and digest.
+
+```json
+{
+  "intended": {
+    "model": {"revision": "<synthetic-model-r1>", "sha256": "bc0cedf681bcc6cd384c7a73c917f7c91b45f705957995b970fd3d90a85d82ab"},
+    "tokenizer": {"revision": "<synthetic-tokenizer-r1>", "sha256": "5f4f38e5058138b6585fb66935829e29a3b32f59781d0a4a47b82adc1bad9343"},
+    "quantization": "<q4-synthetic>",
+    "template": {"revision": "<synthetic-template-r1>", "sha256": "5882de45e042277a18f4e62eb907d4f83a0dc835e27effcf43a24a8e82211019"}
+  },
+  "cases": {
+    "matching": {
+      "model": {"revision": "<synthetic-model-r1>", "bytes": "synthetic-model-v1", "record_sha256": "bc0cedf681bcc6cd384c7a73c917f7c91b45f705957995b970fd3d90a85d82ab"},
+      "tokenizer": {"revision": "<synthetic-tokenizer-r1>", "bytes": "synthetic-tokenizer-v1", "record_sha256": "5f4f38e5058138b6585fb66935829e29a3b32f59781d0a4a47b82adc1bad9343"},
+      "quantization": "<q4-synthetic>",
+      "template": {"revision": "<synthetic-template-r1>", "bytes": "synthetic-template-v1", "record_sha256": "5882de45e042277a18f4e62eb907d4f83a0dc835e27effcf43a24a8e82211019"},
+      "decision": "all four intended pins match; byte consistency only"
+    },
+    "different_tokenizer_revision": {
+      "model": {"revision": "<synthetic-model-r1>", "bytes": "synthetic-model-v1", "record_sha256": "bc0cedf681bcc6cd384c7a73c917f7c91b45f705957995b970fd3d90a85d82ab"},
+      "tokenizer": {"revision": "<synthetic-tokenizer-r2>", "bytes": "synthetic-tokenizer-v2", "record_sha256": "3fcb66779f2c22775fb2e0cbf2f7c223cf23e44341e8d6e345220d379ebc987b"},
+      "quantization": "<q4-synthetic>",
+      "template": {"revision": "<synthetic-template-r1>", "bytes": "synthetic-template-v1", "record_sha256": "5882de45e042277a18f4e62eb907d4f83a0dc835e27effcf43a24a8e82211019"},
+      "decision": "stop: tokenizer revision differs even though its bytes match its own record"
+    },
+    "quantization_disagreement": {
+      "model": {"revision": "<synthetic-model-r1>", "bytes": "synthetic-model-v1", "record_sha256": "bc0cedf681bcc6cd384c7a73c917f7c91b45f705957995b970fd3d90a85d82ab"},
+      "tokenizer": {"revision": "<synthetic-tokenizer-r1>", "bytes": "synthetic-tokenizer-v1", "record_sha256": "5f4f38e5058138b6585fb66935829e29a3b32f59781d0a4a47b82adc1bad9343"},
+      "quantization": "<q5-synthetic>",
+      "template": {"revision": "<synthetic-template-r1>", "bytes": "synthetic-template-v1", "record_sha256": "5882de45e042277a18f4e62eb907d4f83a0dc835e27effcf43a24a8e82211019"},
+      "decision": "stop: quantization differs from intended quantization"
+    },
+    "missing_template_pin": {
+      "model": {"revision": "<synthetic-model-r1>", "bytes": "synthetic-model-v1", "record_sha256": "bc0cedf681bcc6cd384c7a73c917f7c91b45f705957995b970fd3d90a85d82ab"},
+      "tokenizer": {"revision": "<synthetic-tokenizer-r1>", "bytes": "synthetic-tokenizer-v1", "record_sha256": "5f4f38e5058138b6585fb66935829e29a3b32f59781d0a4a47b82adc1bad9343"},
+      "quantization": "<q4-synthetic>",
+      "template": null,
+      "decision": "stop: template pin is missing; no revision or digest to compare"
+    }
+  }
+}
+```
+
+Recompute each `record_sha256` from the UTF-8 bytes represented by its
+`bytes` string, then compare it with the intended digest as well as checking
+the revision label and quantization. In the tokenizer mismatch case, the
+observed bytes agree with that artifact's own record, but the artifact still
+does not match the intended tokenizer pin. The quantization case stops on the
+label comparison; the missing-template case holds because there is no pin to
+establish a match. Even when all four comparisons match, this only establishes
+consistency with the recorded bytes and labels, not authorship. It does not
+prove that the components are compatible, that Strata supports them, or that the
+template has the intended behavior.
+
 ### Worked offline build record
 
 Carry the selected build path through to the exact binary under review. Use
@@ -262,6 +323,97 @@ fetch or a different revision. When the inputs are present, record the flake
 and lock revisions, every dependency input pin, selected target and options,
 and the output digest. Nix availability alone does not prove that the build
 is supported or reproducible.
+
+### Synthetic native and Nix output selection
+
+This offline example compares two already recorded synthetic outputs for one
+source revision. It demonstrates record consistency only; it does not build,
+run, or establish any Strata option or support claim. Version strings alone
+cannot identify an executable: options, bytes, and help output are all part
+of the selected evidence set. The help text and option names below are
+synthetic labels, not proposed upstream flags.
+
+Treat a selection as complete only when its source, output reference, output
+digest, options, captured help, and capability evidence all belong to the
+same build record. Repeat the local identity, version, help, byte digest,
+strict-model, and overlong-request checks against the selected output before
+any authorized service preparation. A previous check of the other output
+does not carry over.
+
+```json
+{
+  "builds": [
+    {
+      "id": "native-a",
+      "source_revision": "<synthetic-source-r1>",
+      "version": "<synthetic-version-1>",
+      "options": ["<synthetic-option-native>", "<synthetic-option-common>"],
+      "output_ref": "<synthetic-output-native>",
+      "output_sha256": "fd87c9c9f792e698c8aa83cbc14a7872645fc227956275306e82a219dc5c51f4",
+      "output_bytes_hex": "4e4154495645",
+      "help": "<synthetic-help-native: common-help-only>",
+      "strict_model": {"result": "unknown", "evidence_build": "native-a"}
+    },
+    {
+      "id": "nix-a",
+      "source_revision": "<synthetic-source-r1>",
+      "version": "<synthetic-version-1>",
+      "options": ["<synthetic-option-nix>", "<synthetic-option-common>"],
+      "output_ref": "<synthetic-output-nix>",
+      "output_sha256": "4905d3ec7b17cc8d4b26fbf9494179f3a9655522a61bd34e9d63e2ef77759198",
+      "output_bytes_hex": "4e49582d4255494c44",
+      "help": "<synthetic-help-nix: common-help-and-strict-model-evidence>",
+      "strict_model": {"result": "pass", "evidence_build": "nix-a"}
+    }
+  ],
+  "cases": {
+    "selected": {
+      "build_id": "nix-a",
+      "output_ref": "<synthetic-output-nix>",
+      "help": "<synthetic-help-nix: common-help-and-strict-model-evidence>",
+      "model_evidence_build": "nix-a",
+      "fresh_checks": "required-on-selected-output",
+      "conclusion": "complete"
+    },
+    "mixed": {
+      "build_id": "nix-a",
+      "output_ref": "<synthetic-output-nix>",
+      "help": "<synthetic-help-nix: common-help-and-strict-model-evidence>",
+      "model_evidence_build": "native-a",
+      "conclusion": "inconsistent"
+    },
+    "native_fallback": {
+      "availability": "Nix unavailable",
+      "build_id": "native-a",
+      "output_ref": "<synthetic-output-native>",
+      "help": "<synthetic-help-native: common-help-only>",
+      "model_evidence_build": "native-a",
+      "fresh_checks": "required-and-pending-on-native-output",
+      "conclusion": "incomplete-until-fresh-checks"
+    },
+    "missing_locked_inputs": {
+      "availability": "offline input missing",
+      "build_id": "nix-a",
+      "output_ref": "<synthetic-output-nix>",
+      "help": "<synthetic-help-nix: common-help-and-strict-model-evidence>",
+      "model_evidence_build": "nix-a",
+      "conclusion": "stop-nix-path"
+    }
+  }
+}
+```
+
+In the selected case, all selected evidence points to `nix-a`. The mixed
+record is inconsistent because it pairs the Nix output and help with
+strict-model evidence from `native-a`; matching versions do not repair that
+break. When Nix is unavailable, select the native record as its own build
+identity, but leave its strict-model result unknown until fresh checks on
+that exact output establish it. If Nix exists but a pinned input is absent
+from the offline store, record `offline input missing` and stop the Nix path;
+that does not mean Nix is unavailable and does not permit quietly switching
+or substituting inputs. Hardware-derived unknowns remain unknown for either
+output, including effective memory availability, GPU placement, and backend
+readiness; this record comparison supplies none of those observations.
 
 ### Synthetic artifact byte comparison
 
@@ -321,6 +473,96 @@ The expected output is `match match`, `changed_copy mismatch`, and
 the expected value only; the separately obtained pin still needs its own
 provenance.
 
+### Worked offline relocation
+
+Use logical names for portable inputs and keep each machine's path and
+observations in its private record. The two roots below are unrelated
+placeholders; their names and contents are synthetic.
+
+| Logical item | Portable pin or build input | First private tree | Second private tree |
+| --- | --- | --- | --- |
+| `source-tree` | `<source-revision>` and `<source-pin>` | `/private/alpha workspace/source` | `/private/beta workspace/source` |
+| `toolchain` | `<toolchain-revision>` | `/private/alpha workspace/toolchain` | `/private/beta workspace/toolchain` |
+| `dependency-locks` | `<lock-names-revisions-digests>` | `/private/alpha workspace/locks` | `/private/beta workspace/locks` |
+| `model-main` | `<model-revision-and-sha256>` | `/private/alpha workspace/artifacts/model.bin` | `/private/beta workspace/artifacts/model.bin` |
+| `tokenizer-main` | `<tokenizer-revision-and-sha256>` | `/private/alpha workspace/artifacts/tokenizer.bin` | `/private/beta workspace/artifacts/tokenizer.bin` |
+| `build-output` | `<build-record-and-output-sha256>` | `/private/alpha workspace/build/runner` | `/private/beta workspace/build/runner` |
+
+Revisions, lock digests, model and tokenizer pins, quantization, template,
+target-independent build instructions, and declared build inputs form the
+portable record. Absolute paths, observed bytes and digests, hardware
+inventory, effective capacity evidence, selected device target, and the
+service identity/start-time pair describe a local tree or instance. Collect
+and verify those observations again after relocation. A path is not a pin,
+and matching portable pins do not establish that local files exist or that
+a service instance is ready.
+
+This synthetic exercise uses tiny files to make three states visible. The
+stale reference resolves under the first root even though the second root
+does not contain that model. A missing dependency keeps the second build
+record incomplete. A clean relocation provides its own dependencies and
+artifacts and remains identifiable after the original tree is removed.
+It creates no model, starts no service, and invokes no binary.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+with TemporaryDirectory() as temporary_directory:
+    base = Path(temporary_directory)
+    first = base / "alpha workspace"
+    second = base / "beta workspace"
+    (first / "artifacts").mkdir(parents=True)
+    (first / "artifacts" / "model.bin").write_bytes(b"synthetic model")
+    (first / "locks").mkdir()
+    (first / "locks" / "runtime.lock").write_bytes(b"lock pin")
+
+    stale_reference = first / "artifacts" / "model.bin"
+    second_artifacts = second / "artifacts"
+    second_artifacts.mkdir(parents=True)
+    print("stale_reference", "resolves in first tree" if stale_reference.is_file() else "missing")
+    print("missing_dependency", "missing in second tree" if not (second / "locks" / "runtime.lock").is_file() else "present")
+
+    (second / "locks").mkdir()
+    (second / "locks" / "runtime.lock").write_bytes(b"lock pin")
+    (second_artifacts / "model.bin").write_bytes(b"synthetic model")
+    clean_paths = (second / "locks" / "runtime.lock", second_artifacts / "model.bin")
+    expected = (b"lock pin", b"synthetic model")
+
+    stale_reference.unlink()
+    (first / "locks" / "runtime.lock").unlink()
+    (first / "locks").rmdir()
+    (first / "artifacts").rmdir()
+    first.rmdir()
+    complete = all(path.is_file() and path.read_bytes() == pin for path, pin in zip(clean_paths, expected))
+    print("clean_relocation", "survives original removal and matches pins" if complete else "incomplete")
+```
+
+The printed labels and outcomes omit both roots. The stale absolute
+reference can still read the first tree's model, so a successful read or
+digest check through it says nothing about the second tree's `model-main`.
+If the second tree lacks `dependency-locks`, mark it missing and hold; do
+not fetch or substitute a revision. A clean relocation updates local
+references to the second root, resolves every logical item there, and
+rechecks each present file against its portable pin and build record. It
+also repeats inventory, capacity, and intended-instance observations.
+Checking only the old copy cannot establish readiness of the new one
+because it verifies neither the new tree's bytes and dependencies nor the
+new device and instance.
+
+Reuse the earlier synthetic hardware cases to see which questions reopen.
+The first case reports Linux `x86_64`, shared `sse4_2 avx2`, four allowed
+CPUs, and `effective_available_bytes: null`; its `x86_64` target is only
+provisional and its 8K capacity example requires separately verified 6.0
+GiB. The second reports Linux `aarch64`, shared `neon asimd`, overlapping
+Intel PCI/DRM observations, and unknown memory and effective limits. On a
+move to a device like the second case, investigate the target again from
+that device and pinned build instructions, do not carry the first target
+forward as support, and hold capacity until fresh effective-memory and
+service-budget evidence exists. Vendor counts do not establish usable
+accelerator placement. These are worksheet prompts, not provisioning or
+platform support claims.
+
 Before selecting a target, compare the bytes actually present on the local machine against each independently obtained pin. Record the observed digest beside the pin and mark each item `match`, `mismatch`, or `unknown`. A matching digest permits further review; it does not authenticate the source of the pin. A mismatch means stop and resolve the discrepancy. Do not silently substitute a nearby revision or rebuild input. If a pin or local artifact is missing, leave it unknown and do not claim a verified match.
 
 Select a native target only from capabilities verified for the exact local build and machine. Record the evidence source for each capability. Leave support, build flags, and tested revisions explicitly `unknown` unless local evidence establishes them. Do not infer support from a target name, a successful download, or another machine's result.
@@ -332,6 +574,98 @@ Use the help available from the pinned local build to determine whether its docu
 For an authorized run, require a dedicated loopback-only service, one text slot, and drafting disabled. Set context to 8192 tokens only when the pinned build supports that setting and the operator has verified it is affordable; otherwise record the supported affordable limit or leave it unknown and do not proceed. Before the first prompt, verify and record the exact service identity, start time, version, loaded model, context size, and idle status. If any value differs from the worksheet or cannot be confirmed, do not send prompts.
 
 Agree on an interruption path before starting. On interruption, stop the workload. Verify that the original service instance is idle, then have the authorized operator use the locally verified shutdown procedure and independently verify that this same instance is stopped. Idle evidence and stopped evidence are separate observations. Only after verified closeout, privately remove disposable run files under the operator's local handling rules. Preserve unresolved evidence privately for operator reconciliation. Do not publish private paths, endpoints, model data, or outputs in this worksheet.
+
+### Worked context ceiling reconciliation
+
+Before selecting a service context, reconcile three independent limits: the
+context ceiling advertised by the pinned model's documentation, the ceiling
+documented for the exact selected build or backend, and the affordable
+per-slot capacity verified for the intended service configuration. The
+hardware inventory alone establishes none of these ceilings. Keep advertised,
+selected, and service-observed context values distinct. A service accepting a
+requested setting does not establish that the model or build supports it.
+
+The examples below reuse the synthetic x86 and ARM inventories above, while
+the context and memory evidence is separate synthetic placeholder evidence.
+`capacity_components_gib` records the arithmetic for one slot; the explicit
+`affordable_per_slot_tokens` comes from an independently verified capacity
+record and is not derived from GiB by this worksheet. Select no more than the
+minimum of the model, build/backend, and affordable per-slot token ceilings.
+Missing or conflicting source evidence means hold before any prompt.
+
+```json
+{
+  "cases": {
+    "exact_8192_fit": {
+      "inventory": "<synthetic-x86-inventory>",
+      "advertised_model_tokens": 12288,
+      "advertised_build_tokens": 16384,
+      "affordable_per_slot_tokens": 8192,
+      "selected_context_tokens": 8192,
+      "observed_context_tokens": 8192,
+      "capacity_components_gib": {
+        "weights": 3.0,
+        "runtime": 0.5,
+        "context_cache": 1.0,
+        "other_allocations": 0.5,
+        "safety_reserve": 1.0
+      },
+      "affordable_per_slot_gib": 6.0,
+      "service_accepts_selected": true,
+      "ceiling_evidence_status": "verified",
+      "expected_decision": "allow"
+    },
+    "model_ceiling_below_request": {
+      "inventory": "<synthetic-arm-inventory>",
+      "advertised_model_tokens": 4096,
+      "advertised_build_tokens": 12288,
+      "affordable_per_slot_tokens": 12288,
+      "selected_context_tokens": 8192,
+      "observed_context_tokens": 8192,
+      "capacity_components_gib": {
+        "weights": 3.0,
+        "runtime": 0.5,
+        "context_cache": 1.0,
+        "other_allocations": 0.5,
+        "safety_reserve": 1.0
+      },
+      "affordable_per_slot_gib": 6.0,
+      "service_accepts_selected": true,
+      "ceiling_evidence_status": "verified",
+      "expected_decision": "hold"
+    },
+    "missing_or_conflicting_ceiling": {
+      "inventory": "<synthetic-x86-or-arm-inventory>",
+      "advertised_model_tokens": null,
+      "advertised_build_tokens": 8192,
+      "affordable_per_slot_tokens": 8192,
+      "selected_context_tokens": 8192,
+      "observed_context_tokens": 8192,
+      "capacity_components_gib": {
+        "weights": 3.0,
+        "runtime": 0.5,
+        "context_cache": 1.0,
+        "other_allocations": 0.5,
+        "safety_reserve": 1.0
+      },
+      "affordable_per_slot_gib": 6.0,
+      "service_accepts_selected": true,
+      "ceiling_evidence_status": "missing-or-conflicting",
+      "expected_decision": "hold"
+    }
+  }
+}
+```
+
+The first case is an exact 8192-token fit: the verified affordable per-slot
+capacity is the binding ceiling, and the five memory components total 6.0
+GiB. In the second case, memory capacity and build/backend ceiling exceed
+8192, but the model advertises only 4096, so hold even though the service
+accepts and reports 8192. In the last case the service also accepts 8192, but
+the missing or conflicting model ceiling prevents selection. For each
+inventory, independently verify the source records and per-slot budget before
+using a case; the synthetic probe output itself contains no model or backend
+context limit and does not establish affordability.
 
 ### Pin comparison walkthrough
 
@@ -493,19 +827,117 @@ other run artifacts under local handling rules, then verify the private
 scratch area is empty. Record shutdown and cleanup observations privately;
 do not put paths or live commands in this worksheet.
 
+### Worked context fit decision
+
+This separate synthetic decision uses the worksheet's hypothetical 6 GiB
+requirement. The arithmetic is exact: 1 GiB is 1,073,741,824 bytes. Equal
+capacity is an exact fit, one byte less is a shortfall, and missing capacity
+is unknown. These values are operator-supplied examples, not probe output or
+platform claims.
+
+If the 8192-token budget is short, the example supplies a distinct 4096-token
+budget with its own estimates. Its 512 MiB context component is supplied
+independently; it is not inferred by scaling the 8192 estimate. Use the
+smaller budget only if documentation for the exact pinned build supports
+4096 tokens. Prior service approval does not carry forward: record a new
+intended context and fresh observation, then repeat all service checks.
+
+```json
+{
+  "requirement_bytes": 6442450944,
+  "cases": {
+    "exact_fit": {
+      "components_bytes": {"weights": 3221225472, "runtime": 536870912, "context": 1073741824, "other_allocations": 536870912, "reserve": 1073741824},
+      "available_bytes": 6442450944,
+      "decision": "fit"
+    },
+    "shortfall": {
+      "components_bytes": {"weights": 3221225472, "runtime": 536870912, "context": 1073741824, "other_allocations": 536870912, "reserve": 1073741824},
+      "available_bytes": 6442450943,
+      "decision": "shortfall"
+    },
+    "unknown_capacity": {
+      "components_bytes": {"weights": 3221225472, "runtime": 536870912, "context": 1073741824, "other_allocations": 536870912, "reserve": 1073741824},
+      "available_bytes": null,
+      "decision": "unknown"
+    }
+  },
+  "lower_context": {
+    "context_budget_bytes": {
+      "context_tokens": 4096,
+      "components_bytes": {"weights": 3221225472, "runtime": 536870912, "context": 536870912, "other_allocations": 536870912, "reserve": 1073741824},
+      "total_bytes": 5905580032,
+      "documented_support": true
+    },
+    "new_intended": {
+      "offline": true, "strict_model": true, "reject_overlong_input": true,
+      "bind_scope": "loopback", "text_slots": 1, "drafting": false,
+      "context_tokens": 4096, "version": "<synthetic-version-a>",
+      "model": "<synthetic-model-b>", "identity": "<synthetic-service-b>",
+      "started_at": "<synthetic-time-b>"
+    },
+    "observations": {
+      "matching": {
+        "offline": true, "strict_model": true, "reject_overlong_input": true,
+        "bind_scope": "loopback", "text_slots": 1, "drafting": false,
+        "context_tokens": 4096, "version": "<synthetic-version-a>",
+        "model": "<synthetic-model-b>", "identity": "<synthetic-service-b>",
+        "started_at": "<synthetic-time-b>", "available_service_memory_bytes": 5905580032,
+        "idle": true, "documented_support": true
+      },
+      "stale_8192": {
+        "offline": true, "strict_model": true, "reject_overlong_input": true,
+        "bind_scope": "loopback", "text_slots": 1, "drafting": false,
+        "context_tokens": 8192, "version": "<synthetic-version-a>",
+        "model": "<synthetic-model-b>", "identity": "<synthetic-service-b>",
+        "started_at": "<synthetic-time-b>", "available_service_memory_bytes": 5905580032,
+        "idle": true, "documented_support": true
+      },
+      "missing_support": {
+        "offline": true, "strict_model": true, "reject_overlong_input": true,
+        "bind_scope": "loopback", "text_slots": 1, "drafting": false,
+        "context_tokens": 4096, "version": "<synthetic-version-a>",
+        "model": "<synthetic-model-b>", "identity": "<synthetic-service-b>",
+        "started_at": "<synthetic-time-b>", "available_service_memory_bytes": 5905580032,
+        "idle": true, "documented_support": null
+      }
+    },
+    "outcomes": {
+      "matching": "allow only after all new intended fields match, documented support is established, the service is idle, and available bytes meet the new budget",
+      "stale_8192": "stop: observed context is still 8192, not the new intended 4096",
+      "missing_support": "stop: support for the smaller context is not documented"
+    }
+  }
+}
+```
+
+The lower-context record is a new gate. The matching case must satisfy the
+same offline, strict-model, overlong-input, loopback, one-slot, no-drafting,
+identity, start-time, version, model, context, idle, and capacity checks as
+the original gate. A shortfall at 8192 can lead only to a fresh fit
+calculation with the separately supplied budget; it does not authorize a
+smaller context. If support is absent or unknown, or the new observation
+still reports 8192, stop without prompts.
+
 ### Worked service closeout
 
 Closeout applies only to the instance admitted by the pre-prompt check. Keep
-its identity and start-time pair together in the private record. First
-establish that this exact instance is idle; a report that it is no longer
-busy is idle evidence only. Then have the authorized operator use the locally
-verified shutdown procedure and independently establish that the same
-instance has stopped. A stopped observation is separate evidence and does
-not follow from an idle observation.
+its identity and start-time pair together in the private record. The
+authorized operator first verifies that this exact instance is idle, then
+requests shutdown using the locally verified procedure. The idle check must
+match both identity and start time. Idle evidence is not stop evidence. After
+the request, independently observe whether that same pair is stopped. A
+missing observation, a still-running observation, or a stopped observation
+for another start time leaves closeout unresolved. A later confirmation for
+the intended pair can resolve a delay; it cannot make an observation about a
+different generation relevant.
 
 The examples use synthetic placeholders only. A null evidence value means
 that observation has not been established. Keep unresolved evidence private
-for operator reconciliation.
+for operator reconciliation. Until the intended instance is confirmed stopped,
+disposable prompts, outputs, logs, and scratch files must wait; preserve them
+as private evidence under local handling rules. Do not act on a replacement
+instance.
 
 ```json
 {
@@ -514,46 +946,32 @@ for operator reconciliation.
     "started_at": "<synthetic-time-a>"
   },
   "cases": {
-    "normal_completion": {
-      "workload_complete": true,
-      "idle_evidence": {
-        "identity": "<synthetic-service-a>",
-        "started_at": "<synthetic-time-a>",
-        "busy": false
-      },
-      "stopped_evidence": {
-        "identity": "<synthetic-service-a>",
-        "started_at": "<synthetic-time-a>",
-        "stopped": true
-      }
+    "missing_stop_evidence": {
+      "idle_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "busy": false},
+      "stopped_evidence": null,
+      "decision": {"idle_matches_intended": true, "stopped_matches_intended": false, "closed_out": false}
     },
-    "busy_interruption": {
-      "workload_complete": false,
-      "idle_evidence": {
-        "identity": "<synthetic-service-a>",
-        "started_at": "<synthetic-time-a>",
-        "busy": true
-      },
-      "stopped_evidence": null
+    "still_running": {
+      "idle_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "busy": false},
+      "stopped_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "stopped": false},
+      "decision": {"idle_matches_intended": true, "stopped_matches_intended": false, "closed_out": false}
     },
-    "apparent_replacement": {
-      "idle_evidence": {
-        "identity": "<synthetic-service-a>",
-        "started_at": "<synthetic-time-a>",
-        "busy": false
-      },
-      "observed_instance": {
-        "identity": "<synthetic-service-a>",
-        "started_at": "<synthetic-time-b>",
-        "busy": false
-      },
-      "stopped_evidence": null
+    "different_generation": {
+      "idle_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "busy": false},
+      "stopped_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-b>", "stopped": true},
+      "decision": {"idle_matches_intended": true, "stopped_matches_intended": false, "closed_out": false}
+    },
+    "delayed_confirmation": {
+      "idle_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "busy": false},
+      "stopped_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "stopped": true},
+      "decision": {"idle_matches_intended": true, "stopped_matches_intended": true, "closed_out": true}
     }
   },
   "outcomes": {
-    "normal_completion": "record idle, then shutdown and verify stopped; close out only when both observations match the intended pair",
-    "busy_interruption": "hold; operator reconciles interrupted work and obtains fresh evidence; do not claim shutdown",
-    "apparent_replacement": "hold for operator reconciliation; do not act on the apparent replacement or use its idle state as evidence about the intended instance"
+    "missing_stop_evidence": "hold: stop is unconfirmed; preserve private evidence and wait before removing disposable run files",
+    "still_running": "hold: the intended instance is still running; preserve private evidence and wait before removing disposable run files",
+    "different_generation": "hold: a different generation was observed stopped; preserve private evidence and do not act on the replacement",
+    "delayed_confirmation": "close out after delayed confirmation: both observations match the intended identity and start time"
   },
   "cleanup_categories": {
     "disposable_run_files": ["<temporary-prompts>", "<run-outputs>", "<run-logs>", "<scratch-files>"],
@@ -563,19 +981,119 @@ for operator reconciliation.
 }
 ```
 
-For normal completion, finish the workload, verify the intended instance is
-idle, then shut it down and verify it is stopped. If an interrupted service
-is busy, hold for the operator to reconcile the workload; do not infer that
-shutdown succeeded or remove evidence needed to understand the interruption.
-If a later observation has a different start time, treat it as a different
-instance even when its identity label matches. Do not send work to it, shut
-it down, or count its state toward the intended instance's closeout. The
-operator must reconcile the instance change from private evidence before
-proceeding.
+After the authorized operator finishes the workload, verifies the intended
+instance is idle, and requests shutdown, verify it is stopped using both
+identity fields.
+If stop evidence is missing or says the intended instance is still running,
+hold closeout. If the stopped observation has another start time, it belongs
+to another generation even if the identity label matches; do not act on that
+instance or count its state toward closeout. A delayed stopped confirmation
+for the original identity and start time is valid evidence for that intended
+instance. An interrupted busy service still requires operator reconciliation
+and fresh evidence.
 
 After verified closeout, remove only disposable run files confirmed as
-created for this run, under local handling rules. Keep pinned source, model,
-tokenizer, and build artifacts intact; they are inputs or evidence, not run
-scratch. Preserve pre-existing operator data. When ownership or disposition
-is unclear, leave the item untouched and preserve the unresolved evidence
-privately for operator reconciliation.
+created for this run, under local handling rules. Until then, keep those
+files private and intact so unresolved closeout evidence remains available.
+Keep pinned source, model, tokenizer, and build artifacts intact; they are
+inputs or evidence, not run scratch. Preserve pre-existing operator data.
+When ownership or disposition is unclear, leave the item untouched and
+preserve the unresolved evidence privately for operator reconciliation.
+
+### Sanitized preparation summary
+
+An operator can share a preparation outcome without sharing the completed
+worksheet. Keep local artifact locations, the service instance identity and
+start marker, and private pin values in the operator's private notes. The
+summary below is synthetic. Its allowlist is explicit: copy only the listed
+fields, and do not copy values from other worksheet fields. Capability facts
+come from the two synthetic inventories above; their provisional targets and
+hold decisions retain the worksheet's actual decisions. Pin states and
+prerequisites are synthetic examples, not claims about a real build.
+
+`unknown` means evidence is missing or was not established. `mismatch` means
+two available values differed. They are distinct outcomes; both can block
+preparation. Removing private detail from the summary must not remove a block.
+
+```json
+{
+  "safe_fields": [
+    "summary.capability_categories.inventory_cases[].name",
+    "summary.capability_categories.inventory_cases[].provisional_target",
+    "summary.capability_categories.inventory_cases[].provisional_status",
+    "summary.capability_categories.inventory_cases[].capabilities[]",
+    "summary.pin_comparisons[].item",
+    "summary.pin_comparisons[].outcome",
+    "summary.unresolved_prerequisites[].case",
+    "summary.unresolved_prerequisites[].category",
+    "summary.unresolved_prerequisites[].status",
+    "summary.decision[]"
+  ],
+  "private_record": {
+    "local_artifact_locations": ["<synthetic-private-path-a>", "<synthetic-private-path-b>"],
+    "service_identity": "<synthetic-service-a>",
+    "service_started_at": "<synthetic-time-a>",
+    "pin_evidence": [
+      {"item": "source", "private_pin_record": "<synthetic-record-a>", "private_observed_value": "<synthetic-value-a>", "outcome": "match"},
+      {"item": "tokenizer", "private_pin_record": "<synthetic-record-b>", "private_observed_value": "<synthetic-value-c>", "outcome": "mismatch"},
+      {"item": "model", "private_pin_record": "<synthetic-record-c>", "private_observed_value": null, "outcome": "unknown"}
+    ]
+  },
+  "summary": {
+    "capability_categories": {
+      "inventory_cases": [
+        {
+          "name": "x86_64",
+          "provisional_target": "x86_64",
+          "provisional_status": "investigate",
+          "capabilities": [
+            "linux supported",
+            "4 of 8 logical CPUs allowed; shared features avx2 and sse4_2",
+            "visible quota 3/2 cores; effective CPU quota unknown",
+            "8 MiB total and 4 MiB available in synthetic inventory; effective available memory unknown",
+            "PCI and DRM GPU views unknown; backend not checked"
+          ]
+        },
+        {
+          "name": "aarch64",
+          "provisional_target": "aarch64",
+          "provisional_status": "research",
+          "capabilities": [
+            "linux supported",
+            "4 CPUs allowed; shared features asimd and neon",
+            "total, available, visible-limit, and effective memory unknown",
+            "one Intel PCI view and one Intel DRM view; overlapping views, backend not checked"
+          ]
+        }
+      ]
+    },
+    "pin_comparisons": [
+      {"item": "source", "outcome": "match"},
+      {"item": "tokenizer", "outcome": "mismatch"},
+      {"item": "model", "outcome": "unknown"}
+    ],
+    "unresolved_prerequisites": [
+      {"case": "x86_64", "category": "memory budget", "status": "unknown"},
+      {"case": "x86_64", "category": "upstream target support, build flags, pinned source, and toolchain", "status": "unknown"},
+      {"case": "aarch64", "category": "memory budget", "status": "unknown"},
+      {"case": "aarch64", "category": "accelerator placement", "status": "unknown"},
+      {"case": "aarch64", "category": "upstream target support, offline operation, strict model matching, and overlong-request behavior", "status": "unknown"},
+      {"case": "both", "category": "tokenizer pin discrepancy", "status": "mismatch"},
+      {"case": "both", "category": "model pin evidence", "status": "unknown"}
+    ],
+    "decision": [
+      "x86_64: provisional native target to investigate; hold the 8K decision because effective available memory is unknown, and leave target support and build flags unknown until independently verified.",
+      "aarch64: provisional native target to research; hold the 8K decision because memory and accelerator placement evidence are missing, and independently verify the listed upstream and service prerequisites.",
+      "Both cases: do not treat unknown as a match; resolve the tokenizer mismatch and obtain missing model pin evidence before preparation."
+    ]
+  }
+}
+```
+
+The safe output records capability categories, pin comparison outcomes, and
+every unresolved prerequisite while excluding local paths, private pin values,
+service identity, and start marker. Changing any private placeholder values
+does not change the allowlisted summary. The first inventory's `x86_64` target
+is only a target to investigate; the second's `aarch64` target is only a target
+to research. Both retain their 8K hold. The mismatch and missing evidence
+remain explicit blocks after sanitization.

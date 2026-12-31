@@ -16,6 +16,83 @@ _INPUT = {'synthetic.coding': 'a', 'synthetic.reasoning': 'edges',
           'synthetic.retrieval': 'notes', 'synthetic.recall': 'stream',
           'synthetic.mock': 'bins', 'synthetic.raster': 'gray8', 'synthetic.audio': 'pcm16le'}
 
+_INVALID_LOOKUP = 'invalid synthetic lookup input'
+
+
+def _lookup_data(data, selector):
+    """Validate lookup fields before any answer or injected fault is produced."""
+    if selector == 'synthetic.recall':
+        keys, stream = data.get('keys'), data.get('stream')
+        if (type(keys) is not list or not keys
+                or any(type(key) is not str for key in keys)
+                or type(stream) is not list):
+            raise ValueError(_INVALID_LOOKUP)
+        latest = {}
+        for entry in stream:
+            if (type(entry) is not list or len(entry) != 2
+                    or type(entry[0]) is not str or type(entry[1]) is not int):
+                raise ValueError(_INVALID_LOOKUP)
+            latest[entry[0]] = entry[1]
+        if any(key not in latest for key in keys):
+            raise ValueError(_INVALID_LOOKUP)
+    elif selector == 'synthetic.retrieval':
+        topic, notes = data.get('topic'), data.get('notes')
+        if type(topic) is not str or type(notes) is not list:
+            raise ValueError(_INVALID_LOOKUP)
+        for note in notes:
+            if (type(note) is not dict or type(note.get('topic')) is not str
+                    or type(note.get('source')) is not str
+                    or type(note.get('value')) is not int
+                    or type(note.get('revision')) is not int
+                    or ('memo' in note and type(note['memo']) is not str)):
+                raise ValueError(_INVALID_LOOKUP)
+        matching = [note for note in notes if note['topic'] == topic]
+        if not matching:
+            raise ValueError(_INVALID_LOOKUP)
+        highest = max(note['revision'] for note in matching)
+        winners = {(note['source'], note['value']) for note in matching
+                   if note['revision'] == highest}
+        if len(winners) != 1:
+            raise ValueError(_INVALID_LOOKUP)
+
+
+_MEDIA_FAILURE = 'invalid synthetic media packet'
+
+
+def _decode_media(data, selector):
+    """Validate and decode the two synthetic byte packet formats."""
+    try:
+        if selector == 'synthetic.raster':
+            width, height = data['width'], data['height']
+            if (type(width) is not int or width <= 0
+                    or type(height) is not int or height <= 0):
+                raise ValueError
+            raw = b64decode(data['gray8'], validate=True)
+            if len(raw) != width * height:
+                raise ValueError
+            return raw
+        if selector == 'synthetic.audio':
+            sample_hz = data['sample_hz']
+            if type(sample_hz) is not int or sample_hz <= 0:
+                raise ValueError
+            raw = b64decode(data['pcm16le'], validate=True)
+            if len(raw) % 2:
+                raise ValueError
+            return raw
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(_MEDIA_FAILURE) from exc
+    raise ValueError(_MEDIA_FAILURE)
+
+
+def _unique_members(pairs):
+    """Build a JSON object only when its decoded member names are unique."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate JSON member')
+        result[key] = value
+    return result
+
 
 def _solve(selector, data):
     # This public script only uses the input packet. No oracle or reference calls.
@@ -33,19 +110,22 @@ def _solve(selector, data):
                     options.append((sum(cost[pair] for pair in pairs), path))
         return min(options)[1]
     if selector == 'synthetic.retrieval':
-        for note in sorted(data['notes'], key=lambda n: -n['revision']):
-            if note['topic'] == data['topic']:
-                return {'source': note['source'], 'value': note['value'], 'revision': note['revision']}
+        _lookup_data(data, selector)
+        note = max((note for note in data['notes'] if note['topic'] == data['topic']),
+                   key=lambda item: item['revision'])
+        return {'source': note['source'], 'value': note['value'], 'revision': note['revision']}
     if selector == 'synthetic.recall':
-        return [next(v for k, v in reversed(data['stream']) if k == key) for key in data['keys']]
+        _lookup_data(data, selector)
+        latest = {key: value for key, value in data['stream']}
+        return [latest[key] for key in data['keys']]
     if selector == 'synthetic.mock':
         return 'done'
     if selector == 'synthetic.raster':
-        raw = b64decode(data['gray8'])
+        raw = _decode_media(data, selector)
         return [[r, c] for r in range(data['height']) for c in range(data['width'])
                 if raw[r * data['width'] + c] > 199]
     if selector == 'synthetic.audio':
-        raw = b64decode(data['pcm16le'])
+        raw = _decode_media(data, selector)
         return [i // 2 for i in range(0, len(raw), 2)
                 if abs(int.from_bytes(raw[i:i + 2], 'little', signed=True)) > 999]
     raise ValueError('unrecognized synthetic packet')
@@ -53,7 +133,7 @@ def _solve(selector, data):
 
 def scripted(packet, start, *, faults=False):
     """One isolated invocation; explicit synthetic times in milliseconds, no clocks read."""
-    envelope = json.loads(packet)
+    envelope = json.loads(packet, object_pairs_hook=_unique_members)
     direct = 'tool' in envelope or 'arguments' in envelope
     if direct:
         selector = envelope.get('tool')
@@ -75,6 +155,11 @@ def scripted(packet, start, *, faults=False):
         if len(matches) != 1:
             raise ValueError('ambiguous synthetic input')
         selector = matches[0]
+    if selector in ('synthetic.recall', 'synthetic.retrieval'):
+        _lookup_data(data, selector)
+
+    if selector in ('synthetic.raster', 'synthetic.audio'):
+        _decode_media(data, selector)
     inject = faults and not direct
     duration = 1000 if direct else 2000
     actions = []
