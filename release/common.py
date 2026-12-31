@@ -115,18 +115,22 @@ def load(path, pin):
     return decode(data)
 
 
+def _write_all(stream, data):
+    remaining = memoryview(data) if isinstance(data, bytes) else data
+    while remaining:
+        count = stream.write(remaining)
+        if type(count) is not int or not 0 < count <= len(remaining):
+            raise OSError('invalid write count')
+        remaining = remaining[count:]
+    stream.flush()
+
+
 def save(path, value):
     data = encode(value) + b'\n'
     require(len(data) <= MAX_FILE_BYTES, 'unsafe file')
     p = private(path, write=True)
     with os.fdopen(os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600), 'wb') as f:
-        remaining = memoryview(data)
-        while remaining:
-            count = f.write(remaining)
-            if type(count) is not int or not 0 < count <= len(remaining):
-                raise OSError('invalid write count')
-            remaining = remaining[count:]
-        f.flush()
+        _write_all(f, data)
         os.fsync(f.fileno())
     directory_fd = os.open(p.parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
     try:
@@ -139,9 +143,28 @@ def save(path, value):
 def cli(main):
     os.umask(0o077)
     try:
-        print(encode(main()).decode())
+        result = main()
     except Hold as e:
         sys.exit('HOLD: ' + str(e))  # only fixed, non-sensitive messages
     except (ValueError, TypeError, AttributeError, KeyError, IndexError, OSError, OverflowError, RecursionError,
             sqlite3.Error, subprocess.SubprocessError):
         sys.exit('HOLD: invalid input, storage or tool failure')
+
+    # The operation may already have committed. Only advance within this reply.
+    try:
+        line = encode(result) + b'\n'
+        buffer = getattr(sys.stdout, 'buffer', None)
+        if buffer is None:  # Text-only redirection counts characters.
+            _write_all(sys.stdout, line.decode('utf-8'))
+        else:
+            _write_all(buffer, line)
+    except Exception:
+        # Python retries buffered stdout at shutdown, potentially printing a second error.
+        if sys.stdout is sys.__stdout__ and sys.stdout is not None:
+            try:
+                with open(os.devnull, 'wb') as sink:
+                    os.dup2(sink.fileno(), sys.stdout.fileno())
+            except (OSError, ValueError):
+                pass
+        raise SystemExit('HOLD: acknowledgement failed. Operation may have completed. '
+                         'Reconcile before retrying.') from None

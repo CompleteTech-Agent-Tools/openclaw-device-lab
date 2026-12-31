@@ -1,15 +1,105 @@
-"""Exercise private JSON export limits and fail-closed decoding."""
+"""Exercise CLI acknowledgements, private JSON exports and fail-closed decoding."""
 import contextlib
 import io
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import common
 import control
+
+
+class CliAcknowledgementTests(unittest.TestCase):
+    result = {'text': 'café 雪\n', 'head': 7}
+    line = '{"head":7,"text":"café 雪\\n"}\n'.encode('utf-8')
+    diagnostic = 'HOLD: acknowledgement failed. Operation may have completed. Reconcile before retrying.'
+
+    def invoke(self, output, *, failure=False):
+        main = Mock(return_value=self.result)
+        errors = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            if failure:
+                with self.assertRaises(SystemExit) as raised:
+                    common.cli(main)
+                self.assertEqual(raised.exception.code, self.diagnostic)
+            else:
+                common.cli(main)
+        main.assert_called_once_with()
+        self.assertEqual(errors.getvalue(), '')
+
+    def test_operation_hold_keeps_its_reason_without_touching_stdout(self):
+        main = Mock(side_effect=common.Hold('external fingerprint mismatch'))
+        output, errors = Mock(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            with self.assertRaises(SystemExit) as raised:
+                common.cli(main)
+        main.assert_called_once_with()
+        self.assertEqual(raised.exception.code, 'HOLD: external fingerprint mismatch')
+        self.assertEqual(output.mock_calls, [])
+        self.assertEqual(errors.getvalue(), '')
+
+    def test_encoding_failure_after_return_does_not_repeat_the_operation(self):
+        output = Mock()
+        with patch.object(common, 'encode', side_effect=ValueError('private result detail')):
+            self.invoke(output, failure=True)
+        self.assertEqual(output.mock_calls, [])
+
+    def test_complete_and_short_writes_flush_one_utf8_line(self):
+        for width in (len(self.line), len(self.line) - 1, 1):
+            with self.subTest(width=width):
+                output = Mock()
+                received = io.BytesIO()
+                output.buffer.write.side_effect = lambda data: received.write(data[:width])
+                self.invoke(output)
+                self.assertEqual(received.getvalue(), self.line)
+                writes = [call.buffer.write(self.line[i:]) for i in range(0, len(self.line), width)]
+                self.assertEqual(output.mock_calls, writes + [call.buffer.flush()])
+
+    def test_text_only_redirection_counts_characters(self):
+        output = io.StringIO()
+        write = output.write
+        with patch.object(output, 'write', lambda text: write(text[:1])), \
+                patch.object(output, 'flush', wraps=output.flush) as flush:
+            self.invoke(output)
+            flush.assert_called_once_with()
+        self.assertEqual(output.getvalue().encode('utf-8'), self.line)
+
+    def test_invalid_progress_and_write_errors_stop_without_another_reply(self):
+        for prefix in (0, 3, len(self.line) - 1):
+            remaining = self.line[prefix:]
+            for failure in (0, -1, None, True, 1.5, '1', len(remaining) + 1,
+                            BrokenPipeError('private pipe detail'), RuntimeError('private stream detail'),
+                            common.Hold('private output detail')):
+                with self.subTest(prefix=prefix, failure=failure):
+                    output = Mock()
+                    output.buffer.write.side_effect = [prefix, failure] if prefix else [failure]
+                    self.invoke(output, failure=True)
+                    writes = [call.buffer.write(self.line)] if prefix else []
+                    self.assertEqual(output.mock_calls, writes + [call.buffer.write(remaining)])
+
+    def test_flush_failure_does_not_repeat_the_operation_or_reply(self):
+        output = Mock()
+        output.buffer.write.return_value = len(self.line)
+        output.buffer.flush.side_effect = OSError('private flush detail')
+        self.invoke(output, failure=True)
+        self.assertEqual(output.mock_calls, [call.buffer.write(self.line), call.buffer.flush()])
+
+    def test_closed_pipe_reports_only_the_fixed_diagnostic_at_exit(self):
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            child = subprocess.run(
+                [sys.executable, '-BEs', '-c', 'import common; common.cli(lambda: {"head": 7})'],
+                cwd=Path(__file__).resolve().parent, stdout=write_fd, stderr=subprocess.PIPE, timeout=10)
+        finally:
+            os.close(write_fd)
+        self.assertEqual(child.returncode, 1)
+        self.assertEqual(child.stderr, (self.diagnostic + '\n').encode('ascii'))
 
 
 class PrivateExportTests(unittest.TestCase):
