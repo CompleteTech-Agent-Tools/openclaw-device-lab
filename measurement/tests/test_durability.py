@@ -465,6 +465,37 @@ class DurabilityTests(Synthetic):
         with self.assertRaises(IntegrityError):
             f.j.verify(expected_tip=f.last)
 
+    def test_external_pin_requires_plain_lowercase_sha256_without_side_effects(self):
+        f = self.new()
+        earlier = f.begin()
+        f.request()
+        current = f.last
+
+        class PermissiveString(str):
+            def __eq__(self, other):
+                return True
+
+        class PermissiveComparator:
+            def __eq__(self, other):
+                return True
+
+        rejected = (
+            PermissiveString('not a checkpoint'),
+            PermissiveComparator(),
+            '', 'a' * 63, 'a' * 65, 'g' * 64, current.upper(),
+            earlier,  # A well-formed pin for an earlier tip is still a mismatch.
+        )
+        byte_paths = (f.path / 'events.jsonl', f.path / 'tip.json')
+        for journal in (f.j, Journal(f.base, f.realm)):
+            snapshot = tuple(path.read_bytes() for path in byte_paths)
+            for pin in rejected:
+                with self.subTest(pin_type=type(pin).__name__, pin=repr(pin)[:70]):
+                    with self.assertRaises(IntegrityError):
+                        journal.verify(expected_tip=pin)
+                    self.assertEqual(tuple(path.read_bytes() for path in byte_paths), snapshot)
+            self.assertEqual(journal.verify(expected_tip=current), current)
+            self.assertEqual(tuple(path.read_bytes() for path in byte_paths), snapshot)
+
     def test_missing_or_corrupt_tip_cannot_reset(self):
         f = self.new()
         f.begin()
