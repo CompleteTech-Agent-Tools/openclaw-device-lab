@@ -185,12 +185,15 @@ class PairTests(unittest.TestCase):
         self.assertEqual(r, verify(p))
         self.assertNotIn(p['capability']['machine_sha256'], str(r))
 
-    def test_cpu_only_and_supported_cpu_fallback(self):
+    def test_same_backend_at_different_qualified_batches_remains_comparable(self):
         for requested, status in [('cpu', 'supported'), ('cuda', 'cpu_fallback')]:
             with self.subTest(requested=requested):
-                r = verify(fixture(requested=requested, accelerator=None, observed='cpu'))
+                p = fixture(requested=requested, accelerator=None, observed='cpu')
+                self.rebind(p, baseline_setting=('cpu', 1), candidate_setting=('cpu', 2))
+                r = verify(p)
                 self.assertEqual((r['decision'], r['support']['status'], r['support']['backend']),
                                  ('prefer_candidate', status, 'cpu'))
+                self.assertEqual(r['metrics']['candidate']['vu_per_min_ratio'], [60, 1])
 
     def test_qualified_profile_order_is_irrelevant_and_fallback_is_bound(self):
         p = fixture()
@@ -401,18 +404,44 @@ class PairTests(unittest.TestCase):
                 result = self.held(p, lane + '_benchmark_probe_capture_reuse')
                 self.assertNotIn(profile['probe_capture_sha256'], json.dumps(result))
 
-        # Sharing a qualified setting across both arms is allowed when their
-        # benchmark captures remain distinct.
-        p = fixture(requested='cpu', observed='cpu')
-        cpu_two = next(row for row in p['capability']['profiles']
-                       if (row['backend'], row['batch']) == ('cpu', 2))
-        p['baseline']['result']['capture_sha256'] = h('distinct baseline capture')
-        p['baseline']['result']['profile_sha256'] = digest(cpu_two)
-        p = self.rebind(p, baseline_setting=('cpu', 2), candidate_setting=('cpu', 2))
-        result = verify(p)
-        self.assertEqual((result['decision'], result['support']),
-                         ('prefer_candidate', {'status': 'supported', 'backend': 'cpu',
-                                               'reasons': ['requested_probe_match']}))
+    def test_faster_capture_of_same_observed_profile_holds_even_with_pins(self):
+        cases = [
+            ('cpu', 'cpu', 'match', 'supported', ['requested_probe_match']),
+            ('cuda', 'cuda', 'match', 'supported', ['requested_probe_match']),
+            ('cuda', 'cpu', 'missing', 'cpu_fallback', ['requested_probe_missing', 'cpu_probe_match']),
+        ]
+        for requested, observed, probe, status, reasons in cases:
+            for origin in ('dry_run', 'measured_here', 'measured_elsewhere'):
+                with self.subTest(requested=requested, observed=observed, origin=origin):
+                    realm = 'fixture' if origin == 'dry_run' else 'live'
+                    p = fixture(requested=requested, observed=observed, accel_probe=probe,
+                                realm=realm, origin=origin)
+                    setting = (observed, 2)
+                    self.rebind(p, baseline_setting=setting, candidate_setting=setting)
+                    base, candidate = p['baseline']['result'], p['candidate']['run']['result']
+                    self.assertNotEqual(base['capture_sha256'], candidate['capture_sha256'])
+                    self.assertLess(candidate['occupied_ns'], base['occupied_ns'])
+                    pins = None
+                    if realm == 'live':
+                        pins = MeasurementPins(origin, digest(p['baseline']), digest(p))
+                        p = json.loads(canonical(p))
+                        self.held(p, 'independent_pins_missing')
+                    result = self.held(p, 'same_observed_profile', pins=pins)
+                    self.assertEqual(result['support'], dict(status=status, backend=observed, reasons=reasons))
+                    self.assertEqual((result['action'], result['device_authority']), ('none', 'none'))
+
+    def test_capture_and_selection_failures_precede_same_observed_profile(self):
+        p = fixture()
+        self.rebind(p, baseline_setting=('cuda', 2), candidate_setting=('cuda', 2))
+        candidate = p['candidate']['run']['result']
+        candidate['capture_sha256'] = p['baseline']['result']['capture_sha256']
+        self.held(p, 'reused_benchmark_capture')
+        candidate['capture_sha256'] = p['capability']['profiles'][-1]['probe_capture_sha256']
+        self.held(p, 'candidate_benchmark_probe_capture_reuse')
+
+        p = fixture(requested='cuda', observed='cpu')
+        self.rebind(p, baseline_setting=('cpu', 2), candidate_setting=('cpu', 2))
+        self.held(p, 'candidate_observed_profile_mismatch')
 
     def test_incumbent_probe_and_contract_batch_are_qualified(self):
         for mutation in ('absent_answer', 'absent_capture', 'incompatible', 'above_batch_limit'):
