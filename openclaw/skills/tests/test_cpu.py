@@ -10,6 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import tracemalloc
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -178,6 +179,95 @@ class CounterfactualTests(unittest.TestCase):
     def test_no_grade_for_unreconciled_span(self):
         for ns, error, latency in [(1000, 1000, 1), (1000, 1, 30)]:
             with self.assertRaises(core.Invalid): self.metrics(ns, error=error, latency=latency)
+
+
+class ClockResolutionTests(unittest.TestCase):
+    def synthetic_baseline(self, resolution, occupied):
+        """Build reconciled scan evidence with fixed costs and synthetic clock data."""
+        clock = SimpleNamespace(resolution=resolution, implementation='synthetic-clock')
+        with patch.object(wire.time, 'get_clock_info', return_value=clock):
+            task = wire.prepare()
+        c = task.context
+        start = 1_000
+        phases = {'preparation': 5, 'validation': 5, 'control_entry': 5,
+                  'build': 5, 'inference': len(c['cases']), 'grading': 5,
+                  'restoration': 5, 'bookkeeping': occupied - 30 - len(c['cases'])}
+        samples = [{'input_sha256': case['input_sha256'],
+                    'answer_sha256': case['expected_sha256'], 'latency_ns': 1}
+                   for case in c['cases']]
+        result = {'samples': samples, 'phases_ns': phases, 'occupied_ns': occupied,
+                  'time_error_ns': wire.error_ns(c, occupied), 'peak_bytes': 1024,
+                  'signal': {'document_splits': nn.DOCUMENTS * len(c['cases']),
+                             'documents_examined': nn.DOCUMENTS * len(c['cases']),
+                             'nonzero_matches': task.nonzero,
+                             'possible_pairs': nn.DOCUMENTS * len(c['cases'])}}
+        grade = wire.grade(c, result)
+        control = wire.expected_control(c)
+        binding = wire.binding(c, 'scan', None)
+        record = {'kind': 'baseline', 'context': c,
+                  'before': {'utc': '2024-01-01T00:00:00.000000Z',
+                             'monotonic_ns': start, 'bound_at_ns': start + 5,
+                             'binding': binding, 'binding_sha256': core.digest(binding)},
+                  'after': {'utc': '2024-01-01T00:00:01.000000Z',
+                            'monotonic_ns': start + occupied, 'origin': 'measured_here',
+                            'outcome': 'completed', 'result': result},
+                  'grading': grade, 'decision': wire.BASE_DECISION, 'action': 'local_scan',
+                  'authority': 'none', 'restoration': {'status': 'match',
+                      'entry_sha256': control, 'readback_sha256': control},
+                  'confirmation': 'not_verified', 'next_decision': 'stop_or_choose_one',
+                  'evidence': wire.EVIDENCE, 'cleanup': 'released_no_persistence',
+                  'persistence': 'none', 'confirmed_frontier': [], 'baseline_grade': None}
+        return task, record
+
+    def test_declared_clock_resolution_uncertainty_boundaries_and_admission(self):
+        # 2.2 ns rounds upward to a 3 ns tick, so the two-tick floor is 6 ns.
+        task, baseline = self.synthetic_baseline(2.2e-9, 101)
+        c = task.context
+        self.assertEqual(c['environment']['tick_ns'], 3)
+        self.assertEqual(wire.error_ns(c, 100), 6)  # floor dominates ceil(100 / 20)
+        self.assertEqual(wire.error_ns(c, 119), 6)  # immediately below the multiple
+        self.assertEqual(wire.error_ns(c, 120), 6)  # exact multiple of twenty
+        self.assertEqual(wire.error_ns(c, 121), 7)  # immediately above the multiple
+        self.assertEqual(wire.error_ns(c, 140), 7)  # five percent dominates the floor
+        self.assertEqual(wire.error_ns(c, 141), 8)
+        # Independent exact rate endpoints: correct positive cases divided by span +/- error.
+        positives = sum(case['positive'] for case in c['cases'])
+        self.assertEqual(Fraction(*core.vu_rate(positives, 101 - 6)),
+                         Fraction(positives * 60_000_000_000, 95))
+        self.assertEqual(Fraction(*core.vu_rate(positives, 101 + 6)),
+                         Fraction(positives * 60_000_000_000, 107))
+        self.assertEqual(wire.validate_baseline(baseline, task), baseline['grading'])
+
+        # A sealed, internally regraded baseline with rounded-down error is refused
+        # before any candidate is constructed.
+        rounded_down = copy.deepcopy(baseline)
+        rounded_down['after']['result']['time_error_ns'] = 5
+        rounded_down['grading'] = wire.grade(c, rounded_down['after']['result'])
+        state = bench.initial_state()
+        clock = SimpleNamespace(resolution=2.2e-9, implementation='synthetic-clock')
+        with patch.object(wire.time, 'get_clock_info', return_value=clock), \
+             patch.object(nn.Cached, '__init__', side_effect=AssertionError('candidate constructed')):
+            with self.assertRaises(core.Invalid):
+                bench.experiment('cached', BytesIO(wire.seal(rounded_down)), state)
+        self.assertEqual(state['action'], 'none')
+        self.assertEqual(state['restoration']['status'], 'not_activated')
+
+    def test_resolution_mismatch_and_uncertainty_consuming_span_are_refused(self):
+        task, baseline = self.synthetic_baseline(1e-9, 101)
+        other, _ = self.synthetic_baseline(2e-9, 101)
+        self.assertNotEqual(task.context['environment']['tick_ns'],
+                            other.context['environment']['tick_ns'])
+        with self.assertRaises(core.Invalid):
+            wire.validate_baseline(baseline, other)
+
+        clock = SimpleNamespace(resolution=50e-9, implementation='synthetic-clock')
+        with patch.object(wire.time, 'get_clock_info', return_value=clock):
+            tiny_task = wire.prepare()
+        self.assertEqual(wire.error_ns(tiny_task.context, 100), 100)
+        tiny_result = {'occupied_ns': 100, 'time_error_ns': 100, 'peak_bytes': 1024,
+                       'samples': [], 'phases_ns': {}, 'signal': {}}
+        with self.assertRaises(core.Invalid):
+            wire.grade(tiny_task.context, tiny_result)
 
 
 class ProtocolTests(unittest.TestCase):
