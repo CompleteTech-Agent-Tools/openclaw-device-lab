@@ -90,6 +90,7 @@ def experiment(plan, stream, state):
         state['restoration'] = {'status': 'unknown', 'entry_sha256': entry, 'readback_sha256': None}
         phases['control_entry'] = clock() - t
         try:
+            limits_since(start)
             state['action'] = 'local_' + plan
             t = clock()
             control.active = PLANS[plan](task.docs)  # build/cache/index is inside the span and peak
