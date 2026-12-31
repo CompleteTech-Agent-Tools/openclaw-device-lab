@@ -87,12 +87,10 @@ def experiment(plan, stream, state):
         incumbent = control.active
         entry = control.readback(task)
         require(entry == expected_control(c), 'entry_probe_failed')
-        # Entry verification itself can consume the remaining budget. Refuse
-        # before recording an active treatment or invoking its constructor.
-        limits_since(start)
         state['restoration'] = {'status': 'unknown', 'entry_sha256': entry, 'readback_sha256': None}
         phases['control_entry'] = clock() - t
         try:
+            limits_since(start)
             state['action'] = 'local_' + plan
             t = clock()
             control.active = PLANS[plan](task.docs)  # build/cache/index is inside the span and peak
