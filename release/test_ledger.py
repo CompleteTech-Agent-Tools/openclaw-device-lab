@@ -8,7 +8,9 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 
 from common import Hold, decode, encode, fields, load, save, sha
 from ledger import journal, number
@@ -221,6 +223,92 @@ class LedgerTests(unittest.TestCase):
                                          'insert-native-first')
                     else:
                         self.assertNotIn('insert-reserve-failed', log.refs)
+
+    def check_commit_failure(self, op, *, lose_ack):
+        allocation = number(4)
+        reservation = request('commit')
+        if op == 'reserve':
+            payload = reservation
+            value = reservation | {'id': allocation}
+        else:
+            self.assertEqual(self.append('reserve', reservation), allocation)
+            value = outcome('commit')
+            payload = dict(id=allocation, value=value)
+
+        query = 'SELECT seq,op,ref,body,previous,hash FROM events ORDER BY seq'
+        previous = self.head
+        with journal(self.db, head=previous) as log:
+            rows = log.db.execute(query).fetchall()
+            index = log.index()
+            records = log.records
+            log.compare(self.data, self.pin)
+
+        # Keep both checkpoints outside the failed writer. Derive the second
+        # from the fixture before submitting anything, never from recovery reads.
+        seq = len(rows) + 1
+        candidate = sha(encode([seq, op, 4, value, previous]))
+        event = (seq, op, 4, encode(value).decode(), previous, candidate)
+
+        class FailingCommit(sqlite3.Connection):
+            def commit(self):
+                if lose_ack:
+                    super().commit()
+                raise sqlite3.OperationalError('injected commit failure')
+
+        connect = partial(sqlite3.connect, factory=FailingCommit)
+        with patch('ledger.sqlite3.connect', connect):
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'injected commit failure'):
+                with journal(self.db, head=previous, write=True) as log:
+                    self.assertEqual(log.append(op, payload), allocation)
+                    self.assertTrue(log.db.in_transaction)
+                    self.assertEqual((log.seq, log.head), (seq, candidate))
+                    self.assertEqual(log.db.execute(query).fetchall(), rows + [event])
+
+        if lose_ack:
+            current, stale = candidate, previous
+            rows.append(event)
+            if op == 'reserve':
+                records[allocation] = value | {'_reserved_kind': 'turn'}
+                index['entries'].append(dict(position=4, kind='turn', state='reserved', prompt='unknown'))
+            else:
+                records[allocation].update(value)
+                index['entries'][-1].update(state='completed', prompt='recorded')
+        else:
+            current, stale = previous, candidate
+
+        # Reconcile without resubmitting the uncertain operation.
+        for write in (False, True):
+            with self.assertRaisesRegex(Hold, 'stale'):
+                with journal(self.db, head=stale, write=write):
+                    self.fail('stale checkpoint admitted')
+        with journal(self.db, head=current) as log:
+            self.assertEqual(log.db.execute(query).fetchall(), rows)
+            self.assertEqual((log.seq, log.head), (len(rows), current))
+            log.compare(load(self.root / 'projection', self.pin), self.pin)
+            self.assertEqual(log.imported, self.data)
+            self.assertEqual(log.index(), index)
+            self.assertEqual(log.records, records)
+            self.assertEqual(log.refs, {r['privateReference'] for r in records.values()})
+            self.assertEqual(log.seen, {r['native']['runId'] for r in records.values() if 'native' in r})
+
+        with journal(self.db, head=current, write=True) as log:
+            self.assertEqual(log.append('reserve', request('next')), number(len(records) + 1))
+            next_head = log.head
+        with journal(self.db, head=next_head) as log:
+            self.assertEqual(log.seq, len(rows) + 1)
+            self.assertEqual(log.db.execute(query).fetchall()[:-1], rows)
+
+    def test_reservation_rolls_back_before_commit(self):
+        self.check_commit_failure('reserve', lose_ack=False)
+
+    def test_outcome_rolls_back_before_commit(self):
+        self.check_commit_failure('outcome', lose_ack=False)
+
+    def test_reservation_survives_lost_commit_acknowledgement(self):
+        self.check_commit_failure('reserve', lose_ack=True)
+
+    def test_outcome_survives_lost_commit_acknowledgement(self):
+        self.check_commit_failure('outcome', lose_ack=True)
 
     def test_two_independent_connections_race_one_stale_then_retry(self):
         start = threading.Barrier(2)
