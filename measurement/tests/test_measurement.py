@@ -11,6 +11,96 @@ from .support import Synthetic, context, decision, empty, grade, h, treatment
 
 
 class ContractTests(Synthetic):
+    def test_p15_nested_collection_and_scalar_boundaries(self):
+        f = self.new()
+
+        def sized_map(size, prefix, value):
+            return {f'{prefix}{index}': value(index) for index in range(size)}
+
+        # Each collection gets its own minimum and maximum. Keep the event well
+        # below MAX_EVENT so failures identify the collection rule.
+        for size in (1, 128):
+            data = context()
+            data['seeds'] = sized_map(size, 's', lambda index: index)
+            data['inputs'] = sized_map(size, 'i', lambda index: h(f'input-{index}'))
+            data['requested'] = {'profile': 'p', 'parameters':
+                                 sized_map(size, 'p', lambda index: index)}
+            validate(f.event('before', data))
+        for field, value in (
+                ('seeds', {}), ('seeds', sized_map(129, 's', lambda index: index)),
+                ('inputs', {}), ('inputs', sized_map(129, 'i', lambda index: h(f'i-{index}'))),
+                ('requested', {'profile': 'p', 'parameters': {}}),
+                ('requested', {'profile': 'p', 'parameters':
+                               sized_map(129, 'p', lambda index: index)})):
+            data = context()
+            data[field] = value
+            with self.subTest(field=field, size=len(value) if field != 'requested'
+                              else len(value['parameters'])), self.assertRaises(Invalid):
+                validate(f.event('before', data))
+
+        # Decision lineage is intentionally different: an empty digest list is
+        # valid, as is the 128 item ceiling.
+        for count in (0, 128):
+            validate(f.event('decision', decision('measure_once', *([h(f'd-{i}')
+                                                                     for i in range(count)]))))
+        with self.assertRaises(Invalid):
+            validate(f.event('decision', decision('measure_once', *([h(f'd-{i}')
+                                                                     for i in range(129)]))))
+
+        # IDs accept 128 characters and reject 129. A setting may be either an
+        # integer in the signed 64-bit range or an ID string.
+        data = context()
+        data['request_id'] = 'r' * 128
+        data['requested'] = {'profile': 'p' * 128,
+                             'parameters': {'low': -(2**63), 'high': 2**63 - 1,
+                                            'numeric_text': '123'}}
+        validate(f.event('before', data, event_id='e' * 128,
+                         measurement_id='m' * 128, producer='p' * 128,
+                         clock_id='c' * 128))
+        for data_change, event_change in (
+                ({'request_id': 'r' * 129}, {}),
+                ({'requested': {'profile': 'p' * 129, 'parameters': {'x': 1}}}, {}),
+                ({'requested': {'profile': 'p', 'parameters': {'x': -(2**63) - 1}}}, {}),
+                ({'requested': {'profile': 'p', 'parameters': {'x': 2**63}}}, {}),
+                ({}, {'event_id': 'e' * 129}),):
+            invalid_data = {**context(), **data_change}
+            with self.assertRaises(Invalid):
+                validate(f.event('before', invalid_data, **event_change))
+
+        f.begin()
+        original_head, original_records = f.j.verify(), f.j.records()
+        invalid = f.event('decision', decision('measure_once', *([h(f'x-{i}')
+                                                                   for i in range(129)])),
+                          event_id='too-many-inputs')
+        with self.assertRaises(Invalid):
+            f.j.append(invalid)
+        self.assertEqual(f.j.verify(), original_head)
+        self.assertEqual(f.j.records(), original_records)
+
+        private_keys = {'private-seed-key', 'private-input-key', 'private-setting-key'}
+        private_values = {h('private-input-value'), 'private-setting-value'}
+        accepted = f.event('decision', decision('measure_once', *([h(f'ok-{i}')
+                                                                   for i in range(128)])),
+                           event_id='valid-boundary-decision')
+        f.j.append(accepted)
+        reopened = Journal(f.base, f.realm)
+        self.assertEqual(reopened.verify(), f.j.verify())
+        self.assertEqual(len(reopened.records()), len(original_records) + 1)
+
+        # A normal event carrying distinct private map content is excluded from
+        # the sanitized view, including the map keys and arbitrary setting text.
+        private_before = context()
+        private_before['seeds'] = {'private-seed-key': 1}
+        private_before['inputs'] = {'private-input-key': h('private-input-value')}
+        private_before['requested'] = {'profile': 'private-profile',
+                                       'parameters': {'private-setting-key':
+                                                      'private-setting-value'}}
+        g = self.new()
+        g.begin(**private_before)
+        projected = g.j.project().decode('ascii')
+        for private in private_keys | private_values | {'private-profile'}:
+            self.assertNotIn(private, projected)
+
     def test_closed_schema_and_pre_release_build(self):
         f = self.new()
         before = f.event('before', context())
@@ -92,6 +182,92 @@ class ContractTests(Synthetic):
         with self.assertRaises(Invalid):
             f.send('after', empty(), measurement_id='other')
         self.assertEqual(f.j.verify(), f.last)
+
+    def test_interleaved_attempts_keep_global_and_causal_predecessors_separate(self):
+        f = self.new('live')
+        clocks = {'a': 'synthetic-clock-a', 'b': 'synthetic-clock-b'}
+        previous, ticks, ids = {'a': None, 'b': None}, {'a': 0, 'b': 0}, {'a': 0, 'b': 0}
+        receipts = {}
+
+        def snapshot():
+            records = f.j.records()
+            histories = {
+                which: tuple(record for record in records
+                             if record['event']['measurement_id'] == f'm-{which}')
+                for which in ('a', 'b')
+            }
+            return f.j.verify(), records, histories
+
+        def append(which, kind, data):
+            ticks[which] += 1
+            ids[which] += 1
+            event = f.event(kind, data, event_id=f'{which}-{ids[which]}',
+                            measurement_id=f'm-{which}', cause=previous[which],
+                            clock_id=clocks[which], monotonic_ns=ticks[which] * 1_000_000_000)
+            result = f.j.append(event)
+            previous[which] = result
+            receipts[event['event_id']] = result
+            return event, result
+
+        contexts = {
+            'a': {**context(), 'request_id': 'request-a', 'device_group': 'group-a'},
+            'b': {**context(), 'request_id': 'request-b', 'device_group': 'group-b'},
+        }
+        first_a, a_before = append('a', 'before', contexts['a'])
+        _, b_before = append('b', 'before', contexts['b'])
+
+        before_rejection = snapshot()
+        with self.assertRaises(Invalid):
+            f.j.append(f.event('decision', decision('measure_once'), event_id='a-wrong-cause',
+                               measurement_id='m-a', cause=b_before, clock_id=clocks['a'],
+                               monotonic_ns=2_000_000_000))
+        self.assertEqual(snapshot(), before_rejection)
+        event_a, _ = append('a', 'decision', decision('measure_once', a_before))
+        event_b, _ = append('b', 'decision', decision('measure_once', b_before))
+        self.assertEqual((event_a['cause'], event_b['cause']), (a_before, b_before))
+
+        stale = f.event('authority', {'status': 'granted', 'proof': h('grant')},
+                        event_id='a-stale', measurement_id='m-a', cause=a_before,
+                        clock_id=clocks['a'], monotonic_ns=3_000_000_000)
+        before_rejection = snapshot()
+        with self.assertRaises(Invalid):
+            f.j.append(stale)
+        self.assertEqual(snapshot(), before_rejection)
+
+        # An exact retry still returns the original receipt after unrelated appends.
+        retry_receipt = f.j.append(first_a)
+        self.assertEqual(retry_receipt, a_before)
+        receipts[first_a['event_id']] = retry_receipt
+        self.assertEqual(f.j.verify(), before_rejection[0])
+
+        append('a', 'authority', {'status': 'granted', 'proof': h('grant')})
+        append('b', 'authority', {'status': 'granted', 'proof': h('grant')})
+        for which, target, fence in (('a', 'target-a', 1), ('b', 'target-b', 2)):
+            append(which, 'lease', {'lease_id': f'lease-{which}', 'target_id': target,
+                                    'boot_id': f'boot-{which}', 'fence': fence,
+                                    'proof': h('lease')})
+        for which in ('a', 'b'):
+            append(which, 'snapshot', {'entry': h('entry'), 'armed': h('armed')})
+            append(which, 'action', {'job_id': f'job-{which}', 'binding': h('binding'),
+                                     'resolved': treatment()})
+        for which in ('b', 'a'):
+            append(which, 'after', f.result())
+            append(which, 'restoration', {'status': 'match', 'readback': h('entry'),
+                                          'proof': h('restore')})
+            append(which, 'next_decision', decision('stop'))
+
+        reopened = Journal(f.base, f.realm)
+        records = reopened.records()
+        self.assertEqual([r['event']['measurement_id'] for r in records[:2]], ['m-a', 'm-b'])
+        self.assertEqual([r['previous'] for r in records[1:]], [r['digest'] for r in records[:-1]])
+        self.assertEqual({r['event']['event_id']: r['digest'] for r in records}, receipts)
+        for which in ('a', 'b'):
+            own = [r for r in records if r['event']['measurement_id'] == f'm-{which}']
+            self.assertEqual([r['event']['cause'] for r in own[1:]],
+                             [r['digest'] for r in own[:-1]])
+        projection = json.loads(reopened.project())['history']
+        self.assertEqual([row['ordinal'] for row in projection], [1, 2])
+        self.assertEqual([row['attempt_ns'] for row in projection], [6_000_000_000, 6_000_000_000])
 
     def test_no_run_and_denial_have_no_numbers(self):
         for status, outcome in (('denied', 'denied'), ('missing', 'no_run'), (None, 'no_run')):

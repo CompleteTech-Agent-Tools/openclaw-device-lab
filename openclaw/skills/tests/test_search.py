@@ -338,6 +338,105 @@ class SearchTests(unittest.TestCase):
                 self.assertEqual(r['incumbent'], {'x': 1})
                 self.assertTrue(verify_report(r))
 
+    def test_coverage_unmatched_confirmation_pair_is_retired_and_replayable(self):
+        candidate_confirm = hashlib.sha256(b'unmatched-candidate-confirm').hexdigest()
+        incumbent_confirm = hashlib.sha256(b'unmatched-incumbent-confirm').hexdigest()
+        self.assertNotEqual(candidate_confirm, incumbent_confirm)
+
+        def measured(reuse=None):
+            calls = []
+
+            def run(config, split, seed, timeout):
+                x = config['x']
+                calls.append((x, split, seed))
+                digest = hashlib.sha256(f'{split}:{seed}'.encode()).hexdigest()
+                if split == 'confirm-1':
+                    digest = candidate_confirm if x == 1 else incumbent_confirm
+                elif split == 'dev' and x == 2 and reuse == ('dev', 'candidate') and seed == 17:
+                    digest = candidate_confirm
+                elif split == 'dev' and x == 2 and reuse == ('dev', 'incumbent') and seed == 17:
+                    digest = incumbent_confirm
+                elif split == 'confirm-2' and reuse == ('confirm', 'candidate') and x == 2:
+                    digest = candidate_confirm
+                elif split == 'confirm-2' and reuse == ('confirm', 'incumbent') and x == 0:
+                    digest = incumbent_confirm
+                return dict(elapsed_ns=80 if x else 100, correct=4, total=4,
+                            peak_bytes=100, effective=config, case_digest=digest,
+                            restored=True, details={})
+
+            return run, calls
+
+        first_calls = [
+            (0, 'baseline', 17),
+            (0, 'dev', 17), (1, 'dev', 17),
+            (1, 'dev', 29), (0, 'dev', 29),
+            (0, 'dev', 43), (1, 'dev', 43),
+            (1, 'confirm-1', 101), (0, 'confirm-1', 101),
+        ]
+        base, space = {'x': 0}, {'x': [0, 1, 2]}
+        for reuse in (('dev', 'candidate'), ('dev', 'incumbent'),
+                      ('confirm', 'candidate'), ('confirm', 'incumbent'), None):
+            with self.subTest(reuse=reuse):
+                run, calls = measured(reuse)
+                report = search(base, space, run, strategy='coverage',
+                                clock=Ticks(), max_trials=2)
+                first = report['trials'][0]
+                self.assertEqual(first['reason'], 'cohort_mismatch')
+                self.assertEqual(first['decision'], 'reject')
+                self.assertEqual(first['after'], base)
+                self.assertEqual(first['samples'][-2]['result']['total'],
+                                 first['samples'][-1]['result']['total'])
+                self.assertNotEqual(first['samples'][-2]['result']['case_digest'],
+                                    first['samples'][-1]['result']['case_digest'])
+                self.assertEqual(first['samples'][-2]['result']['elapsed_ns'], 80)
+                self.assertEqual(first['samples'][-1]['result']['elapsed_ns'], 100)
+                self.assertEqual(calls[:len(first_calls)], first_calls)
+
+                second = report['trials'][1]
+                if reuse is None:
+                    expected_suffix = [
+                        (0, 'dev', 17), (2, 'dev', 17),
+                        (2, 'dev', 29), (0, 'dev', 29),
+                        (0, 'dev', 43), (2, 'dev', 43),
+                        (2, 'confirm-2', 101), (0, 'confirm-2', 101),
+                    ]
+                    self.assertEqual(second['reason'], 'confirmed_gain')
+                    self.assertEqual(report['incumbent'], {'x': 2})
+                    self.assertEqual(calls, first_calls + expected_suffix)
+                elif reuse[0] == 'dev':
+                    self.assertEqual(second['reason'], 'confirmation_not_fresh')
+                    expected_suffix = [(0, 'dev', 17), (2, 'dev', 17)]
+                    self.assertEqual(calls, first_calls + expected_suffix)
+                    self.assertEqual(len(second['samples']), 2)
+                    self.assertEqual(report['incumbent'], base)
+                else:
+                    self.assertEqual(second['reason'], 'confirmation_not_fresh')
+                    expected_suffix = [
+                        (0, 'dev', 17), (2, 'dev', 17),
+                        (2, 'dev', 29), (0, 'dev', 29),
+                        (0, 'dev', 43), (2, 'dev', 43),
+                        (2, 'confirm-2', 101),
+                    ]
+                    if reuse[1] == 'incumbent':
+                        expected_suffix.append((0, 'confirm-2', 101))
+                    self.assertEqual(calls, first_calls + expected_suffix)
+                    self.assertEqual(len(second['samples']), 7 if reuse[1] == 'candidate' else 8)
+                    self.assertEqual(report['incumbent'], base)
+
+                self.assertEqual(report['coverage']['x']['candidate_count'], 2)
+                self.assertEqual(report['coverage']['x']['attempted'], [1, 2])
+                self.assertEqual(report['coverage']['x']['deferred'], [])
+                encoded = json.loads(json.dumps(report, sort_keys=True))
+                self.assertTrue(verify_report(encoded))
+                if reuse is None:
+                    continue
+                altered = copy.deepcopy(encoded)
+                altered['trials'][0]['reason'] = 'insufficient_gain'
+                self.assertFalse(verify_report(altered))
+                altered = copy.deepcopy(encoded)
+                altered['trials'][1]['samples'].append(copy.deepcopy(altered['trials'][1]['samples'][-1]))
+                self.assertFalse(verify_report(altered))
+
     def test_coverage_failed_confirmation_cannot_be_later_dev(self):
         seen_confirmation = False
         def measured(c, s, seed, timeout):

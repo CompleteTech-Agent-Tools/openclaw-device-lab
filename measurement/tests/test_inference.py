@@ -359,6 +359,60 @@ class PairTests(unittest.TestCase):
         self.rebind(p, candidate_setting=('cpu', 2))
         self.held(p, 'candidate_observed_profile_mismatch')
 
+    def test_probe_captures_are_setting_specific_and_not_benchmark_captures(self):
+        # A direct candidate profile cannot reuse evidence also claimed by a
+        # different setting, even when both readbacks match the known answer.
+        p = fixture()
+        cpu = next(row for row in p['capability']['profiles']
+                   if (row['backend'], row['batch']) == ('cpu', 2))
+        cuda = next(row for row in p['capability']['profiles']
+                    if (row['backend'], row['batch']) == ('cuda', 2))
+        cpu['probe_capture_sha256'] = cuda['probe_capture_sha256']
+        result = self.held(self.rebind(p, candidate_setting=('cuda', 2)),
+                           'candidate_profile_shared_probe_capture')
+        self.assertEqual(result['support'], {
+            'status': 'insufficient_evidence', 'backend': None,
+            'reasons': ['requested_shared_probe_capture', 'cpu_shared_probe_capture']})
+        self.assertNotIn(cuda['probe_capture_sha256'], json.dumps(result))
+
+        # The same independence check applies when the aliased setting is the
+        # incumbent's baseline qualification profile.
+        p = fixture(requested='cpu', observed='cpu')
+        incumbent = next(row for row in p['capability']['profiles']
+                         if (row['backend'], row['batch']) == ('cpu', 1))
+        other = next(row for row in p['capability']['profiles']
+                     if (row['backend'], row['batch']) == ('cuda', 2))
+        incumbent['probe_capture_sha256'] = other['probe_capture_sha256']
+        result = self.held(self.rebind(p, baseline_setting=('cpu', 1),
+                                       candidate_setting=('cpu', 2)),
+                           'baseline_profile_shared_probe_capture')
+        self.assertNotIn(other['probe_capture_sha256'], json.dumps(result))
+
+        # A run cannot claim the capture that qualified its observed profile.
+        for lane, setting in (('baseline', ('cpu', 1)), ('candidate', ('cuda', 2))):
+            with self.subTest(lane=lane):
+                p = fixture()
+                profile = next(row for row in p['capability']['profiles']
+                               if (row['backend'], row['batch']) == setting)
+                run = p['baseline'] if lane == 'baseline' else p['candidate']['run']
+                run['result']['capture_sha256'] = profile['probe_capture_sha256']
+                self.rebind(p, baseline_setting=('cpu', 1), candidate_setting=('cuda', 2))
+                result = self.held(p, lane + '_benchmark_probe_capture_reuse')
+                self.assertNotIn(profile['probe_capture_sha256'], json.dumps(result))
+
+        # Sharing a qualified setting across both arms is allowed when their
+        # benchmark captures remain distinct.
+        p = fixture(requested='cpu', observed='cpu')
+        cpu_two = next(row for row in p['capability']['profiles']
+                       if (row['backend'], row['batch']) == ('cpu', 2))
+        p['baseline']['result']['capture_sha256'] = h('distinct baseline capture')
+        p['baseline']['result']['profile_sha256'] = digest(cpu_two)
+        p = self.rebind(p, baseline_setting=('cpu', 2), candidate_setting=('cpu', 2))
+        result = verify(p)
+        self.assertEqual((result['decision'], result['support']),
+                         ('prefer_candidate', {'status': 'supported', 'backend': 'cpu',
+                                               'reasons': ['requested_probe_match']}))
+
     def test_incumbent_probe_and_contract_batch_are_qualified(self):
         for mutation in ('absent_answer', 'absent_capture', 'incompatible', 'above_batch_limit'):
             with self.subTest(mutation=mutation):

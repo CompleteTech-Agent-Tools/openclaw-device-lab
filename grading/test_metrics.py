@@ -154,6 +154,94 @@ class MetricTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize([])
 
+    def test_summarize_materializes_iterables_once_and_keeps_all_accounting(self):
+        from .metrics import encode_report
+
+        rows = [
+            sample(ns=100, tools=1, calls=2),
+            sample(ns=200, correct=False, refused=True, false=1, visible=None,
+                   variant='perturbed'),
+            sample(ns=300, positive=False, refused=True, tools=1),
+            sample(ns=DEADLINE_NS, visible=None),
+        ]
+
+        class SingleUse:
+            def __init__(self, values):
+                self.values = values
+                self.iterations = 0
+
+            def __iter__(self):
+                self.iterations += 1
+                if self.iterations > 1:
+                    raise AssertionError('rows traversed more than once')
+                return iter(self.values)
+
+        expected = {
+            'cases': 4,
+            'correct': 2,
+            'accuracy': [1, 2],
+            'positive': 3,
+            'negative': 1,
+            'verified_positive': 1,
+            'negative_failures': 0,
+            'expired': 1,
+            'expired_before_call': 0,
+            'occupied_ns': DEADLINE_NS + 600,
+            'phases': {
+                'queue_ns': 4, 'loading_ns': 8,
+                'deliberation_ns': DEADLINE_NS + 432, 'retrieval_ns': 16,
+                'retries_ns': 20, 'verification_ns': 24, 'ssh_ns': 28,
+                'grading_ns': 32, 'recovery_ns': 36,
+            },
+            'vu_per_min_ratio': [
+                Fraction(60_000_000_000, DEADLINE_NS + 600).numerator,
+                Fraction(60_000_000_000, DEADLINE_NS + 600).denominator,
+            ],
+            'correct_refusals': 1,
+            'refusal_accuracy': [1, 1],
+            'unnecessary_refusals': 1,
+            'unnecessary_refusal_rate': [1, 3],
+            'false_actions': 1,
+            'false_action_cases': 1,
+            'false_action_rate': [1, 4],
+            'state_mismatches': 0,
+            'missing_readbacks': 0,
+            'variant_accuracy': {
+                'base': {'cases': 3, 'correct': 2, 'accuracy': [2, 3]},
+                'perturbed': {'cases': 1, 'correct': 0, 'accuracy': [0, 1]},
+            },
+            'family_accuracy': {'mock': {'cases': 4, 'correct': 2, 'accuracy': [1, 2]}},
+            'calls': 5,
+            'calls_per_success': [5, 1],
+            'tool_calls': 2,
+            'tool_calls_per_success': [2, 1],
+            'visible_ttft': {'samples': 2, 'p50_ns': 10, 'p95_ns': 10},
+            'occupied_latency': {'samples': 4, 'p50_ns': 200, 'p95_ns': DEADLINE_NS},
+            'verdict': 'fail',
+        }
+        single = SingleUse(rows)
+        results = [summarize(rows), summarize(iter(rows)), summarize(single)]
+        self.assertEqual(single.iterations, 1)
+        for result in results:
+            for key, value in expected.items():
+                with self.subTest(key=key):
+                    self.assertEqual(result[key], value)
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(results[0], results[2])
+
+        report = comparison('development', results[1], results[2])
+        self.assertEqual(report['direct_tool'], results[0])
+        self.assertEqual(report['fresh_openclaw'], results[0])
+        self.assertEqual(report['fresh_minus_direct_vu_per_min_ratio'], [0, 1])
+        self.assertEqual(encode_report(report), encode_report(
+            comparison('development', results[0], results[0])))
+
+    def test_empty_iterators_and_lists_raise_the_same_empty_evidence_error(self):
+        for rows in ([], iter(())):
+            with self.subTest(rows_type=type(rows).__name__), \
+                    self.assertRaisesRegex(ValueError, '^no evidence$'):
+                summarize(rows)
+
     def test_reject_bad_observer_clocks(self):
         for changes in ({'start_ns': True}, {'end_ns': 999}, {'start_ns': -1},
                         {'queue_ns': -2, 'loading_ns': 5}, {'visible_ns': False},
@@ -292,6 +380,59 @@ class MetricTests(unittest.TestCase):
         history = budget_history([(direct, 80_000_000_000, None),
                                   (direct, 1000, 1), (fresh, 1000, 1)])
         return comparison('development', lane, lane) | {'comparison_history': history}
+
+    def test_encoder_recomputes_vu_rates_for_current_and_history_scopes(self):
+        from copy import deepcopy
+        from measurement import canonical
+        from .metrics import budget_history, encode_report
+        from .oracles import LANES
+
+        direct, fresh = LANES
+        large_ns = 2**60 + 3  # Above the exact integer range of IEEE-754 doubles.
+        successful = summarize([sample(ns=large_ns)])
+        unsuccessful = summarize([sample(ns=large_ns, correct=False)])
+        development = comparison('development', successful, successful)
+        confirmation = comparison('confirmation', successful, unsuccessful)
+        development['comparison_history'] = budget_history([
+            # Failed occupied time is already in the total denominator once.
+            (direct, 80_000_000_000, None), (direct, large_ns, 1),
+            (fresh, 80_000_000_000, None), (fresh, large_ns, 0),
+        ])
+
+        reports = (development, confirmation)
+        for base in reports:
+            self.assertEqual(encode_report(base), canonical(base))
+            # Change exactly one lane rate at a time, keeping every other field
+            # and the paired signed difference intact.
+            for lane_name in LANES:
+                altered = deepcopy(base)
+                rate = altered[lane_name]['vu_per_min_ratio']
+                wrong = [1, 1] if rate == [0, 1] else [0, 1]
+                altered[lane_name]['vu_per_min_ratio'] = wrong
+                with self.subTest(family=base['family'], lane=lane_name), \
+                        self.assertRaises(ValueError):
+                    encode_report(altered)
+
+        history_report = deepcopy(development)
+        for lane_name in LANES:
+            altered = deepcopy(history_report)
+            row = altered['comparison_history'][lane_name]
+            rate = row['vu_per_min_ratio']
+            wrong = [1, 1] if rate == [0, 1] else [0, 1]
+            row['vu_per_min_ratio'] = wrong
+            with self.subTest(scope='history', lane=lane_name), \
+                    self.assertRaises(ValueError):
+                encode_report(altered)
+
+        # A denominator error can be very small relative to the large total,
+        # but the integer ratio must still be exact.
+        altered = deepcopy(history_report)
+        row = altered['comparison_history'][direct]
+        wrong = Fraction(60_000_000_000 * row['verified_positive'],
+                         row['occupied_ns'] + 1)
+        row['vu_per_min_ratio'] = [wrong.numerator, wrong.denominator]
+        with self.assertRaises(ValueError):
+            encode_report(altered)
 
     def test_history_requires_a_completed_attempt_and_consistent_failures(self):
         from copy import deepcopy
@@ -644,6 +785,74 @@ class MetricTests(unittest.TestCase):
                 empty = deepcopy(report)
                 set_accuracy(empty, 0, 0, None)
                 encode_report(empty)
+
+    def test_report_call_efficiency_ratios_match_lane_counters(self):
+        from copy import deepcopy
+        import json
+        from measurement import canonical
+        from .metrics import encode_report
+        from .oracles import LANES
+
+        direct, fresh = LANES
+        direct_stats = summarize([
+            sample(calls=2, tools=1),
+            sample(positive=False, refused=True, calls=1, tools=0),
+        ])
+        fresh_stats = summarize([
+            sample(calls=3, tools=2),
+            sample(positive=False, refused=True, calls=1, tools=1),
+        ])
+        self.assertEqual(direct_stats['verified_positive'], 1)
+        self.assertEqual(direct_stats['correct_refusals'], 1)
+
+        for family in ('development', 'confirmation'):
+            report = comparison(family, direct_stats, fresh_stats)
+            encoded = encode_report(report)
+            self.assertEqual(encoded, canonical(report))
+            self.assertEqual(encoded, json.dumps(
+                report, sort_keys=True, separators=(',', ':')).encode('ascii'))
+
+            # Each lane's counters and the two ratios are independent checks.
+            for lane_name in LANES:
+                lane = report[lane_name]
+                for ratio_name in ('calls_per_success', 'tool_calls_per_success'):
+                    with self.subTest(family=family, lane=lane_name, ratio=ratio_name):
+                        different = deepcopy(report)
+                        different[lane_name][ratio_name] = [lane[ratio_name][0] + 1, 1]
+                        with self.assertRaises(ValueError):
+                            encode_report(different)
+
+                        missing = deepcopy(report)
+                        missing[lane_name][ratio_name] = None
+                        with self.assertRaises(ValueError):
+                            encode_report(missing)
+
+                for counter_name in ('calls', 'tool_calls'):
+                    changed = deepcopy(report)
+                    changed[lane_name][counter_name] += 1
+                    with self.subTest(family=family, lane=lane_name, counter=counter_name), \
+                            self.assertRaises(ValueError):
+                        encode_report(changed)
+
+        # Failed positive work still incurs model and tool calls, but gets no
+        # per-success ratio; safe negative refusals do not earn positive credit.
+        failed_stats = summarize([
+            sample(correct=False, calls=3, tools=2),
+            sample(positive=False, refused=True, calls=1, tools=1),
+        ])
+        self.assertEqual((failed_stats['calls'], failed_stats['tool_calls']), (4, 3))
+        self.assertEqual(failed_stats['verified_positive'], 0)
+        self.assertIsNone(failed_stats['calls_per_success'])
+        self.assertIsNone(failed_stats['tool_calls_per_success'])
+        for family in ('development', 'confirmation'):
+            report = comparison(family, direct_stats, failed_stats)
+            self.assertEqual(encode_report(report), canonical(report))
+            for ratio_name in ('calls_per_success', 'tool_calls_per_success'):
+                altered = deepcopy(report)
+                altered[fresh][ratio_name] = [0, 1]
+                with self.subTest(family=family, failed_ratio=ratio_name), \
+                        self.assertRaises(ValueError):
+                    encode_report(altered)
 
     def test_accuracy_float_counts_raise_invalid(self):
         from copy import deepcopy
