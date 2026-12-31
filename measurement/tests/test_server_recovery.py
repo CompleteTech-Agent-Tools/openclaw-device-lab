@@ -148,7 +148,7 @@ class ScriptedService:
             return 'deadline'
         return None
 
-    def request(self, *, interrupt=False, restart_during=False):
+    def request(self, *, interrupt=False, restart_during=False, change_during=None):
         reason = self.preflight()
         if reason:
             return {'status': 'hold', 'reason': reason}
@@ -157,6 +157,12 @@ class ScriptedService:
         restarted = False
         if restart_during and self.state is not None:
             self.state['start_generation'] += 1
+            restarted = True
+            self.original_lost = True
+        if change_during is not None and self.state is not None:
+            if change_during not in ('version', 'context'):
+                raise ValueError('unknown scripted state change')
+            self.state[change_during] = 'v2' if change_during == 'version' else 'ctx-b'
             restarted = True
             self.original_lost = True
         if interrupt:
@@ -496,6 +502,8 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertEqual(result['status'], 'held_completion_state')
         self.assertEqual(service.requests, 1)
         self.assertEqual(service.history, ['dispatch'])
+        self.assertEqual(service.state['start_generation'], 2)
+        self.assertFalse(service.operator_recheck())
         self.assertNotIn('promote', service.history)
 
     def test_restart_during_request_holds_with_stale_clean_completion(self):
@@ -508,9 +516,66 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertEqual(service.history, ['dispatch'])
         self.assertEqual(service.state['start_generation'], 2)
         self.assertFalse(service.operator_recheck())
-        self.assertEqual(result['status'], 'held_completion_state')
-        self.assertEqual(service.requests, 1)
-        self.assertEqual(service.history, ['dispatch'])
+
+    def test_version_and_context_changes_hold_all_completion_observations(self):
+        for field, changed in (('version', 'v2'), ('context', 'ctx-b')):
+            changed_completion = dict(ScriptedService.EXPECTED, **{field: changed})
+            observations = (
+                ('explicit clean', dict(ScriptedService.EXPECTED)),
+                ('accurate changed', changed_completion),
+                ('missing', None),
+            )
+            for label, completion in observations:
+                with self.subTest(field=field, observation=label):
+                    service = ScriptedService(
+                        completion_observation=completion,
+                        operator_observation=dict(ScriptedService.EXPECTED))
+                    result = service.request(change_during=field)
+                    self.assertEqual(result, {'status': 'held_completion_state'})
+                    self.assertEqual(service.state[field], changed)
+                    self.assertEqual(service.state['start_generation'], 1)
+                    self.assertEqual(service.state['model'], 'model-a')
+                    self.assertEqual(service.state['identity'], 'fixture-service')
+                    self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+                    self.assertFalse(service.operator_recheck())
+
+    def test_version_and_context_change_hold_both_capacity_positions(self):
+        for field, changed in (('version', 'v2'), ('context', 'ctx-b')):
+            for side in ('control', 'candidate'):
+                changed_completion = dict(ScriptedService.EXPECTED, **{field: changed})
+                observations = (
+                    ('explicit clean', dict(ScriptedService.EXPECTED)),
+                    ('accurate changed', changed_completion),
+                    ('missing', None),
+                )
+                for label, completion in observations:
+                    with self.subTest(field=field, side=side, observation=label):
+                        control = ScriptedService()
+                        candidate = ScriptedService(record=server_record(
+                            fixture_id='synthetic-candidate'))
+                        target = control if side == 'control' else candidate
+                        target.observations['completion'] = completion
+                        target.observations['operator'] = dict(ScriptedService.EXPECTED)
+                        target.request = lambda **kwargs: ScriptedService.request(
+                            target, change_during=field, **kwargs)
+                        choice = choose_baseline_only(control, candidate, 20_000_000_000)
+                        self.assertEqual(choice['decision'], 'hold')
+                        self.assertEqual(choice['paired_result'], None)
+                        self.assertEqual(
+                            choice['reason'],
+                            'control_request_held:held_completion_state'
+                            if side == 'control'
+                            else 'candidate_request_held:held_completion_state')
+                        self.assertEqual(target.state[field], changed)
+                        self.assertEqual(target.state['start_generation'], 1)
+                        self.assertEqual(target.state['model'], 'model-a')
+                        self.assertEqual(target.state['identity'], 'fixture-service')
+                        self.assertEqual((control.requests, candidate.requests),
+                                         (1, 0) if side == 'control' else (1, 1))
+                        self.assertEqual(control.history, ['dispatch'])
+                        self.assertEqual(candidate.history,
+                                         [] if side == 'control' else ['dispatch'])
+                        self.assertFalse(target.operator_recheck())
 
     def test_explicit_clean_completion_control_and_restart_fault_precedence(self):
         clean = ScriptedService(completion_observation=dict(ScriptedService.EXPECTED))
