@@ -2462,3 +2462,62 @@ class CanonicalEncodingTests(Synthetic):
         self.assertEqual(recovered, expected_receipt)
         self.assertEqual(cold.verify(), recovered)
         self.assertEqual(cold.records()[-1]['event']['kind'], 'decision')
+
+    def test_reopened_attempt_remembers_each_clock_and_rejects_regression_atomically(self):
+        f = self.new()
+        f.send('before', context(), clock_id='clock-a', monotonic_ns=900,
+               utc='2026-01-01T00:00:10.000000Z')
+        f.send('decision', decision('abstain', f.last), clock_id='clock-b',
+               monotonic_ns=40, utc='2025-12-31T23:59:00.000000Z')
+        # Opening a new Journal reconstructs per-attempt clock state from the log.
+        cold = Journal(f.base, 'fixture')
+        self.assertEqual(cold.verify(), f.last)
+        returned = f.event('after', empty(), clock_id='clock-a', monotonic_ns=899,
+                           utc='2025-01-01T00:00:00.000000Z')
+        log_path, tip_path = f.path / 'events.jsonl', f.path / 'tip.json'
+        before = (log_path.read_bytes(), tip_path.read_bytes())
+        with self.assertRaises(Invalid):
+            cold.append(returned)
+        self.assertEqual((log_path.read_bytes(), tip_path.read_bytes()), before)
+
+        # The rejected receipt did not consume its cause; equality and advancement
+        # on A are valid even though both exceed B's unrelated numeric range.
+        returned['monotonic_ns'] = 900
+        head = cold.append(returned)
+        self.assertEqual(cold.records()[-1]['event'], returned)
+        self.assertEqual(cold.verify(), head)
+
+        f2 = self.new()
+        f2.send('before', context(), clock_id='clock-a', monotonic_ns=900,
+                utc='2026-01-01T00:00:10.000000Z')
+        f2.send('decision', decision('abstain', f2.last), clock_id='clock-b',
+                monotonic_ns=40, utc='2025-12-31T23:59:00.000000Z')
+        advancing = f2.event('after', empty(), clock_id='clock-a', monotonic_ns=901,
+                             utc='2025-01-01T00:00:00.000000Z')
+        cold2 = Journal(f2.base, 'fixture')
+        advancing_head = cold2.append(advancing)
+        self.assertEqual(cold2.verify(), advancing_head)
+
+    def test_cold_replay_refuses_structurally_consistent_regressing_clock_without_repair(self):
+        f = self.new()
+        f.send('before', context(), clock_id='clock-a', monotonic_ns=900)
+        f.send('decision', decision('abstain', f.last), clock_id='clock-b',
+               monotonic_ns=40, utc='2025-12-31T23:59:00.000000Z')
+        event = f.event('after', empty(), clock_id='clock-a', monotonic_ns=899,
+                        utc='2025-01-01T00:00:00.000000Z')
+
+        # Forge only the chain envelope, as if this semantically invalid event
+        # had been durably written. Its JSON, sequence, hashes, size and tip agree.
+        tip = json.loads((f.path / 'tip.json').read_bytes())['body']
+        record = storage._record(tip, event)
+        line = canonical(record) + b'\n'
+        (f.path / 'events.jsonl').write_bytes(
+            (f.path / 'events.jsonl').read_bytes() + line)
+        storage._store_tip(f.path, storage._advance(tip, record, len(line)))
+
+        cold = Journal(f.base, 'fixture')
+        before = files(f.path)
+        for operation in (cold.verify, cold.records, cold.project, cold.recover):
+            with self.assertRaises(IntegrityError):
+                operation()
+            self.assertEqual(files(f.path), before)
