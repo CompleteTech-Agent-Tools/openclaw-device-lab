@@ -25,7 +25,9 @@ MAX_COUNTER = 2**64 - 1
 
 
 def _fields(value, fields):
-    require(type(value) is dict and value.keys() == fields, 'invalid_fields')
+    require(type(value) is dict and all(type(name) is str for name in value),
+            'invalid_fields')
+    require(value.keys() == fields, 'invalid_fields')
 
 
 def _counter(value, nullable=True):
@@ -35,7 +37,8 @@ def _counter(value, nullable=True):
 
 def _record(record):
     _fields(record, {'schema', 'fixture_id', 'placement', 'cold_start', 'steady_state'})
-    require(record['schema'] == SCHEMA, 'unsupported_schema')
+    require(type(record['schema']) is str and record['schema'] == SCHEMA,
+            'unsupported_schema')
     require(type(record['fixture_id']) is str and record['fixture_id'] in FIXTURES,
             'unexpected_fixture_id')
     place = record['placement']
