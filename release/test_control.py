@@ -416,8 +416,9 @@ class HistoricalOpenReservation(unittest.TestCase):
                 '--handoff', str(root), '--intent', str(root / 'intent.json'), '--pin', sha(b'intent'),
                 '--bindings', 'checks.json', '--bindings-pin', sha(b'checks')]
 
-        def run(head):
+        def run(head, database=db):
             argv[argv.index('--head') + 1] = head
+            argv[argv.index('--db') + 1] = str(database)
             with patch.object(sys, 'argv', argv), \
                     patch.object(evidence, 'load', side_effect=loaded), \
                     patch.object(evidence, 'Routes', return_value=type('RoutesFixture', (), {
@@ -463,6 +464,36 @@ class HistoricalOpenReservation(unittest.TestCase):
         with journal(db, head=reconciled_head) as log:
             self.assertEqual(log.head, reconciled_head)
             log.compare(data, pin)
+
+        # Build a second, internally consistent register and independent
+        # checkpoint for each legal earlier parent. The pinned handoff bytes,
+        # journal projection, and checkpoint all agree; only the intent's
+        # parentless claim disagrees with the current reservation.
+        original_hashes = copy.deepcopy(hashes)
+        original_intent_inputs = copy.deepcopy(intent['inputs'])
+        for index in (0, 1):
+            parented = copy.deepcopy(data)
+            parented['records'][-1]['parentOC'] = parented['records'][index]['id']
+            (root / 'register.json').unlink()
+            parented_pin = save(root / 'register.json', parented)
+            parented_db = root / f'ledger-parent-{index}.sqlite3'
+            with journal(parented_db, create=True) as log:
+                log.migrate(parented, parented_pin)
+                parented_head = log.head
+
+            parented_hashes = original_hashes | {'register.json': parented_pin}
+            files[str(root / 'register.json')] = parented
+            files[str(root / 'metadata-hashes.json')] = parented_hashes
+            intent['inputs'] = parented_hashes
+            with self.subTest(parent=parented['records'][index]['id']), self.assertRaises(Hold):
+                run(parented_head, parented_db)
+            with journal(parented_db, head=parented_head) as log:
+                self.assertEqual(log.head, parented_head)
+                log.compare(parented, parented_pin)
+
+        files[str(root / 'register.json')] = data
+        files[str(root / 'metadata-hashes.json')] = original_hashes
+        intent['inputs'] = original_intent_inputs
 
 
 class HistoricalBootstrap(unittest.TestCase):
@@ -517,6 +548,31 @@ class HistoricalBootstrap(unittest.TestCase):
     def test_actual_bootstrap_counts_exact_closure_and_accepts_ordering_equality(self):
         routes, data, intent = self.fixture()
         self.assertEqual(evidence.bootstrap(routes, data, intent), 2)
+
+    def test_parentless_intent_must_match_current_reservation_parent(self):
+        # Both parents are completed ledger records. The historical intent
+        # still declares a first write with no parent, so neither link may be
+        # silently accepted for the current writer.
+        for parent_index in (2, 3):
+            routes, data, intent = self.fixture()
+            turn = data['records'][-1]
+            turn['parentOC'] = data['records'][parent_index]['id']
+            with self.subTest(parent=turn['parentOC']), self.assertRaises(Hold):
+                evidence.bootstrap(routes, data, intent)
+
+    def test_rejects_non_null_intent_and_matching_reservation_parent(self):
+        routes, data, intent = self.fixture()
+        parent = data['records'][2]['id']
+        data['records'][-1]['parentOC'] = parent
+        intent['parent'] = parent
+        with self.assertRaises(Hold):
+            evidence.bootstrap(routes, data, intent)
+
+    def test_rejects_absent_current_reservation_parent(self):
+        routes, data, intent = self.fixture()
+        del data['records'][-1]['parentOC']
+        with self.assertRaises(Hold):
+            evidence.bootstrap(routes, data, intent)
 
     def test_rejects_missing_or_additional_prerequisite(self):
         for edit in ('missing', 'additional'):
