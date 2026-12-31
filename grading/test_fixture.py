@@ -29,6 +29,28 @@ class FixtureTests(unittest.TestCase):
     def events(self, kind):
         return [r for r in self.journal.records() if r['event']['kind'] == kind]
 
+    def _append_independent_intent(self, writer):
+        """Advance this journal through a valid, unrelated synthetic intent."""
+        template = next(r['event'] for r in writer.records()
+                        if r['event']['kind'] == 'before')
+        mid = 'synthetic.independent.intent'
+        context = dict(template['data'])
+        context.update(request_id=mid, session_id=mid, transaction_id=mid)
+        return writer.append({
+            'schema': template['schema'], 'event_id': mid + '.before', 'kind': 'before',
+            'measurement_id': mid, 'producer': template['producer'],
+            'data': context, 'cause': None, 'utc': '2000-01-01T00:00:00Z',
+            'clock_id': 'independent.simulated', 'monotonic_ns': 0,
+        })
+
+    def _drift(self, host):
+        writer = Journal(self.base, 'fixture')
+        drift_tip = self._append_independent_intent(writer)
+        writer.verify(expected_tip=drift_tip)
+        self.assertNotEqual(drift_tip, host._tip)
+        self.assertEqual(Journal(self.base, 'fixture').verify(), drift_tip)
+        return drift_tip
+
     def test_fault_proof_exact_aggregate(self):
         aggregate = exercise(self.journal)
         report = json.loads(aggregate)
@@ -205,6 +227,72 @@ class FixtureTests(unittest.TestCase):
         report = host.report()
         self.assertEqual(report, host.report())
         self.assertEqual(report, host.report())
+
+    def test_independent_journal_advance_blocks_prompt_and_keeps_confirmation_spent(self):
+        host = Fixture(self.journal, 'confirmation')
+        drift_tip = self._drift(host)
+        with self.assertRaises(IntegrityError):
+            host.prompt()
+        confirmation_starts = [r for r in self.events('before')
+                               if r['event']['measurement_id'].startswith('p18.confirmation.')]
+        self.assertEqual(len(confirmation_starts), 1)
+        self.assertEqual(len(self.events('grade')), 0)
+        self.assertEqual(Journal(self.base, 'fixture').verify(), drift_tip)
+        with self.assertRaises(PermissionError):
+            Fixture(Journal(self.base, 'fixture'), 'confirmation', run=9)
+
+    def test_independent_advance_before_closing_slot_does_not_grade_or_start_fresh(self):
+        host = Fixture(self.journal)
+        tick = 0
+        for _ in range(15):
+            tick = self._record_duration(host, tick, 1_000_000_000)
+        self._drift(host)
+        with self.assertRaises(IntegrityError):
+            self._record_duration(host, tick, 1_000_000_000)
+        self.assertEqual(len(self.events('grade')), 0)
+        development_starts = [r for r in self.events('before')
+                              if r['event']['measurement_id'].startswith('p18.dev.1.')]
+        self.assertEqual(len(development_starts), 1)
+        self.assertEqual(len(self.events('after')), 0)
+
+    def test_independent_advance_after_pair_blocks_report_without_stale_aggregate(self):
+        host = self._complete(1)
+        grades_before = len(self.events('grade'))
+        starts_before = len([r for r in self.events('before')
+                             if r['event']['measurement_id'].startswith('p18.dev.1.')])
+        self._drift(host)
+        with self.assertRaises(IntegrityError):
+            host.report()
+        self.assertEqual(len(self.events('grade')), grades_before)
+        self.assertEqual(len([r for r in self.events('before')
+                              if r['event']['measurement_id'].startswith('p18.dev.1.')]), starts_before)
+
+    def test_independent_advance_between_projection_and_final_pin_check(self):
+        from unittest.mock import patch
+
+        host = self._complete(1)
+        writer = Journal(self.base, 'fixture')
+        check_pair = host._check_pair
+        checked = False
+
+        def check_pair_then_advance(projection, records):
+            nonlocal checked
+            result = check_pair(projection, records)
+            checked = True
+            self._append_independent_intent(writer)
+            return result
+
+        with (patch.object(host, '_check_pair', side_effect=check_pair_then_advance),
+              patch.object(self.journal, 'verify', wraps=self.journal.verify) as verify):
+            with self.assertRaises(IntegrityError):
+                host.report()
+        verify.assert_called_once_with(expected_tip=host._tip)
+        self.assertTrue(checked)
+        self.assertNotEqual(Journal(self.base, 'fixture').verify(), host._tip)
+        self.assertEqual(len(self.events('grade')), 2)
+        development_starts = [r for r in self.events('before')
+                              if r['event']['measurement_id'].startswith('p18.dev.1.')]
+        self.assertEqual(len(development_starts), 2)
 
     def _run_with_setup_fault(self, field, *, reopen=False, budget_failure=False):
         """Substitute valid existing raw objects into synthetic setup receipts."""
