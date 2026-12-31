@@ -101,6 +101,27 @@ def error_ns(c, occupied):
     return max(2 * c['environment']['tick_ns'], (occupied + 19) // 20)
 
 
+def validate_timing(c, result, start_ns, end_ns):
+    """Validate measured timing structure without applying plan-specific quality gates."""
+    uint(start_ns); uint(end_ns, start_ns)
+    fields(result, 'samples occupied_ns time_error_ns peak_bytes phases_ns signal')
+    occupied = result['occupied_ns']
+    uint(occupied, 1, LIMITS['max_occupied_ns'])
+    require(end_ns - start_ns == occupied, 'invalid_span')
+    require(type(result['samples']) is list and len(result['samples']) == CASES, 'invalid_sample_count')
+    for row in result['samples']:
+        fields(row, 'input_sha256 answer_sha256 latency_ns')
+        hash_field(row['input_sha256']); hash_field(row['answer_sha256'])
+        uint(row['latency_ns'], 1, occupied)
+    phases = result['phases_ns']
+    fields(phases, ' '.join(PHASES))
+    for name, value in phases.items():
+        uint(value, 0 if name == 'bookkeeping' else 1, occupied)
+    require(sum(phases.values()) == occupied and
+            sum(row['latency_ns'] for row in result['samples']) == phases['inference'],
+            'unreconciled_phases')
+
+
 def grade(c, result):
     ref = {'cases': c['cases'], **c['limits']}
     metrics, issues = _grade(ref, result)
@@ -169,20 +190,14 @@ def validate_baseline(b, task):
     require(exact(b['restoration'], {'status': 'match', 'entry_sha256': control,
                                       'readback_sha256': control}), 'baseline_readback_mismatch')
     r = post['result']
-    fields(r, 'samples occupied_ns time_error_ns peak_bytes phases_ns signal')
-    ns = r['occupied_ns']; uint(ns, 1, LIMITS['max_occupied_ns']); uint(r['peak_bytes'], 1, LIMITS['max_peak_bytes'])
+    validate_timing(c, r, pre['monotonic_ns'], post['monotonic_ns'])
+    ns = r['occupied_ns']; uint(r['peak_bytes'], 1, LIMITS['max_peak_bytes'])
     uint(r['time_error_ns'], 0, ns - 1)
-    require(ns == post['monotonic_ns'] - pre['monotonic_ns'] and r['time_error_ns'] == error_ns(c, ns), 'invalid_span')
-    require(type(r['samples']) is list and len(r['samples']) == CASES, 'invalid_sample_count')
-    for row in r['samples']:
-        fields(row, 'input_sha256 answer_sha256 latency_ns')
-        hash_field(row['input_sha256']); hash_field(row['answer_sha256']); uint(row['latency_ns'], 1, ns)
-    p = r['phases_ns']; fields(p, ' '.join(PHASES))
-    for k, v in p.items(): uint(v, 0 if k == 'bookkeeping' else 1, ns)
-    require(sum(p.values()) == ns and sum(s['latency_ns'] for s in r['samples']) == p['inference'], 'unreconciled_phases')
+    require(r['time_error_ns'] == error_ns(c, ns), 'invalid_span')
     # The binding is recorded after all preparation and before control entry.
     # Validation straddles that point and bookkeeping is unassigned, so leave
     # both durations free to fall on either side when deriving conservative bounds.
+    p = r['phases_ns']
     earliest = p['preparation']
     latest = ns - sum(p[k] for k in ('control_entry', 'build', 'inference', 'grading', 'restoration'))
     bound_offset = pre['bound_at_ns'] - pre['monotonic_ns']
