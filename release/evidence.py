@@ -13,6 +13,18 @@ def identity(dest, ready, intent, turn, accepted):
             ready['scope'] == intent['scope'] == turn['scope'] and ready['emptyLocal'] is True and
             type(ready.get('remoteRefs')) is list and ready['remoteRefs'] == [])
     current, old, local = dest['current'], dest['preserved'], dest['local']
+    full_name = current.get('full_name') if type(current) is dict else None
+    organization = dest.get('organization') if type(dest) is dict else None
+    require(type(organization) is str and organization.isprintable() and organization.strip() and
+            organization == organization.strip() and '/' not in organization and
+            '\\' not in organization and not any(c in organization for c in '?#') and
+            organization not in ('.', '..'), 'invalid evidence')
+    require(type(full_name) is str and full_name.isprintable() and full_name == full_name.strip() and
+            '\\' not in full_name and not any(c in full_name for c in '?#'),
+            'invalid evidence')
+    components = full_name.split('/')
+    require(len(components) == 2 and all(part and part == part.strip() and
+            part not in ('.', '..') for part in components), 'invalid evidence')
     require(encode(current) == encode(ready['destination']) and
             all(type(value) is int and value > 0 for value in
                 (old['id'], ready['original'], current['id'])) and
@@ -21,7 +33,7 @@ def identity(dest, ready, intent, turn, accepted):
             old['private'] is True and old['verifiedByNameAndId'] is True)
     require(all(type(value) is int and value > 0 for value in (dest['orgID'], intent['owner'])) and
             dest['orgID'] == intent['owner'] and
-            current['full_name'].split('/')[0] == dest['organization'] and
+            components[0] == organization and
             type(current['id']) is int and current['verifiedByNameAndId'] is True and
             current['private'] is True and current['visibility'] == 'private' and
             current['permissions']['admin'] is True and current['default_branch'] == 'main')
