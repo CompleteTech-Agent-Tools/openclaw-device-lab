@@ -567,6 +567,120 @@ Before selecting a target, compare the bytes actually present on the local machi
 
 Select a native target only from capabilities verified for the exact local build and machine. Record the evidence source for each capability. Leave support, build flags, and tested revisions explicitly `unknown` unless local evidence establishes them. Do not infer support from a target name, a successful download, or another machine's result.
 
+### Check local help against the output pin
+
+Start with the output pin from the selected build record. Hash the exact
+local binary and compare it with that pin. Stop on a mismatch or missing
+pin. For an intended rebuild, independently verify the new build record
+and its output before using the new pin. Keep the old help with its original
+digest.
+
+In this synthetic example the operator has selected a rebuild of the earlier
+Nix output. Both binaries have the same output label, source revision and
+displayed version. Decode each `output_bytes_hex` and compare its SHA-256
+with the capture's digest and the selected `output_pin`. The old capture
+matches its own bytes, but its digest starts with `4905` and the rebuild's
+starts with `fcc6`. Compare all 64 digits in the record.
+
+Each `help_ref` identifies a local help capture. Each `local_ref` identifies
+a passage the operator reviewed in that capture. A verified finding means
+the passage explicitly documents the corresponding behavior for that build.
+All identifiers, bytes and findings here are invented. The three cases share
+the same reported service booleans to show what those values alone leave
+unverified.
+
+```json
+{
+  "output_pin": {
+    "output_ref": "<synthetic-output-nix>",
+    "source_revision": "<synthetic-source-r1>",
+    "version": "<synthetic-version-1>",
+    "output_sha256": "fcc69f3f1a146e76a04f18fbce50c53da7fe7760e70bef0056db9c6c37ce0fad"
+  },
+  "help_captures": {
+    "<synthetic-help-a>": {
+      "pin": {
+        "output_ref": "<synthetic-output-nix>",
+        "source_revision": "<synthetic-source-r1>",
+        "version": "<synthetic-version-1>",
+        "output_sha256": "4905d3ec7b17cc8d4b26fbf9494179f3a9655522a61bd34e9d63e2ef77759198"
+      },
+      "output_bytes_hex": "4e49582d4255494c44",
+      "findings": {
+        "offline": {"local_ref": "<synthetic-a-offline>", "verified": true},
+        "strict_model": {"local_ref": "<synthetic-a-strict>", "verified": true},
+        "reject_overlong_input": {"local_ref": "<synthetic-a-length>", "verified": true}
+      }
+    },
+    "<synthetic-help-b>": {
+      "pin": {
+        "output_ref": "<synthetic-output-nix>",
+        "source_revision": "<synthetic-source-r1>",
+        "version": "<synthetic-version-1>",
+        "output_sha256": "fcc69f3f1a146e76a04f18fbce50c53da7fe7760e70bef0056db9c6c37ce0fad"
+      },
+      "output_bytes_hex": "4e49582d52454255494c44",
+      "findings": {
+        "offline": {"local_ref": "<synthetic-b-offline>", "verified": true},
+        "strict_model": {"local_ref": "<synthetic-b-strict>", "verified": true},
+        "reject_overlong_input": {"local_ref": "<synthetic-b-length>", "verified": true}
+      }
+    }
+  },
+  "service_observation": {
+    "offline": true, "strict_model": true, "reject_overlong_input": true
+  },
+  "cases": {
+    "same_version_rebuild": {
+      "help_ref": "<synthetic-help-a>",
+      "references": {
+        "offline": "<synthetic-a-offline>",
+        "strict_model": "<synthetic-a-strict>",
+        "reject_overlong_input": "<synthetic-a-length>"
+      }
+    },
+    "missing_reference": {
+      "help_ref": "<synthetic-help-b>",
+      "references": {
+        "offline": "<synthetic-b-offline>",
+        "strict_model": null,
+        "reject_overlong_input": "<synthetic-b-length>"
+      }
+    },
+    "matching": {
+      "help_ref": "<synthetic-help-b>",
+      "references": {
+        "offline": "<synthetic-b-offline>",
+        "strict_model": "<synthetic-b-strict>",
+        "reject_overlong_input": "<synthetic-b-length>"
+      }
+    }
+  },
+  "outcomes": {
+    "same_version_rebuild": "stop-stale-help",
+    "missing_reference": "stop-unverified-capability",
+    "matching": "continue-service-review"
+  }
+}
+```
+
+1. **Same-version rebuild.** Compare the capture's output reference, source
+   revision, version and digest with the selected pin. Any difference makes
+   the capture stale. Stop before prompts. Capture fresh local help for the
+   selected binary and recheck all three passages for offline operation,
+   strict model matching and rejection of overlong requests. Refresh the
+   service observations for the selected build as well.
+2. **Missing reference.** The capture matches, but the worksheet lacks the
+   strict model reference. Leave that check unknown and stop before prompts.
+   Recheck and record the passage in the matching capture. Apply the same
+   rule to any absent, misplaced or inconclusive reference. A service value
+   of `true` cannot supply missing evidence.
+3. **Matching record.** Only after all three references match verified
+   findings in the selected capture, compare the three service booleans.
+   Stop before prompts if any is false or unknown. Three true values let
+   the operator continue the remaining service checks below. This comparison
+   alone never authorizes prompts.
+
 ### Review local operation before any prompt
 
 Use the help available from the pinned local build to determine whether its documented operation can remain offline, enforce strict model matching, and reject overlong input. Record the relevant help text or local documentation reference and the tested build revision. Do not invent flags or assume that a feature exists. If any requirement cannot be verified, leave it unknown and stop before sending prompts.
@@ -672,6 +786,10 @@ context limit and does not establish affordability.
 For example, if an independently recorded model digest and the digest of the local model bytes are identical, mark the model `match`, retain both values in the private record, and continue checking the other pins. If the tokenizer digest differs, mark it `mismatch`; stop, preserve the discrepancy for the operator, and do not send prompts or call the model matched. If either digest cannot be obtained, mark it `unknown` and leave the preparation incomplete. Apply the same comparison to source, toolchain, dependency locks, optional Nix inputs, template, and built artifacts.
 
 ### Worked offline service comparison
+
+First [check local help against the output pin](#check-local-help-against-the-output-pin)
+for the binary under review. Even a matching service observation cannot
+override a stale capture or missing capability evidence.
 
 This synthetic worksheet compares a private intended service record with
 offline observations. Values are invented placeholders; use actual evidence
