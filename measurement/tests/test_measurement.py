@@ -176,6 +176,83 @@ class ContractTests(Synthetic):
 
 
 class RecoveryTests(Synthetic):
+    def test_granted_no_run_after_lease_requires_snapshot_specific_restoration(self):
+        # A granted lease is an administrative interval, even when cancellation wins
+        # before physical dispatch. Reopen each case to exercise journal replay.
+        for armed in (False, True):
+            f = self.new()
+            f.begin()
+            f.request()
+            f.lease()
+            if armed:
+                f.arm_snapshot()
+            f.send('after', empty('no_run'))
+            reopened = Journal(f.base, f.realm)
+            f.j = reopened
+            f.last = reopened.records()[-1]['digest']
+            row = f.row()
+            self.assertEqual(row['stage'], 'restore_due')
+            self.assertIsNone(row['occupied_ns'])
+            self.assertIsNone(row['peak_bytes'])
+            self.assertIsNone(row['grade'])
+            self.assertFalse(row['action_recorded'])
+            self.assertIsNone(row['vu_per_min_ratio'])
+            self.assertEqual(f.view()['confirmed_frontier'], [])
+
+            tip = f.j.verify()
+            with self.assertRaises(Invalid):
+                f.close('stop')
+            self.assertEqual(f.j.verify(), tip)
+            with self.assertRaises(Invalid):
+                f.send('grade', grade())
+            self.assertEqual(f.j.verify(), tip)
+            # A second attempt cannot occupy the same target while this lease is open.
+            first_arm = f.arm
+            first_cause = f.last
+            f.begin()
+            f.request()
+            tip = f.j.verify()
+            with self.assertRaisesRegex(Invalid, 'unreconciled lease'):
+                f.lease()
+            self.assertEqual(f.j.verify(), tip)
+            f.arm, f.last = first_arm, first_cause
+
+            # Without an entry, restoration proves unchanged state with null readback;
+            # after arming, it must match the recorded entry digest.
+            rejected = (({'status': 'match', 'readback': None, 'proof': h('restore')},
+                         {'status': 'unchanged', 'readback': h('entry'),
+                          'proof': h('restore')}) if not armed else
+                        ({'status': 'unchanged', 'readback': None, 'proof': h('restore')},
+                         {'status': 'match', 'readback': h('readback'),
+                          'proof': h('restore')}))
+            for evidence in rejected:
+                tip = f.j.verify()
+                with self.subTest(armed=armed, evidence=evidence), self.assertRaises(Invalid):
+                    f.send('restoration', evidence)
+                self.assertEqual(f.j.verify(), tip)
+            f.restore('match' if armed else 'unchanged')
+            f.close('stop')
+            # The rejected competing attempt was not committed as a lease, but its
+            # intent ID remains occupied; continue with the next fresh measurement ID.
+            f.arm = first_arm + 1
+            projection = f.view()
+            row = projection['history'][0]
+            self.assertEqual((row['outcome'], row['stage'], row['restoration']),
+                             ('no_run', 'closed', 'match' if armed else 'unchanged'))
+            self.assertTrue(row['attempt_ns'] > 0)
+            for key in ('occupied_ns', 'peak_bytes', 'verified_positive',
+                        'vu_per_min_ratio', 'grade'):
+                self.assertIsNone(row[key])
+            self.assertFalse(row['action_recorded'])
+            self.assertEqual(projection['confirmed_frontier'], [])
+
+            # Reopen again: reconciled disposition frees the target, with a new fence.
+            f.j = Journal(f.base, f.realm)
+            f.begin()
+            f.request()
+            f.lease()
+            self.assertEqual(f.row()['stage'], 'leased')
+
     def test_interruption_before_decision_and_before_snapshot(self):
         f = self.new()
         f.begin()
@@ -954,6 +1031,77 @@ class ProjectionTests(Synthetic):
         self.assertEqual(f.row()['corrections'], 2)
         self.assertEqual(f.view(f.review())['confirmed_frontier'], [1])
         self.assertEqual(Journal(f.base, 'live').verify(), f.last)
+
+    def test_correction_chain_binds_grade_records_and_survives_reopen(self):
+        f = self.new('live')
+        f.complete()
+        old_grade = f.hashes['grade']
+        old_confirmation = f.hashes['confirmation']
+        old_review = f.review()
+        self.assertTrue(f.row(old_review)['eligible'])
+
+        # Use the same replacement payload twice: record identity still changes.
+        replacement = grade(verified_positive=4, proof=h('corrected'))
+        first = f.send('correction', {'reason': 'regrade-one',
+                                      'supersedes': old_grade, 'grade': replacement})
+        reopened = Journal(f.base, 'live')
+        self.assertEqual(reopened.verify(), first)
+        f.j = reopened
+        self.assertEqual(json.loads(reopened.project())['history'][0]['corrections'], 1)
+        self.assertEqual(json.loads(reopened.project())['history'][0]['vu_per_min_ratio'], [120, 1])
+        self.assertIsNone(json.loads(reopened.project())['history'][0]['reported_confirmation'])
+        self.assertIsNone(json.loads(reopened.project())['history'][0]['next_decision'])
+
+        first_confirmation = f.send('confirmation', {
+            'grade': first, 'status': 'confirmed', 'long_run': h('long_run'),
+            'proof': h('confirm')})
+        f.confirmations.add(first_confirmation)
+        f.close('retain')
+        current_review = f.review()
+        self.assertFalse(f.row(old_review)['eligible'])
+        self.assertTrue(f.row(current_review)['eligible'])
+        self.assertEqual(f.view(replace(current_review, confirmations=frozenset([old_confirmation])))['confirmed_frontier'], [])
+        self.assertEqual(f.view(replace(current_review, confirmations=frozenset([first_confirmation])))['confirmed_frontier'], [1])
+
+        second = f.send('correction', {'reason': 'regrade-two',
+                                       'supersedes': first, 'grade': replacement})
+        self.assertNotEqual(first, second)
+        reopened = Journal(f.base, 'live')
+        self.assertEqual(reopened.verify(), second)
+        f.j = reopened
+        row = json.loads(reopened.project())['history'][0]
+        self.assertEqual(row['corrections'], 2)
+        self.assertEqual(row['vu_per_min_ratio'], [120, 1])
+        self.assertIsNone(row['reported_confirmation'])
+        self.assertIsNone(row['next_decision'])
+
+        # Correct cause, deliberately wrong grade bindings: both reject atomically.
+        for kind, data in (
+                ('correction', {'reason': 'fork', 'supersedes': old_grade,
+                                'grade': replacement}),
+                ('confirmation', {'grade': first, 'status': 'confirmed',
+                                  'long_run': h('long_run'), 'proof': h('confirm')})):
+            checkpoint = reopened.verify()
+            log = (f.path / 'events.jsonl').read_bytes()
+            with self.subTest(kind=kind), self.assertRaises(Invalid):
+                reopened.append(f.event(kind, data, cause=checkpoint))
+            self.assertEqual(reopened.verify(), checkpoint)
+            self.assertEqual((f.path / 'events.jsonl').read_bytes(), log)
+
+        second_confirmation = f.send('confirmation', {
+            'grade': second, 'status': 'confirmed', 'long_run': h('long_run'),
+            'proof': h('confirm')})
+        f.confirmations.add(second_confirmation)
+        f.close('retain')
+        latest = f.review()
+        self.assertEqual(f.row()['corrections'], 2)
+        self.assertEqual(f.row()['vu_per_min_ratio'], [120, 1])
+        self.assertEqual(f.row(latest)['reported_confirmation'], 'confirmed')
+        self.assertTrue(f.row(latest)['eligible'])
+        self.assertFalse(f.row(old_review)['eligible'])
+        self.assertEqual(f.view(replace(latest, confirmations=frozenset([old_confirmation])))['confirmed_frontier'], [])
+        self.assertEqual(f.view(replace(latest, confirmations=frozenset([first_confirmation])))['confirmed_frontier'], [])
+        self.assertEqual(f.view(replace(latest, confirmations=frozenset([second_confirmation])))['confirmed_frontier'], [1])
 
     def test_missing_private_evidence_across_grade_corrections_is_recoverable(self):
         f = self.new('live')
