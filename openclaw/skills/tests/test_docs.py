@@ -449,6 +449,35 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertNotEqual(conclusion(bad_output), conclusion(selected))
         self.assertEqual(conclusion(bad_output), "inconsistent")
 
+    def test_strata_offline_relocation_worksheet(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Worked offline relocation"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        code_blocks = re.findall(r"```python\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(code_blocks), 1)
+
+        with tempfile.TemporaryDirectory(prefix="relocation worksheet ") as scratch:
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", code_blocks[0]],
+                cwd=scratch,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            observed = {}
+            for line in result.stdout.splitlines():
+                label, value = line.split(maxsplit=1)
+                observed[label] = value
+            self.assertEqual(set(observed), {
+                "stale_reference", "missing_dependency", "clean_relocation",
+            })
+            self.assertIn("resolves in first tree", observed["stale_reference"])
+            self.assertIn("missing in second tree", observed["missing_dependency"])
+            self.assertIn("survives original removal", observed["clean_relocation"])
+            self.assertNotIn(str(scratch), result.stdout + result.stderr)
+            self.assertNotRegex(result.stdout + result.stderr, r"/[A-Za-z0-9 _.-]+/")
+
     def test_this_test_is_included_in_source_archives(self):
         repo = SKILL_DIR.parents[2]
         if not (repo / ".git").exists():

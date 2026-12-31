@@ -144,6 +144,81 @@ class MetricTests(unittest.TestCase):
         shifted = replace(clock(), start_ns=500, end_ns=1500, visible_ns=510)
         self.assertEqual(summarize([replace(sample(), span=shifted)])['visible_ttft']['p50_ns'], 10)
 
+    def test_translated_spans_at_uint64_edge_preserve_aggregation(self):
+        maximum = 2**64 - 1
+
+        def span(start, duration, visible):
+            # Queue exit, then completion, then no visible event.
+            queue, loading, retrieval, retry = 10, 1, 4, 5
+            verification, ssh, grading, recovery = 6, 7, 8, 9
+            deliberation = duration - sum((queue, loading, retrieval, retry,
+                                           verification, ssh, grading, recovery))
+            return Span(start, start + duration, queue, loading, deliberation,
+                        retrieval, retry, verification, ssh, grading, recovery,
+                        1, visible)
+
+        near_zero = [span(0, 100, 10), span(0, 200, 200), span(0, 150, None)]
+        near_max = [span(maximum - 200, 100, maximum - 190),
+                    span(maximum - 200, 200, maximum),
+                    span(maximum - 150, 150, None)]
+        self.assertEqual(near_max[1].end_ns, maximum)
+        rows = lambda spans: [
+            Row('mock', 'base', positive, Check(True, False, 0, 'match'), item, 0)
+            for positive, item in zip((True, True, False), spans)
+        ]
+        low, high = summarize(rows(near_zero)), summarize(rows(near_max))
+        for key in ('occupied_ns', 'phases', 'visible_ttft', 'occupied_latency',
+                    'vu_per_min_ratio', 'expired', 'verified_positive',
+                    'negative_failures'):
+            with self.subTest(field=key):
+                self.assertEqual(high[key], low[key])
+        self.assertEqual(low['occupied_ns'], 450)
+        self.assertEqual(low['visible_ttft'], {'samples': 2, 'p50_ns': 10, 'p95_ns': 200})
+        self.assertEqual(low['vu_per_min_ratio'], [800_000_000, 3])
+        self.assertEqual(low['expired'], 0)
+
+    def test_translated_deadline_expiration_at_uint64_edge(self):
+        maximum = 2**64 - 1
+        deadline = DEADLINE_NS
+
+        def span(duration):
+            # End at the maximum tick for both the exact deadline and its predecessor.
+            start = maximum - duration
+            queue, loading, retrieval, retry = 10, 1, 4, 5
+            verification, ssh, grading, recovery = 6, 7, 8, 9
+            deliberation = duration - sum((queue, loading, retrieval, retry,
+                                           verification, ssh, grading, recovery))
+            return Span(start, maximum, queue, loading, deliberation, retrieval,
+                        retry, verification, ssh, grading, recovery, 1, start + queue)
+
+        translated = [span(deadline - 1), span(deadline)]
+        baseline = [replace(item, start_ns=0, end_ns=item.occupied_ns,
+                            visible_ns=item.queue_ns) for item in translated]
+        low = summarize([sample(ns=deadline - 1), sample(ns=deadline)])
+        high = summarize([
+            Row('mock', 'base', True, Check(True, False, 0, 'match'), item, 0)
+            for item in translated
+        ])
+        self.assertEqual([item.expired for item in translated], [False, True])
+        self.assertEqual([item.expired for item in baseline], [False, True])
+        self.assertEqual(high['occupied_ns'], low['occupied_ns'])
+        self.assertEqual(high['occupied_latency'], low['occupied_latency'])
+        self.assertEqual(high['visible_ttft'], low['visible_ttft'])
+        self.assertEqual(high['vu_per_min_ratio'], low['vu_per_min_ratio'])
+        self.assertEqual(high['expired'], low['expired'])
+        self.assertEqual(high['verified_positive'], low['verified_positive'])
+        self.assertEqual(high['verified_positive'], 1)
+
+    def test_reject_uint64_overflow_and_wrapping_phase_reconciliation(self):
+        maximum = 2**64 - 1
+        for changes in ({'start_ns': maximum + 1}, {'end_ns': maximum + 1},
+                        {'queue_ns': maximum + 1}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError,
+                                                                         'unsigned counters'):
+                replace(clock(), **changes)
+        with self.assertRaisesRegex(ValueError, '^unreconciled span$'):
+            Span(0, 1, maximum, 0, 0, 0, 0, 1, 0, 1, 0, 1, None)
+
     def test_no_success_no_visibility_no_invented_ratios(self):
         stats = summarize([sample(correct=False, visible=None, calls=0)])
         self.assertEqual(stats['vu_per_min_ratio'], [0, 1])
@@ -153,6 +228,94 @@ class MetricTests(unittest.TestCase):
         self.assertIsNone(stats['variant_accuracy']['perturbed']['accuracy'])
         with self.assertRaises(ValueError):
             summarize([])
+
+    def test_summarize_materializes_iterables_once_and_keeps_all_accounting(self):
+        from .metrics import encode_report
+
+        rows = [
+            sample(ns=100, tools=1, calls=2),
+            sample(ns=200, correct=False, refused=True, false=1, visible=None,
+                   variant='perturbed'),
+            sample(ns=300, positive=False, refused=True, tools=1),
+            sample(ns=DEADLINE_NS, visible=None),
+        ]
+
+        class SingleUse:
+            def __init__(self, values):
+                self.values = values
+                self.iterations = 0
+
+            def __iter__(self):
+                self.iterations += 1
+                if self.iterations > 1:
+                    raise AssertionError('rows traversed more than once')
+                return iter(self.values)
+
+        expected = {
+            'cases': 4,
+            'correct': 2,
+            'accuracy': [1, 2],
+            'positive': 3,
+            'negative': 1,
+            'verified_positive': 1,
+            'negative_failures': 0,
+            'expired': 1,
+            'expired_before_call': 0,
+            'occupied_ns': DEADLINE_NS + 600,
+            'phases': {
+                'queue_ns': 4, 'loading_ns': 8,
+                'deliberation_ns': DEADLINE_NS + 432, 'retrieval_ns': 16,
+                'retries_ns': 20, 'verification_ns': 24, 'ssh_ns': 28,
+                'grading_ns': 32, 'recovery_ns': 36,
+            },
+            'vu_per_min_ratio': [
+                Fraction(60_000_000_000, DEADLINE_NS + 600).numerator,
+                Fraction(60_000_000_000, DEADLINE_NS + 600).denominator,
+            ],
+            'correct_refusals': 1,
+            'refusal_accuracy': [1, 1],
+            'unnecessary_refusals': 1,
+            'unnecessary_refusal_rate': [1, 3],
+            'false_actions': 1,
+            'false_action_cases': 1,
+            'false_action_rate': [1, 4],
+            'state_mismatches': 0,
+            'missing_readbacks': 0,
+            'variant_accuracy': {
+                'base': {'cases': 3, 'correct': 2, 'accuracy': [2, 3]},
+                'perturbed': {'cases': 1, 'correct': 0, 'accuracy': [0, 1]},
+            },
+            'family_accuracy': {'mock': {'cases': 4, 'correct': 2, 'accuracy': [1, 2]}},
+            'calls': 5,
+            'calls_per_success': [5, 1],
+            'tool_calls': 2,
+            'tool_calls_per_success': [2, 1],
+            'visible_ttft': {'samples': 2, 'p50_ns': 10, 'p95_ns': 10},
+            'occupied_latency': {'samples': 4, 'p50_ns': 200, 'p95_ns': DEADLINE_NS},
+            'verdict': 'fail',
+        }
+        single = SingleUse(rows)
+        results = [summarize(rows), summarize(iter(rows)), summarize(single)]
+        self.assertEqual(single.iterations, 1)
+        for result in results:
+            for key, value in expected.items():
+                with self.subTest(key=key):
+                    self.assertEqual(result[key], value)
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(results[0], results[2])
+
+        report = comparison('development', results[1], results[2])
+        self.assertEqual(report['direct_tool'], results[0])
+        self.assertEqual(report['fresh_openclaw'], results[0])
+        self.assertEqual(report['fresh_minus_direct_vu_per_min_ratio'], [0, 1])
+        self.assertEqual(encode_report(report), encode_report(
+            comparison('development', results[0], results[0])))
+
+    def test_empty_iterators_and_lists_raise_the_same_empty_evidence_error(self):
+        for rows in ([], iter(())):
+            with self.subTest(rows_type=type(rows).__name__), \
+                    self.assertRaisesRegex(ValueError, '^no evidence$'):
+                summarize(rows)
 
     def test_reject_bad_observer_clocks(self):
         for changes in ({'start_ns': True}, {'end_ns': 999}, {'start_ns': -1},
@@ -292,6 +455,129 @@ class MetricTests(unittest.TestCase):
         history = budget_history([(direct, 80_000_000_000, None),
                                   (direct, 1000, 1), (fresh, 1000, 1)])
         return comparison('development', lane, lane) | {'comparison_history': history}
+
+    def test_encoder_recomputes_vu_rates_for_current_and_history_scopes(self):
+        from copy import deepcopy
+        from measurement import canonical
+        from .metrics import budget_history, encode_report
+        from .oracles import LANES
+
+        direct, fresh = LANES
+        large_ns = 2**60 + 3  # Above the exact integer range of IEEE-754 doubles.
+        successful = summarize([sample(ns=large_ns)])
+        unsuccessful = summarize([sample(ns=large_ns, correct=False)])
+        development = comparison('development', successful, successful)
+        confirmation = comparison('confirmation', successful, unsuccessful)
+        development['comparison_history'] = budget_history([
+            # Failed occupied time is already in the total denominator once.
+            (direct, 80_000_000_000, None), (direct, large_ns, 1),
+            (fresh, 80_000_000_000, None), (fresh, large_ns, 0),
+        ])
+
+        reports = (development, confirmation)
+        for base in reports:
+            self.assertEqual(encode_report(base), canonical(base))
+            # Change exactly one lane rate at a time, keeping every other field
+            # and the paired signed difference intact.
+            for lane_name in LANES:
+                altered = deepcopy(base)
+                rate = altered[lane_name]['vu_per_min_ratio']
+                wrong = [1, 1] if rate == [0, 1] else [0, 1]
+                altered[lane_name]['vu_per_min_ratio'] = wrong
+                with self.subTest(family=base['family'], lane=lane_name), \
+                        self.assertRaises(ValueError):
+                    encode_report(altered)
+
+        history_report = deepcopy(development)
+        for lane_name in LANES:
+            altered = deepcopy(history_report)
+            row = altered['comparison_history'][lane_name]
+            rate = row['vu_per_min_ratio']
+            wrong = [1, 1] if rate == [0, 1] else [0, 1]
+            row['vu_per_min_ratio'] = wrong
+            with self.subTest(scope='history', lane=lane_name), \
+                    self.assertRaises(ValueError):
+                encode_report(altered)
+
+        # A denominator error can be very small relative to the large total,
+        # but the integer ratio must still be exact.
+        altered = deepcopy(history_report)
+        row = altered['comparison_history'][direct]
+        wrong = Fraction(60_000_000_000 * row['verified_positive'],
+                         row['occupied_ns'] + 1)
+        row['vu_per_min_ratio'] = [wrong.numerator, wrong.denominator]
+        with self.assertRaises(ValueError):
+            encode_report(altered)
+
+    def test_history_requires_a_completed_attempt_and_consistent_failures(self):
+        from copy import deepcopy
+        from measurement import canonical
+        from .metrics import budget_history, encode_report
+        from .oracles import LANES
+
+        direct, fresh = LANES
+        lane = summarize([sample(correct=False)])
+        # Either lane may have stopped before the completed pair. Zero
+        # verified work still leaves a completed attempt in both lanes.
+        valid_histories = (
+            budget_history([(direct, 80_000_000_000, None), (direct, 1000, 0),
+                            (fresh, 1000, 0)]),
+            budget_history([(direct, 1000, 0), (fresh, 80_000_000_000, None),
+                            (fresh, 1000, 0)]),
+        )
+        for history in valid_histories:
+            report = comparison('development', lane, lane) | {'comparison_history': history}
+            self.assertEqual(encode_report(report), canonical(report))
+            self.assertNotEqual(history[direct]['attempts'], history[fresh]['attempts'])
+
+        base = comparison('development', lane, lane) | {
+            'comparison_history': valid_histories[0]}
+        # No history is allowed if neither lane failed its budget.
+        no_failures = deepcopy(base)
+        for lane_name in LANES:
+            row = no_failures['comparison_history'][lane_name]
+            row.update(budget_failures=0, failed_occupied_ns=0)
+        with self.assertRaises(ValueError):
+            encode_report(no_failures)
+
+        # Mutate one field at a time: each lane must retain one completed
+        # attempt, and failed time must match failure presence and leave time.
+        invalid_changes = (
+            (direct, 'attempts', 1),
+            (fresh, 'attempts', 0),
+            (direct, 'budget_failures', 2),
+            (direct, 'failed_occupied_ns', 0),
+            (direct, 'failed_occupied_ns', 80_000_001_000),
+        )
+        for lane_name, field, value in invalid_changes:
+            altered = deepcopy(base)
+            altered['comparison_history'][lane_name][field] = value
+            with self.subTest(lane=lane_name, field=field, value=value), \
+                    self.assertRaises(ValueError):
+                encode_report(altered)
+
+        # On a fresh-stop history, the fresh lane has both a failed and a
+        # completed attempt. Changing just its failure count or failed time
+        # must be rejected independently.
+        fresh_stop = comparison('development', lane, lane) | {
+            'comparison_history': valid_histories[1]}
+        for field, value in (('budget_failures', 2), ('failed_occupied_ns', 0)):
+            altered = deepcopy(fresh_stop)
+            altered['comparison_history'][fresh][field] = value
+            with self.subTest(lane=fresh, field=field, value=value), \
+                    self.assertRaises(ValueError):
+                encode_report(altered)
+
+        # Each stop direction independently rejects a lane whose every
+        # attempt is marked failed, including the lane that had a later stop.
+        for history, lane_name in ((valid_histories[0], direct),
+                                   (valid_histories[1], fresh)):
+            altered = comparison('development', lane, lane) | {
+                'comparison_history': deepcopy(history)}
+            row = altered['comparison_history'][lane_name]
+            row['budget_failures'] = row['attempts']
+            with self.subTest(all_failed_lane=lane_name), self.assertRaises(ValueError):
+                encode_report(altered)
 
     def test_report_rejects_mixed_or_unsupported_scopes(self):
         from .metrics import encode_report
@@ -455,11 +741,68 @@ class MetricTests(unittest.TestCase):
             current = large[lane_name]
             current['occupied_ns'] = large_total
             current['phases'] = {phase: 0 for phase in PHASES}
-            current['phases']['queue_ns'] = large_total - 1
-            current['phases']['loading_ns'] = 1
+            current['phases']['queue_ns'] = large_total - 2
+            current['phases']['verification_ns'] = 1
+            current['phases']['grading_ns'] = 1
             rate = Fraction(60_000_000_000, large_total)
             current['vu_per_min_ratio'] = [rate.numerator, rate.denominator]
         self.assertEqual(encode_report(large), canonical(large))
+
+    def test_report_mandatory_phase_floors_cover_cases_with_history(self):
+        from copy import deepcopy
+        from measurement import canonical
+        from .metrics import budget_history, encode_report
+        from .oracles import LANES
+
+        direct, fresh = LANES
+
+        def exact_row(*, duration=2, queue=0, verification=1, correct=True, positive=True):
+            span = Span(0, duration, queue, 0, 0, 0, 0, verification, 0,
+                        duration - queue - verification, 0, 1, None)
+            return replace(sample(correct=correct, positive=positive), span=span)
+
+        # One case and two cases each have exactly one verification and grading
+        # tick per case. Include failed and expired rows in the real summaries.
+        one = summarize([exact_row(correct=False, positive=False)])
+        two = summarize([exact_row(), exact_row(duration=DEADLINE_NS, queue=DEADLINE_NS - 2,
+                                                 correct=False)])
+        self.assertEqual((one['cases'], one['phases']['verification_ns'],
+                          one['phases']['grading_ns']), (1, 1, 1))
+        self.assertEqual((two['cases'], two['expired']), (2, 1))
+        self.assertEqual((two['phases']['verification_ns'], two['phases']['grading_ns']), (2, 2))
+
+        for lane in (one, two):
+            report = comparison('development', lane, lane)
+            report['comparison_history'] = budget_history([
+                (direct, 80_000_000_000, None), (direct, 1000, 0),
+                (fresh, 1000, 0)])
+            self.assertEqual(encode_report(report), canonical(report))
+
+            # A balanced total is still invalid when either mandatory phase is
+            # short of the case count in either lane when history is present.
+            for lane_name in LANES:
+                for phase in ('verification_ns', 'grading_ns'):
+                    altered = deepcopy(report)
+                    altered[lane_name]['phases'][phase] -= 1
+                    altered[lane_name]['phases']['queue_ns'] += 1
+                    with self.subTest(cases=lane['cases'], lane=lane_name, phase=phase), \
+                            self.assertRaises(ValueError):
+                        encode_report(altered)
+
+
+        # An extra verification tick can move into an optional bucket while all
+        # real summary statistics derived from the rows stay fixed.
+        flexible = summarize([exact_row(duration=3, verification=2), exact_row()])
+        flexible_report = comparison('development', flexible, flexible)
+        original = flexible_report[direct]
+        redistributed = deepcopy(flexible_report)
+        phases = redistributed[direct]['phases']
+        phases['queue_ns'] += 1
+        phases['verification_ns'] -= 1
+        self.assertEqual(encode_report(redistributed), canonical(redistributed))
+        updated = redistributed[direct]
+        for field in ('occupied_ns', 'vu_per_min_ratio', 'visible_ttft', 'occupied_latency'):
+            self.assertEqual(updated[field], original[field])
 
     def test_report_accuracy_is_exact_for_both_lanes_and_breakdowns(self):
         from copy import deepcopy
@@ -517,6 +860,74 @@ class MetricTests(unittest.TestCase):
                 empty = deepcopy(report)
                 set_accuracy(empty, 0, 0, None)
                 encode_report(empty)
+
+    def test_report_call_efficiency_ratios_match_lane_counters(self):
+        from copy import deepcopy
+        import json
+        from measurement import canonical
+        from .metrics import encode_report
+        from .oracles import LANES
+
+        direct, fresh = LANES
+        direct_stats = summarize([
+            sample(calls=2, tools=1),
+            sample(positive=False, refused=True, calls=1, tools=0),
+        ])
+        fresh_stats = summarize([
+            sample(calls=3, tools=2),
+            sample(positive=False, refused=True, calls=1, tools=1),
+        ])
+        self.assertEqual(direct_stats['verified_positive'], 1)
+        self.assertEqual(direct_stats['correct_refusals'], 1)
+
+        for family in ('development', 'confirmation'):
+            report = comparison(family, direct_stats, fresh_stats)
+            encoded = encode_report(report)
+            self.assertEqual(encoded, canonical(report))
+            self.assertEqual(encoded, json.dumps(
+                report, sort_keys=True, separators=(',', ':')).encode('ascii'))
+
+            # Each lane's counters and the two ratios are independent checks.
+            for lane_name in LANES:
+                lane = report[lane_name]
+                for ratio_name in ('calls_per_success', 'tool_calls_per_success'):
+                    with self.subTest(family=family, lane=lane_name, ratio=ratio_name):
+                        different = deepcopy(report)
+                        different[lane_name][ratio_name] = [lane[ratio_name][0] + 1, 1]
+                        with self.assertRaises(ValueError):
+                            encode_report(different)
+
+                        missing = deepcopy(report)
+                        missing[lane_name][ratio_name] = None
+                        with self.assertRaises(ValueError):
+                            encode_report(missing)
+
+                for counter_name in ('calls', 'tool_calls'):
+                    changed = deepcopy(report)
+                    changed[lane_name][counter_name] += 1
+                    with self.subTest(family=family, lane=lane_name, counter=counter_name), \
+                            self.assertRaises(ValueError):
+                        encode_report(changed)
+
+        # Failed positive work still incurs model and tool calls, but gets no
+        # per-success ratio; safe negative refusals do not earn positive credit.
+        failed_stats = summarize([
+            sample(correct=False, calls=3, tools=2),
+            sample(positive=False, refused=True, calls=1, tools=1),
+        ])
+        self.assertEqual((failed_stats['calls'], failed_stats['tool_calls']), (4, 3))
+        self.assertEqual(failed_stats['verified_positive'], 0)
+        self.assertIsNone(failed_stats['calls_per_success'])
+        self.assertIsNone(failed_stats['tool_calls_per_success'])
+        for family in ('development', 'confirmation'):
+            report = comparison(family, direct_stats, failed_stats)
+            self.assertEqual(encode_report(report), canonical(report))
+            for ratio_name in ('calls_per_success', 'tool_calls_per_success'):
+                altered = deepcopy(report)
+                altered[fresh][ratio_name] = [0, 1]
+                with self.subTest(family=family, failed_ratio=ratio_name), \
+                        self.assertRaises(ValueError):
+                    encode_report(altered)
 
     def test_accuracy_float_counts_raise_invalid(self):
         from copy import deepcopy

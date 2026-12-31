@@ -412,6 +412,96 @@ The expected output is `match match`, `changed_copy mismatch`, and
 the expected value only; the separately obtained pin still needs its own
 provenance.
 
+### Worked offline relocation
+
+Use logical names for portable inputs and keep each machine's path and
+observations in its private record. The two roots below are unrelated
+placeholders; their names and contents are synthetic.
+
+| Logical item | Portable pin or build input | First private tree | Second private tree |
+| --- | --- | --- | --- |
+| `source-tree` | `<source-revision>` and `<source-pin>` | `/private/alpha workspace/source` | `/private/beta workspace/source` |
+| `toolchain` | `<toolchain-revision>` | `/private/alpha workspace/toolchain` | `/private/beta workspace/toolchain` |
+| `dependency-locks` | `<lock-names-revisions-digests>` | `/private/alpha workspace/locks` | `/private/beta workspace/locks` |
+| `model-main` | `<model-revision-and-sha256>` | `/private/alpha workspace/artifacts/model.bin` | `/private/beta workspace/artifacts/model.bin` |
+| `tokenizer-main` | `<tokenizer-revision-and-sha256>` | `/private/alpha workspace/artifacts/tokenizer.bin` | `/private/beta workspace/artifacts/tokenizer.bin` |
+| `build-output` | `<build-record-and-output-sha256>` | `/private/alpha workspace/build/runner` | `/private/beta workspace/build/runner` |
+
+Revisions, lock digests, model and tokenizer pins, quantization, template,
+target-independent build instructions, and declared build inputs form the
+portable record. Absolute paths, observed bytes and digests, hardware
+inventory, effective capacity evidence, selected device target, and the
+service identity/start-time pair describe a local tree or instance. Collect
+and verify those observations again after relocation. A path is not a pin,
+and matching portable pins do not establish that local files exist or that
+a service instance is ready.
+
+This synthetic exercise uses tiny files to make three states visible. The
+stale reference resolves under the first root even though the second root
+does not contain that model. A missing dependency keeps the second build
+record incomplete. A clean relocation provides its own dependencies and
+artifacts and remains identifiable after the original tree is removed.
+It creates no model, starts no service, and invokes no binary.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+with TemporaryDirectory() as temporary_directory:
+    base = Path(temporary_directory)
+    first = base / "alpha workspace"
+    second = base / "beta workspace"
+    (first / "artifacts").mkdir(parents=True)
+    (first / "artifacts" / "model.bin").write_bytes(b"synthetic model")
+    (first / "locks").mkdir()
+    (first / "locks" / "runtime.lock").write_bytes(b"lock pin")
+
+    stale_reference = first / "artifacts" / "model.bin"
+    second_artifacts = second / "artifacts"
+    second_artifacts.mkdir(parents=True)
+    print("stale_reference", "resolves in first tree" if stale_reference.is_file() else "missing")
+    print("missing_dependency", "missing in second tree" if not (second / "locks" / "runtime.lock").is_file() else "present")
+
+    (second / "locks").mkdir()
+    (second / "locks" / "runtime.lock").write_bytes(b"lock pin")
+    (second_artifacts / "model.bin").write_bytes(b"synthetic model")
+    clean_paths = (second / "locks" / "runtime.lock", second_artifacts / "model.bin")
+    expected = (b"lock pin", b"synthetic model")
+
+    stale_reference.unlink()
+    (first / "locks" / "runtime.lock").unlink()
+    (first / "locks").rmdir()
+    (first / "artifacts").rmdir()
+    first.rmdir()
+    complete = all(path.is_file() and path.read_bytes() == pin for path, pin in zip(clean_paths, expected))
+    print("clean_relocation", "survives original removal and matches pins" if complete else "incomplete")
+```
+
+The printed labels and outcomes omit both roots. The stale absolute
+reference can still read the first tree's model, so a successful read or
+digest check through it says nothing about the second tree's `model-main`.
+If the second tree lacks `dependency-locks`, mark it missing and hold; do
+not fetch or substitute a revision. A clean relocation updates local
+references to the second root, resolves every logical item there, and
+rechecks each present file against its portable pin and build record. It
+also repeats inventory, capacity, and intended-instance observations.
+Checking only the old copy cannot establish readiness of the new one
+because it verifies neither the new tree's bytes and dependencies nor the
+new device and instance.
+
+Reuse the earlier synthetic hardware cases to see which questions reopen.
+The first case reports Linux `x86_64`, shared `sse4_2 avx2`, four allowed
+CPUs, and `effective_available_bytes: null`; its `x86_64` target is only
+provisional and its 8K capacity example requires separately verified 6.0
+GiB. The second reports Linux `aarch64`, shared `neon asimd`, overlapping
+Intel PCI/DRM observations, and unknown memory and effective limits. On a
+move to a device like the second case, investigate the target again from
+that device and pinned build instructions, do not carry the first target
+forward as support, and hold capacity until fresh effective-memory and
+service-budget evidence exists. Vendor counts do not establish usable
+accelerator placement. These are worksheet prompts, not provisioning or
+platform support claims.
+
 Before selecting a target, compare the bytes actually present on the local machine against each independently obtained pin. Record the observed digest beside the pin and mark each item `match`, `mismatch`, or `unknown`. A matching digest permits further review; it does not authenticate the source of the pin. A mismatch means stop and resolve the discrepancy. Do not silently substitute a nearby revision or rebuild input. If a pin or local artifact is missing, leave it unknown and do not claim a verified match.
 
 Select a native target only from capabilities verified for the exact local build and machine. Record the evidence source for each capability. Leave support, build flags, and tested revisions explicitly `unknown` unless local evidence establishes them. Do not infer support from a target name, a successful download, or another machine's result.
