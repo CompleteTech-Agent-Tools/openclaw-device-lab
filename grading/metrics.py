@@ -269,6 +269,9 @@ def encode_report(report):
         if (lane['occupied_ns'] <= 0
                 or lane['occupied_ns'] != sum(lane['phases'][name] for name in PHASES)):
             raise ValueError('invalid occupied duration')
+        if (lane['phases']['verification_ns'] < lane['cases']
+                or lane['phases']['grading_ns'] < lane['cases']):
+            raise ValueError('mandatory phases do not cover every case')
         exact_keys(lane['variant_accuracy'], VARIANTS, 'variant accuracy')
         for name, value in lane['variant_accuracy'].items():
             accuracy(value, f'{name} accuracy')
@@ -345,6 +348,21 @@ def encode_report(report):
                          'verified_positive'):
                 integer(row[name], name)
             ratio(row['vu_per_min_ratio'], 'vu_per_min_ratio', nullable=False)
+        # History describes all attempts through a completed development pair.
+        # Each lane therefore includes at least one completed attempt, and at
+        # least one budget failure is what makes the optional history present.
+        # Keep wire validation ahead of arithmetic so malformed or out-of-range
+        # values retain canonical's established errors.
+        canonical(history)
+        if not any(row['budget_failures'] > 0 for row in history.values()):
+            raise ValueError('comparison history without budget failure')
+        for row in history.values():
+            failures = row['budget_failures']
+            failed_ns = row['failed_occupied_ns']
+            if (failures >= row['attempts']
+                    or (failures == 0) != (failed_ns == 0)
+                    or failed_ns >= row['occupied_ns']):
+                raise ValueError('invalid comparison history totals')
         fields['comparison_history'] = history
     canonical(fields)  # Keep all other wire type, depth and range checks.
     return json.dumps(report, sort_keys=True, separators=(',', ':'),

@@ -556,6 +556,88 @@ class Checker(unittest.TestCase):
                     self.simple(role)
                 self.check()
 
+    def timed_simple(self, role, parent_order=('root', 'middle'), devices=None,
+                     check_time='2001-01-02T00:00:00Z', task_time='2001-01-04T00:00:00Z'):
+        """Pin a role's checks independently against two dated graph parents."""
+        task = self.roles[role]
+        rows = {row['id']: row for row in self.raw['dispatch']}
+        rows[task]['requires'] = list(parent_order)
+        self.select('task', task, classes=['restart'], devices=devices or [h('unit')],
+                    release=h('active'))
+        parent_times = {'root': '2001-01-01T00:00:00Z',
+                        'middle': '2001-01-03T00:00:00Z'}
+        for parent in parent_order:
+            self.add('task/' + parent, issued=parent_times[parent])
+        if role == 'operation':
+            for device in self.s['devices']:
+                for tag in SIMPLE[role].split():
+                    self.add('check/' + task + '/' + device + '/' + tag, issued=check_time)
+        else:
+            for tag in SIMPLE[role].split():
+                self.add('check/' + task + '/' + tag, issued=check_time)
+        self.add('task/' + task, issued=task_time)
+
+    def test_simple_role_checks_follow_later_parent_acceptance(self):
+        # Every role has otherwise complete, currently pinned receipts. A check
+        # one day before the later parent cannot satisfy its conditional task.
+        for role in ('runtime', 'enrollment', 'provision', 'baselineCheck', 'baseline', 'operation'):
+            with self.subTest(role=role):
+                self.timed_simple(role)
+                self.held(reason='premature')
+
+                # A task acceptance immediately before the latest check also
+                # fails; equality at the parent/check boundary is admissible.
+                self.timed_simple(role, check_time='2001-01-03T00:00:00Z',
+                                  task_time='2001-01-02T23:59:59Z')
+                self.held(reason='premature')
+                self.timed_simple(role, check_time='2001-01-03T00:00:00Z',
+                                  task_time='2001-01-03T00:00:00Z')
+                used = self.check()
+                expected = {'task/root', 'task/middle', 'task/' + self.roles[role]}
+                if role == 'operation':
+                    expected |= {'check/' + self.roles[role] + '/' + h('unit') + '/' + tag
+                                 for tag in SIMPLE[role].split()}
+                else:
+                    expected |= {'check/' + self.roles[role] + '/' + tag
+                                 for tag in SIMPLE[role].split()}
+                self.assertEqual(set(used), expected)
+
+    def test_simple_role_parent_order_and_operation_device_latest_check(self):
+        # Parent traversal order must not change the latest prerequisite time.
+        for order in (('root', 'middle'), ('middle', 'root')):
+            with self.subTest(order=order):
+                self.timed_simple('runtime', parent_order=order,
+                                  check_time='2001-01-03T00:00:00Z',
+                                  task_time='2001-01-03T00:00:00Z')
+                used = self.check()
+                self.assertEqual(set(used), {'task/root', 'task/middle',
+                                             'task/' + self.roles['runtime']} |
+                                 {'check/' + self.roles['runtime'] + '/' + tag
+                                  for tag in SIMPLE['runtime'].split()})
+
+        # Operation is satisfied by the later of the per-device check sets.
+        # Exercise each device as the one carrying that latest timestamp.
+        task = self.roles['operation']
+        devices = [h('unit'), h('other-unit')]
+        for latest in devices:
+            with self.subTest(latest=latest):
+                self.select('task', task, classes=['restart'], devices=devices, release=h('active'))
+                rows = {row['id']: row for row in self.raw['dispatch']}
+                rows[task]['requires'] = ['root', 'middle']
+                self.add('task/root', issued='2001-01-01T00:00:00Z')
+                self.add('task/middle', issued='2001-01-03T00:00:00Z')
+                for device in devices:
+                    timestamp = '2001-01-04T00:00:00Z' if device == latest else '2001-01-03T00:00:00Z'
+                    for tag in SIMPLE['operation'].split():
+                        self.add('check/' + task + '/' + device + '/' + tag, issued=timestamp)
+                self.add('task/' + task, issued='2001-01-03T23:59:59Z')
+                self.held(reason='premature')
+                self.add('task/' + task, issued='2001-01-04T00:00:00Z')
+                used = self.check()
+                self.assertEqual(set(used), {'task/root', 'task/middle', 'task/' + task} |
+                                 {'check/' + task + '/' + d + '/' + tag
+                                  for d in devices for tag in SIMPLE['operation'].split()})
+
     def test_alias_unknown_rule_direct_stage_and_cycle(self):
         self.select('task', 'alias')
         self.tasks('alias', 'middle')

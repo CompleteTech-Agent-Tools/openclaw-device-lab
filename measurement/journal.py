@@ -263,6 +263,9 @@ class Journal:
         """Verify the complete chain, private objects and optional external head pin."""
         with self._locked() as root:
             tip, history, _ = _load(root, self._realm)
+            _ensure(expected_tip is None or
+                    (type(expected_tip) is str and
+                     re.fullmatch('[a-f0-9]{64}', expected_tip)))
             _ensure(expected_tip is None or tip['digest'] == expected_tip)
             _ensure(not _missing(root, history))
             return tip['digest']
