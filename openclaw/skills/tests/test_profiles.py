@@ -141,13 +141,25 @@ class ProfileDispatch(unittest.TestCase):
 
 
 class RecordingStream(BytesIO):
-    def __init__(self, raw=b''):
+    def __init__(self, raw=b'', fragments=None, fail=False):
         super().__init__(raw)
         self.read_sizes = []
+        self.read_lengths = []
+        self.fragments = list(fragments or [])
+        self.fail = fail
+        self.eof_reads = 0
 
     def read(self, size=-1):
         self.read_sizes.append(size)
-        return super().read(size)
+        if self.fail:
+            raise OSError('read failed')
+        if self.fragments:
+            size = min(size, self.fragments.pop(0))
+        result = super().read(size)
+        self.read_lengths.append(len(result))
+        if not result:
+            self.eof_reads += 1
+        return result
 
     def isatty(self):
         return False
@@ -165,11 +177,51 @@ class ProfileRead(unittest.TestCase):
         self.assertEqual(len(exact), profiles.MAX_INPUT)
         stream = RecordingStream(exact)
         self.assertEqual(profiles.read(stream, self.pin(exact))['schema'], profiles.LINEAR)
-        self.assertEqual(stream.read_sizes, [profiles.MAX_INPUT + 1])
+        self.assertEqual(stream.eof_reads, 1)
+        consumed = 0
+        for size, length in zip(stream.read_sizes, stream.read_lengths):
+            self.assertLessEqual(size, profiles.MAX_INPUT + 1 - consumed)
+            consumed += length
         stream = RecordingStream(over)
         with self.assertRaises(ValueError):
             profiles.read(stream, self.pin(over))
-        self.assertEqual(stream.read_sizes, [profiles.MAX_INPUT + 1])
+        self.assertEqual(stream.eof_reads, 0)
+        consumed = 0
+        for size, length in zip(stream.read_sizes, stream.read_lengths):
+            self.assertLessEqual(size, profiles.MAX_INPUT + 1 - consumed)
+            consumed += length
+
+    def test_fragmented_utf8_and_split_final_newline_are_fully_read(self):
+        raw = '{"schema":"device-lab/linear/1","label":"café"}\n'.encode()
+        stream = RecordingStream(raw, fragments=[1] * len(raw))
+        self.assertEqual(profiles.read(stream, self.pin(raw))['label'], 'café')
+        self.assertEqual(stream.eof_reads, 1)
+        self.assertEqual(stream.read_lengths[-2:], [1, 0])
+
+    def test_pinned_valid_prefix_followed_by_extra_data_is_rejected(self):
+        prefix = b'{"schema":"device-lab/linear/1"}'
+        stream = RecordingStream(prefix + b' trailing', fragments=[len(prefix), 2, 5])
+        with self.assertRaises(ValueError):
+            profiles.read(stream, self.pin(prefix))
+        self.assertEqual(stream.eof_reads, 1)
+
+    def test_short_input_is_read_through_eof_before_json_rejection(self):
+        raw = b'{"schema":"device-lab/linear/1"'
+        stream = RecordingStream(raw, fragments=[3, 4, 1])
+        with self.assertRaises(json.JSONDecodeError):
+            profiles.read(stream, self.pin(raw))
+        self.assertEqual(stream.eof_reads, 1)
+
+    def test_read_error_and_invalid_read_are_rejected(self):
+        with self.assertRaisesRegex(OSError, 'read failed'):
+            profiles.read(RecordingStream(b'{}', fail=True), self.pin(b'{}'))
+
+        class InvalidRead:
+            def read(self, size):
+                return None
+
+        with self.assertRaises(ValueError):
+            profiles.read(InvalidRead(), self.pin(b'{}'))
 
     def test_canonical_encoding_has_a_separate_limit(self):
         raw = json.dumps({'schema': profiles.LINEAR, 'padding': 'é' * 90000},
@@ -205,12 +257,15 @@ class ProfileRead(unittest.TestCase):
         self.assertEqual(supplied.read_sizes, [1])
 
     def test_rejected_private_input_cannot_select_generated_workload(self):
-        raw = b'{"schema":"device-lab/linear/1","x":"\xff"}'
-        with patch.object(profiles, 'name', wraps=profiles.name) as name:
-            with self.assertRaises(UnicodeDecodeError):
-                profile = profiles.read(BytesIO(raw), self.pin(raw))
+        prefix = b'{"schema":"device-lab/linear/1"}'
+        stream = RecordingStream(prefix + b' extra', fragments=[len(prefix), 6])
+        with patch.object(profiles, 'name', wraps=profiles.name) as name, \
+                patch.object(profiles.model, 'plan') as generated_plan:
+            with self.assertRaises(ValueError):
+                profile = profiles.read(stream, self.pin(prefix))
                 profiles.name(profile)
             name.assert_not_called()
+            generated_plan.assert_not_called()
 
 
 class ProfileVersions(unittest.TestCase):
@@ -432,6 +487,59 @@ class WorkerMeasure(unittest.TestCase):
                     measure.assert_not_called()
                     getrusage.assert_not_called()
 
+    def probe_payload(self):
+        payload, state = self.payload()
+        return {'kind': 'probe', 'build': 'build-pin',
+                'controls': self.digest(state), 'backend': 'cuda',
+                'device_index': 0}, state
+
+    def test_probe_rechecks_build_before_returning_evidence(self):
+        worker = self.worker
+        payload, state = self.probe_payload()
+        evidence = {'device_key': 'device-a', 'free_bytes': 123}
+        cases = (('stable', ['build-pin', 'build-pin'], None),
+                 ('changed', ['build-pin', 'changed-build'], 'build_changed'),
+                 ('unreadable', ['build-pin', OSError('read failed')], 'read failed'))
+        for label, observations, error in cases:
+            with self.subTest(label=label), \
+                 patch.object(worker.system, 'parent_state', return_value=state), \
+                 patch('kernels.probe', return_value=evidence) as probe, \
+                 patch.object(tune, 'build_digest', side_effect=observations) as build:
+                if error:
+                    with self.assertRaisesRegex(Exception, error):
+                        worker.measure(payload)
+                else:
+                    self.assertEqual(worker.measure(payload), {'probe': evidence})
+                self.assertEqual(build.call_count, 2)
+                probe.assert_called_once_with('cuda')
+
+    def test_cpu_arm_rechecks_build_after_last_readback(self):
+        worker = self.worker
+        cases = (('stable', ['build-pin', 'build-pin'], None),
+                 ('changed on final readback', ['build-pin', 'changed-build'], 'build_changed'),
+                 ('unreadable on final readback', ['build-pin', OSError('read failed')], 'read failed'))
+        for label, observations, error in cases:
+            with self.subTest(label=label):
+                payload, state = self.payload()
+                settings = {k: payload['config'][k] for k in
+                            ('affinity', 'scheduler', 'nice_delta', 'address_mib')}
+                applied = {**settings, **state}
+                result = {'details': {'score': 4}, 'effective': {}, 'total': 4, 'peak_bytes': 0}
+                with patch.object(worker.system, 'parent_state', return_value=state), \
+                     patch.object(worker.system, 'control_space', return_value=(settings, {})), \
+                     patch.object(worker.system, 'apply_controls', return_value=applied), \
+                     patch.object(profiles, 'versions', return_value={}) as versions, \
+                     patch.object(profiles, 'measure', return_value=result) as measure, \
+                     patch.object(tune, 'build_digest', side_effect=observations) as build:
+                    if error:
+                        with self.assertRaisesRegex(Exception, error):
+                            worker.measure(payload)
+                    else:
+                        self.assertIs(worker.measure(payload), result)
+                    self.assertEqual(build.call_count, 2)
+                    self.assertEqual(versions.call_count, 2)
+                    measure.assert_called_once()
+
     def test_valid_arm_measures_and_detects_parent_drift_after_evaluation(self):
         worker = self.worker
         payload, state = self.payload()
@@ -652,6 +760,29 @@ class WorkerMeasure(unittest.TestCase):
         self.assertEqual(result['effective'], {k: payload['config'][k] for k in
                                                ('affinity', 'scheduler', 'nice_delta', 'address_mib')})
         self.assertEqual(result['peak_bytes'], 2048)
+
+    def test_accelerator_build_drift_at_final_readback_refuses_evidence(self):
+        worker = self.worker
+        payload, state = self.accelerator_payload()
+        settings = {k: payload['config'][k] for k in
+                    ('affinity', 'scheduler', 'nice_delta', 'address_mib')}
+        applied = {**settings, **state}
+        probes = [self.accelerator_probe(), self.accelerator_probe(free=875)]
+        result = self.accelerator_result()
+        with patch.object(worker.system, 'parent_state', return_value=state), \
+             patch.object(worker.system, 'control_space', return_value=(settings, {})), \
+             patch.object(worker.system, 'apply_controls', return_value=applied), \
+             patch.object(profiles, 'versions', return_value={}) as versions, \
+             patch.object(profiles, 'measure', return_value=result) as measure, \
+             patch('kernels.probe', side_effect=probes) as probe, \
+             patch.object(tune, 'build_digest', side_effect=['build-pin', 'changed-build']) as build:
+            with self.assertRaisesRegex(ValueError, '^build_changed$'):
+                worker.measure(payload)
+        self.assertEqual(build.call_count, 2)
+        self.assertEqual(probe.call_count, 2)
+        self.assertEqual(versions.call_count, 2)
+        versions.assert_called_with(payload['profile'])
+        measure.assert_called_once()
 
 
 if __name__ == '__main__':

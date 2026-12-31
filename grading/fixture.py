@@ -105,17 +105,31 @@ class Fixture:
         # the same target or group remains pending until next_decision, even
         # after restoration or recovery. _start rechecks the single writer's pin.
         targets = {self._key + '.' + lane for lane in LANES}
+        event_ids = {mid + '.' + kind for mid in targets for kind in (
+            'before', 'decision', 'authority', 'lease', 'snapshot', 'action',
+            'after', 'restoration', 'grade', 'next_decision')}
         contexts, leases = {}, {}
+        lease_ids, job_ids = set(), set()
+        collisions = set()
         dispositions, corrections = set(), set()
         for record in journal.records():
             event = record['event']
             mid = event['measurement_id']
             if mid.startswith(self._key + '.'):
                 raise PermissionError('family reservation already spent')
+            if event['event_id'] in event_ids:
+                collisions.add('event_id')
             if event['kind'] == 'before':
                 contexts[mid] = event['data']
             elif event['kind'] == 'lease':
                 leases[mid] = event['data']['target_id']
+                if event['data']['lease_id'] in targets:
+                    lease_ids.add(event['data']['lease_id'])
+                if (event['data']['target_id'] in targets
+                        and event['data']['fence'] >= 1):
+                    collisions.add('target')
+            elif event['kind'] == 'action' and event['data']['job_id'] in targets:
+                job_ids.add(event['data']['job_id'])
             elif event['kind'] == 'next_decision':
                 dispositions.add(mid)
             elif event['kind'] == 'correction':
@@ -125,6 +139,8 @@ class Fixture:
                (contexts[mid]['device_group'] == _DEVICE_GROUP or target in targets)
                for mid, target in leases.items()):
             raise Invalid('unreconciled lease')
+        if collisions or lease_ids or job_ids:
+            raise Invalid('fixture identifier collision')
         # _check_attempt requires the original fixture grade for every lane in
         # this split. A new disposition clears the lease but cannot restore it.
         if any(_family(mid, contexts[mid]) == split for mid in corrections):
@@ -277,6 +293,7 @@ class Fixture:
         before = intent['event']
         mid, lane = before['measurement_id'], before['data']['lane']
         action = events['action']['event']['data']
+        decision = events['decision']['event']['data']
         authority = events['authority']['event']['data']
         lease = events['lease']['event']['data']
         snapshot = events['snapshot']['event']['data']
@@ -286,8 +303,19 @@ class Fixture:
         failed = data['outcome'] == 'failed'
         stages = ('before', 'decision', 'authority', 'lease', 'snapshot', 'action',
                   'after', 'restoration') + (() if failed else ('grade',)) + ('next_decision',)
-        if tuple(events) != stages or canonical(before['data']) != canonical(self._context(mid, lane)):
+        context = self._context(mid, lane)
+        if tuple(events) != stages or canonical(before['data']) != canonical(context):
             raise IntegrityError('incompatible fixture history')
+
+        # The projection retains only the initial choice. Reconcile the full
+        # journal event against the commitments derived for this lane so a
+        # valid but unrelated or reordered decision cannot pass as this run.
+        expected_decision = {
+            'choice': 'measure_once', 'reason': 'fixture',
+            'inputs': [context['inputs']['prompts'], context['inputs']['rubric']],
+        }
+        if decision != expected_decision:
+            raise IntegrityError('incompatible fixture decision')
 
         result = data['result']
         occupied = result['resources']['occupied_ns']

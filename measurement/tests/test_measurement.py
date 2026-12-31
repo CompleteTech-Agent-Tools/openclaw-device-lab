@@ -93,6 +93,92 @@ class ContractTests(Synthetic):
             f.send('after', empty(), measurement_id='other')
         self.assertEqual(f.j.verify(), f.last)
 
+    def test_interleaved_attempts_keep_global_and_causal_predecessors_separate(self):
+        f = self.new('live')
+        clocks = {'a': 'synthetic-clock-a', 'b': 'synthetic-clock-b'}
+        previous, ticks, ids = {'a': None, 'b': None}, {'a': 0, 'b': 0}, {'a': 0, 'b': 0}
+        receipts = {}
+
+        def snapshot():
+            records = f.j.records()
+            histories = {
+                which: tuple(record for record in records
+                             if record['event']['measurement_id'] == f'm-{which}')
+                for which in ('a', 'b')
+            }
+            return f.j.verify(), records, histories
+
+        def append(which, kind, data):
+            ticks[which] += 1
+            ids[which] += 1
+            event = f.event(kind, data, event_id=f'{which}-{ids[which]}',
+                            measurement_id=f'm-{which}', cause=previous[which],
+                            clock_id=clocks[which], monotonic_ns=ticks[which] * 1_000_000_000)
+            result = f.j.append(event)
+            previous[which] = result
+            receipts[event['event_id']] = result
+            return event, result
+
+        contexts = {
+            'a': {**context(), 'request_id': 'request-a', 'device_group': 'group-a'},
+            'b': {**context(), 'request_id': 'request-b', 'device_group': 'group-b'},
+        }
+        first_a, a_before = append('a', 'before', contexts['a'])
+        _, b_before = append('b', 'before', contexts['b'])
+
+        before_rejection = snapshot()
+        with self.assertRaises(Invalid):
+            f.j.append(f.event('decision', decision('measure_once'), event_id='a-wrong-cause',
+                               measurement_id='m-a', cause=b_before, clock_id=clocks['a'],
+                               monotonic_ns=2_000_000_000))
+        self.assertEqual(snapshot(), before_rejection)
+        event_a, _ = append('a', 'decision', decision('measure_once', a_before))
+        event_b, _ = append('b', 'decision', decision('measure_once', b_before))
+        self.assertEqual((event_a['cause'], event_b['cause']), (a_before, b_before))
+
+        stale = f.event('authority', {'status': 'granted', 'proof': h('grant')},
+                        event_id='a-stale', measurement_id='m-a', cause=a_before,
+                        clock_id=clocks['a'], monotonic_ns=3_000_000_000)
+        before_rejection = snapshot()
+        with self.assertRaises(Invalid):
+            f.j.append(stale)
+        self.assertEqual(snapshot(), before_rejection)
+
+        # An exact retry still returns the original receipt after unrelated appends.
+        retry_receipt = f.j.append(first_a)
+        self.assertEqual(retry_receipt, a_before)
+        receipts[first_a['event_id']] = retry_receipt
+        self.assertEqual(f.j.verify(), before_rejection[0])
+
+        append('a', 'authority', {'status': 'granted', 'proof': h('grant')})
+        append('b', 'authority', {'status': 'granted', 'proof': h('grant')})
+        for which, target, fence in (('a', 'target-a', 1), ('b', 'target-b', 2)):
+            append(which, 'lease', {'lease_id': f'lease-{which}', 'target_id': target,
+                                    'boot_id': f'boot-{which}', 'fence': fence,
+                                    'proof': h('lease')})
+        for which in ('a', 'b'):
+            append(which, 'snapshot', {'entry': h('entry'), 'armed': h('armed')})
+            append(which, 'action', {'job_id': f'job-{which}', 'binding': h('binding'),
+                                     'resolved': treatment()})
+        for which in ('b', 'a'):
+            append(which, 'after', f.result())
+            append(which, 'restoration', {'status': 'match', 'readback': h('entry'),
+                                          'proof': h('restore')})
+            append(which, 'next_decision', decision('stop'))
+
+        reopened = Journal(f.base, f.realm)
+        records = reopened.records()
+        self.assertEqual([r['event']['measurement_id'] for r in records[:2]], ['m-a', 'm-b'])
+        self.assertEqual([r['previous'] for r in records[1:]], [r['digest'] for r in records[:-1]])
+        self.assertEqual({r['event']['event_id']: r['digest'] for r in records}, receipts)
+        for which in ('a', 'b'):
+            own = [r for r in records if r['event']['measurement_id'] == f'm-{which}']
+            self.assertEqual([r['event']['cause'] for r in own[1:]],
+                             [r['digest'] for r in own[:-1]])
+        projection = json.loads(reopened.project())['history']
+        self.assertEqual([row['ordinal'] for row in projection], [1, 2])
+        self.assertEqual([row['attempt_ns'] for row in projection], [6_000_000_000, 6_000_000_000])
+
     def test_no_run_and_denial_have_no_numbers(self):
         for status, outcome in (('denied', 'denied'), ('missing', 'no_run'), (None, 'no_run')):
             f = self.new()
@@ -176,6 +262,83 @@ class ContractTests(Synthetic):
 
 
 class RecoveryTests(Synthetic):
+    def test_granted_no_run_after_lease_requires_snapshot_specific_restoration(self):
+        # A granted lease is an administrative interval, even when cancellation wins
+        # before physical dispatch. Reopen each case to exercise journal replay.
+        for armed in (False, True):
+            f = self.new()
+            f.begin()
+            f.request()
+            f.lease()
+            if armed:
+                f.arm_snapshot()
+            f.send('after', empty('no_run'))
+            reopened = Journal(f.base, f.realm)
+            f.j = reopened
+            f.last = reopened.records()[-1]['digest']
+            row = f.row()
+            self.assertEqual(row['stage'], 'restore_due')
+            self.assertIsNone(row['occupied_ns'])
+            self.assertIsNone(row['peak_bytes'])
+            self.assertIsNone(row['grade'])
+            self.assertFalse(row['action_recorded'])
+            self.assertIsNone(row['vu_per_min_ratio'])
+            self.assertEqual(f.view()['confirmed_frontier'], [])
+
+            tip = f.j.verify()
+            with self.assertRaises(Invalid):
+                f.close('stop')
+            self.assertEqual(f.j.verify(), tip)
+            with self.assertRaises(Invalid):
+                f.send('grade', grade())
+            self.assertEqual(f.j.verify(), tip)
+            # A second attempt cannot occupy the same target while this lease is open.
+            first_arm = f.arm
+            first_cause = f.last
+            f.begin()
+            f.request()
+            tip = f.j.verify()
+            with self.assertRaisesRegex(Invalid, 'unreconciled lease'):
+                f.lease()
+            self.assertEqual(f.j.verify(), tip)
+            f.arm, f.last = first_arm, first_cause
+
+            # Without an entry, restoration proves unchanged state with null readback;
+            # after arming, it must match the recorded entry digest.
+            rejected = (({'status': 'match', 'readback': None, 'proof': h('restore')},
+                         {'status': 'unchanged', 'readback': h('entry'),
+                          'proof': h('restore')}) if not armed else
+                        ({'status': 'unchanged', 'readback': None, 'proof': h('restore')},
+                         {'status': 'match', 'readback': h('readback'),
+                          'proof': h('restore')}))
+            for evidence in rejected:
+                tip = f.j.verify()
+                with self.subTest(armed=armed, evidence=evidence), self.assertRaises(Invalid):
+                    f.send('restoration', evidence)
+                self.assertEqual(f.j.verify(), tip)
+            f.restore('match' if armed else 'unchanged')
+            f.close('stop')
+            # The rejected competing attempt was not committed as a lease, but its
+            # intent ID remains occupied; continue with the next fresh measurement ID.
+            f.arm = first_arm + 1
+            projection = f.view()
+            row = projection['history'][0]
+            self.assertEqual((row['outcome'], row['stage'], row['restoration']),
+                             ('no_run', 'closed', 'match' if armed else 'unchanged'))
+            self.assertTrue(row['attempt_ns'] > 0)
+            for key in ('occupied_ns', 'peak_bytes', 'verified_positive',
+                        'vu_per_min_ratio', 'grade'):
+                self.assertIsNone(row[key])
+            self.assertFalse(row['action_recorded'])
+            self.assertEqual(projection['confirmed_frontier'], [])
+
+            # Reopen again: reconciled disposition frees the target, with a new fence.
+            f.j = Journal(f.base, f.realm)
+            f.begin()
+            f.request()
+            f.lease()
+            self.assertEqual(f.row()['stage'], 'leased')
+
     def test_interruption_before_decision_and_before_snapshot(self):
         f = self.new()
         f.begin()
@@ -954,6 +1117,77 @@ class ProjectionTests(Synthetic):
         self.assertEqual(f.row()['corrections'], 2)
         self.assertEqual(f.view(f.review())['confirmed_frontier'], [1])
         self.assertEqual(Journal(f.base, 'live').verify(), f.last)
+
+    def test_correction_chain_binds_grade_records_and_survives_reopen(self):
+        f = self.new('live')
+        f.complete()
+        old_grade = f.hashes['grade']
+        old_confirmation = f.hashes['confirmation']
+        old_review = f.review()
+        self.assertTrue(f.row(old_review)['eligible'])
+
+        # Use the same replacement payload twice: record identity still changes.
+        replacement = grade(verified_positive=4, proof=h('corrected'))
+        first = f.send('correction', {'reason': 'regrade-one',
+                                      'supersedes': old_grade, 'grade': replacement})
+        reopened = Journal(f.base, 'live')
+        self.assertEqual(reopened.verify(), first)
+        f.j = reopened
+        self.assertEqual(json.loads(reopened.project())['history'][0]['corrections'], 1)
+        self.assertEqual(json.loads(reopened.project())['history'][0]['vu_per_min_ratio'], [120, 1])
+        self.assertIsNone(json.loads(reopened.project())['history'][0]['reported_confirmation'])
+        self.assertIsNone(json.loads(reopened.project())['history'][0]['next_decision'])
+
+        first_confirmation = f.send('confirmation', {
+            'grade': first, 'status': 'confirmed', 'long_run': h('long_run'),
+            'proof': h('confirm')})
+        f.confirmations.add(first_confirmation)
+        f.close('retain')
+        current_review = f.review()
+        self.assertFalse(f.row(old_review)['eligible'])
+        self.assertTrue(f.row(current_review)['eligible'])
+        self.assertEqual(f.view(replace(current_review, confirmations=frozenset([old_confirmation])))['confirmed_frontier'], [])
+        self.assertEqual(f.view(replace(current_review, confirmations=frozenset([first_confirmation])))['confirmed_frontier'], [1])
+
+        second = f.send('correction', {'reason': 'regrade-two',
+                                       'supersedes': first, 'grade': replacement})
+        self.assertNotEqual(first, second)
+        reopened = Journal(f.base, 'live')
+        self.assertEqual(reopened.verify(), second)
+        f.j = reopened
+        row = json.loads(reopened.project())['history'][0]
+        self.assertEqual(row['corrections'], 2)
+        self.assertEqual(row['vu_per_min_ratio'], [120, 1])
+        self.assertIsNone(row['reported_confirmation'])
+        self.assertIsNone(row['next_decision'])
+
+        # Correct cause, deliberately wrong grade bindings: both reject atomically.
+        for kind, data in (
+                ('correction', {'reason': 'fork', 'supersedes': old_grade,
+                                'grade': replacement}),
+                ('confirmation', {'grade': first, 'status': 'confirmed',
+                                  'long_run': h('long_run'), 'proof': h('confirm')})):
+            checkpoint = reopened.verify()
+            log = (f.path / 'events.jsonl').read_bytes()
+            with self.subTest(kind=kind), self.assertRaises(Invalid):
+                reopened.append(f.event(kind, data, cause=checkpoint))
+            self.assertEqual(reopened.verify(), checkpoint)
+            self.assertEqual((f.path / 'events.jsonl').read_bytes(), log)
+
+        second_confirmation = f.send('confirmation', {
+            'grade': second, 'status': 'confirmed', 'long_run': h('long_run'),
+            'proof': h('confirm')})
+        f.confirmations.add(second_confirmation)
+        f.close('retain')
+        latest = f.review()
+        self.assertEqual(f.row()['corrections'], 2)
+        self.assertEqual(f.row()['vu_per_min_ratio'], [120, 1])
+        self.assertEqual(f.row(latest)['reported_confirmation'], 'confirmed')
+        self.assertTrue(f.row(latest)['eligible'])
+        self.assertFalse(f.row(old_review)['eligible'])
+        self.assertEqual(f.view(replace(latest, confirmations=frozenset([old_confirmation])))['confirmed_frontier'], [])
+        self.assertEqual(f.view(replace(latest, confirmations=frozenset([first_confirmation])))['confirmed_frontier'], [])
+        self.assertEqual(f.view(replace(latest, confirmations=frozenset([second_confirmation])))['confirmed_frontier'], [1])
 
     def test_missing_private_evidence_across_grade_corrections_is_recoverable(self):
         f = self.new('live')
