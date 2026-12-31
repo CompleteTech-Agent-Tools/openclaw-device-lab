@@ -99,9 +99,27 @@ def _hierarchy(src, controller):
         parts = line.split(':', 2)
         if len(parts) != 3:
             raise ValueError('invalid cgroup')
-        ctrls = parts[1].split(',') if parts[1] else []
-        if (controller in ctrls) or (parts[0] == '0' and not ctrls):
-            memberships.append((not ctrls, _absolute(parts[2])))
+        hierarchy, raw_ctrls, path = parts
+        # The unified membership has one exact spelling. In particular,
+        # "0:cpu:..." is a malformed legacy membership, not a v2 record.
+        if hierarchy == '0' and raw_ctrls == '':
+            memberships.append((True, _absolute(path)))
+            continue
+
+        raw_tokens = raw_ctrls.split(',')
+        relevant = controller in raw_tokens
+        # Reject malformed lists that name the requested controller. Empty or
+        # repeated tokens otherwise make it unclear which v1 hierarchy owns
+        # the controller, so they cannot be used to select a limit path.
+        if relevant:
+            if (not hierarchy.isascii() or not hierarchy.isdecimal()
+                    or int(hierarchy) <= 0):
+                raise ValueError('invalid cgroup hierarchy')
+            if (not raw_ctrls or any(not re.fullmatch(r'[a-z][a-z0-9_]*', token)
+                                     for token in raw_tokens)
+                    or len(raw_tokens) != len(set(raw_tokens))):
+                raise ValueError('invalid cgroup controller list')
+            memberships.append((False, _absolute(path)))
     mounts = []
     for line in src.read('/proc/self/mountinfo').splitlines():
         before, sep, after = line.partition(' - ')
