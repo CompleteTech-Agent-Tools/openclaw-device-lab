@@ -16,6 +16,45 @@ _INPUT = {'synthetic.coding': 'a', 'synthetic.reasoning': 'edges',
           'synthetic.retrieval': 'notes', 'synthetic.recall': 'stream',
           'synthetic.mock': 'bins', 'synthetic.raster': 'gray8', 'synthetic.audio': 'pcm16le'}
 
+_INVALID_LOOKUP = 'invalid synthetic lookup input'
+
+
+def _lookup_data(data, selector):
+    """Validate lookup fields before any answer or injected fault is produced."""
+    if selector == 'synthetic.recall':
+        keys, stream = data.get('keys'), data.get('stream')
+        if (type(keys) is not list or not keys
+                or any(type(key) is not str for key in keys)
+                or type(stream) is not list):
+            raise ValueError(_INVALID_LOOKUP)
+        latest = {}
+        for entry in stream:
+            if (type(entry) is not list or len(entry) != 2
+                    or type(entry[0]) is not str or type(entry[1]) is not int):
+                raise ValueError(_INVALID_LOOKUP)
+            latest[entry[0]] = entry[1]
+        if any(key not in latest for key in keys):
+            raise ValueError(_INVALID_LOOKUP)
+    elif selector == 'synthetic.retrieval':
+        topic, notes = data.get('topic'), data.get('notes')
+        if type(topic) is not str or type(notes) is not list:
+            raise ValueError(_INVALID_LOOKUP)
+        for note in notes:
+            if (type(note) is not dict or type(note.get('topic')) is not str
+                    or type(note.get('source')) is not str
+                    or type(note.get('value')) is not int
+                    or type(note.get('revision')) is not int
+                    or ('memo' in note and type(note['memo']) is not str)):
+                raise ValueError(_INVALID_LOOKUP)
+        matching = [note for note in notes if note['topic'] == topic]
+        if not matching:
+            raise ValueError(_INVALID_LOOKUP)
+        highest = max(note['revision'] for note in matching)
+        winners = {(note['source'], note['value']) for note in matching
+                   if note['revision'] == highest}
+        if len(winners) != 1:
+            raise ValueError(_INVALID_LOOKUP)
+
 
 def _solve(selector, data):
     # This public script only uses the input packet. No oracle or reference calls.
@@ -33,11 +72,14 @@ def _solve(selector, data):
                     options.append((sum(cost[pair] for pair in pairs), path))
         return min(options)[1]
     if selector == 'synthetic.retrieval':
-        for note in sorted(data['notes'], key=lambda n: -n['revision']):
-            if note['topic'] == data['topic']:
-                return {'source': note['source'], 'value': note['value'], 'revision': note['revision']}
+        _lookup_data(data, selector)
+        note = max((note for note in data['notes'] if note['topic'] == data['topic']),
+                   key=lambda item: item['revision'])
+        return {'source': note['source'], 'value': note['value'], 'revision': note['revision']}
     if selector == 'synthetic.recall':
-        return [next(v for k, v in reversed(data['stream']) if k == key) for key in data['keys']]
+        _lookup_data(data, selector)
+        latest = {key: value for key, value in data['stream']}
+        return [latest[key] for key in data['keys']]
     if selector == 'synthetic.mock':
         return 'done'
     if selector == 'synthetic.raster':
@@ -75,6 +117,8 @@ def scripted(packet, start, *, faults=False):
         if len(matches) != 1:
             raise ValueError('ambiguous synthetic input')
         selector = matches[0]
+    if selector in ('synthetic.recall', 'synthetic.retrieval'):
+        _lookup_data(data, selector)
     inject = faults and not direct
     duration = 1000 if direct else 2000
     actions = []
