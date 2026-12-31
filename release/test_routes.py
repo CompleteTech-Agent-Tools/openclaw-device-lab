@@ -892,3 +892,145 @@ class Checker(unittest.TestCase):
             'check/' + promotion + '/' + h('unit') + '/' + tag for tag in tags.split()
         }
         self.assertEqual(set(used), expected)
+
+    def test_action_authority_transfer_from_prerequisite_device_receipt(self):
+        operation, treatment = self.roles['operation'], 'hot'
+        cases = (
+            ('fresh-grant', [h('unit')], None),
+            ('fenced-lease', [h('unit'), h('second-unit')], h('retry-previous')),
+        )
+
+        for reused_tag, devices, previous in cases:
+            with self.subTest(reused_tag=reused_tag, devices=devices, retry=previous):
+                self.raw['scopedGates']['authority-prerequisite'] = scope(
+                    [operation, treatment], ['ordinary'])
+                self.raw['actionGates']['survey']['scopes'] = ['authority-prerequisite']
+                self.select('action', 'survey', classes=['speed'], devices=devices,
+                            release=h('active'), previous=previous)
+                self.tasks('ballot', operation, treatment)
+                self.add('evidence/eligible')
+                shared = h('ordinary-shares-authority-evidence')
+                target = None
+                authority_keys = set()
+                for device in devices:
+                    op_prefix = 'check/' + operation + '/' + device
+                    hot_prefix = 'check/' + treatment + '/' + device
+                    for tag in SIMPLE['operation'].split():
+                        key = op_prefix + '/' + tag
+                        evidence = h('op:' + device + ':' + tag)
+                        if device == devices[-1] and tag == reused_tag:
+                            evidence = shared
+                            target = key
+                        self.add(key, evidence=evidence)
+                        if tag in ('fresh-grant', 'fenced-lease'):
+                            authority_keys.add(key)
+                    for tag in ('class-controls actual-treatment independent-readback recovery-reserve '
+                                'operation-recheck fresh-grant fenced-lease').split():
+                        key = hot_prefix + '/' + tag
+                        self.add(key, evidence=h('hot:' + device + ':' + tag))
+                        if tag in ('fresh-grant', 'fenced-lease'):
+                            authority_keys.add(key)
+                self.assertIsNotNone(target)
+                # Ordinary scope evidence can share bytes with an authority
+                # receipt without registering as a use of authority.
+                self.add('evidence/ordinary', evidence=shared)
+
+                pre = self.check('pre')
+                prereq = ({'task/ballot', 'task/' + operation, 'task/' + treatment,
+                           'evidence/eligible', 'evidence/ordinary'} |
+                          authority_keys | {
+                              'check/' + operation + '/' + device + '/' + tag
+                              for device in devices for tag in SIMPLE['operation'].split()
+                          } | {
+                              'check/' + treatment + '/' + device + '/' + tag
+                              for device in devices for tag in
+                              'class-controls actual-treatment independent-readback recovery-reserve '
+                              'operation-recheck fresh-grant fenced-lease'.split()
+                          })
+                self.assertEqual(set(pre), prereq)
+
+                self.add('task/' + self.roles['certificate'], issued='2001-01-02T00:00:00Z')
+                self.add('decision/certificate', issued='2001-01-03T00:00:00Z')
+                certified = self.check('certify')
+                certificate_receipts = {'task/' + self.roles['certificate'],
+                                        'decision/certificate'}
+                self.assertEqual(set(certified), prereq | certificate_receipts)
+
+                self.add('task/' + self.roles['readiness'], issued='2001-01-04T00:00:00Z')
+                self.add('decision/readiness', issued='2001-01-05T00:00:00Z')
+                ready = self.check('ready')
+                readiness_receipts = {'task/' + self.roles['readiness'], 'decision/readiness'}
+                through_ready = prereq | certificate_receipts | readiness_receipts
+                self.assertEqual(set(ready), through_ready)
+
+                if previous is not None:
+                    self.add('previous/reconciled', issued='2001-01-06T00:00:00Z')
+                self.add('action/explicit-grant', issued='2001-01-07T00:00:00Z')
+                explicit_proof = self.data['action/explicit-grant']
+                explicit_proof['evidence'] = self.data[target]['evidence']
+                # Re-pin the intentional evidence reuse so transfer, rather
+                # than a stale catalog fingerprint, is the failing check.
+                self.catalog['receipts']['action/explicit-grant'] = sha(encode(explicit_proof))
+                self.add('action/attempt', issued='2001-01-08T00:00:00Z')
+                self.add('post/survey/filed', issued='2001-01-09T00:00:00Z')
+                self.add('task/' + self.roles['execution'], issued='2001-01-10T00:00:00Z')
+                self.add('decision/execution', issued='2001-01-11T00:00:00Z')
+                execute_expected = set(through_ready)
+                if previous is not None:
+                    execute_expected.add('previous/reconciled')
+
+                for stage in ('execute', 'post'):
+                    with self.subTest(stage=stage):
+                        proofs = Proofs(self.s, self.catalog, self.data,
+                                        utc('2002-01-01T00:00:00Z'))
+                        with self.assertRaisesRegex(Hold, 'authority cannot transfer'):
+                            Gate(Routes(self.raw, self.bindings), self.s, proofs).check(stage)
+                        self.assertEqual(set(proofs.used), execute_expected)
+
+    def test_action_authority_distinct_grants_and_ordinary_shared_evidence(self):
+        operation, treatment, device = self.roles['operation'], 'hot', h('unit')
+        self.raw['scopedGates']['authority-prerequisite'] = scope(
+            [operation, treatment], ['ordinary'])
+        self.raw['actionGates']['survey']['scopes'] = ['authority-prerequisite']
+        self.select('action', 'survey', classes=['speed'], devices=[device], release=h('active'))
+        self.tasks('ballot', operation, treatment)
+        self.add('evidence/eligible')
+        shared = h('ordinary-shares-authority-evidence')
+        reused = None
+        for tag in SIMPLE['operation'].split():
+            key = 'check/' + operation + '/' + device + '/' + tag
+            evidence = h('operation:' + tag)
+            if tag == 'fresh-grant':
+                evidence = shared
+                reused = evidence
+            self.add(key, evidence=evidence)
+        for tag in 'class-controls actual-treatment independent-readback recovery-reserve operation-recheck fresh-grant fenced-lease'.split():
+            self.add('check/' + treatment + '/' + device + '/' + tag,
+                     evidence=h('treatment:' + tag))
+        self.add('evidence/ordinary', evidence=shared)
+        prereq = self.check('pre')
+        self.assertEqual(prereq['evidence/ordinary'], utc(WHEN))
+        self.assertEqual(prereq['check/' + operation + '/' + device + '/fresh-grant'], utc(WHEN))
+
+        self.add('task/' + self.roles['certificate'], issued='2001-01-02T00:00:00Z')
+        self.add('decision/certificate', issued='2001-01-03T00:00:00Z')
+        certified = self.check('certify')
+        self.assertEqual(set(certified) - set(prereq),
+                         {'task/' + self.roles['certificate'], 'decision/certificate'})
+        self.add('task/' + self.roles['readiness'], issued='2001-01-04T00:00:00Z')
+        self.add('decision/readiness', issued='2001-01-05T00:00:00Z')
+        ready = self.check('ready')
+        self.assertEqual(set(ready) - set(certified),
+                         {'task/' + self.roles['readiness'], 'decision/readiness'})
+        self.add('action/explicit-grant', issued='2001-01-07T00:00:00Z')
+        self.add('action/attempt', issued='2001-01-08T00:00:00Z')
+        self.add('post/survey/filed', issued='2001-01-09T00:00:00Z')
+        self.add('task/' + self.roles['execution'], issued='2001-01-10T00:00:00Z')
+        self.add('decision/execution', issued='2001-01-11T00:00:00Z')
+        executed = self.check('execute')
+        self.assertEqual(set(executed) - set(ready), {'action/explicit-grant'})
+        posted = self.check('post')
+        self.assertEqual(set(posted) - set(executed),
+                         {'action/attempt', 'post/survey/filed',
+                          'task/' + self.roles['execution'], 'decision/execution'})
+        self.assertEqual(self.data['evidence/ordinary']['evidence'], reused)
