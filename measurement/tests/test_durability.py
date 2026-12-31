@@ -103,6 +103,104 @@ def files(path):
 
 
 class DurabilityTests(Synthetic):
+    def test_sibling_checkpoint_pins_and_file_substitution(self):
+        source = self.new()
+        source.begin()
+        checkpoint = source.j.verify()
+
+        branches = {}
+        for name, reason in (('left', 'left-branch'), ('right', 'rght-branch')):
+            base = self.area / f'sibling-{name}'
+            base.mkdir(mode=0o700)
+            shutil.copytree(source.path, base / 'fixture')
+            journal = Journal(base, 'fixture')
+            event = source.event('decision', decision('measure_once'))
+            event['data']['reason'] = reason
+            head = journal.append(event)
+            branches[name] = (base, journal, head)
+
+        left_base, left, left_head = branches['left']
+        right_base, right, right_head = branches['right']
+        left = Journal(left_base, 'fixture')
+        right = Journal(right_base, 'fixture')
+        self.assertEqual(left_head, left.verify())
+        self.assertEqual(right_head, right.verify())
+        self.assertNotEqual(left_head, right_head)
+        self.assertEqual((left_base / 'fixture' / 'events.jsonl').stat().st_size,
+                         (right_base / 'fixture' / 'events.jsonl').stat().st_size)
+        self.assertEqual(left.records()[-1]['seq'], right.records()[-1]['seq'])
+        self.assertEqual(left.verify(expected_tip=left_head), left_head)
+        self.assertEqual(right.verify(expected_tip=right_head), right_head)
+        with self.assertRaises(IntegrityError):
+            left.verify(expected_tip=right_head)
+        with self.assertRaises(IntegrityError):
+            right.verify(expected_tip=left_head)
+
+        # A complete sibling snapshot is internally valid, but it cannot satisfy
+        # an independently retained checkpoint from the other branch.
+        sibling = self.area / 'sibling-complete-snapshot'
+        sibling.mkdir(mode=0o700)
+        shutil.copytree(right_base / 'fixture', sibling / 'fixture')
+        complete = Journal(sibling, 'fixture')
+        self.assertEqual(complete.verify(), right_head)
+        with self.assertRaises(IntegrityError):
+            complete.verify(expected_tip=left_head)
+
+        # Replacing just one file from the sibling makes each operation fail
+        # closed and leave the substituted pair exactly as it was.
+        for exchanged in ('tip.json', 'events.jsonl'):
+            with self.subTest(exchanged=exchanged):
+                base = self.area / f'sibling-only-{exchanged.replace(".", "-")}'
+                base.mkdir(mode=0o700)
+                shutil.copytree(left_base / 'fixture', base / 'fixture')
+                root = base / 'fixture'
+                shutil.copyfile(right_base / 'fixture' / exchanged, root / exchanged)
+                cold = Journal(base, 'fixture')
+                before = files(root)
+                for operation in (cold.verify, cold.project, cold.recover):
+                    with self.assertRaises(IntegrityError):
+                        operation()
+                    self.assertEqual(files(root), before)
+
+    def test_prepared_branch_rejects_conflicting_sibling_suffix_and_matching_control(self):
+        common = self.new()
+        common.begin()
+        checkpoint = common.j.verify()
+        branches = {}
+        for name, reason in (('prepared', 'left-branch'), ('control', 'rght-branch')):
+            base = self.area / f'prepared-sibling-{name}'
+            base.mkdir(mode=0o700)
+            shutil.copytree(common.path, base / 'fixture')
+            journal = Journal(base, 'fixture')
+            event = common.event('decision', decision('measure_once'))
+            event['data']['reason'] = reason
+            branches[name] = (base, journal, event)
+
+        prepared_base, prepared, pending = branches['prepared']
+        sibling_base, sibling, sibling_event = branches['control']
+        self.assertEqual(len(canonical(pending)), len(canonical(sibling_event)))
+        sibling.append(sibling_event)
+        self.child(_CRASH, prepared_base, 'prepared', stdin=canonical(pending), expected=73)
+        prepared_root = prepared_base / 'fixture'
+        (prepared_root / 'events.jsonl').write_bytes(
+            (sibling_base / 'fixture' / 'events.jsonl').read_bytes())
+        before = files(prepared_root)
+        recovering = Journal(prepared_base, 'fixture')
+        for operation in (recovering.verify, recovering.project, recovering.recover):
+            with self.assertRaises(IntegrityError):
+                operation()
+            self.assertEqual(files(prepared_root), before)
+
+        # The same prepare paired with its own matching suffix is recoverable.
+        control_base = self.area / 'prepared-sibling-matching-control'
+        control_base.mkdir(mode=0o700)
+        shutil.copytree(common.path, control_base / 'fixture')
+        matching = Journal(control_base, 'fixture')
+        self.child(_CRASH, control_base, 'prepared', stdin=canonical(pending), expected=73)
+        result = matching.recover()
+        self.assertEqual(matching.verify(expected_tip=result), result)
+        self.assertNotEqual(result, checkpoint)
+
     def test_next_files_are_never_authoritative_and_writes_replace_only_their_own(self):
         f = self.new(seed_proofs=False)
         head = f.begin()
