@@ -216,19 +216,45 @@ class DocumentationLinkTests(unittest.TestCase):
             "delayed_confirmation",
         }
         self.assertEqual(set(cases), expected_cases)
-        evidence_matches = (
-            "identity", "instance_evidence", "start_evidence", "time_basis"
-        )
-        for field in evidence_matches:
-            self.assertEqual(cases["normal_completion"]["idle_evidence"][field], intended[field])
-            self.assertEqual(cases["normal_completion"]["stopped_evidence"][field], intended[field])
-            self.assertEqual(cases["busy_interruption"]["idle_evidence"][field], intended[field])
-        for observation in (
-            cases["normal_completion"]["idle_evidence"],
-            cases["normal_completion"]["stopped_evidence"],
-        ):
-            self.assertTrue(observation["start_precision"].startswith("<synthetic-sufficient"))
-            self.assertEqual(observation["started_at"], intended["started_at"])
+        match_fields = ("identity", "started_at", "instance_evidence", "start_evidence", "time_basis")
+
+        def matches_intended(observation, state_field, state_value):
+            if not isinstance(observation, dict):
+                return False
+            for field in match_fields:
+                self.assertIs(type(observation[field]), str, field)
+            precision = observation["start_precision"]
+            self.assertIs(type(precision), str)
+            self.assertIs(type(observation[state_field]), bool)
+            return (
+                all(observation[field] == intended[field] for field in match_fields)
+                and observation["time_basis"].startswith("<synthetic-verified")
+                and precision.startswith("<synthetic-sufficient")
+                and observation[state_field] is state_value
+            )
+
+        expected_matches = {
+            "normal_completion": (True, True),
+            "busy_interruption": (False, False),
+            "apparent_replacement": (True, False),
+            "missing_stop_evidence": (True, False),
+            "still_running": (True, False),
+            "different_generation": (True, False),
+            "delayed_confirmation": (True, True),
+        }
+        derived_matches = {}
+        for case_name, case in cases.items():
+            idle = case["idle_evidence"]
+            idle_matches = matches_intended(idle, "busy", False)
+            stopped = case["stopped_evidence"]
+            stopped_matches = matches_intended(stopped, "stopped", True)
+            derived_matches[case_name] = (idle_matches, stopped_matches)
+            self.assertEqual(derived_matches[case_name], expected_matches[case_name], case_name)
+            if "workload_complete" in case:
+                self.assertIs(type(case["workload_complete"]), bool)
+
+        self.assertIs(cases["normal_completion"]["workload_complete"], True)
+        self.assertIs(cases["busy_interruption"]["workload_complete"], False)
 
         replacement = cases["apparent_replacement"]
         self.assertEqual(replacement["idle_evidence"]["identity"], intended["identity"])
