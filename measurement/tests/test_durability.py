@@ -1514,3 +1514,87 @@ class DurabilityTests(Synthetic):
         self.assertEqual(*outputs)
         print('Synthetic reviewed projection, both orders:', len(outputs[0]), 'bytes, sha256',
               sha256(outputs[0]).hexdigest())
+
+
+class CanonicalEncodingTests(Synthetic):
+    """Decoded equality never substitutes for the journal's canonical wire bytes."""
+
+    def alternate(self, blob):
+        obj = json.loads(blob)
+        text = blob.decode().rstrip('\n')
+        reversed_obj = dict(reversed(list(obj.items())))
+        reordered = json.dumps(reversed_obj, separators=(',', ':'), ensure_ascii=False).encode()
+        self.assertEqual(json.loads(reordered), obj)
+        self.assertEqual(len(reordered), len(text))
+        variants = [reordered]
+        if 'fixture' in text:
+            escaped = text.replace('fixture', r'\u0066ixture', 1).encode()
+            self.assertEqual(json.loads(escaped), obj)
+            variants.append(escaped)
+        key = min(obj, key=lambda name: len(json.dumps(name)) +
+                  len(json.dumps(obj[name], separators=(',', ':'))))
+        # An equal duplicate is accepted by ordinary JSON decoding, but is not canonical.
+        duplicate_text = text.replace('{', '{' + json.dumps(key) + ':' +
+                                      json.dumps(obj[key], separators=(',', ':')) + ',', 1)
+        duplicate = duplicate_text.encode()
+        self.assertEqual(json.loads(duplicate), obj)
+        self.assertLessEqual(len(duplicate), storage._LIMIT)
+        variants.append(duplicate)
+        variants.append(text.encode() + b'\r\n')
+        self.assertEqual(json.loads(variants[-1]), obj)
+        self.assertTrue(all(len(variant) <= storage._LIMIT for variant in variants))
+        return variants
+
+    def reject_unchanged(self, journal, root):
+        snapshot = {str(path.relative_to(root)): path.read_bytes()
+                    for path in root.rglob('*') if path.is_file()}
+        for operation in (journal.verify, journal.records, journal.project, journal.recover):
+            with self.assertRaises(IntegrityError):
+                operation()
+            self.assertEqual({str(path.relative_to(root)): path.read_bytes()
+                              for path in root.rglob('*') if path.is_file()}, snapshot)
+
+    def test_alternate_record_encodings_are_rejected_without_repair(self):
+        f = self.new()
+        f.begin()
+        path = f.path / 'events.jsonl'
+        original = path.read_bytes()
+        record = json.loads(original)
+        for variant in self.alternate(original):
+            with self.subTest(variant=variant[:24]):
+                path.write_bytes(variant + (b'\n' if not variant.endswith(b'\n') else b''))
+                self.assertEqual(json.loads(path.read_bytes()), record)
+                self.reject_unchanged(Journal(f.base, 'fixture'), f.path)
+        path.write_bytes(original)
+        self.assertEqual(f.j.verify(), f.last)
+
+    def test_alternate_clean_and_prepared_tip_encodings_are_rejected(self):
+        f = self.new()
+        f.begin()
+        tip_path = f.path / 'tip.json'
+        original = tip_path.read_bytes()
+        for variant in self.alternate(original):
+            with self.subTest(kind='clean', variant=variant[:24]):
+                tip_path.write_bytes(variant + b'\n')
+                self.assertEqual(json.loads(tip_path.read_bytes()), json.loads(original))
+                self.reject_unchanged(Journal(f.base, 'fixture'), f.path)
+        tip_path.write_bytes(original)
+        self.assertEqual(f.j.verify(), f.last)
+
+        pending = self.new()
+        pending.begin()
+        self.child(_CRASH, pending.base, 'prepared',
+                   stdin=canonical(pending.event('decision', decision('abstain'))), expected=73)
+        ptip = pending.path / 'tip.json'
+        prepared_original = ptip.read_bytes()
+        for variant in self.alternate(prepared_original):
+            with self.subTest(kind='prepared', variant=variant[:24]):
+                ptip.write_bytes(variant + b'\n')
+                self.reject_unchanged(Journal(pending.base, 'fixture'), pending.path)
+        ptip.write_bytes(prepared_original)
+        expected_receipt = json.loads(prepared_original)['body']['pending']['digest']
+        cold = Journal(pending.base, 'fixture')
+        recovered = cold.recover()
+        self.assertEqual(recovered, expected_receipt)
+        self.assertEqual(cold.verify(), recovered)
+        self.assertEqual(cold.records()[-1]['event']['kind'], 'decision')
