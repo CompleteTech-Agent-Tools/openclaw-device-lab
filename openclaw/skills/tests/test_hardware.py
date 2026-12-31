@@ -790,6 +790,14 @@ class HardwareTests(unittest.TestCase):
                 self.assertIsNone(inventory['cpu']['features'])
                 self.assertIsNone(hardware.validate_inventory(inventory))
 
+        source = Fake()
+        observations = iter(([0], [hardware._MAX_INT + 1]))
+        source.affinity = lambda: next(observations)
+        inventory = hardware.probe(source)
+        self.assertIsNone(inventory['cpu']['affinity_count'])
+        self.assertIsNone(inventory['cpu']['features'])
+        self.assertIsNone(hardware.validate_inventory(inventory))
+
     def test_cpu_features_require_unambiguous_complete_allowed_records(self):
         f = Fake()
         f.affinity = lambda: [2, 7]
