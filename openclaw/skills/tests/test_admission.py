@@ -454,27 +454,13 @@ class AdmissionTests(unittest.TestCase):
             'auto', ['dense', 'cuda-64', 'rocm-64'], probes)
         admission.validate_route(header, records, [])
 
-        def arm(backend, key):
-            variant = backend + '-64'
-            return {'kind': 'after', 'status': 'ok',
-                    'config': {'engine': variant, 'batch': 1},
-                    'result': {'total': 1, 'details': {
-                        'executed_backend': backend, 'device_key': key,
-                        'batch': 1, 'kernel_backend': backend,
-                        'kernel_variant': variant, 'kernel_dispatches': 1,
-                        'kernel_block_size': 64, 'kernel_synchronized': True,
-                        'kernel_parity_verified': True, 'kernel_elapsed_ns': 1,
-                        'kernel_free_bytes_before': 2**30,
-                        'kernel_total_bytes': 2**31,
-                        'kernel_workspace_bytes': 4096,
-                        'kernel_reserve_bytes': 768 * 1024**2}}}
-
         for backend, key, other_key in (('cuda', 'a' * 64, 'b' * 64),
                                         ('rocm', 'b' * 64, 'a' * 64)):
             with self.subTest(backend=backend):
-                admission.validate_route(header, records, [arm(backend, key)])
+                admission.validate_route(header, records, [self.linear_arm(backend, key)])
                 with self.assertRaisesRegex(ValueError, '^device_mismatch$'):
-                    admission.validate_route(header, records, [arm(backend, other_key)])
+                    admission.validate_route(header, records,
+                                             [self.linear_arm(backend, other_key)])
 
     def test_prepare_fake_callbacks_leave_inputs_unchanged(self):
         base = {'engine': 'dense', 'batch': 1}
@@ -619,6 +605,12 @@ class AdmissionTests(unittest.TestCase):
                    'instrumented': True, 'backend': 'CUDAExecutionProvider',
                    'inference_runs': 2, 'cuda_node_events': 2}}
         admission.validate_dispatch(config, details, 2)
+        header, records = self.prepared_route(
+            'cuda', ['dense', 'onnxruntime-cuda'], {'cuda': self.good_probe('cuda')})
+        proof = dict(details, executed_backend='cuda', device_key='a' * 64)
+        admission.validate_route(header, records, [
+            {'kind': 'after', 'status': 'ok', 'config': config,
+             'result': {'total': 2, 'elapsed_ns': 10, 'details': proof}}])
         for field, value in [('cases', True), ('inference_runs', True),
                              ('cuda_node_events', True), ('instrumented', False),
                              ('cases', 3), ('inference_runs', 0), ('cuda_node_events', 1)]:
@@ -664,14 +656,53 @@ class AdmissionTests(unittest.TestCase):
     @staticmethod
     def linear_proof(total=5, batch=3, free=900 * 1024**2,
                      capacity=1200 * 1024**2, reserve=768 * 1024**2,
-                     workspace=100 * 1024**2, elapsed=7):
-        variant = 'cuda-64'
-        return {'kernel_backend': 'cuda', 'kernel_variant': variant,
+                     workspace=100 * 1024**2, elapsed=7, backend='cuda'):
+        return {'kernel_backend': backend, 'kernel_variant': backend + '-64',
                 'batch': batch, 'kernel_dispatches': (total + batch - 1) // batch,
                 'kernel_block_size': 64, 'kernel_synchronized': True,
                 'kernel_parity_verified': True, 'kernel_elapsed_ns': elapsed,
                 'kernel_free_bytes_before': free, 'kernel_total_bytes': capacity,
                 'kernel_workspace_bytes': workspace, 'kernel_reserve_bytes': reserve}
+
+    def linear_arm(self, backend, key, *, total=1, batch=1, elapsed=10, kernel=7):
+        proof = self.linear_proof(total, batch, elapsed=kernel, backend=backend)
+        proof.update(executed_backend=backend, device_key=key)
+        return {'kind': 'after', 'status': 'ok',
+                'config': {'engine': backend + '-64', 'batch': batch},
+                'result': {'total': total, 'elapsed_ns': elapsed, 'details': proof}}
+
+    def test_linear_kernel_sum_fits_arm_for_each_batch_shape(self):
+        for backend in ('cuda', 'rocm'):
+            header, records = self.prepared_route(
+                backend, ['dense', backend + '-64'], {backend: self.good_probe(backend)})
+            key = header['route']['probes'][backend]['device_key']
+            for total in (8, 16, 17):  # One batch, two full batches, short final batch.
+                arm = self.linear_arm(backend, key, total=total, batch=8, elapsed=10)
+                proof = arm['result']['details']
+                for kernel in (0, 7, 10, 11, 2**100):
+                    with self.subTest(backend=backend, total=total, kernel=kernel):
+                        proof['kernel_elapsed_ns'] = kernel
+                        # The worker has no parent interval when it validates dispatch.
+                        admission.validate_dispatch(arm['config'], proof, total)
+                        if kernel <= 10:
+                            admission.validate_route(header, records, [arm])
+                        else:
+                            with self.assertRaisesRegex(ValueError, '^kernel_elapsed_mismatch$'):
+                                admission.validate_route(header, records, [arm])
+
+    def test_linear_kernel_time_is_bound_to_its_own_arm(self):
+        for backend in ('cuda', 'rocm'):
+            header, records = self.prepared_route(
+                backend, ['dense', backend + '-64'], {backend: self.good_probe(backend)})
+            key = header['route']['probes'][backend]['device_key']
+            short = self.linear_arm(backend, key, elapsed=10, kernel=10)
+            long = self.linear_arm(backend, key, elapsed=20, kernel=11)
+            admission.validate_route(header, records, [short, long])
+            short['result']['details']['kernel_elapsed_ns'] = 11
+            for arms in ([short, long], [long, short]):
+                with self.subTest(backend=backend, short_first=arms[0] is short):
+                    with self.assertRaisesRegex(ValueError, '^kernel_elapsed_mismatch$'):
+                        admission.validate_route(header, records, arms)
 
     def test_linear_dispatch_validates_memory_proof_and_exact_fit(self):
         config = {'engine': 'cuda-64', 'batch': 3}
@@ -726,6 +757,24 @@ class AdmissionTests(unittest.TestCase):
             admission.validate_route(events[2]['data'],
                                      [(e['kind'], e['data']) for e in events[:2]],
                                      [e['data'] for e in changed if e['kind'] == 'event'])
+
+    def test_replay_bounds_kernel_time_in_consistent_baseline_evidence(self):
+        rocm_env = {'ROCR_VISIBLE_DEVICES': '7,4', 'HIP_VISIBLE_DEVICES': '1,0'}
+        for backend, fake, ambient in (('cuda', FAKE, None), ('rocm', FAKE_ROCM, rocm_env)):
+            self.kernels.write_text(fake)
+            trace = self.invoke('baseline', '--backend', backend, '--device-index', '1',
+                                ambient=ambient)
+            events = [json.loads(line) for line in trace.splitlines()]
+            result = next(e['data']['result'] for e in events if e['kind'] == 'event'
+                          and e['data']['kind'] == 'after' and e['data']['status'] == 'ok')
+            baseline = events[-1]['data']['baseline']
+            self.assertEqual(result, baseline)
+            elapsed = result['elapsed_ns']
+            for kernel, code in ((0, 0), (elapsed, 0), (elapsed + 1, 2), (2**100, 2)):
+                with self.subTest(backend=backend, kernel=kernel):
+                    for evidence in (result, baseline):
+                        evidence['details']['kernel_elapsed_ns'] = kernel
+                    self.invoke('verify', raw=rechain(events), code=code)
 
     def test_replay_rejects_mutated_memory_proof_after_mocked_arm(self):
         trace = self.invoke('baseline', '--backend', 'cuda', '--device-index', '1')
