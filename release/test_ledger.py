@@ -73,6 +73,80 @@ class LedgerTests(unittest.TestCase):
             self.head = log.head
         return result
 
+    def test_migration_detaches_prerequisites_and_imported_records(self):
+        data, _, acceptance = self.legacy_history()
+        data['records'][3]['verdict'] = acceptance
+        data['prerequisites']['Z92'] = acceptance.copy()
+        projection = self.root / 'original'
+        pin = save(projection, data)
+        original = load(projection, pin)
+        db = self.root / 'migration'
+        with journal(db, create=True) as log:
+            log.migrate(data, pin)
+            head, index = log.head, log.index()
+            data['prerequisites']['Z92']['verdict'] = 'HOLD'
+            data['records'][0]['paths'].append('edited')
+            data['records'][2]['native']['response_sha256'] = h('edited')
+            acceptance['operatorChecks'] = 'edited'
+            self.assertEqual(log.meta['prerequisites'], original['prerequisites'])
+            self.assertEqual(log.projection(), original)
+            log.compare(original, pin)
+
+        with journal(db, head=head) as log:
+            self.assertEqual(log.index(), index)
+            log.compare(original, pin)
+
+    def test_reservation_and_interruption_detach_supplied_values(self):
+        body = request('detached') | {'paths': ['original']}
+        interruption = dict(utc=WHEN, evidence_sha256=h('original'))
+        with journal(self.db, head=self.head, write=True) as log:
+            ref = log.append('reserve', body)
+            body['paths'][0] = 'edited'
+            log.append('interrupt', dict(id=ref, value=interruption))
+            interruption['evidence_sha256'] = h('edited')
+            self.assertEqual(log.records[ref]['paths'], ['original'])
+            self.assertEqual(log.records[ref]['interruption']['evidence_sha256'], h('original'))
+            head, index = log.head, log.index()
+
+        with journal(self.db, head=head) as log:
+            self.assertEqual(log.records[ref]['paths'], ['original'])
+            self.assertEqual(log.records[ref]['interruption']['evidence_sha256'], h('original'))
+            self.assertEqual(log.index(), index)
+            log.compare(self.data, self.pin)
+
+    def test_decision_binds_committed_responses_after_caller_edits(self):
+        target = number(3)
+        answer = outcome('answer')
+        assessment = outcome('assessment', reviewer=True)
+        with journal(self.db, head=self.head, write=True) as log:
+            log.append('outcome', dict(id=target, value=answer))
+            review = log.append('reserve', request('assessment', 'review', target))
+            log.append('outcome', dict(id=review, value=assessment))
+            verdict = dict(target=target, digest=h('answer:response'), review=review,
+                           reviewDigest=h('assessment:response'), verdict='ACCEPT',
+                           appliesTo='Z90', operatorChecks='synthetic', time=WHEN)
+            head, seq = log.head, log.seq
+            for key, body in (('digest', answer), ('reviewDigest', assessment)):
+                edited = h('edited-' + key)
+                body['native']['response_sha256'] = edited
+                with self.assertRaisesRegex(Hold, 'review not bound to exact response', msg=key):
+                    log.append('decision', dict(id=review, value=verdict | {key: edited}))
+                self.assertEqual((log.head, log.seq), (head, seq))
+                self.assertNotIn('verdict', log.records[review])
+                self.assertEqual(log.db.execute('SELECT COUNT(*) FROM events').fetchone(), (seq,))
+
+            log.append('decision', dict(id=review, value=verdict))
+            verdict['verdict'] = 'CHANGES REQUIRED'
+            self.assertEqual(log.records[review]['verdict']['verdict'], 'ACCEPT')
+            head, index = log.head, log.index()
+            log.compare(self.data, self.pin)
+
+        with journal(self.db, head=head) as log:
+            self.assertEqual(log.seq, seq + 1)
+            self.assertEqual(log.records[review]['verdict']['verdict'], 'ACCEPT')
+            self.assertEqual(log.index(), index)
+            log.compare(self.data, self.pin)
+
     def test_failed_insert_poisoning_discards_reservation_and_native_state(self):
         def fail_next_insert(log):
             armed = [False]
