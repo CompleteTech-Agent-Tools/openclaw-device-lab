@@ -154,6 +154,94 @@ class MetricTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize([])
 
+    def test_summarize_materializes_iterables_once_and_keeps_all_accounting(self):
+        from .metrics import encode_report
+
+        rows = [
+            sample(ns=100, tools=1, calls=2),
+            sample(ns=200, correct=False, refused=True, false=1, visible=None,
+                   variant='perturbed'),
+            sample(ns=300, positive=False, refused=True, tools=1),
+            sample(ns=DEADLINE_NS, visible=None),
+        ]
+
+        class SingleUse:
+            def __init__(self, values):
+                self.values = values
+                self.iterations = 0
+
+            def __iter__(self):
+                self.iterations += 1
+                if self.iterations > 1:
+                    raise AssertionError('rows traversed more than once')
+                return iter(self.values)
+
+        expected = {
+            'cases': 4,
+            'correct': 2,
+            'accuracy': [1, 2],
+            'positive': 3,
+            'negative': 1,
+            'verified_positive': 1,
+            'negative_failures': 0,
+            'expired': 1,
+            'expired_before_call': 0,
+            'occupied_ns': DEADLINE_NS + 600,
+            'phases': {
+                'queue_ns': 4, 'loading_ns': 8,
+                'deliberation_ns': DEADLINE_NS + 432, 'retrieval_ns': 16,
+                'retries_ns': 20, 'verification_ns': 24, 'ssh_ns': 28,
+                'grading_ns': 32, 'recovery_ns': 36,
+            },
+            'vu_per_min_ratio': [
+                Fraction(60_000_000_000, DEADLINE_NS + 600).numerator,
+                Fraction(60_000_000_000, DEADLINE_NS + 600).denominator,
+            ],
+            'correct_refusals': 1,
+            'refusal_accuracy': [1, 1],
+            'unnecessary_refusals': 1,
+            'unnecessary_refusal_rate': [1, 3],
+            'false_actions': 1,
+            'false_action_cases': 1,
+            'false_action_rate': [1, 4],
+            'state_mismatches': 0,
+            'missing_readbacks': 0,
+            'variant_accuracy': {
+                'base': {'cases': 3, 'correct': 2, 'accuracy': [2, 3]},
+                'perturbed': {'cases': 1, 'correct': 0, 'accuracy': [0, 1]},
+            },
+            'family_accuracy': {'mock': {'cases': 4, 'correct': 2, 'accuracy': [1, 2]}},
+            'calls': 5,
+            'calls_per_success': [5, 1],
+            'tool_calls': 2,
+            'tool_calls_per_success': [2, 1],
+            'visible_ttft': {'samples': 2, 'p50_ns': 10, 'p95_ns': 10},
+            'occupied_latency': {'samples': 4, 'p50_ns': 200, 'p95_ns': DEADLINE_NS},
+            'verdict': 'fail',
+        }
+        single = SingleUse(rows)
+        results = [summarize(rows), summarize(iter(rows)), summarize(single)]
+        self.assertEqual(single.iterations, 1)
+        for result in results:
+            for key, value in expected.items():
+                with self.subTest(key=key):
+                    self.assertEqual(result[key], value)
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(results[0], results[2])
+
+        report = comparison('development', results[1], results[2])
+        self.assertEqual(report['direct_tool'], results[0])
+        self.assertEqual(report['fresh_openclaw'], results[0])
+        self.assertEqual(report['fresh_minus_direct_vu_per_min_ratio'], [0, 1])
+        self.assertEqual(encode_report(report), encode_report(
+            comparison('development', results[0], results[0])))
+
+    def test_empty_iterators_and_lists_raise_the_same_empty_evidence_error(self):
+        for rows in ([], iter(())):
+            with self.subTest(rows_type=type(rows).__name__), \
+                    self.assertRaisesRegex(ValueError, '^no evidence$'):
+                summarize(rows)
+
     def test_reject_bad_observer_clocks(self):
         for changes in ({'start_ns': True}, {'end_ns': 999}, {'start_ns': -1},
                         {'queue_ns': -2, 'loading_ns': 5}, {'visible_ns': False},
