@@ -565,6 +565,84 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertEqual(match.group(1), heading_anchor)
         self.assertRegex(models, r"(?m)^## Strata preparation worksheet$")
 
+    def test_worked_model_bundle_comparison_recomputes_pins_and_decisions(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Worked model bundle comparison"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0], object_pairs_hook=_unique_object)
+        self.assertEqual(set(example), {"intended", "cases"})
+
+        intended = example["intended"]
+        self.assertEqual(set(intended), {"model", "tokenizer", "quantization", "template"})
+        for artifact in ("model", "tokenizer", "template"):
+            self.assertEqual(set(intended[artifact]), {"revision", "sha256"})
+            self.assertRegex(intended[artifact]["revision"], r"^<synthetic-[^>]+>$")
+            self.assertRegex(intended[artifact]["sha256"], r"^[0-9a-f]{64}$")
+        self.assertIs(type(intended["quantization"]), str)
+        self.assertTrue(intended["quantization"])
+
+        cases = example["cases"]
+        expected_cases = {
+            "matching", "different_tokenizer_revision", "quantization_disagreement",
+            "missing_template_pin",
+        }
+        self.assertEqual(set(cases), expected_cases)
+        artifact_names = ("model", "tokenizer", "template")
+        derived = {}
+        for name, case in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(set(case), {*artifact_names, "quantization", "decision"})
+                checks = {}
+                for artifact in artifact_names:
+                    observed = case[artifact]
+                    if observed is None:
+                        checks[artifact] = False
+                        continue
+                    self.assertEqual(set(observed), {"revision", "bytes", "record_sha256"})
+                    self.assertIs(type(observed["bytes"]), str)
+                    calculated = hashlib.sha256(observed["bytes"].encode("utf-8")).hexdigest()
+                    self.assertEqual(observed["record_sha256"], calculated, artifact)
+                    pin = intended[artifact]
+                    checks[artifact] = (
+                        observed["revision"] == pin["revision"]
+                        and observed["record_sha256"] == pin["sha256"]
+                    )
+                checks["quantization"] = case["quantization"] == intended["quantization"]
+                failed = {artifact for artifact, matches in checks.items() if not matches}
+                derived[name] = failed
+                decision = case["decision"]
+                self.assertIs(type(decision), str)
+                if failed:
+                    self.assertTrue(decision.lower().startswith("stop:"), name)
+                    for artifact in failed:
+                        self.assertIn(artifact, decision.lower(), name)
+                else:
+                    self.assertEqual(decision, "all four intended pins match; byte consistency only")
+
+        self.assertEqual(derived["matching"], set())
+        self.assertEqual(derived["different_tokenizer_revision"], {"tokenizer"})
+        self.assertEqual(derived["quantization_disagreement"], {"quantization"})
+        self.assertEqual(derived["missing_template_pin"], {"template"})
+
+        tokenizer_case = cases["different_tokenizer_revision"]
+        tokenizer_record = tokenizer_case["tokenizer"]
+        self.assertNotEqual(tokenizer_record["revision"], intended["tokenizer"]["revision"])
+        self.assertEqual(
+            hashlib.sha256(tokenizer_record["bytes"].encode("utf-8")).hexdigest(),
+            tokenizer_record["record_sha256"],
+        )
+        self.assertIn("revision", tokenizer_case["decision"].lower())
+        self.assertNotEqual(cases["quantization_disagreement"]["quantization"],
+                            intended["quantization"])
+        self.assertIsNone(cases["missing_template_pin"]["template"])
+        self.assertIn("pin", cases["missing_template_pin"]["decision"].lower())
+        normalized = " ".join(section.split()).lower()
+        for phrase in ("digest", "revision", "quantization", "template", "authorship"):
+            self.assertIn(phrase, normalized)
+
     def test_strata_context_ceiling_reconciliation_is_self_consistent(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
         heading = "### Worked context ceiling reconciliation"
