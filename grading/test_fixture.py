@@ -1464,7 +1464,7 @@ class FixtureTests(unittest.TestCase):
         from . import fixture
 
         host = self._complete(1)
-        expected = host.report()
+        host.report()
         sources = {p.as_posix(): sha256(data).hexdigest() for p, data in self._runtime_sources().items()}
         rubric = digest({'p15_schema': SCHEMA_DIGEST, 'sources': sources})
         for before, grade in zip(self.events('before'), self.events('grade'), strict=True):
@@ -1478,7 +1478,9 @@ class FixtureTests(unittest.TestCase):
             with self.assertRaises(IntegrityError):
                 host.report()
         self.journal.verify(expected_tip=tip)
-        self.assertEqual(host.report(), expected)
+        with self.assertRaises(RuntimeError):
+            host.report()
+        self.assertEqual(self.journal.verify(), tip)
 
     def test_individual_source_changes_reject_mixed_build_history(self):
         import subprocess
@@ -1514,3 +1516,96 @@ class FixtureTests(unittest.TestCase):
                         exercise(journal, run=2)
                 journal.verify()
                 self.assertEqual(journal.records()[:len(original)], original)
+
+    def _finish_lane(self, host, tick=0):
+        for _ in range(16):
+            data = scripted(host.prompt(), tick)
+            tick = data['span'].end_ns
+            host.record(**data)
+        return tick
+
+    def _assert_source_stop(self, host, prior_grades, lane):
+        with self.assertRaisesRegex(RuntimeError, 'source|blocked|fixture'):
+            host.prompt()
+        with self.assertRaises(RuntimeError):
+            host.report()
+        self.journal.verify()
+        self.assertEqual(len(self.events('grade')), prior_grades)
+        targets = [r['event']['measurement_id'] for r in self.events('before')
+                   if r['event']['measurement_id'].endswith('.' + lane)]
+        self.assertEqual(len(targets), 1)
+        grades = [r['event']['measurement_id'] for r in self.events('grade')]
+        self.assertNotIn(targets[0], grades)
+
+    def test_source_drift_then_restore_stops_both_lanes_before_next_packet(self):
+        from unittest.mock import patch
+        from . import fixture
+
+        for affected_lane in LANES:
+            with self.subTest(lane=affected_lane):
+                self.setUp()
+                host = Fixture(self.journal)
+                if affected_lane == LANES[1]:
+                    self._finish_lane(host)
+                    self.assertEqual(len(self.events('grade')), 1)
+                original = fixture._rubric()
+                changed = digest('temporary source drift')
+                # The source is changed only for the next source check. It is
+                # restored before any later report-time check can observe it.
+                with patch.object(fixture, '_rubric', side_effect=(changed, original, original)):
+                    self._assert_source_stop(host, 0 if affected_lane == LANES[0] else 1,
+                                             affected_lane)
+
+    def test_unreadable_source_stops_lane_without_grade(self):
+        from unittest.mock import patch
+        from . import fixture
+
+        host = Fixture(self.journal)
+        with patch.object(fixture, '_rubric', side_effect=OSError('synthetic read failure')):
+            with self.assertRaises((RuntimeError, OSError)):
+                host.prompt()
+        with self.assertRaises(RuntimeError):
+            host.report()
+        self.journal.verify()
+        self.assertFalse(self.events('grade'))
+
+    def test_source_drift_on_final_slot_does_not_grade_lane(self):
+        from unittest.mock import patch
+        from . import fixture
+
+        host = Fixture(self.journal)
+        tick = 0
+        for _ in range(15):
+            data = scripted(host.prompt(), tick)
+            tick = data['span'].end_ns
+            host.record(**data)
+        packet = host.prompt()
+        data = scripted(packet, tick)
+        original = fixture._rubric()
+        with patch.object(fixture, '_rubric', side_effect=(digest('final slot drift'), original)):
+            with self.assertRaises((RuntimeError, IntegrityError)):
+                host.record(**data)
+        self.assertFalse(self.events('grade'))
+        with self.assertRaises(RuntimeError):
+            host.report()
+        self.journal.verify()
+
+    def test_source_drift_on_budget_stop_does_not_close_lane(self):
+        from unittest.mock import patch
+        from . import fixture
+
+        host = Fixture(self.journal)
+        packet = host.prompt()
+        data = scripted(packet, 0)
+        original = fixture._rubric()
+        span = data['span']
+        data['span'] = replace(span, end_ns=80_000_000_000,
+                               recovery_ns=span.recovery_ns + 80_000_000_000 - span.occupied_ns)
+        with patch.object(fixture, '_rubric', side_effect=(digest('budget stop drift'), original)):
+            with self.assertRaises(IntegrityError):
+                host.record(**data)
+        self.assertFalse(self.events('after'))
+        self.assertFalse(self.events('grade'))
+        with self.assertRaises(RuntimeError):
+            host.report()
+        self.journal.verify()
