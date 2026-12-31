@@ -61,7 +61,15 @@ def bootstrap(routes, data, intent):
             require(not row['paths'] and row['scope'] == data['records'][0]['scope'])
         if row.get('verdict'):
             v = row['verdict']
-            latest[v['appliesTo']] = v
+            decided = utc(v['time'])
+            require(complete(row) and utc(row['native']['end']) <= decided,
+                    'invalid review decision time')
+            plan = v['appliesTo']
+            prior = latest.get(plan)
+            if prior is None or utc(prior['time']) < decided:
+                latest[plan] = v
+            else:
+                require(utc(prior['time']) != decided, 'ambiguous review decisions')
             reviewers.add((row['actor'], row['model'], row['effort']))
         else:
             require(all(row[k] == turn[k] for k in ('actor', 'model', 'effort')))

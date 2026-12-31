@@ -540,6 +540,44 @@ class HistoricalBootstrap(unittest.TestCase):
         with self.assertRaises(Hold):
             evidence.bootstrap(routes, data, intent)
 
+    def test_rejects_delayed_earlier_review_decision_after_later_acceptance(self):
+        for verdict in ('HOLD', 'REJECT', 'CHANGES REQUIRED'):
+            routes, data, intent = self.fixture()
+            records = data['records']
+            original, first_review, identity, identity_review, old_turn = records
+            first_review['verdict']['verdict'] = verdict
+            # The first review slot's decision arrives last. The later slot
+            # has an earlier decision, despite its later reservation position.
+            first_review['verdict']['time'] = '2001-01-01T00:06:00+00:00'
+            later = dict(id=oc(5), plan='work', parentOC=original['id'], actor='reviewer',
+                         utc='2001-01-01T00:02:00Z', model='review-model', effort='fixture',
+                         paths=[], scope='bootstrap', base_revision=None)
+            later['native'] = dict(sessionId='synthetic', session_key='synthetic', **{RUN_ID: 'later-work-review'},
+                model='review-model', effort='fixture', start='2001-01-01T00:02:00Z',
+                end='2001-01-01T00:03:00Z', requestCount=1, history_sha256=sha(b'later-work-review'),
+                response_sha256=sha(b'later-work-review-response'), terminalStop='stop',
+                client_sha256=sha(b'later-work-review-client'), finalLFomitted=True, costType='unknown')
+            later['verdict'] = first_review['verdict'] | {
+                'review': later['id'], 'target': original['id'],
+                'digest': original['native']['response_sha256'],
+                'reviewDigest': later['native']['response_sha256'], 'verdict': 'ACCEPT',
+                'time': '2001-01-01T00:05:00Z'}
+            identity['utc'] = '2001-01-01T00:06:30Z'
+            identity['native'] = identity['native'] | {
+                'start': '2001-01-01T00:06:30Z', 'end': '2001-01-01T00:07:30Z'}
+            identity_review['utc'] = '2001-01-01T00:07:30Z'
+            identity_review['native'] = identity_review['native'] | {
+                'start': '2001-01-01T00:07:30Z', 'end': '2001-01-01T00:08:30Z'}
+            identity_review['verdict']['time'] = '2001-01-01T00:08:45Z'
+            turn = old_turn | {'id': oc(6), 'utc': '2001-01-01T00:09:00Z'}
+            data['records'] = [original, first_review, later, identity, identity_review, turn]
+            data['current'] = turn['id']
+            data['prerequisites']['work'] = later['verdict']
+            intent['oc'] = turn['id']
+            intent['recorded'] = '2001-01-01T00:10:00Z'
+            with self.subTest(verdict=verdict), self.assertRaises(Hold):
+                evidence.bootstrap(routes, data, intent)
+
     def test_rejects_shared_reviewer_model(self):
         routes, data, intent = self.fixture()
         data['records'][1]['model'] = 'writer-model'
