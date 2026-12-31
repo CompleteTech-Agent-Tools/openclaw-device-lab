@@ -1,5 +1,6 @@
 """Synthetic filesystem faults, actual process exits, and cold replay."""
 
+from contextlib import contextmanager
 from dataclasses import asdict
 import errno
 from hashlib import sha256
@@ -7,6 +8,7 @@ import json
 import os
 import select
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -76,14 +78,30 @@ assert synced == [True]
 sys.stdout.write(key)
 '''
 
-_HOLD_LOCK = '''
-import sys
-from measurement import Journal
+_BARRIER = '''
+import select
+from measurement import Journal, journal
 j = Journal(sys.argv[2], 'fixture')
-with j._locked():
-    print('READY', flush=True)
-    if sys.stdin.buffer.read(1) != b'x':
+def pause():
+    sys.stdout.buffer.write(b'R')
+    sys.stdout.buffer.flush()
+    ready, _, _ = select.select([sys.stdin], [], [], 15)
+    if not ready or sys.stdin.buffer.read(1) != b'x':
         raise SystemExit('release signal missing')
+'''
+
+_HOLD_LOCK = _BARRIER + '''
+with j._locked():
+    pause()
+'''
+
+_PAUSE_RECOVERY = _BARRIER + '''
+write = journal._append_bytes
+def finish_suffix(root, blob):
+    write(root, blob)
+    pause()
+journal._append_bytes = finish_suffix
+print(j.recover())
 '''
 
 _REBUILD_REVIEWED = '''
@@ -1365,21 +1383,28 @@ class DurabilityTests(Synthetic):
         f.begin()
         self.assertEqual(f.j.verify(), f.last)
 
+    @contextmanager
+    def paused_child(self, code, base):
+        repo = Path(__file__).resolve().parents[2]
+        cmd = [sys.executable, '-I', '-B', '-c',
+               'import sys; sys.path.insert(0, sys.argv[1])\n' + code, str(repo), str(base)]
+        with subprocess.Popen(cmd, cwd=repo, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as holder:
+            try:
+                ready, _, _ = select.select([holder.stdout], [], [], 5)
+                self.assertTrue(ready, 'lock holder did not signal readiness')
+                self.assertEqual(holder.stdout.read(1), b'R')
+                yield holder
+            finally:
+                if holder.poll() is None:
+                    holder.kill()
+                    holder.wait(timeout=5)
+
     def test_busy_lock_rejects_all_storage_operations_without_side_effects(self):
         f, action = self.crash('prepared')
         j = Journal(f.base, 'fixture')
         before = files(f.path)
-        holder = subprocess.Popen(
-            [sys.executable, '-I', '-B', '-c',
-             'import sys; sys.path.insert(0, sys.argv[1])\n' + _HOLD_LOCK,
-             str(Path(__file__).resolve().parents[2]), str(f.base)],
-            cwd=Path(__file__).resolve().parents[2],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            ready, _, _ = select.select([holder.stdout], [], [], 5)
-            self.assertTrue(ready, 'lock holder did not signal readiness')
-            self.assertEqual(holder.stdout.readline(), b'READY\n')
-
+        with self.paused_child(_HOLD_LOCK, f.base) as holder:
             for operation in (
                     lambda: j.put_raw(b'busy-lock-must-not-create-this-object'),
                     j.verify, j.project, j.records, j.recover):
@@ -1391,20 +1416,9 @@ class DurabilityTests(Synthetic):
             other = Journal.create(f.base, 'live')
             self.assertEqual(other.records(), ())
             self.assertEqual(other.verify(), other.recover())
-        finally:
-            if holder.poll() is None:
-                holder.stdin.write(b'x')
-                holder.stdin.flush()
-            try:
-                holder.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                holder.kill()
-                holder.wait(timeout=5)
-            holder.stdin.close()
-            holder.stdout.close()
-            holder.stderr.close()
+            _, errors = holder.communicate(b'x', timeout=5)
 
-        self.assertEqual(holder.returncode, 0)
+        self.assertEqual(holder.returncode, 0, errors.decode())
         recovered = j.recover()
         self.assertEqual(j.verify(expected_tip=recovered), recovered)
         records = j.records()
@@ -1412,6 +1426,64 @@ class DurabilityTests(Synthetic):
         self.assertEqual(records[-1]['event'], action)
         self.assertEqual(j.recover(), recovered)
         self.assertEqual(j.records(), records)
+
+    def test_concurrent_recovery_after_suffix_sync_before_tip_commit(self):
+        for kill_first in (False, True):
+            with self.subTest(kill_first=kill_first):
+                f, action = self.crash('partial')
+                log, tip = f.path / 'events.jsonl', f.path / 'tip.json'
+                prepared = tip.read_bytes()
+                body = json.loads(prepared)['body']
+                pending = body['pending']
+                expected = pending['digest']
+                line = canonical(pending) + b'\n'
+                partial = log.read_bytes()
+                prefix = partial[:body['size']]
+                self.assertEqual(partial[len(prefix):], line[:len(line) // 2])
+
+                with self.paused_child(_PAUSE_RECOVERY, f.base) as first:
+                    self.assertEqual(log.read_bytes(), prefix + line)
+                    self.assertEqual(tip.read_bytes(), prepared)
+                    paused = files(f.path)
+                    second = Journal(f.base, f.realm)
+                    with self.assertRaises(BlockingIOError):
+                        second.recover()
+                    self.assertEqual(files(f.path), paused)
+
+                    if kill_first:
+                        first.kill()
+                        self.assertEqual(first.wait(timeout=5), -signal.SIGKILL)
+                    else:
+                        result, errors = first.communicate(b'x', timeout=5)
+                        self.assertEqual(first.returncode, 0, errors.decode())
+                        self.assertEqual(result, expected.encode() + b'\n')
+
+                if kill_first:
+                    self.assertEqual(files(f.path), paused)
+                    fresh = Journal(f.base, f.realm)
+                    with self.assertRaises(Interrupted):
+                        fresh.verify()
+                    self.assertEqual(fresh.recover(), expected)
+
+                cold = Journal(f.base, f.realm)
+                self.assertEqual(cold.verify(expected_tip=expected), expected)
+                self.assertEqual(self.child(_REBUILD, f.base, expected), cold.project())
+                committed = files(f.path)
+                self.assertEqual(cold.recover(), expected)
+                self.assertEqual(cold.append(action), expected)
+                self.assertEqual(files(f.path), committed)
+                self.assertEqual(log.read_bytes(), prefix + line)
+                records = cold.records()
+                self.assertEqual(len(records), 6)
+                self.assertEqual(records[-1], pending)
+                self.assertEqual(sum(r['event'] == action for r in records), 1)
+
+                f.n += 1  # The recovered action used the fixture's current event ID.
+                after = f.event('after', empty(), cause=expected)
+                successor = cold.append(after)
+                reopened = Journal(f.base, f.realm)
+                self.assertEqual(reopened.verify(expected_tip=successor), successor)
+                self.assertEqual(reopened.records()[-1]['event'], after)
 
     def crash(self, stage):
         f = self.new()
