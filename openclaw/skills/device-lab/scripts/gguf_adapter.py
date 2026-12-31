@@ -257,9 +257,18 @@ def measure(manifest, config, split, seed):
             _check_runtime_version(llama_cpp, version)
             _validate_effective_options(model, config)
             _need(_readback_integer(model.n_tokens, len(tokens)), 'unsupported_options')
-            scores = model.scores[len(tokens) - 1]
-            _need(not isinstance(scores, (str, bytes, bytearray, Mapping)), 'unsupported_options')
             try:
+                score_rows = model.scores
+                row_index = len(tokens) - 1
+                # The outer scores object must use numeric positions for token
+                # rows. Capacity-sized buffers are valid, so only require the
+                # actual final prompt position to exist.
+                _need(not isinstance(score_rows, (str, bytes, bytearray, Mapping)),
+                      'unsupported_options')
+                _need(len(score_rows) > row_index, 'unsupported_options')
+                scores = score_rows[row_index]
+                _need(not isinstance(scores, (str, bytes, bytearray, Mapping)),
+                      'unsupported_options')
                 _need(len(scores) == vocab, 'unsupported_options')
                 numeric_scores = []
                 # A logits row is meaningful only when each vocabulary token has
