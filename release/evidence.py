@@ -58,6 +58,7 @@ def bootstrap(routes, data, intent):
     turn = records[data['current']]
     require(turn['id'] == intent['oc'] and turn['plan'] == intent['plan'] and
             turn.get('status') == 'reserved' and intent['parent'] is None and
+            'parentOC' in turn and turn['parentOC'] == intent['parent'] and
             turn['model'] == intent['model'] and turn['remainingUSD'] > 0 and
             turn['concurrency'] == 1 and utc(turn['utc']) <= utc(intent['recorded']))
     graph, accepted = routes.graph, data['prerequisites']

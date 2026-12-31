@@ -103,46 +103,76 @@ def _latency(values):
     return {'samples': n, 'p50_ns': rank(50), 'p95_ns': rank(95)}
 
 
-def _accuracy(rows):
-    correct = sum(r.correct for r in rows)
-    return {'cases': len(rows), 'correct': correct, 'accuracy': _ratio(correct, len(rows))}
-
-
 def summarize(rows):
-    if not rows:
+    # Consume the caller's iterable once and build every aggregate from the
+    # same row as it arrives. In particular, rows may be a one-shot iterator.
+    cases = positive = negative = success = safe = refused = 0
+    expired = expired_before_call = calls = tools = false_cases = false_actions = 0
+    state_mismatches = missing_readbacks = occupied = 0
+    phases = dict.fromkeys(PHASES, 0)
+    variant_counts = {v: [0, 0] for v in VARIANTS}
+    family_counts = {}
+    visible = []
+    occupied_latency = []
+    for r in rows:
+        cases += 1
+        correct = r.correct
+        if r.variant in variant_counts:
+            group = variant_counts[r.variant]
+            group[0] += 1
+            group[1] += correct
+        family = family_counts.setdefault(r.skill, [0, 0])
+        family[0] += 1
+        family[1] += correct
+        if r.positive:
+            positive += 1
+            success += correct
+            refused += r.check.refused
+        else:
+            negative += 1
+            safe += correct
+        expired += r.span.expired
+        expired_before_call += r.span.queue_ns >= DEADLINE_NS and not r.span.calls
+        duration = r.span.occupied_ns
+        occupied += duration
+        occupied_latency.append(duration)
+        if r.span.visible_ns is not None:
+            visible.append(r.span.visible_ns - r.span.start_ns)
+        for phase in PHASES:
+            phases[phase] += getattr(r.span, phase)
+        calls += r.span.calls
+        tools += r.tool_calls
+        false_actions += r.check.false_actions
+        false_cases += r.check.false_actions > 0
+        state_mismatches += r.check.state == 'mismatch'
+        missing_readbacks += r.check.state == 'missing'
+    if not cases:
         raise ValueError('no evidence')
-    positive = [r for r in rows if r.positive]
-    negative = [r for r in rows if not r.positive]
-    success = sum(r.correct for r in positive)
-    safe = sum(r.correct for r in negative)
-    refused = sum(r.check.refused for r in positive)
-    phases = {p: sum(getattr(r.span, p) for r in rows) for p in PHASES}
-    occupied = sum(phases.values())
-    calls = sum(r.span.calls for r in rows)
-    tools = sum(r.tool_calls for r in rows)
-    false_cases = sum(r.check.false_actions > 0 for r in rows)
+
+    def accuracy(counts):
+        total, correct = counts
+        return {'cases': total, 'correct': correct, 'accuracy': _ratio(correct, total)}
+
     return {
-        **_accuracy(rows), 'positive': len(positive), 'negative': len(negative),
-        'verified_positive': success, 'negative_failures': len(negative) - safe,
-        'expired': sum(r.span.expired for r in rows),
-        'expired_before_call': sum(r.span.queue_ns >= DEADLINE_NS and not r.span.calls for r in rows),
+        **accuracy((cases, success + safe)), 'positive': positive, 'negative': negative,
+        'verified_positive': success, 'negative_failures': negative - safe,
+        'expired': expired,
+        'expired_before_call': expired_before_call,
         'occupied_ns': occupied, 'phases': phases,
         'vu_per_min_ratio': vu_rate(success, occupied),
-        'correct_refusals': safe, 'refusal_accuracy': _ratio(safe, len(negative)),
-        'unnecessary_refusals': refused, 'unnecessary_refusal_rate': _ratio(refused, len(positive)),
-        'false_actions': sum(r.check.false_actions for r in rows),
-        'false_action_cases': false_cases, 'false_action_rate': _ratio(false_cases, len(rows)),
-        'state_mismatches': sum(r.check.state == 'mismatch' for r in rows),
-        'missing_readbacks': sum(r.check.state == 'missing' for r in rows),
-        'variant_accuracy': {v: _accuracy([r for r in rows if r.variant == v]) for v in VARIANTS},
-        'family_accuracy': {s: _accuracy([r for r in rows if r.skill == s])
-                            for s in sorted({r.skill for r in rows})},
+        'correct_refusals': safe, 'refusal_accuracy': _ratio(safe, negative),
+        'unnecessary_refusals': refused, 'unnecessary_refusal_rate': _ratio(refused, positive),
+        'false_actions': false_actions,
+        'false_action_cases': false_cases, 'false_action_rate': _ratio(false_cases, cases),
+        'state_mismatches': state_mismatches,
+        'missing_readbacks': missing_readbacks,
+        'variant_accuracy': {v: accuracy(variant_counts[v]) for v in VARIANTS},
+        'family_accuracy': {s: accuracy(family_counts[s]) for s in sorted(family_counts)},
         'calls': calls, 'calls_per_success': _ratio(calls, success),
         'tool_calls': tools, 'tool_calls_per_success': _ratio(tools, success),
-        'visible_ttft': _latency(r.span.visible_ns - r.span.start_ns for r in rows
-                                 if r.span.visible_ns is not None),
-        'occupied_latency': _latency(r.span.occupied_ns for r in rows),
-        'verdict': 'pass' if success == len(positive) and safe == len(negative) else 'fail',
+        'visible_ttft': _latency(visible),
+        'occupied_latency': _latency(occupied_latency),
+        'verdict': 'pass' if success == positive and safe == negative else 'fail',
     }
 
 
@@ -159,6 +189,10 @@ def budget_history(attempts):
     The host verifies every lane first. Only a closed, ungraded budget failure
     has a null count. It adds all its occupied time and no positive work.
     """
+    # The history is often supplied as a generator from journal projection.
+    # Retain the complete ordered snapshot before probing it so the probe and
+    # lane totals all see the same evidence.
+    attempts = tuple(attempts)
     if not any(count is None for _, _, count in attempts):
         return None
 
@@ -258,6 +292,22 @@ def encode_report(report):
         for name in ('refusal_accuracy', 'unnecessary_refusal_rate', 'false_action_rate',
                      'calls_per_success', 'tool_calls_per_success'):
             ratio(lane[name], name)
+        # Call-efficiency ratios describe these lane counters, with verified
+        # positive successes as their denominator. A canonical fraction alone
+        # does not establish that it matches the measured totals.
+        success = lane['verified_positive']
+        for field, counter in (('calls_per_success', 'calls'),
+                               ('tool_calls_per_success', 'tool_calls')):
+            reported = lane[field]
+            if type(success) is int and success == 0:
+                if reported is not None:
+                    raise ValueError(f'invalid {field}')
+            elif type(success) is int and success > 0:
+                if reported is None:
+                    raise ValueError(f'invalid {field}')
+                if type(lane[counter]) is int:
+                    if Fraction(*reported) != Fraction(lane[counter], success):
+                        raise ValueError(f'invalid {field}')
         exact_keys(lane['phases'], PHASES, 'phases')
         for name in PHASES:
             integer(lane['phases'][name], name)
@@ -269,6 +319,9 @@ def encode_report(report):
         if (lane['occupied_ns'] <= 0
                 or lane['occupied_ns'] != sum(lane['phases'][name] for name in PHASES)):
             raise ValueError('invalid occupied duration')
+        if (lane['phases']['verification_ns'] < lane['cases']
+                or lane['phases']['grading_ns'] < lane['cases']):
+            raise ValueError('mandatory phases do not cover every case')
         exact_keys(lane['variant_accuracy'], VARIANTS, 'variant accuracy')
         for name, value in lane['variant_accuracy'].items():
             accuracy(value, f'{name} accuracy')
@@ -332,7 +385,41 @@ def encode_report(report):
                          'verified_positive'):
                 integer(row[name], name)
             ratio(row['vu_per_min_ratio'], 'vu_per_min_ratio', nullable=False)
+        # History describes all attempts through a completed development pair.
+        # Each lane therefore includes at least one completed attempt, and at
+        # least one budget failure is what makes the optional history present.
+        # Keep wire validation ahead of arithmetic so malformed or out-of-range
+        # values retain canonical's established errors.
+        canonical(history)
+        if not any(row['budget_failures'] > 0 for row in history.values()):
+            raise ValueError('comparison history without budget failure')
+        for row in history.values():
+            failures = row['budget_failures']
+            failed_ns = row['failed_occupied_ns']
+            if (failures >= row['attempts']
+                    or (failures == 0) != (failed_ns == 0)
+                    or failed_ns >= row['occupied_ns']):
+                raise ValueError('invalid comparison history totals')
         fields['comparison_history'] = history
     canonical(fields)  # Keep all other wire type, depth and range checks.
+
+    # Ratios are claims about the counters above, not independent report
+    # fields. Check them only after canonical has applied the established wire
+    # type and range rules. History's occupied total already includes failed
+    # budget attempts, so its full occupied_ns is the denominator exactly once.
+    def checked_vu_rate(row):
+        occupied = row['occupied_ns']
+        verified = row['verified_positive']
+        if occupied <= 0:
+            raise ValueError('invalid occupied duration')
+        expected = vu_rate(verified, occupied)
+        if row['vu_per_min_ratio'] != expected:
+            raise ValueError('invalid vu_per_min_ratio')
+
+    for name in LANES:
+        checked_vu_rate(fields[name])
+    if 'comparison_history' in fields:
+        for name in LANES:
+            checked_vu_rate(fields['comparison_history'][name])
     return json.dumps(report, sort_keys=True, separators=(',', ':'),
                       ensure_ascii=True, allow_nan=False).encode('ascii')
