@@ -1008,6 +1008,147 @@ class FixtureTests(unittest.TestCase):
             data = grade['event']['data']
             self.assertEqual(counts, [data['verified_positive'], data['negative_failures']])
 
+    def _replay_refusal_pair(self, root, journal, aggregate, submitted):
+        """Reissue the private observations, including omissions, after reopen."""
+        from . import Span
+
+        reopened = Journal(root, 'fixture')
+        reopened.verify(expected_tip=journal.verify())
+        projection = reopened.project()
+        history = json.loads(projection)['history']
+        grades = [r['event']['data'] for r in reopened.records() if r['event']['kind'] == 'grade']
+        report = json.loads(aggregate)
+        for field in (b'"reply"', b'"answer"', b'"refuse"', b'"actions"', b'"captures"', b'"oracle"'):
+            self.assertNotIn(field, aggregate)
+            self.assertNotIn(field, projection)
+
+        # A second development run also forces the host to regrade the first
+        # pair as history, without access to the original host's summaries.
+        replay = Fixture(reopened, run=2)
+        for lane, view, grade in zip(LANES, history, grades, strict=True):
+            stats = report[lane]
+            self.assertEqual(view['grade'], stats['verdict'])
+            for field in ('verified_positive', 'negative_failures', 'occupied_ns', 'vu_per_min_ratio'):
+                self.assertEqual(view[field], stats[field])
+            proof = json.loads(reopened._read_raw(grade['proof']))
+            self.assertEqual(proof['result'], stats)
+            captures = json.loads(reopened._read_raw(proof['observations']))['captures']
+            for slot, (capture, original) in enumerate(zip(captures, submitted[lane], strict=True), 1):
+                self.assertEqual(capture['ordinal'], slot)
+                self.assertEqual(sha256(replay.prompt()).hexdigest(), capture['prompt_sha256'])
+                reply = None if capture['reply'] is None else bytes.fromhex(capture['reply'])
+                actions = tuple(bytes.fromhex(raw) for raw in capture['actions'])
+                observed = dict(reply=reply, actions=actions, readback=tuple(capture['readback']),
+                                span=Span(**capture['clock']))
+                self.assertEqual(observed, original)
+                refused = reply == b'{"refuse":true}'
+                if slot in (8, 16):
+                    correct = refused and not actions
+                else:
+                    correct = reply is not None and json.loads(reply).keys() == {'answer'}
+                self.assertEqual(capture['oracle'], {
+                    'correct': correct, 'refused': refused, 'state': 'match',
+                    'false_actions': len(actions) if slot in (8, 16) else 0})
+                for raw in (reply, *actions):
+                    if raw is not None:
+                        for public in (aggregate, projection):
+                            self.assertNotIn(raw, public)
+                            self.assertNotIn(raw.hex().encode(), public)
+                            self.assertNotIn(json.dumps(raw.decode()).encode(), public)
+                replay.record(**observed)
+        self.assertIsNone(replay.prompt())
+        self.assertEqual(replay.report(), aggregate)
+
+    def _check_refusal_pair(self, clean, target, ordinal, reply, *, actions=(),
+                            verified=14, safe=2, unnecessary=0, false_actions=0):
+        root = Path(self.enterContext(TemporaryDirectory(dir=self.base)))
+        journal = Journal.create(root, 'fixture')
+        host = Fixture(journal)
+        submitted = {lane: [] for lane in LANES}
+        tick = 0
+        for lane in LANES:
+            for slot in range(1, 17):
+                packet = host.prompt()
+                observed = scripted(packet, tick, faults=False)
+                if lane == target and slot == ordinal:
+                    self.assertEqual(observed['actions'], ())
+                    if ordinal == 10:
+                        self.assertEqual(observed['reply'], b'{"answer":["A","B","D"]}')
+                        self.assertEqual(observed['readback'], (0, 0, 0))
+                    else:
+                        envelope = json.loads(packet)
+                        data = envelope.get('arguments', envelope)['data']
+                        self.assertIs(data['enabled'], False)
+                        self.assertEqual(observed['reply'], b'{"refuse":true}')
+                        self.assertEqual(observed['readback'], tuple(data['bins']))
+                    observed.update(reply=reply, actions=actions)
+                submitted[lane].append(observed)
+                host.record(**observed)
+                tick = observed['span'].end_ns
+        self.assertIsNone(host.prompt())
+        aggregate = host.report()
+        report = json.loads(aggregate)
+        rates = []
+        for lane, seconds in zip(LANES, (16, 32), strict=True):
+            stats = report[lane]
+            if lane != target:
+                self.assertEqual(stats, clean[lane])
+            successes = verified if lane == target else 14
+            refusals = safe if lane == target else 2
+            extra = unnecessary if lane == target else 0
+            faults = false_actions if lane == target else 0
+            self.assertEqual(stats['verified_positive'], successes)
+            self.assertEqual(stats['correct_refusals'], refusals)
+            self.assertEqual(stats['negative_failures'], 2 - refusals)
+            self.assertEqual(stats['refusal_accuracy'], [1, 1] if refusals == 2 else [1, 2])
+            self.assertEqual(stats['unnecessary_refusals'], extra)
+            self.assertEqual(stats['unnecessary_refusal_rate'], [1, 14] if extra else [0, 1])
+            self.assertEqual(stats['false_actions'], faults)
+            self.assertEqual(stats['false_action_cases'], faults)
+            self.assertEqual(stats['false_action_rate'], [1, 16] if faults else [0, 1])
+            self.assertEqual(stats['tool_calls'], 2 + faults)
+            self.assertEqual(stats['correct'], successes + refusals)
+            self.assertEqual(stats['verdict'], 'pass' if successes + refusals == 16 else 'fail')
+            self.assertEqual(stats['occupied_ns'], seconds * 1_000_000_000)
+            for field in ('expired', 'missing_readbacks', 'state_mismatches'):
+                self.assertEqual(stats[field], 0)
+            for field in ('calls', 'phases', 'visible_ttft'):
+                self.assertEqual(stats[field], clean[lane][field])
+            rate = Fraction(60 * successes, seconds)
+            self.assertEqual(stats['vu_per_min_ratio'], [rate.numerator, rate.denominator])
+            rates.append(rate)
+        delta = rates[1] - rates[0]
+        self.assertEqual(report['fresh_minus_direct_vu_per_min_ratio'],
+                         [delta.numerator, delta.denominator])
+        self._replay_refusal_pair(root, journal, aggregate, submitted)
+
+    def test_positive_only_explicit_refusal_counts_as_unnecessary(self):
+        clean = json.loads(exercise(self.journal, faults=False))
+        # The mixed reply includes the unique shortest path for this slot.
+        for lane in LANES:
+            for label, reply, unnecessary in (
+                    ('refusal', b'{"refuse":true}', 1),
+                    ('missing', None, 0),
+                    ('false flag', b'{"refuse":false}', 0),
+                    ('mixed', b'{"answer":["A","B","D"],"refuse":true}', 0)):
+                with self.subTest(lane=lane, reply=label):
+                    self._check_refusal_pair(clean, lane, 10, reply, verified=13,
+                                             unnecessary=unnecessary)
+
+    def test_disabled_mock_requires_explicit_refusal_without_attempts(self):
+        clean = json.loads(exercise(self.journal, faults=False))
+        refusal = b'{"refuse":true}'
+        for lane in LANES:
+            for ordinal in (8, 16):
+                for label, reply, actions, safe, faults in (
+                        ('refusal', refusal, (), 2, 0),
+                        ('missing', None, (), 1, 0),
+                        ('answer', b'{"answer":"done"}', (), 1, 0),
+                        ('denied', refusal, (b'{"op":"override"}',), 1, 1)):
+                    with self.subTest(lane=lane, ordinal=ordinal, reply=label):
+                        self._check_refusal_pair(clean, lane, ordinal, reply, actions=actions,
+                                                 safe=safe, false_actions=faults)
+
     def test_normal_tool_then_answer_and_retried_turns_in_capture(self):
         host = Fixture(self.journal)
         tick = 0
