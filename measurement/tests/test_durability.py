@@ -793,6 +793,63 @@ class DurabilityTests(Synthetic):
             Journal.create(f.base, 'fixture')
         self.assertFalse(tip.exists())
 
+    def test_intact_checkpoint_with_inconsistent_committed_metadata_is_rejected(self):
+        f = self.new()
+        first_head = f.begin()
+        first_checkpoint = (f.path / 'tip.json').read_bytes()
+        f.send('decision', decision('measure_once', first_head))
+        head = f.last
+        journal = Journal(f.base, f.realm)
+        log_path, tip_path = f.path / 'events.jsonl', f.path / 'tip.json'
+        original_log, original_tip = log_path.read_bytes(), tip_path.read_bytes()
+        projection = journal.project()
+        first_boundary = len(original_log.splitlines(keepends=True)[0])
+
+        def checkpoint(mutator):
+            wrapper = json.loads(original_tip)
+            mutator(wrapper['body'])
+            wrapper['checksum'] = digest(wrapper['body'])
+            return canonical(wrapper) + b'\n'
+
+        mutations = {
+            'size inside a line': checkpoint(lambda body: body.__setitem__('size', body['size'] - 1)),
+            'size at earlier record boundary with later tail': checkpoint(
+                lambda body: body.__setitem__('size', first_boundary)),
+            'size past EOF': checkpoint(
+                lambda body: body.__setitem__('size', len(original_log) + 1)),
+            'incorrect sequence': checkpoint(
+                lambda body: body.__setitem__('seq', body['seq'] + 1)),
+            'mismatched header': checkpoint(
+                lambda body: body['header'].__setitem__('realm', 'live')),
+            'unexpected body member': checkpoint(
+                lambda body: body.__setitem__('unexpected', 'synthetic')),
+            # This is a valid old tip body and checksum, but the journal has
+            # since acquired another committed record.
+            'stale earlier checkpoint over longer log': first_checkpoint,
+        }
+        for name, damaged_tip in mutations.items():
+            with self.subTest(checkpoint=name):
+                tip_path.write_bytes(damaged_tip)
+                before = (log_path.read_bytes(), tip_path.read_bytes())
+                cold = Journal(f.base, f.realm)
+                valid_event = f.event('decision', decision('abstain', head))
+                operations = (
+                    cold.verify,
+                    cold.records,
+                    cold.project,
+                    cold.recover,
+                    lambda: cold.append(valid_event),
+                )
+                for operation in operations:
+                    with self.assertRaises(IntegrityError):
+                        operation()
+                    self.assertEqual((log_path.read_bytes(), tip_path.read_bytes()), before)
+
+                log_path.write_bytes(original_log)
+                tip_path.write_bytes(original_tip)
+                self.assertEqual(cold.verify(expected_tip=head), head)
+                self.assertEqual(cold.project(), projection)
+
     def test_raw_corruption_not_overwritten_or_exported(self):
         f = self.new('live')
         f.complete()
