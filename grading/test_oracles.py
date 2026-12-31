@@ -237,10 +237,63 @@ class OracleTests(unittest.TestCase):
         data = json.loads(case.data)
         self.assertGreater(len(case.data), 16_000)
         first = [next(v for k, v in data['stream'] if k == key) for key in data['keys']]
-        latest = [dict(data['stream'])[k] for k in data['keys']]
+        latest = [next(v for k, v in reversed(data['stream']) if k == key)
+                  for key in data['keys']]
         self.assertTrue(evaluate(case, canonical({'answer': latest})).correct)
         for wrong in (first, latest[::-1], latest[:-1]):
             self.assertFalse(evaluate(case, canonical({'answer': wrong})).correct)
+
+    def test_recall_boundary_updates_in_requested_order(self):
+        # Only the first entry supplies ash. Later near matches must be ignored.
+        stream = [['ash-1', 80], ['fir-1', 81], ['elm-1', 82], ['oak-1', 83]] * 320
+        stream[0] = ['ash', 7]
+        stream[2] = ['fir', 20]
+        stream[4] = ['elm', 30]
+        stream[6] = ['oak', 40]
+        stream[639] = ['oak', 0]
+        stream[640] = ['elm', 1]
+        stream[641] = ['fir', 21]
+        stream[-1] = ['fir', 9]
+
+        # In the second stream oak spans both endpoints.
+        changed = stream.copy()
+        changed[0], changed[6] = changed[6], changed[0]
+        changed[639:642] = [['elm', 0], ['fir', 1], ['oak', 41]]
+        changed[-1] = ['oak', 9]
+
+        for name, entries, keys, expected in (
+            ('fir-last', stream, ['elm', 'ash', 'fir', 'oak'], [1, 7, 9, 0]),
+            ('fir-last', stream, ['oak', 'fir', 'ash', 'elm'], [0, 9, 7, 1]),
+            ('oak-last', changed, ['elm', 'ash', 'fir', 'oak'], [0, 7, 1, 9]),
+            ('oak-last', changed, ['oak', 'fir', 'ash', 'elm'], [9, 1, 7, 0]),
+        ):
+            case = Case('recall', name, True, canonical({'keys': keys, 'stream': entries}))
+            reply = canonical({'answer': expected})
+            with self.subTest(stream=name, keys=keys):
+                self.assertTrue(evaluate(case, reply).correct)
+            for lane in LANES:
+                with self.subTest(stream=name, keys=keys, lane=lane):
+                    packet = case.prompt(lane)
+                    self.assertLessEqual(len(packet), MAX_PROMPT)
+                    observation = scripted(packet, 0)
+                    self.assertEqual(observation['reply'], reply)
+                    verdict = evaluate(case, observation['reply'], observation['actions'],
+                                       observation['readback'])
+                    self.assertTrue(verdict.correct)
+
+        case = Case('recall', 'fir-last', True, canonical({
+            'keys': ['elm', 'ash', 'fir', 'oak'], 'stream': stream,
+        }))
+        for wrong in (
+            [30, 7, 9, 0], [1, 7, 21, 0], [1, 7, 9, 40],  # one stale key
+            [1, 80, 9, 0],  # ash-1 instead of ash
+            [True, 7, 9, 0], [1, 7, 9, False],
+            [1, 7, 9, 0, 83], [1, 7, 9],
+            [7, 9, 1, 0],  # first occurrence order
+            [7, 0, 1, 9],  # last occurrence order
+        ):
+            with self.subTest(answer=wrong):
+                self.assertFalse(evaluate(case, canonical({'answer': wrong})).correct)
 
     def test_modality_content_checks(self):
         for name in ('audio', 'raster'):
