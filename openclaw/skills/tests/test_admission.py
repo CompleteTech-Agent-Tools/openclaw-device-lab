@@ -263,14 +263,18 @@ class AdmissionTests(unittest.TestCase):
         space = {'engine': ['dense', 'cuda-64', 'rocm-64'], 'batch': [1, 8]}
         valid = {'restored': True, 'elapsed_ns': 5,
                  'probe': self.good_probe('cuda')['probe']}
+        refusal = {'error': 'unsupported_visibility', 'elapsed_ns': 5}
         secret = 'untrusted-diagnostic-marker'
         malformed = {
-            'contradictory started and refusal': dict(
-                started=True, error='unsupported_visibility', elapsed_ns=5,
-                restored=True, probe=self.good_probe('cuda')['probe']),
-            'contradictory started and restore': dict(
-                started=False, error='probe_failed', elapsed_ns=5,
-                restored=True, probe=self.good_probe('cuda')['probe']),
+            'refusal missing started': refusal,
+            'refusal claiming start': dict(refusal, started=True),
+            'refusal claiming restoration': dict(refusal, started=False, restored=True),
+            'restored refusal missing started': dict(refusal, restored=True),
+            'restored refusal claiming start': dict(refusal, started=True, restored=True),
+            'ordinary failure denying start': dict(
+                started=False, error='probe_failed', elapsed_ns=5, restored=True),
+            'refusal inside probe': dict(valid, probe={'error': 'unsupported_visibility'}),
+            'ordinary failure inside probe': dict(valid, probe={'error': 'probe_failed'}),
             'missing elapsed': {'restored': True, 'probe': self.good_probe('cuda')['probe']},
             'extra field': dict(valid, diagnostic=secret),
             'mixed outcomes': dict(valid, error='probe_failed'),
@@ -279,9 +283,6 @@ class AdmissionTests(unittest.TestCase):
             'negative duration': dict(valid, elapsed_ns=-1),
             'boolean duration': dict(valid, elapsed_ns=True),
             'float duration': dict(valid, elapsed_ns=5.0),
-            'invalid never started refusal': {
-                'started': False, 'error': 'unsupported_visibility', 'elapsed_ns': 5,
-                'restored': True, 'probe': self.good_probe('cuda')['probe']},
         }
 
         for label, reply in malformed.items():
@@ -412,6 +413,7 @@ class AdmissionTests(unittest.TestCase):
                 'rocm': self.good_probe('rocm')})
         baseline = copy.deepcopy(failed['plan'])
         self.assertEqual(failed_records[1][1]['started'], True)
+        admission.validate_route(failed, failed_records, [])
         failed_records[1][1]['started'] = False
         with self.assertRaisesRegex(ValueError, '^probe_mismatch$'):
             admission.validate_route(failed, failed_records, [])
@@ -424,6 +426,7 @@ class AdmissionTests(unittest.TestCase):
                 'rocm': self.good_probe('rocm')})
         baseline = copy.deepcopy(refused['plan'])
         self.assertEqual(refused_records[1][1]['started'], False)
+        admission.validate_route(refused, refused_records, [])
         refused_records[1][1]['started'] = True
         with self.assertRaisesRegex(ValueError, '^probe_mismatch$'):
             admission.validate_route(refused, refused_records, [])

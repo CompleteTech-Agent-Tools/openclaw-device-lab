@@ -18,25 +18,21 @@ def _probe_result(name, raw):
     require(type(raw) is dict, 'probe_response')
     require(type(raw.get('elapsed_ns')) is int and 0 < raw['elapsed_ns'] <= 2**63 - 1,
             'probe_response')
-    outcome_keys = {'probe', 'error'} & set(raw)
-    require(len(outcome_keys) == 1, 'probe_response')
-    never_started = (raw.get('started') is False and
-                     raw.get('error') == 'unsupported_visibility' and
-                     raw.get('restored') in (None,))
-    if never_started:
-        require(set(raw) in ({'started', 'error', 'elapsed_ns'},
-                             {'started', 'error', 'elapsed_ns', 'restored'}),
+    require(set(raw) <= {'started', 'restored', 'elapsed_ns', 'probe', 'error'} and
+            ('probe' in raw) != ('error' in raw), 'probe_response')
+    if raw.get('error') == 'unsupported_visibility':
+        require(raw.get('started') is False and raw.get('restored') is None,
                 'probe_response')
         return {'error': 'unsupported_visibility'}, False
 
-    allowed = ({'restored', 'elapsed_ns', outcome}
-               for outcome in ('probe', 'error'))
-    allowed = tuple(allowed) + tuple(
-        {'started', 'restored', 'elapsed_ns', outcome}
-        for outcome in ('probe', 'error'))
-    require(set(raw) in allowed and raw.get('restored') is True and
+    require(raw.get('restored') is True and
             ('started' not in raw or raw['started'] is True), 'probe_quarantine')
-    evidence = {'error': raw['error']} if 'error' in raw else raw['probe']
+    if 'probe' in raw:
+        # Routing accepts error observations, but workers report errors at the top level.
+        evidence = raw['probe']
+        require(type(evidence) is dict and 'error' not in evidence, 'probe_response')
+    else:
+        evidence = {'error': raw['error']}
     # This is the same validator routing.choose uses for replayed observations.
     try:
         routing._probe(name, evidence)
