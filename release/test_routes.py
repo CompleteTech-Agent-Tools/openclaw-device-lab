@@ -341,6 +341,92 @@ class Checker(unittest.TestCase):
         self.add('evidence/eligible', expires='2002-01-01T00:00:00Z')
         self.held(reason='stale')
 
+    def test_independent_review_receipt_content_for_each_role(self):
+        # Exercise the same independent review predicate on accepted task
+        # receipts, conditional check receipts, and explicit action grants.
+        for key, verdict, authority in (
+                ('task/root', 'ACCEPT', False),
+                ('check/mock-branch/exact-artifact-review', 'PASS', False),
+                ('action/explicit-grant', 'PASS', True)):
+            with self.subTest(key=key):
+                self.select('scope', 'portable-only')
+                self.add(key, verdict=verdict)
+                control = Proofs(self.s, self.catalog, self.data,
+                                 utc('2002-01-01T00:00:00Z'))
+                control.need(key, verdict, authority=authority)
+                self.assertIn(key, control.used)
+
+                good = copy.deepcopy(self.data[key])
+                mutations = (
+                    dict(evidence=good['review']),
+                    dict(review=good['evidence']),
+                    dict(review='not-a-digest'),
+                    dict(review=None),
+                    dict(issuer=''),
+                    dict(issuer='reviewer\n'),
+                    dict(reviewer=' '),
+                    dict(reviewer='reviewer\x7f'),
+                    dict(reviewer=good['issuer']),
+                )
+                for change in mutations:
+                    with self.subTest(change=change):
+                        bad = good | change
+                        self.data[key] = bad
+                        # Recompute the pin so need() reaches the content
+                        # predicate instead of rejecting stale catalog bytes.
+                        self.catalog['receipts'][key] = sha(encode(bad))
+                        proofs = Proofs(self.s, self.catalog, self.data,
+                                        utc('2002-01-01T00:00:00Z'))
+                        with self.assertRaisesRegex(Hold, 'independent evidence required'):
+                            proofs.need(key, verdict, authority=authority)
+                        self.assertNotIn(key, proofs.used)
+
+                missing_review = good.copy()
+                del missing_review['review']
+                self.data[key] = missing_review
+                self.catalog['receipts'][key] = sha(encode(missing_review))
+                proofs = Proofs(self.s, self.catalog, self.data,
+                                utc('2002-01-01T00:00:00Z'))
+                with self.assertRaisesRegex(Hold, 'missing or unexpected field'):
+                    proofs.need(key, verdict, authority=authority)
+                self.assertNotIn(key, proofs.used)
+
+                # A bad authority receipt cannot claim its shared digest;
+                # after refusal a distinct, valid authority receipt can.
+                if authority:
+                    bad = good | dict(review=good['evidence'])
+                    other = 'action/other-grant'
+                    other_receipt = good | dict(key=other, evidence=good['evidence'])
+                    self.data[key], self.data[other] = bad, other_receipt
+                    self.catalog['receipts'][key] = sha(encode(bad))
+                    self.catalog['receipts'][other] = sha(encode(other_receipt))
+                    proofs = Proofs(self.s, self.catalog, self.data,
+                                    utc('2002-01-01T00:00:00Z'))
+                    with self.assertRaisesRegex(Hold, 'independent evidence required'):
+                        proofs.need(key, verdict, authority=True)
+                    self.assertNotIn(key, proofs.used)
+                    proofs.need(other, authority=True)
+                    self.assertIn(other, proofs.used)
+
+                # A current pin with a receipt for another role must fail on
+                # verdict validation, before independent-review validation.
+                wrong = good | dict(verdict='PASS' if verdict == 'ACCEPT' else 'ACCEPT')
+                self.data[key] = wrong
+                self.catalog['receipts'][key] = sha(encode(wrong))
+                proofs = Proofs(self.s, self.catalog, self.data,
+                                utc('2002-01-01T00:00:00Z'))
+                with self.assertRaisesRegex(Hold, 'wrong branch or non-passing decision'):
+                    proofs.need(key, verdict, authority=authority)
+                stale = good | dict(review=h('changed-review'))
+                self.catalog['receipts'][key] = sha(encode(good))
+                self.data[key] = stale
+                # Deliberately retain the original pin to distinguish stale
+                # bytes from a current pin whose content fails review checks.
+                proofs = Proofs(self.s, self.catalog, self.data,
+                                utc('2002-01-01T00:00:00Z'))
+                with self.assertRaisesRegex(Hold, 'missing or unverified receipt'):
+                    proofs.need(key, verdict, authority=authority)
+
     def test_milestone_and_optional_extension_isolation(self):
         self.select('milestone', 'sample')
         self.portable()
@@ -863,6 +949,86 @@ class Checker(unittest.TestCase):
         self.assertIn('task/other', used)
         self.assertNotIn('task/' + self.roles['branch'], used)
 
+    def test_class_alias_uses_target_checks_and_its_own_acceptance(self):
+        target, alias = 'cold', 'cold-alias'
+        devices = [h('unit'), h('other-unit')]
+        rows = {row['id']: row for row in self.raw['dispatch']}
+        self.raw['dispatch'].append(dict(id=alias, requires=list(rows[target]['requires'])))
+        self.raw['equivalentRequests'] = {alias: target}
+        tags = ('class-controls actual-treatment independent-readback recovery-reserve '
+                'operation-recheck fresh-grant fenced-lease boot-inverse').split()
+
+        def build(classes=('restart',), omit=None, alias_evidence=False, shared_grant=False,
+                  release=h('active')):
+            # Rebuild selection and every receipt pin for each independent case.
+            self.select('task', alias, classes=list(classes), devices=devices, release=release)
+            self.tasks(self.roles['operation'], alias)
+            for device in devices:
+                self.checks(self.roles['operation'] + '/' + device, SIMPLE['operation'])
+                for tag in tags:
+                    prefix = alias if alias_evidence else target
+                    key = 'check/' + prefix + '/' + device + '/' + tag
+                    if key == omit:
+                        continue
+                    evidence = h('shared-grant') if shared_grant and tag == 'fresh-grant' else h(key)
+                    self.add(key, evidence=evidence)
+            if shared_grant:
+                key = 'check/' + target + '/' + devices[1] + '/fresh-grant'
+                self.add(key, evidence=h('shared-grant'))
+            self.tasks(target)
+
+        build()
+        used = self.check()
+        self.assertIn('task/' + alias, used)
+        self.assertNotIn('task/' + target, used)
+        self.assertIn('check/' + target + '/' + devices[0] + '/boot-inverse', used)
+        self.assertIn('check/' + target + '/' + devices[1] + '/independent-readback', used)
+        self.assertNotIn('check/' + alias + '/' + devices[0] + '/class-controls', used)
+
+        for missing in ('boot-inverse', 'independent-readback'):
+            with self.subTest(missing=missing):
+                key = 'check/' + target + '/' + devices[1] + '/' + missing
+                build(omit=key)
+                self.held()
+
+        build(alias_evidence=True)
+        self.held()
+
+        # A valid target receipt set cannot satisfy the class claim when the
+        # selected classes omit the target's assigned class.
+        build(classes=('speed',))
+        self.held(reason='class outside selected claims')
+
+        build(release=None)
+        self.held(reason='missing active device binding')
+
+        # Identical evidence cannot transfer the fresh grant between devices.
+        build(shared_grant=True)
+        self.held(reason='authority cannot transfer')
+
+    def test_ordinary_class_alias_and_scope_require_distinct_acceptances(self):
+        target, alias = 'hot', 'hot-alias'
+        rows = {row['id']: row for row in self.raw['dispatch']}
+        self.raw['dispatch'].append(dict(id=alias, requires=list(rows[target]['requires'])))
+        self.raw['equivalentRequests'] = {alias: target}
+        device = h('unit')
+        tags = ('class-controls actual-treatment independent-readback recovery-reserve '
+                'operation-recheck fresh-grant fenced-lease').split()
+
+        self.select('scope', 'both-class-requests', classes=['speed'], devices=[device],
+                    release=h('active'))
+        self.raw['scopedGates']['both-class-requests'] = scope([alias, target], [])
+        self.tasks(self.roles['operation'], alias, target)
+        self.checks(self.roles['operation'] + '/' + device, SIMPLE['operation'])
+        for tag in tags:
+            self.add('check/' + target + '/' + device + '/' + tag)
+        self.tasks(target, alias)
+        used = self.check()
+        self.assertIn('task/' + alias, used)
+        self.assertIn('task/' + target, used)
+        self.assertNotIn('check/' + alias + '/' + device + '/class-controls', used)
+        self.assertNotIn('check/' + target + '/' + device + '/boot-inverse', used)
+
     def test_alias_ids_and_chains_are_validated_before_lookup(self):
         mutations = (
             {'missing': 'other'},       # missing alias source
@@ -1089,6 +1255,41 @@ class Checker(unittest.TestCase):
             tampered = copy.deepcopy(self.data)
             tampered[root]['evidence'] = marker
             refused(run(receipts=tampered))
+
+    def test_cli_holds_sanitized_for_re_pinned_independence_failure(self):
+        self.select('task', 'root')
+        self.tasks('root')
+        with tempfile.TemporaryDirectory(dir=os.environ['LAB_SCRATCH'], prefix='fixture-') as tmp:
+            directory = Path(tmp)
+            graph, adapter = directory / 'graph', directory / 'adapter'
+            good_catalog, good_bundle = directory / 'catalog-good', directory / 'bundle-good'
+            bad_catalog, bad_bundle = directory / 'catalog-bad', directory / 'bundle-bad'
+            self.catalog['routes'] = save(graph, self.raw)
+            self.catalog['bindings'] = save(adapter, self.bindings)
+            root = 'task/root'
+            good_pin = save(good_catalog, self.catalog)
+            good_bundle.write_bytes(encode(dict(selection=self.s, receipts=self.data)) + b'\n')
+            command = [
+                sys.executable, '-BEs', Path(__file__).with_name('routes.py'),
+                '--routes', graph, '--bindings', adapter, '--catalog', good_catalog,
+                '--bundle', good_bundle, '--stage', 'pre', '--pin', good_pin,
+            ]
+            result = subprocess.run(command, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(decode(result.stdout), dict(stage='pre', matched=1, authority='NONE'))
+
+            bad = self.data[root] | dict(review=self.data[root]['evidence'])
+            bad_receipts = self.data | {root: bad}
+            self.catalog['receipts'][root] = sha(encode(bad))
+            bad_pin = save(bad_catalog, self.catalog)
+            bad_bundle.write_bytes(encode(dict(selection=self.s, receipts=bad_receipts)) + b'\n')
+            command[command.index('--catalog') + 1] = bad_catalog
+            command[command.index('--bundle') + 1] = bad_bundle
+            command[command.index('--pin') + 1] = bad_pin
+            result = subprocess.run(command, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b'')
+            self.assertEqual(result.stderr.strip(), b'HOLD: independent evidence required')
 
     def test_plugin_task_cycle_is_conditional_and_unwinds(self):
         # Static dispatch stays acyclic: only the plugin condition adds the
