@@ -258,6 +258,22 @@ def encode_report(report):
         for name in ('refusal_accuracy', 'unnecessary_refusal_rate', 'false_action_rate',
                      'calls_per_success', 'tool_calls_per_success'):
             ratio(lane[name], name)
+        # Call-efficiency ratios describe these lane counters, with verified
+        # positive successes as their denominator. A canonical fraction alone
+        # does not establish that it matches the measured totals.
+        success = lane['verified_positive']
+        for field, counter in (('calls_per_success', 'calls'),
+                               ('tool_calls_per_success', 'tool_calls')):
+            reported = lane[field]
+            if type(success) is int and success == 0:
+                if reported is not None:
+                    raise ValueError(f'invalid {field}')
+            elif type(success) is int and success > 0:
+                if reported is None:
+                    raise ValueError(f'invalid {field}')
+                if type(lane[counter]) is int:
+                    if Fraction(*reported) != Fraction(lane[counter], success):
+                        raise ValueError(f'invalid {field}')
         exact_keys(lane['phases'], PHASES, 'phases')
         for name in PHASES:
             integer(lane['phases'][name], name)
