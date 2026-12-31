@@ -2,6 +2,7 @@
 from copy import deepcopy
 from fractions import Fraction
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -9,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from measurement import Invalid, canonical, digest
-from measurement.inference import LIMIT, PAIR, VERDICT, MeasurementPins, verify
+from measurement.inference import LIMIT, PAIR, VERDICT, MeasurementPins, main, verify
 from measurement.tests.support import Synthetic, h
 
 
@@ -1258,6 +1259,100 @@ class PairTests(unittest.TestCase):
 
 
 class CliTests(Synthetic):
+    def test_output_delivery_handles_short_writes_and_flushes_each_document(self):
+        class ShortSink:
+            def __init__(self, width):
+                self.width = width
+                self.data = bytearray()
+                self.flushes = 0
+
+            def write(self, data):
+                count = min(self.width, len(data))
+                self.data.extend(data[:count])
+                return count
+
+            def flush(self):
+                self.flushes += 1
+
+        packets = [fixture(), fixture(accel_probe='missing')]
+        documents = [verify(packets[0]), verify(packets[1]),
+                     {'schema': VERDICT, 'error': 'invalid_json_or_input'}]
+        raw_inputs = [canonical(packets[0]), canonical(packets[1]), b'bad input']
+        for width in (1, 7, 4096):
+            with self.subTest(width=width):
+                for raw, document, status in zip(raw_inputs, documents, (0, 0, 2)):
+                    sink = ShortSink(width)
+                    fake_stdin = type('Input', (), {'buffer': type('Buffer', (), {
+                        'read': lambda self, size, data=raw: data})()})()
+                    fake_stdout = type('Output', (), {'buffer': sink})()
+                    with patch('measurement.inference.sys.stdin', fake_stdin), \
+                         patch('measurement.inference.sys.stdout', fake_stdout), \
+                         patch('measurement.inference.sys.argv', ['inference']):
+                        self.assertEqual(main(), status)
+                    self.assertEqual(bytes(sink.data), canonical(document) + b'\n')
+                    self.assertEqual(sink.flushes, 1)
+
+    def test_output_failures_stop_without_a_second_document_or_exception_text(self):
+        class BadSink:
+            def __init__(self, behavior):
+                self.behavior = behavior
+                self.data = bytearray()
+                self.flushes = 0
+                self.calls = 0
+
+            def write(self, data):
+                self.calls += 1
+                if self.behavior == 'stalled':
+                    return 0
+                if self.behavior == 'impossible':
+                    return len(data) + 1
+                if self.behavior == 'broken':
+                    raise BrokenPipeError('PRIVATE sink diagnostic')
+                if self.behavior == 'partial-stall' and self.calls > 1:
+                    return 0
+                self.data.extend(data[:1])
+                return 1
+
+            def flush(self):
+                self.flushes += 1
+                if self.behavior == 'flush':
+                    raise OSError('PRIVATE flush diagnostic')
+
+        cases = [('stalled', fixture()), ('impossible', fixture(accel_probe='missing')),
+                 ('partial-stall', b'bad input'), ('broken', b'bad input'), ('flush', fixture())]
+        for behavior, packet in cases:
+            with self.subTest(behavior=behavior):
+                raw = canonical(packet) if type(packet) is dict else packet
+                sink = BadSink(behavior)
+                fake_stdin = type('Input', (), {'buffer': type('Buffer', (), {
+                    'read': lambda self, size, data=raw: data})()})()
+                fake_stdout = type('Output', (), {'buffer': sink})()
+                with patch('measurement.inference.sys.stdin', fake_stdin), \
+                     patch('measurement.inference.sys.stdout', fake_stdout), \
+                     patch('measurement.inference.sys.argv', ['inference']), \
+                     patch('measurement.inference.sys.stderr') as stderr:
+                    self.assertEqual(main(), 1)
+                self.assertNotIn(b'PRIVATE', sink.data)
+                self.assertNotIn('PRIVATE', str(stderr.write.call_args_list))
+                self.assertLessEqual(sink.flushes, 1)
+                self.assertLessEqual(sink.calls, LIMIT + 1)
+
+    def test_closed_stdout_pipe_exits_without_traceback(self):
+        root = Path(__file__).resolve().parents[2]
+        script = ('import os,runpy,sys; sys.path.insert(0,sys.argv[1]); '
+                  'del sys.argv[1]; '
+                  'runpy.run_module("measurement.inference",run_name="__main__",alter_sys=True)')
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            child = subprocess.run([sys.executable, '-IB', '-c', script, str(root)],
+                                   input=canonical(fixture()), stdout=write_fd,
+                                   stderr=subprocess.PIPE, pass_fds=(write_fd,), timeout=15)
+        finally:
+            os.close(write_fd)
+        self.assertEqual(child.returncode, 1)
+        self.assertEqual(child.stderr, b'inference: output delivery failed\n')
+
     def test_valid_decisions_through_module_entry_point(self):
         cases = []
         rebind = PairTests().rebind

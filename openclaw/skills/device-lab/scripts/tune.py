@@ -418,14 +418,22 @@ def replay(stream, expected_tip):
                   deployed=False))
         return 3
     result = summary(report)
+    # Search samples its final clock after choosing a stop reason. A campaign
+    # can therefore replay a good stop even though its final tick reached the
+    # deadline. Compare integer nanoseconds so equality is treated as expiry.
+    expired = (header['schema'] == SCHEMA and report['stop'] in GOOD_STOPS and
+               report['elapsed_ns'] >= header['plan']['seconds'] * 1_000_000_000)
     if not matches:
         result['recommendation'] = None
+    if expired:
+        result['recommendation'] = None
     selected = admission.engine(result['recommendation']) if result['recommendation'] else None
-    emit(dict(status='replayed' if matches else 'installation_hold', tip=chain.tip,
+    emit(dict(status='deadline_hold' if expired else
+              ('replayed' if matches else 'installation_hold'), tip=chain.tip,
               schema=header['schema'], workload=header['workload'], matches_install=matches,
               selected_backend=selected, selection=header.get('route', {}).get('selection'),
               host=header.get('host'), verified_transactions=len(receipts), **result))
-    return 0 if matches and report['stop'] in GOOD_STOPS else 3
+    return 0 if matches and report['stop'] in GOOD_STOPS and not expired else 3
 
 
 def campaign(args):

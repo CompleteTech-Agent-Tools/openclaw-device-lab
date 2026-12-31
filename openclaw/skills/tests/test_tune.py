@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from io import BytesIO
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -31,6 +32,27 @@ class InstalledTuning(unittest.TestCase):
                                 env={'HOME': str(self.root), 'PATH': '/usr/bin:/bin'})
         self.assertEqual(result.returncode, code, result.stderr or result.stdout[-1200:])
         return result.stdout
+
+    @staticmethod
+    def rechained(records):
+        tip = '0' * 64
+        output = []
+        for seq, row in enumerate(records):
+            body = dict(seq=seq, prior=tip, kind=row['kind'], data=row['data'])
+            canonical = json.dumps(body, sort_keys=True, separators=(',', ':'),
+                                   ensure_ascii=False).encode()
+            tip = sha256(canonical).hexdigest()
+            output.append(json.dumps({**body, 'sha256': tip}, sort_keys=True,
+                                     separators=(',', ':'), ensure_ascii=False).encode() + b'\n')
+        return b''.join(output), tip
+
+    def synthetic_deadline_log(self, raw, elapsed_ns):
+        records = list(map(json.loads, raw.splitlines()))
+        header, report = records[0]['data'], records[-1]['data']
+        header['plan']['seconds'] = report['plan']['seconds'] = 1
+        report['elapsed_ns'] = elapsed_ns
+        report['clock_trace'][-1] = report['clock_trace'][0] + elapsed_ns
+        return self.rechained(records)
 
     def test_plan_and_baseline_are_separate(self):
         plan = json.loads(self.invoke('plan', '--axes', 'engine'))
@@ -68,6 +90,70 @@ class InstalledTuning(unittest.TestCase):
         self.assertEqual(partial['status'], 'incomplete_hold')
         self.assertIsNone(partial['recommendation'])
 
+    def test_current_baseline_replay_enforces_exact_campaign_deadline(self):
+        raw = self.invoke('baseline')
+        for elapsed_ns, expired in ((999_999_999, False),
+                                    (1_000_000_000, True),
+                                    (1_000_000_001, True)):
+            with self.subTest(elapsed_ns=elapsed_ns):
+                evidence, tip = self.synthetic_deadline_log(raw, elapsed_ns)
+                replay = json.loads(self.invoke('verify', '--tip', tip, data=evidence,
+                                                code=3 if expired else 0))
+                if expired:
+                    self.assertNotEqual(replay['status'], 'replayed')
+                    self.assertIsNone(replay['selected_backend'])
+                    self.assertIsNone(replay['recommendation'])
+                else:
+                    self.assertEqual(replay['status'], 'replayed')
+                    self.assertIsNotNone(replay['recommendation'])
+
+    def test_current_promoted_replay_withholds_expired_incumbent(self):
+        spec = importlib.util.spec_from_file_location('installed_tune_deadline_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+
+        def runner(config, split, seed, _timeout):
+            return {'elapsed_ns': 10 if config['engine'] == 'sparse' else 1000,
+                    'correct': 4, 'total': 4, 'peak_bytes': 1024,
+                    'effective': dict(config),
+                    'case_digest': sha256(f'{split}:{seed}'.encode()).hexdigest(),
+                    'restored': True, 'details': {}}
+
+        tick = iter(range(100, 10000, 100))
+        report = tune.search.search(
+            {'engine': 'dense'}, {'engine': ['dense', 'sparse']}, runner,
+            max_trials=1, seconds=1, plateau=1, min_gain_pct=5,
+            max_peak_bytes=4096, strategy='coverage', clock=lambda: next(tick))
+        self.assertEqual(report['stop'], 'trial_limit')
+        self.assertEqual(report['incumbent'], {'engine': 'sparse'})
+        report['elapsed_ns'] = 1_000_000_000
+        report['clock_trace'][-1] = report['clock_trace'][0] + report['elapsed_ns']
+
+        header = {'schema': tune.SCHEMA, 'plan': report['plan'],
+                  'hardware': {}, 'capability_sha256': 'a' * 64,
+                  'build': 'b' * 64, 'workload': 'generated-classifier/1',
+                  'route': {'selection': 'cpu'}, 'host': {'state': 'off'}}
+        outcome = {key: value for key, value in report.items() if key != 'events'}
+        rows = [{'kind': 'plan', 'data': header}]
+        rows.extend({'kind': 'event', 'data': event} for event in report['events'])
+        rows.append({'kind': 'outcome', 'data': outcome})
+        evidence, tip = self.rechained(rows)
+        output = BytesIO()
+        with (patch.object(tune, 'validate_campaign_header'),
+              patch.object(tune.admission, 'validate_route'),
+              patch.object(tune.hardware, 'validate_inventory'),
+              patch.object(tune.hardware, 'identity', return_value=header['capability_sha256']),
+              patch.object(tune, 'validate_workload'),
+              patch.object(tune, 'validate_linear_evidence'),
+              patch.object(tune.host_trials, 'verify'),
+              patch.object(tune, 'build_digest', return_value=header['build']),
+              patch.object(tune.admission, 'engine', return_value='cpu'),
+              patch.object(tune.sys, 'stdout', type('Stdout', (), {'buffer': output})())):
+            self.assertEqual(tune.replay(BytesIO(evidence), tip), 3)
+        replay = json.loads(output.getvalue())
+        self.assertEqual(replay['status'], 'deadline_hold')
+        self.assertIsNone(replay['selected_backend'])
+        self.assertIsNone(replay['recommendation'])
     def test_evidence_write_completes_canonical_line_before_success(self):
         spec = importlib.util.spec_from_file_location('installed_tune_write_test', self.script)
         tune = importlib.util.module_from_spec(spec)

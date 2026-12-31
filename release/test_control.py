@@ -496,6 +496,139 @@ class HistoricalOpenReservation(unittest.TestCase):
         files[str(root / 'metadata-hashes.json')] = original_hashes
         intent['inputs'] = original_intent_inputs
 
+    def test_pinned_handoff_uses_real_files_and_fails_closed(self):
+        """The evidence CLI must preserve the complete pinned file chain."""
+        from ledger import journal, number
+
+        def fixture():
+            temp = tempfile.TemporaryDirectory(dir=os.environ['LAB_SCRATCH'], prefix='handoff-')
+            root = Path(temp.name)
+            db = root / 'ledger.sqlite3'
+            def row(i, plan, actor, model, at, parent=None):
+                return dict(id=number(i), plan=plan, parentOC=parent, actor=actor, utc=at,
+                            model=model, effort='fixture', prompt_sha256=sha((str(i) + ':p').encode()),
+                            source_sha256=sha((str(i) + ':s').encode()), scope='bootstrap', lease='none',
+                            base_revision=None, paths=[], seconds=10, concurrency=1, remainingUSD=1,
+                            privateReference='private-fixture-' + str(i))
+            native = dict(sessionId='synthetic', session_key='synthetic', runId='identity-run',
+                          model='synthetic', effort='fixture', start='1999-01-01T00:00:00Z',
+                          end='1999-01-01T00:01:00Z', requestCount=1, history_sha256=sha(b'history'),
+                          response_sha256=sha(b'response'), terminalStop='stop', client_sha256=sha(b'client'),
+                          finalLFomitted=True, costType='unknown')
+            identity = row(1, 'Z90', 'writer', 'synthetic', '1999-01-01T00:00:00Z') | {
+                'native': native, 'reportedUSD': None, 'tools': 0}
+            review_native = native | {RUN_ID: 'review-run', 'start': '1999-01-01T00:01:00Z',
+                                      'end': '1999-01-01T00:02:00Z', 'model': 'reviewer-model',
+                                      'response_sha256': sha(b'review-response')}
+            review = row(2, 'Z90', 'reviewer', 'reviewer-model', '1999-01-01T00:01:00Z',
+                         identity['id']) | {'native': review_native, 'reportedUSD': None, 'tools': 0}
+            review['verdict'] = dict(review=review['id'], target=identity['id'],
+                                     digest=native['response_sha256'],
+                                     reviewDigest=review_native['response_sha256'], verdict='ACCEPT',
+                                     appliesTo='Z90', operatorChecks='synthetic',
+                                     time='1999-01-01T00:03:00Z')
+            turn = row(3, 'Z91', 'writer', 'synthetic', '2000-01-01T00:01:30Z') | {'status': 'reserved'}
+            data = dict(source='synthetic-register', prerequisites={'Z90': review['verdict']},
+                        current=number(3), records=[identity, review, turn])
+            register_pin = save(root / 'register.json', data)
+            with journal(db, create=True) as log:
+                log.migrate(data, register_pin)
+                head = log.head
+            dest, ready, intent, _turn = HistoricalIdentity().fixture()
+            ready['oc'] = intent['oc'] = intent['recheck']['oc'] = number(3)
+            hashes = {'register.json': register_pin}
+            for name, value in (('routes.json', {}), ('destination.json', dest)):
+                hashes[name] = save(root / name, value)
+            ready_pin = save(root / 'ready.json', ready)
+            bindings_pin = save(root / 'checks.json', {})
+            metadata = save(root / 'metadata-hashes.json', hashes)
+            intent.update(metadata=metadata, ready=ready_pin, inputs=hashes,
+                plan='Z91', parent=None, model='synthetic')
+            intent_pin = save(root / 'intent.json', intent)
+            argv = ['evidence.py', '--db', str(db), '--head', head, '--handoff', str(root),
+                    '--intent', str(root / 'intent.json'), '--pin', intent_pin,
+                    '--bindings', str(root / 'checks.json'), '--bindings-pin', bindings_pin]
+            return temp, root, db, data, register_pin, head, hashes, intent, argv
+
+        def invoke(case):
+            _temp, _root, _db, _data, _regpin, head, _hashes, _intent, argv = case
+            output = io.StringIO()
+            with patch.object(sys, 'argv', argv), \
+                    patch.object(evidence, 'Routes', return_value=type('RoutesFixture', (), {
+                        'roles': {'identity': 'Z90'}, 'graph': {'Z90': [], 'Z91': ['Z90']},
+                        'conditions': {'Z90': 'identity'}})()), \
+                    patch.object(evidence, 'now', return_value=datetime(2001, 1, 1, 0, 3, tzinfo=UTC)), \
+                    contextlib.redirect_stdout(output):
+                evidence.cli(evidence.main)
+            return decode(output.getvalue().encode()), head
+
+        base = fixture()
+        self.addCleanup(base[0].cleanup)
+        result, head = invoke(base)
+        self.assertEqual(result['authority'], 'NONE')
+        self.assertEqual(result['current'], 'reserved')
+        self.assertEqual(result['candidate'], 'unborn')
+        from ledger import journal
+        with journal(base[2], head=head) as log:
+            self.assertEqual(log.head, head)
+        original = {p.name: p.read_bytes() for p in base[1].iterdir()
+                    if p.is_file() and p.name != 'ledger.sqlite3'}
+        for name in ('intent.json', 'metadata-hashes.json', 'register.json', 'routes.json',
+                     'destination.json', 'ready.json', 'checks.json'):
+            with self.subTest(changed=name):
+                path = base[1] / name
+                path.write_bytes(original[name] + b' ')
+                output = io.StringIO()
+                with self.assertRaises(SystemExit) as caught, contextlib.redirect_stdout(output):
+                    invoke(base)
+                self.assertIn('HOLD:', str(caught.exception))
+                self.assertEqual(output.getvalue(), '')
+                path.write_bytes(original[name])
+                with journal(base[2], head=head) as log:
+                    self.assertEqual(log.head, head)
+
+        # Re-pin swapped file contents with each other's pins; chain mismatch fails.
+        for name in ('routes.json', 'destination.json'):
+            (base[1] / name).write_bytes(original['destination.json' if name == 'routes.json'
+                                                     else 'routes.json'])
+        output = io.StringIO()
+        with self.assertRaises(SystemExit) as caught, contextlib.redirect_stdout(output):
+            invoke(base)
+        self.assertIn('HOLD:', str(caught.exception))
+        self.assertEqual(output.getvalue(), '')
+        with journal(base[2], head=head) as log:
+            self.assertEqual(log.head, head)
+        for name in ('routes.json', 'destination.json'):
+            (base[1] / name).write_bytes(original[name])
+
+        # Missing a required file is independently refused before success output.
+        (base[1] / 'ready.json').unlink()
+        output = io.StringIO()
+        with self.assertRaises(SystemExit) as caught, contextlib.redirect_stdout(output):
+            invoke(base)
+        self.assertIn('HOLD:', str(caught.exception))
+        self.assertEqual(output.getvalue(), '')
+        with journal(base[2], head=head) as log:
+            self.assertEqual(log.head, head)
+        (base[1] / 'ready.json').write_bytes(original['ready.json'])
+
+        # A fresh metadata pin cannot authorize inputs that differ from intent.inputs.
+        hashes = dict(base[6])
+        hashes['routes.json'], hashes['destination.json'] = hashes['destination.json'], hashes['routes.json']
+        (base[1] / 'metadata-hashes.json').write_bytes(encode(hashes) + b'\n')
+        changed_metadata_pin = sha((base[1] / 'metadata-hashes.json').read_bytes())
+        intent = dict(base[7], metadata=changed_metadata_pin)
+        (base[1] / 'intent.json').write_bytes(encode(intent) + b'\n')
+        argv = base[8]
+        argv[argv.index('--pin') + 1] = sha((base[1] / 'intent.json').read_bytes())
+        output = io.StringIO()
+        with self.assertRaises(SystemExit) as caught, contextlib.redirect_stdout(output):
+            invoke(base)
+        self.assertIn('HOLD:', str(caught.exception))
+        self.assertEqual(output.getvalue(), '')
+        with journal(base[2], head=head) as log:
+            self.assertEqual(log.head, head)
+
 
 class HistoricalBootstrap(unittest.TestCase):
     """Exercise the real bootstrap closure audit with a small ledger-shaped graph."""
