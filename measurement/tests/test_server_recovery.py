@@ -277,6 +277,87 @@ def choose_baseline_only(control, candidate, budget, *, shared_accelerator_budge
             'paired_result': tuple(result['status'] for _, result in history)}
 
 
+def choose_control_first(control, candidate, budget, *, shared_accelerator_budget=None):
+    """Check synthetic startup peaks in order while keeping control resident."""
+    if type(budget) is not int or not 0 <= budget <= MAX_COUNTER:
+        return {'history': [], 'decision': 'hold', 'reason': 'invalid_shared_ram_budget',
+                'paired_result': None}
+    if (shared_accelerator_budget is not None and
+            (type(shared_accelerator_budget) is not int or
+             not 0 <= shared_accelerator_budget <= MAX_COUNTER)):
+        return {'history': [], 'decision': 'hold',
+                'reason': 'invalid_shared_accelerator_budget', 'paired_result': None}
+    reason = control.preflight()
+    if reason:
+        return {'history': [], 'decision': 'hold',
+                'reason': f'control_not_ready:{reason}', 'paired_result': None}
+    if control.record['fixture_id'] != 'synthetic-control':
+        return {'history': [], 'decision': 'hold', 'reason': 'control_fixture_id_mismatch',
+                'paired_result': None}
+
+    def reading(service, phase, resource):
+        key = 'server_ram_bytes' if resource == 'ram' else 'accelerator_memory_bytes'
+        return service.record[phase][key]
+
+    def fits(values, ceiling):
+        return all(type(value) is int and 0 <= value <= MAX_COUNTER for value in values) and sum(values) <= ceiling
+
+    # Control must fit by itself during its own load and while resident at steady state.
+    for phase, ceiling, label in (
+            ('cold_start', budget, 'control_cold'),
+            ('steady_state', budget, 'control_steady')):
+        if not fits([reading(control, phase, 'ram')], ceiling):
+            return {'history': [], 'decision': 'hold',
+                    'reason': f'{label}_shared_ram_exceeds_budget', 'paired_result': None}
+        if shared_accelerator_budget is not None and not fits(
+                [reading(control, phase, 'accelerator')], shared_accelerator_budget):
+            return {'history': [], 'decision': 'hold',
+                    'reason': f'{label}_shared_accelerator_exceeds_budget',
+                    'paired_result': None}
+
+    candidate_reason = candidate.preflight()
+
+    def baseline(reason):
+        result = control.request()
+        history = [('control', result)]
+        if result['status'] != 'complete':
+            return {'history': history, 'decision': 'hold',
+                    'reason': f"control_request_held:{result['status']}", 'paired_result': None}
+        return {'history': history, 'decision': 'baseline_only', 'reason': reason,
+                'paired_result': None}
+
+    if candidate_reason:
+        return baseline(f'candidate_not_ready:{candidate_reason}')
+    if candidate.record['fixture_id'] != 'synthetic-candidate':
+        return baseline('candidate_not_ready:candidate_fixture_id_mismatch')
+
+    # Startup order is control cold, then control steady with candidate cold, then both steady.
+    for phase, candidate_phase, label in (
+            ('steady_state', 'cold_start', 'candidate_cold'),
+            ('steady_state', 'steady_state', 'both_steady')):
+        if not fits([reading(control, phase, 'ram'),
+                     reading(candidate, candidate_phase, 'ram')], budget):
+            return baseline(f'{label}_shared_ram_exceeds_budget')
+        if shared_accelerator_budget is not None and not fits(
+                [reading(control, phase, 'accelerator'),
+                 reading(candidate, candidate_phase, 'accelerator')],
+                shared_accelerator_budget):
+            return baseline(f'{label}_shared_accelerator_exceeds_budget')
+
+    first = control.request()
+    history = [('control', first)]
+    if first['status'] != 'complete':
+        return {'history': history, 'decision': 'hold',
+                'reason': f"control_request_held:{first['status']}", 'paired_result': None}
+    second = candidate.request()
+    history.append(('candidate', second))
+    if second['status'] != 'complete':
+        return {'history': history, 'decision': 'hold',
+                'reason': f"candidate_request_held:{second['status']}", 'paired_result': None}
+    return {'history': history, 'decision': 'paired', 'reason': None,
+            'paired_result': ('complete', 'complete')}
+
+
 class ServerRecoveryTests(unittest.TestCase):
     def failed_preflight(self, service, expected):
         self.assertEqual(service.request()['reason'], expected)
@@ -1454,6 +1535,93 @@ class ServerRecoveryTests(unittest.TestCase):
                     shared_accelerator_budget=budget)
                 self.assertEqual(choice['reason'], 'invalid_shared_accelerator_budget')
                 self.assertEqual((control.history, candidate.history), ([], []))
+
+
+    def test_control_first_capacity_checks_each_startup_stage_and_exact_fit(self):
+        control_record = server_record(memory=0, fixture_id='synthetic-control')
+        candidate_record = server_record(memory=0, fixture_id='synthetic-candidate')
+        # Shared ceilings are independent: RAM and accelerator each reach exact fit
+        # during candidate cold loading, then remain within budget at both steady.
+        for record, cold_ram, steady_ram, cold_accel, steady_accel in (
+                (control_record, 4, 3, 6, 6),
+                (candidate_record, 7, 5, 8, 6)):
+            record['cold_start']['server_ram_bytes'] = cold_ram
+            record['steady_state']['server_ram_bytes'] = steady_ram
+            record['cold_start']['accelerator_memory_bytes'] = cold_accel
+            record['steady_state']['accelerator_memory_bytes'] = steady_accel
+        control = ScriptedService(record=control_record)
+        candidate = ScriptedService(record=candidate_record)
+        choice = choose_control_first(control, candidate, 10,
+                                      shared_accelerator_budget=14)
+        self.assertEqual(choice['decision'], 'paired')
+        self.assertEqual(choice['paired_result'], ('complete', 'complete'))
+        self.assertEqual((control.requests, candidate.requests), (1, 1))
+
+    def test_control_first_one_byte_cold_peak_over_budget_falls_back_without_retry(self):
+        control_record = server_record(memory=0, fixture_id='synthetic-control')
+        candidate_record = server_record(memory=0, fixture_id='synthetic-candidate')
+        control_record['cold_start']['server_ram_bytes'] = 4
+        control_record['steady_state']['server_ram_bytes'] = 3
+        candidate_record['cold_start']['server_ram_bytes'] = 8
+        candidate_record['steady_state']['server_ram_bytes'] = 2
+        control = ScriptedService(record=control_record)
+        candidate = ScriptedService(record=candidate_record)
+        choice = choose_control_first(control, candidate, 10)
+        self.assertEqual((choice['decision'], choice['reason']),
+                         ('baseline_only', 'candidate_cold_shared_ram_exceeds_budget'))
+        self.assertEqual((control.requests, candidate.requests), (1, 0))
+        self.assertIsNone(choice['paired_result'])
+
+    def test_control_first_unknown_startup_evidence_holds_or_baselines_safely(self):
+        control_record = server_record(memory=0, fixture_id='synthetic-control')
+        control_record['cold_start']['server_ram_bytes'] = None
+        control = ScriptedService(record=control_record)
+        candidate = ScriptedService(record=server_record(
+            memory=0, fixture_id='synthetic-candidate'))
+        choice = choose_control_first(control, candidate, 10)
+        self.assertEqual(choice['decision'], 'hold')
+        self.assertEqual(control.requests, 0)
+        self.assertEqual(candidate.requests, 0)
+
+        control = ScriptedService(record=server_record(
+            memory=0, fixture_id='synthetic-control'))
+        candidate_record = server_record(memory=0, fixture_id='synthetic-candidate')
+        candidate_record['cold_start']['accelerator_memory_bytes'] = None
+        candidate = ScriptedService(record=candidate_record)
+        choice = choose_control_first(control, candidate, 10,
+                                      shared_accelerator_budget=10)
+        self.assertEqual(choice['decision'], 'baseline_only')
+        self.assertEqual((control.requests, candidate.requests), (1, 0))
+        self.assertIsNone(choice['paired_result'])
+
+    def test_control_first_control_failure_holds_everything(self):
+        control_record = server_record(memory=10_000_000_000,
+                                       fixture_id='synthetic-control')
+        candidate = ScriptedService(record=server_record(
+            fixture_id='synthetic-candidate'))
+        control = ScriptedService(record=control_record)
+        choice = choose_control_first(control, candidate, MAX_COUNTER)
+        self.assertEqual(choice['decision'], 'hold')
+        self.assertTrue(choice['reason'].startswith('control_not_ready:'))
+        self.assertEqual((control.requests, candidate.requests), (0, 0))
+        self.assertEqual((control.history, candidate.history), ([], []))
+
+    def test_control_first_candidate_failure_has_no_pair_or_retry(self):
+        control = ScriptedService(record=server_record(
+            fixture_id='synthetic-control'))
+        candidate = ScriptedService(record=server_record(
+            fixture_id='synthetic-candidate'))
+        # Synthetic dispatch failure is surfaced after a valid control baseline.
+        def fail_candidate(*, interrupt=False, restart_during=False):
+            candidate.requests += 1
+            candidate.history.append('dispatch')
+            return {'status': 'held_interrupted'}
+        candidate.request = fail_candidate
+        choice = choose_control_first(control, candidate, MAX_COUNTER)
+        self.assertEqual(choice['decision'], 'hold')
+        self.assertIsNone(choice['paired_result'])
+        self.assertEqual((control.requests, candidate.requests), (1, 1))
+        self.assertEqual((control.history, candidate.history), (['dispatch'], ['dispatch']))
 
 
 if __name__ == '__main__':
