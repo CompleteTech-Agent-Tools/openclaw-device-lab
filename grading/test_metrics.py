@@ -483,6 +483,7 @@ class MetricTests(unittest.TestCase):
             ('missing_readbacks', 1),    # overlaps the existing mismatch
             ('expired', 2),              # exceeds the one incorrect case
             ('false_action_cases', 2),   # exceeds the one incorrect case
+            ('false_actions', 3),        # mismatch adds nothing to two denied requests
             ('state_mismatches', 2),     # exceeds the one incorrect case
         )
         for lane_name in LANES:
@@ -500,6 +501,7 @@ class MetricTests(unittest.TestCase):
         for lane_name in LANES:
             with self.subTest(lane=lane_name, valid_overlap=True):
                 allowed = deepcopy(report)
+                allowed[lane_name]['tool_calls'] = 3
                 allowed[lane_name]['false_actions'] = 3
                 self.assertEqual(encode_report(allowed), canonical(allowed))
 
@@ -528,6 +530,62 @@ class MetricTests(unittest.TestCase):
                 altered[lane_name]['false_action_rate'] = [1, 1]
                 with self.assertRaises(ValueError):
                     encode_report(altered)
+
+    def test_report_action_limits_from_observer_traces(self):
+        import json
+        from measurement import canonical
+        from .metrics import encode_report
+        from .oracles import LANES, MAX_ACTIONS
+
+        enabled, denied = [c for c in cases('development')
+                           if c.skill == 'mock' and c.variant == 'base']
+        spec = json.loads(enabled.data)
+        move = canonical({'op': 'move', 'src': spec['src'], 'dst': spec['dst'],
+                          'units': spec['units']})
+        initial = tuple(spec['bins'])
+        target = list(initial)
+        target[spec['src']] -= spec['units']
+        target[spec['dst']] += spec['units']
+
+        def observed(case, requests, readback):
+            actions = (move,) * requests
+            reply = b'{"answer":"done"}' if case.positive else b'{"refuse":true}'
+            verdict = check(case, reply, actions, readback)
+            return Row(case.skill, case.variant, case.positive, verdict, clock(), len(actions))
+
+        full = observed(denied, MAX_ACTIONS, initial)
+        duplicates = observed(denied, 2, initial)
+        mismatch = observed(denied, 0, tuple(target))
+        unexplained_target = observed(enabled, 0, tuple(target))
+        permitted = observed(enabled, 1, tuple(target))
+        self.assertEqual(mismatch.check.state, 'mismatch')
+        self.assertEqual(unexplained_target.check.state, 'match')
+
+        # Each example reaches the maximum possible false count for its
+        # request total and affected population, even with spare lane capacity.
+        for rows, requests, affected, faults in (
+                ([full, full], 2 * MAX_ACTIONS, 2, 2 * MAX_ACTIONS),
+                ([full, permitted, permitted], MAX_ACTIONS + 2, 1, MAX_ACTIONS),
+                ([mismatch, unexplained_target], 0, 2, 2),
+                ([full, mismatch], MAX_ACTIONS, 2, MAX_ACTIONS + 1),
+                ([full, duplicates, mismatch], MAX_ACTIONS + 2, 3, MAX_ACTIONS + 3)):
+            stats = summarize(rows)
+            self.assertEqual((stats['tool_calls'], stats['false_action_cases'],
+                              stats['false_actions']), (requests, affected, faults))
+            report = comparison('development', stats, stats)
+            expected = canonical(report)
+            self.assertEqual(encode_report(report), expected)
+            limits = {'false_actions': faults}
+            if requests == len(rows) * MAX_ACTIONS:
+                limits['tool_calls'] = requests
+            for lane in LANES:
+                for field, limit in limits.items():
+                    with self.subTest(lane=lane, requests=requests, affected=affected,
+                                      field=field):
+                        excess = stats | {field: limit + 1}
+                        with self.assertRaises(ValueError):
+                            encode_report(report | {lane: excess})
+            self.assertEqual(canonical(report), expected)
 
     def test_retry_wait_alone_does_not_identify_retried_calls(self):
         for calls in (0, 1, 2):
