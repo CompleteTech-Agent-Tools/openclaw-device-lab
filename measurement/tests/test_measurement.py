@@ -166,6 +166,90 @@ class ContractTests(Synthetic):
         f.send('action', action)  # Same event and job IDs, independent worker.
         self.assertTrue(f.row()['action_recorded'])
 
+    def test_producer_boundaries_preserve_prefix_and_replay_stage(self):
+        # Each rejected append uses the exact event identity and cause again
+        # with an independent producer. Public reads remain usable throughout.
+        def reject_then_accept(f, kind, data, producers, expected_stage,
+                               accepted_producer='synthetic-independent-witness'):
+            for producer in producers:
+                tip = f.j.verify()
+                records = f.j.records()
+                projection = f.j.project()
+                event = f.event(kind, data, producer=producer)
+                with self.assertRaises(Invalid):
+                    f.j.append(event)
+                self.assertEqual(f.j.verify(), tip)
+                self.assertEqual(f.j.records(), records)
+                self.assertEqual(f.j.project(), projection)
+                self.assertEqual(f.row()['stage'], expected_stage)
+            digest = f.send(kind, data, producer=accepted_producer)
+            reopened = Journal(f.base, f.realm)
+            self.assertEqual(reopened.verify(), digest)
+            self.assertEqual(json.loads(reopened.project())['history'][-1]['stage'],
+                             {'restoration': 'assess', 'recovery': 'recovered_abort',
+                              'grade': 'graded', 'correction': 'graded',
+                              'revoke': expected_stage,
+                              'decision': 'decided'}[kind])
+            f.j = reopened
+            f.last = digest
+
+        f = self.new('live')
+        f.dispatch()
+        f.send('after', f.result())
+        reject_then_accept(f, 'restoration', {'status': 'match', 'readback': h('entry'),
+                                               'proof': h('restore')},
+                           ('synthetic-controller', 'synthetic-worker'), 'restore_due')
+        f.close('reject')
+
+        # A second attempt reaches recovery only after a valid quarantine event.
+        f.begin()
+        f.request()
+        f.lease()
+        f.arm_snapshot()
+        f.action()
+        f.send('after', f.result())
+        f.restore('mismatch')
+        reject_then_accept(f, 'recovery', {'clearance': h('clearance'),
+                                           'readback': h('entry'), 'proof': h('restore')},
+                           ('synthetic-controller', 'synthetic-worker'), 'quarantined')
+        f.close('reject')
+        self.assertEqual(f.row()['stage'], 'closed')
+        self.assertTrue(f.row()['recovered_abort'])
+
+        # Initial and replacement graders are independent of both controller
+        # and recorded action producer, and replacement grading remains sticky.
+        g = self.new('live')
+        g.dispatch()
+        g.send('after', g.result())
+        g.restore()
+        reject_then_accept(g, 'grade', grade(),
+                           ('synthetic-controller', 'synthetic-worker'), 'assess')
+        old_grade = g.last
+        replacement = {'reason': 'regrade', 'supersedes': old_grade,
+                       'grade': grade(proof=h('corrected'))}
+        reject_then_accept(g, 'correction', replacement,
+                           ('synthetic-controller', 'synthetic-worker'), 'graded')
+
+        # Revoke is also independent after dispatch; replay retains it after
+        # reopening and blocks subsequent physical-action records.
+        r = self.new('live')
+        r.dispatch()
+        reject_then_accept(r, 'revoke', {'reason': 'withdrawn', 'proof': h('revoked')},
+                           ('synthetic-controller', 'synthetic-worker'), 'dispatched')
+        revoked_tip = r.j.verify()
+        with self.assertRaises(Invalid):
+            r.action(job_id='another-job')
+        self.assertEqual(r.j.verify(), revoked_tip)
+        self.assertTrue(r.row()['revoked'])
+
+        # Controller-owned decisions reject a different producer without
+        # changing the prefix; the controller's event then records normally.
+        c = self.new()
+        c.begin()
+        reject_then_accept(c, 'decision', decision('measure_once'),
+                           ('synthetic-worker', 'synthetic-witness'), 'intent',
+                           accepted_producer='synthetic-controller')
+
     def test_cause_idempotence_and_immutable_ids(self):
         f = self.new()
         first = f.begin()
