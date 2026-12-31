@@ -72,6 +72,81 @@ class LedgerTests(unittest.TestCase):
             self.head = log.head
         return result
 
+    def test_failed_insert_poisoning_discards_reservation_and_native_state(self):
+        def fail_next_insert(log):
+            armed = [False]
+
+            def fail_once():
+                if armed[0]:
+                    armed[0] = False
+                    return 1
+                return 0
+
+            log.db.create_function('fail_once', 0, fail_once)
+            log.db.execute('''CREATE TEMP TRIGGER fail_event_insert BEFORE INSERT ON events
+                              WHEN fail_once() = 1 BEGIN
+                                  SELECT RAISE(ABORT, 'injected insert failure');
+                              END''')
+            return lambda: armed.__setitem__(0, True)
+
+        cases = (
+            ('reserve', request('insert-reserve-first'), request('insert-reserve-failed'),
+             request('insert-reserve-later')),
+            ('outcome', request('insert-native-first'), outcome('insert-native-first'),
+             request('insert-native-later')),
+        )
+        for label, first, failing, later in cases:
+            with self.subTest(operation=label):
+                db = self.root / ('insert-' + label)
+                with journal(db, create=True) as log:
+                    log.migrate(self.data, self.pin)
+                    checkpoint = log.head
+                with self.assertRaises(Hold):
+                    with journal(db, head=checkpoint, write=True) as log:
+                        arm_failure = fail_next_insert(log)
+                        allocated = log.append('reserve', first)
+                        self.assertEqual(allocated, number(4))
+                        arm_failure()
+                        if label == 'reserve':
+                            with self.assertRaises(sqlite3.DatabaseError):
+                                log.append('reserve', failing)
+                        else:
+                            with self.assertRaises(sqlite3.DatabaseError):
+                                log.append('outcome', dict(id=allocated, value=failing))
+                        # The caller catches SQLite's error and continues. Context exit
+                        # must refuse to commit the now inconsistent in-memory journal.
+                        with self.assertRaises(Hold):
+                            log.append('reserve', later)
+
+                with journal(db, head=checkpoint) as log:
+                    self.assertEqual(log.head, checkpoint)
+                    self.assertEqual(log.seq, 7)
+                    self.assertEqual(list(log.records), [number(1), number(2), number(3)])
+                    self.assertEqual(log.refs, {'sample-first', 'sample-no-event', 'sample-open'})
+                    self.assertNotIn('insert-native-first', log.seen)
+
+                # Retrying from the last committed checkpoint reuses the next
+                # allocation safely and accepts the same native run identifier.
+                retry = request('insert-retry-' + label)
+                with journal(db, head=checkpoint, write=True) as log:
+                    allocated = log.append('reserve', retry)
+                    current = log.head
+                self.assertEqual(allocated, number(4))
+                if label == 'outcome':
+                    with journal(db, head=current, write=True) as log:
+                        log.append('outcome', dict(id=allocated, value=outcome('insert-native-first')))
+                        current = log.head
+                with journal(db, head=current) as log:
+                    self.assertEqual(log.records[allocated]['privateReference'],
+                                     'sample-insert-retry-' + label)
+                    self.assertEqual(len(log.refs), 4)
+                    if label == 'outcome':
+                        self.assertIn('insert-native-first', log.seen)
+                        self.assertEqual(log.records[allocated]['native']['runId'],
+                                         'insert-native-first')
+                    else:
+                        self.assertNotIn('insert-reserve-failed', log.refs)
+
     def test_two_independent_connections_race_one_stale_then_retry(self):
         start = threading.Barrier(2)
 
