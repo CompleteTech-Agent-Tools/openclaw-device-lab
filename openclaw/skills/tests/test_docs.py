@@ -84,6 +84,110 @@ def _assert_published_inventory(expected, actual, required_paths):
 
 
 class DocumentationLinkTests(unittest.TestCase):
+    def test_worked_context_fit_decision_recomputes_byte_budgets(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Worked context fit decision"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0])
+        self.assertEqual(set(example), {"requirement_bytes", "cases", "lower_context"})
+        requirement = example["requirement_bytes"]
+        self.assertEqual(type(requirement), int)
+        self.assertEqual(requirement, 6 * 1024 ** 3)
+
+        component_names = {"weights", "runtime", "context", "other_allocations", "reserve"}
+        cases = example["cases"]
+        self.assertEqual(set(cases), {"exact_fit", "shortfall", "unknown_capacity"})
+        for name, decision in (("exact_fit", "fit"), ("shortfall", "shortfall"),
+                               ("unknown_capacity", "unknown")):
+            case = cases[name]
+            self.assertEqual(set(case), {"components_bytes", "available_bytes", "decision"})
+            components = case["components_bytes"]
+            self.assertEqual(set(components), component_names)
+            self.assertTrue(all(type(value) is int and value >= 0 for value in components.values()))
+            total = sum(components.values())
+            self.assertEqual(total, requirement)
+            available = case["available_bytes"]
+            self.assertTrue(available is None or (type(available) is int and available >= 0))
+            recomputed = "unknown" if available is None else "fit" if available >= total else "shortfall"
+            self.assertEqual(case["decision"], recomputed, name)
+            self.assertEqual(case["decision"], decision, name)
+        self.assertEqual(cases["exact_fit"]["available_bytes"], requirement)
+        self.assertEqual(cases["shortfall"]["available_bytes"], requirement - 1)
+        self.assertIsNone(cases["unknown_capacity"]["available_bytes"])
+
+        lower = example["lower_context"]
+        self.assertEqual(set(lower), {"context_budget_bytes", "new_intended", "observations", "outcomes"})
+        budget = lower["context_budget_bytes"]
+        self.assertEqual(set(budget), {"context_tokens", "components_bytes", "total_bytes", "documented_support"})
+        self.assertEqual(budget["context_tokens"], 4096)
+        self.assertIs(type(budget["documented_support"]), bool)
+        budget_components = budget["components_bytes"]
+        self.assertEqual(set(budget_components), component_names)
+        self.assertTrue(all(type(value) is int and value >= 0 for value in budget_components.values()))
+        self.assertEqual(type(budget["total_bytes"]), int)
+        self.assertEqual(sum(budget_components.values()), budget["total_bytes"])
+        self.assertLess(budget["total_bytes"], requirement)
+
+        intended = lower["new_intended"]
+        intended_fields = {
+            "offline", "strict_model", "reject_overlong_input", "bind_scope",
+            "text_slots", "drafting", "context_tokens", "version", "model",
+            "identity", "started_at",
+        }
+        self.assertEqual(set(intended), intended_fields)
+        self.assertEqual(intended["context_tokens"], budget["context_tokens"])
+        self.assertTrue(intended["offline"])
+        self.assertTrue(intended["strict_model"])
+        self.assertTrue(intended["reject_overlong_input"])
+        self.assertEqual(intended["bind_scope"], "loopback")
+        self.assertEqual(intended["text_slots"], 1)
+        self.assertFalse(intended["drafting"])
+
+        observations = lower["observations"]
+        self.assertEqual(set(observations), {"matching", "stale_8192", "missing_support"})
+        observation_fields = intended_fields | {
+            "available_service_memory_bytes", "idle", "documented_support",
+        }
+        for name, observation in observations.items():
+            self.assertEqual(set(observation), observation_fields, name)
+            self.assertIs(type(observation["available_service_memory_bytes"]), int)
+            self.assertIs(type(observation["idle"]), bool)
+            self.assertTrue(observation["documented_support"] is None or
+                            type(observation["documented_support"]) is bool)
+        expected = dict(intended)
+        expected.update(available_service_memory_bytes=budget["total_bytes"], idle=True,
+                        documented_support=True)
+        self.assertEqual(observations["matching"], expected)
+        self.assertGreaterEqual(observations["matching"]["available_service_memory_bytes"],
+                                budget["total_bytes"])
+        self.assertTrue(budget["documented_support"])
+
+        stale = observations["stale_8192"]
+        self.assertEqual(stale["context_tokens"], 8192)
+        self.assertNotEqual(stale["context_tokens"], intended["context_tokens"])
+        for field in observation_fields - {"context_tokens"}:
+            self.assertEqual(stale[field], expected[field], field)
+        missing = observations["missing_support"]
+        self.assertIsNone(missing["documented_support"])
+        for field in observation_fields - {"documented_support"}:
+            self.assertEqual(missing[field], expected[field], field)
+
+        outcomes = lower["outcomes"]
+        self.assertEqual(set(outcomes), set(observations))
+        self.assertTrue(all(type(value) is str for value in outcomes.values()))
+        self.assertIn("allow", outcomes["matching"].lower())
+        self.assertIn("stop", outcomes["stale_8192"].lower())
+        self.assertIn("8192", outcomes["stale_8192"])
+        self.assertIn("stop", outcomes["missing_support"].lower())
+        self.assertIn("support", outcomes["missing_support"].lower())
+        normalized_section = " ".join(section.split()).lower()
+        for phrase in ("new intended", "fresh observation", "repeat", "offline", "strict-model",
+                       "overlong", "loopback", "idle"):
+            self.assertIn(phrase, normalized_section)
+
     def test_worked_service_closeout_documents_safe_decisions(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
         heading = "### Worked service closeout"

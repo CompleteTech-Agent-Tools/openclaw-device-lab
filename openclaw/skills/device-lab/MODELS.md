@@ -675,6 +675,98 @@ other run artifacts under local handling rules, then verify the private
 scratch area is empty. Record shutdown and cleanup observations privately;
 do not put paths or live commands in this worksheet.
 
+### Worked context fit decision
+
+This separate synthetic decision uses the worksheet's hypothetical 6 GiB
+requirement. The arithmetic is exact: 1 GiB is 1,073,741,824 bytes. Equal
+capacity is an exact fit, one byte less is a shortfall, and missing capacity
+is unknown. These values are operator-supplied examples, not probe output or
+platform claims.
+
+If the 8192-token budget is short, the example supplies a distinct 4096-token
+budget with its own estimates. Its 512 MiB context component is supplied
+independently; it is not inferred by scaling the 8192 estimate. Use the
+smaller budget only if documentation for the exact pinned build supports
+4096 tokens. Prior service approval does not carry forward: record a new
+intended context and fresh observation, then repeat all service checks.
+
+```json
+{
+  "requirement_bytes": 6442450944,
+  "cases": {
+    "exact_fit": {
+      "components_bytes": {"weights": 3221225472, "runtime": 536870912, "context": 1073741824, "other_allocations": 536870912, "reserve": 1073741824},
+      "available_bytes": 6442450944,
+      "decision": "fit"
+    },
+    "shortfall": {
+      "components_bytes": {"weights": 3221225472, "runtime": 536870912, "context": 1073741824, "other_allocations": 536870912, "reserve": 1073741824},
+      "available_bytes": 6442450943,
+      "decision": "shortfall"
+    },
+    "unknown_capacity": {
+      "components_bytes": {"weights": 3221225472, "runtime": 536870912, "context": 1073741824, "other_allocations": 536870912, "reserve": 1073741824},
+      "available_bytes": null,
+      "decision": "unknown"
+    }
+  },
+  "lower_context": {
+    "context_budget_bytes": {
+      "context_tokens": 4096,
+      "components_bytes": {"weights": 3221225472, "runtime": 536870912, "context": 536870912, "other_allocations": 536870912, "reserve": 1073741824},
+      "total_bytes": 5905580032,
+      "documented_support": true
+    },
+    "new_intended": {
+      "offline": true, "strict_model": true, "reject_overlong_input": true,
+      "bind_scope": "loopback", "text_slots": 1, "drafting": false,
+      "context_tokens": 4096, "version": "<synthetic-version-a>",
+      "model": "<synthetic-model-b>", "identity": "<synthetic-service-b>",
+      "started_at": "<synthetic-time-b>"
+    },
+    "observations": {
+      "matching": {
+        "offline": true, "strict_model": true, "reject_overlong_input": true,
+        "bind_scope": "loopback", "text_slots": 1, "drafting": false,
+        "context_tokens": 4096, "version": "<synthetic-version-a>",
+        "model": "<synthetic-model-b>", "identity": "<synthetic-service-b>",
+        "started_at": "<synthetic-time-b>", "available_service_memory_bytes": 5905580032,
+        "idle": true, "documented_support": true
+      },
+      "stale_8192": {
+        "offline": true, "strict_model": true, "reject_overlong_input": true,
+        "bind_scope": "loopback", "text_slots": 1, "drafting": false,
+        "context_tokens": 8192, "version": "<synthetic-version-a>",
+        "model": "<synthetic-model-b>", "identity": "<synthetic-service-b>",
+        "started_at": "<synthetic-time-b>", "available_service_memory_bytes": 5905580032,
+        "idle": true, "documented_support": true
+      },
+      "missing_support": {
+        "offline": true, "strict_model": true, "reject_overlong_input": true,
+        "bind_scope": "loopback", "text_slots": 1, "drafting": false,
+        "context_tokens": 4096, "version": "<synthetic-version-a>",
+        "model": "<synthetic-model-b>", "identity": "<synthetic-service-b>",
+        "started_at": "<synthetic-time-b>", "available_service_memory_bytes": 5905580032,
+        "idle": true, "documented_support": null
+      }
+    },
+    "outcomes": {
+      "matching": "allow only after all new intended fields match, documented support is established, the service is idle, and available bytes meet the new budget",
+      "stale_8192": "stop: observed context is still 8192, not the new intended 4096",
+      "missing_support": "stop: support for the smaller context is not documented"
+    }
+  }
+}
+```
+
+The lower-context record is a new gate. The matching case must satisfy the
+same offline, strict-model, overlong-input, loopback, one-slot, no-drafting,
+identity, start-time, version, model, context, idle, and capacity checks as
+the original gate. A shortfall at 8192 can lead only to a fresh fit
+calculation with the separately supplied budget; it does not authorize a
+smaller context. If support is absent or unknown, or the new observation
+still reports 8192, stop without prompts.
+
 ### Worked service closeout
 
 Closeout applies only to the instance admitted by the pre-prompt check. Keep
