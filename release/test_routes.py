@@ -501,7 +501,6 @@ class Checker(unittest.TestCase):
 
         receipts({}, times=ordered_times())
         self.check()
-
         # Each receipt is independently necessary.
         required = ['task/root', 'task/middle', 'task/extra', 'task/extra-two',
                     'task/' + package, 'task/' + installation,
@@ -613,6 +612,101 @@ class Checker(unittest.TestCase):
         self.select('action', 'extension', variant='base')
         self.held()
 
+
+    def test_named_stage_closures_are_independent_and_reuse_shared_parent(self):
+        # Each named stage adds its own branch. Readiness also reaches a
+        # conditional task, whose evidence is needed only once readiness runs.
+        shared, cert_parent, ready_parent, ready_sibling, exec_parent = (
+            'stage-shared', 'certificate-parent', 'readiness-parent',
+            'readiness-sibling', 'execution-parent')
+        self.raw['dispatch'].extend((
+            dict(id=shared, requires=[]),
+            dict(id=cert_parent, requires=[shared]),
+            dict(id=ready_sibling, requires=[shared]),
+            dict(id=ready_parent, requires=[shared, self.roles['branch'], ready_sibling]),
+            dict(id=exec_parent, requires=[shared]),
+        ))
+        self.raw['dispatch'] = [
+            row | {'requires': [cert_parent]}
+            if row['id'] == self.roles['certificate'] else
+            row | {'requires': [self.roles['certificate'], ready_parent]}
+            if row['id'] == self.roles['readiness'] else
+            row | {'requires': [self.roles['readiness'], exec_parent]}
+            if row['id'] == self.roles['execution'] else row
+            for row in self.raw['dispatch']]
+
+        self.select('action', 'survey')
+        self.tasks('ballot')
+        self.add('evidence/eligible')
+        self.assertEqual({'task/ballot', 'evidence/eligible'}, set(self.check()))
+        self.assertNotIn('task/' + shared, self.data)
+
+        self.add('task/' + shared, issued='2001-01-02T00:00:00Z')
+        self.add('task/' + cert_parent, issued='2001-01-03T00:00:00Z')
+        self.add('task/' + self.roles['certificate'], issued='2001-01-04T00:00:00Z')
+        self.add('decision/certificate', issued='2001-01-05T00:00:00Z')
+        cert_used = self.check('certify')
+        self.assertIn('task/' + cert_parent, cert_used)
+        self.assertNotIn('task/' + ready_parent, cert_used)
+        self.assertNotIn('task/' + exec_parent, cert_used)
+        self.assertNotIn('task/' + self.roles['branch'], cert_used)
+
+        # A successful certification cannot replace the independent parents
+        # needed when readiness is reached.
+        self.held('ready')
+        # The stage acceptance must follow its entire parent closure. Equality
+        # at the boundary is accepted; a later parent receipt is premature.
+        self.add('task/' + self.roles['branch'], issued='2001-01-06T00:00:00Z')
+        self.checks(self.roles['branch'], SIMPLE['branch'])
+        self.add('task/' + ready_sibling, issued='2001-01-06T00:00:00Z')
+        self.add('task/' + ready_parent, issued='2001-01-09T00:00:00Z')
+        self.add('task/' + self.roles['readiness'], issued='2001-01-08T00:00:00Z')
+        self.add('decision/readiness', issued='2001-01-08T00:00:00Z')
+        self.held('ready', reason='premature')
+        self.add('task/' + self.roles['readiness'], issued='2001-01-09T00:00:00Z')
+        self.add('decision/readiness', issued='2001-01-09T00:00:00Z')
+        ready_used = self.check('ready')
+        self.assertIn('task/' + shared, ready_used)
+        self.assertIn('task/' + self.roles['branch'], ready_used)
+        self.assertNotIn('task/' + exec_parent, ready_used)
+        readiness_row = next(row for row in self.raw['dispatch'] if row['id'] == ready_parent)
+        readiness_row['requires'].reverse()
+        reverse_used = self.check('ready')
+        self.assertIn('task/' + ready_sibling, reverse_used)
+        self.assertIn('task/' + self.roles['branch'], reverse_used)
+
+        self.add('action/explicit-grant', issued='2001-01-09T00:00:00Z')
+        self.add('action/attempt', issued='2001-01-10T00:00:00Z')
+        self.add('task/' + exec_parent, issued='2001-01-11T00:00:00Z')
+        self.add('task/' + self.roles['execution'], issued='2001-01-15T00:00:00Z')
+        self.add('decision/execution', issued='2001-01-16T00:00:00Z')
+        self.add('post/survey/filed', issued='2001-01-14T00:00:00Z')
+        post_used = self.check('post')
+        self.assertIn('task/' + exec_parent, post_used)
+        self.assertEqual(1, list(post_used).count('task/' + shared))
+
+    def test_certification_only_milestone_stops_after_certificate(self):
+        self.raw['dispatch'].extend((
+            dict(id='cert-only-parent', requires=[]),
+            dict(id='cert-only-readiness-parent', requires=[]),
+        ))
+        self.raw['dispatch'] = [
+            row | {'requires': ['cert-only-parent']}
+            if row['id'] == self.roles['certificate'] else
+            row | {'requires': [self.roles['certificate'], 'cert-only-readiness-parent']}
+            if row['id'] == self.roles['readiness'] else row
+            for row in self.raw['dispatch']]
+        self.raw['milestones']['certificate-only'] = dict(
+            gate='portable-only', requiredForCertificate=[self.roles['certificate']])
+        self.select('milestone', 'certificate-only')
+        self.portable()
+        self.add('task/cert-only-parent', issued='2001-01-02T00:00:00Z')
+        self.add('task/' + self.roles['certificate'], issued='2001-01-03T00:00:00Z')
+        self.add('decision/certificate', issued='2001-01-04T00:00:00Z')
+        used = self.check('certify')
+        self.assertIn('task/cert-only-parent', used)
+        self.assertNotIn('task/cert-only-readiness-parent', used)
+        self.assertNotIn('task/' + self.roles['readiness'], used)
     def live(self, task, classes=None, **kw):
         self.select('task', task, classes=classes or ['restart'], devices=[h('unit')],
                     release=h('active'), **kw)
