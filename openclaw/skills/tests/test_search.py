@@ -1320,6 +1320,80 @@ class SearchTests(unittest.TestCase):
                 altered['elapsed_ns'] += 1
                 self.assertFalse(verify_report(altered))
 
+    def test_arm_output_and_exception_failures_are_sanitized_and_replayable(self):
+        sentinel = 'private-runner-sentinel-7d91'
+
+        def malformed(kind):
+            if kind == 'details_value':
+                return {'elapsed_ns': 1, 'correct': 1, 'total': 1, 'peak_bytes': 1,
+                        'effective': {'x': 1}, 'case_digest': hashlib.sha256(b'ok').hexdigest(),
+                        'restored': True, 'details': {'bad': object()}}
+            if kind == 'nested_key':
+                return {'elapsed_ns': 1, 'correct': 1, 'total': 1, 'peak_bytes': 1,
+                        'effective': {'x': 1}, 'case_digest': hashlib.sha256(b'ok').hexdigest(),
+                        'restored': True, 'details': {'nested': {1: 'bad'}}}
+            circular = []
+            circular.append(circular)
+            return {'elapsed_ns': 1, 'correct': 1, 'total': 1, 'peak_bytes': 1,
+                    'effective': {'x': 1}, 'case_digest': hashlib.sha256(b'ok').hexdigest(),
+                    'restored': True, 'details': {'nested': circular}}
+
+        for failure in ('details_value', 'nested_key', 'circular', 'exception'):
+            for stage in ('baseline', 'development', 'confirmation'):
+                with self.subTest(failure=failure, stage=stage):
+                    calls = []
+
+                    def run(config, split, seed, timeout):
+                        calls.append((config['x'], split, seed))
+                        target = (stage == 'baseline' and split == 'baseline'
+                                  or stage == 'development' and split == 'dev'
+                                  and config['x'] == 2 and seed == 17
+                                  or stage == 'confirmation' and split == 'confirm-1'
+                                  and config['x'] == 2)
+                        if target:
+                            if failure == 'exception':
+                                raise RuntimeError(sentinel)
+                            bad = malformed(failure)
+                            bad['effective'] = config
+                            return bad
+                        result = runner(config, split, seed, timeout)
+                        result['elapsed_ns'] = 100 if config['x'] == 1 else 50
+                        return result
+
+                    report = search({'x': 1}, {'x': [1, 2]}, run, strategy='coverage',
+                                    clock=Ticks(), on_event=None)
+                    expected = {'error': 'runner_exception' if failure == 'exception'
+                                else 'invalid_runner_output', 'restored': False}
+                    self.assertEqual(report['stop'], 'quarantine')
+                    after = [e for e in report['events'] if e['kind'] == 'after']
+                    failing = [e for e in after if e['result'] == expected]
+                    self.assertEqual(len(failing), 1)
+                    self.assertIs(failing[0], after[-1])
+                    self.assertEqual(failing[0]['status'], 'quarantine')
+                    self.assertEqual(len(calls), len(after))
+                    sample_results = [report['baseline']]
+                    if stage != 'baseline':
+                        sample_results.extend(sample['result']
+                                              for sample in report['trials'][0]['samples'])
+                    self.assertEqual([event['result'] for event in after], sample_results)
+                    self.assertNotIn(sentinel, json.dumps(report))
+                    if stage == 'baseline':
+                        self.assertEqual(report['baseline'], expected)
+                        self.assertEqual(report['trials'], [])
+                    else:
+                        trial = report['trials'][0]
+                        self.assertEqual(trial['reason'], 'quarantine')
+                        self.assertEqual(trial['decision'], 'stop')
+                        self.assertEqual(trial['after'], {'x': 1})
+                        self.assertEqual(report['incumbent'], {'x': 1})
+                        self.assertEqual(report['coverage']['x']['attempted'], [2])
+                        self.assertEqual(report['coverage']['x']['candidate_count'], 1)
+                    encoded = json.loads(json.dumps(report, sort_keys=True))
+                    self.assertTrue(verify_report(encoded))
+                    contradicted = copy.deepcopy(encoded)
+                    next(event for event in contradicted['events']
+                         if event['kind'] == 'after' and event['result'] == expected)['status'] = 'runner_error'
+                    self.assertFalse(verify_report(contradicted))
 
 if __name__ == '__main__':
     unittest.main()

@@ -1107,6 +1107,124 @@ class DurabilityTests(Synthetic):
         warm = f.j.project()
         self.assertEqual(self.child(_REBUILD, f.base, f.j.verify()), warm)
 
+    def test_lease_append_crash_boundaries_recover_reservations(self):
+        # A lease is a reservation as soon as its exact prepared line is
+        # recovered. Every boundary must hold the same target and group.
+        for stage in ('prepared', 'partial', 'synced'):
+            with self.subTest(stage=stage):
+                f = self.new()
+                f.begin()
+                f.request()
+                event = f.event('lease', {'lease_id': 'crash-lease',
+                                          'target_id': 'synthetic-target',
+                                          'boot_id': 'synthetic-boot', 'fence': 1,
+                                          'proof': h('lease')})
+                self.child(_CRASH, f.base, stage, stdin=canonical(event), expected=73)
+
+                cold = Journal(f.base, f.realm)
+                before = files(f.path)
+                competitor = f.event('before', {**context(), 'device_group': 'disjoint-group'})
+                with self.assertRaises(Interrupted):
+                    cold.append(competitor)
+                self.assertEqual(files(f.path), before)
+
+                recovered = cold.recover()
+                records = cold.records()
+                record_count = len(records)
+                record_digests = tuple(r['digest'] for r in records)
+                durable_log = (f.path / 'events.jsonl').read_bytes()
+                self.assertEqual(records[-1]['event'], event)
+                self.assertEqual(cold.recover(), recovered)
+                self.assertEqual(cold.append(event), recovered)
+                final_records = cold.records()
+                self.assertEqual(len(final_records), record_count)
+                self.assertEqual(tuple(r['digest'] for r in final_records), record_digests)
+                self.assertEqual((f.path / 'events.jsonl').read_bytes(), durable_log)
+
+                f.last = recovered
+                f.n += 1
+                for group, target in (('synthetic-group', 'other-target'),
+                                      ('other-group', 'synthetic-target')):
+                    f.begin(device_group=group)
+                    f.request()
+                    snapshot = files(f.path)
+                    with self.assertRaisesRegex(Invalid, 'unreconciled lease'):
+                        f.lease(target_id=target)
+                    self.assertEqual(files(f.path), snapshot)
+
+                # A different target and group remain usable while the
+                # recovered reservation is outstanding.
+                f.begin(device_group='disjoint-group')
+                f.request()
+                f.lease(target_id='disjoint-target')
+                reopened = Journal(f.base, f.realm)
+                tip = reopened.verify()
+                self.assertEqual(reopened.project(), f.j.project())
+                self.assertEqual(reopened.records()[-1]['event']['data']['target_id'],
+                                 'disjoint-target')
+                self.assertEqual(reopened.verify(expected_tip=tip), tip)
+
+    def test_next_decision_crash_after_restoration_releases_recovered_lease(self):
+        for stage in ('prepared', 'partial', 'synced'):
+            with self.subTest(stage=stage):
+                f = self.new()
+                f.dispatch()
+                f.send('after', f.result())
+                f.restore('match')
+                restored_measurement = f.arm
+                restored_tip = f.last
+
+                # Restoration by itself does not release a lease reservation.
+                for group, target in (('synthetic-group', 'other-target'),
+                                      ('other-group', 'synthetic-target')):
+                    f.begin(device_group=group)
+                    f.request()
+                    snapshot = files(f.path)
+                    with self.assertRaisesRegex(Invalid, 'unreconciled lease'):
+                        f.lease(target_id=target)
+                    self.assertEqual(files(f.path), snapshot)
+                probe_end_arm = f.arm
+
+                # The disposition append is separately interrupted after the
+                # restoration; only recovery of these exact bytes releases it.
+                f.arm = restored_measurement
+                f.last = restored_tip
+                event = f.event('next_decision', decision('next_candidate', f.last))
+                self.child(_CRASH, f.base, stage, stdin=canonical(event), expected=73)
+                cold = Journal(f.base, f.realm)
+                before = files(f.path)
+                with self.assertRaises(Interrupted):
+                    cold.append(f.event('before', context()))
+                self.assertEqual(files(f.path), before)
+
+                recovered = cold.recover()
+                records = cold.records()
+                record_count = len(records)
+                digests = tuple(r['digest'] for r in records)
+                durable_log = (f.path / 'events.jsonl').read_bytes()
+                self.assertEqual(records[-1]['event'], event)
+                self.assertEqual(cold.recover(), recovered)
+                self.assertEqual(cold.append(event), recovered)
+                final_records = cold.records()
+                self.assertEqual(len(final_records), record_count)
+                self.assertEqual(tuple(r['digest'] for r in final_records), digests)
+                self.assertEqual((f.path / 'events.jsonl').read_bytes(), durable_log)
+
+                f.last = recovered
+                f.n += 1
+                f.arm = probe_end_arm
+                f.begin()
+                f.request()
+                f.lease(fence=2)
+                reopened = Journal(f.base, f.realm)
+                tip = reopened.verify()
+                self.assertEqual(reopened.project(), f.j.project())
+                history = json.loads(reopened.project())['history']
+                self.assertEqual(history[0]['stage'], 'closed')
+                self.assertEqual(history[0]['next_decision'], 'next_candidate')
+                self.assertEqual(reopened.records()[-1]['event']['data']['fence'], 2)
+                self.assertEqual(reopened.verify(expected_tip=tip), tip)
+
     def test_damaged_prepared_record_with_empty_tail_is_integrity_failure(self):
         # Each mutation is made after a real durable prepare and before any
         # bytes of that record reach the committed log. Re-sealing the tip
