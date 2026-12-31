@@ -897,6 +897,8 @@ class MetricTests(unittest.TestCase):
         for lane_name in LANES:
             current = large[lane_name]
             current['occupied_ns'] = large_total
+            current['occupied_latency'].update(p50_ns=large_total, p95_ns=large_total)
+            current['visible_ttft'].update(p50_ns=large_total, p95_ns=large_total)
             current['phases'] = {phase: 0 for phase in PHASES}
             current['phases']['queue_ns'] = large_total - 2
             current['phases']['verification_ns'] = 1
@@ -984,6 +986,9 @@ class MetricTests(unittest.TestCase):
                         dst.update(cases=cases, correct=correct, accuracy=accuracy)
                         if breakdown_name is None:
                             dst['occupied_latency']['samples'] = cases
+                            if cases == 3:
+                                # Split the original 1000 ns across 333, 333 and 334 ns.
+                                dst['occupied_latency'].update(p50_ns=333, p95_ns=334)
                             dst['visible_ttft']['samples'] = min(dst['visible_ttft']['samples'], cases)
                             if cases == 0:
                                 dst['occupied_latency']['p50_ns'] = None
@@ -1184,6 +1189,112 @@ class MetricTests(unittest.TestCase):
                 visible['p50_ns'] = visible['p95_ns'] = 10
                 with self.assertRaises(ValueError):
                     encode_report(altered)
+
+    def test_latency_bounds_match_enumerated_spans(self):
+        from itertools import combinations_with_replacement
+        from measurement import canonical
+        from .metrics import encode_report
+
+        # At these sizes p95 is the maximum. Enumerating through 4 ns
+        # therefore covers every possible span for the ranks we probe.
+        rows = [replace(sample(), span=Span(0, ns, 0, 0, ns - 2, 0, 0, 1, 0, 1, 0, 1, tick))
+                for ns in range(2, 5) for tick in (None, *range(ns + 1))]
+        for n in range(1, 5):
+            possible = set()
+            by_total = {}
+            for spans in combinations_with_replacement(rows, n):
+                lane = summarize(spans)
+                total = lane['occupied_ns']
+                by_total[total] = lane
+                occupied, visible = lane['occupied_latency'], lane['visible_ttft']
+                possible.add((total, occupied['p50_ns'], occupied['p95_ns'],
+                              visible['samples'], visible['p50_ns'], visible['p95_ns']))
+
+            # Recombine separately achievable claims, including missing ticks.
+            # The second lane stays untouched and has the same workload.
+            visibility = {key[3:] for key in possible}
+            for total, lane in by_total.items():
+                for a, b in combinations_with_replacement(range(2, 5), 2):
+                    for m, x, y in visibility:
+                        key = total, a, b, m, x, y
+                        candidate = lane | {
+                            'occupied_latency': dict(samples=n, p50_ns=a, p95_ns=b),
+                            'visible_ttft': dict(samples=m, p50_ns=x, p95_ns=y),
+                        }
+                        report = comparison('confirmation', candidate, lane)
+                        with self.subTest(cases=n, claims=key):
+                            if key in possible:
+                                self.assertEqual(encode_report(report), canonical(report))
+                            else:
+                                with self.assertRaises(ValueError):
+                                    encode_report(report)
+
+    def test_latency_single_samples_and_rank_boundaries_in_either_lane(self):
+        from measurement import canonical
+        from .metrics import encode_report
+        from .oracles import LANES
+
+        def check_claim(rows, name, **changes):
+            lane = summarize(rows)
+            report = comparison('development', lane, lane)
+            report['comparison_history'] = self._budget_report()['comparison_history']
+            self.assertEqual(encode_report(report), canonical(report))
+            for target in LANES:
+                changed = lane | {name: lane[name] | changes}
+                with self.subTest(cases=len(rows), lane=target, name=name, changes=changes), \
+                        self.assertRaises(ValueError):
+                    encode_report(report | {target: changed})
+
+        large = 2**60 + 3
+        one = [sample(ns=large, visible=10)]
+        check_claim(one, 'visible_ttft', p95_ns=11)
+        check_claim(one, 'occupied_latency', p50_ns=large - 1)
+        for tick in (-1, 1):
+            check_claim(one, 'occupied_latency', p50_ns=large + tick, p95_ns=large + tick)
+        check_claim([sample(visible=None)] * 2, 'occupied_latency', p50_ns=1, p95_ns=1999)
+
+        # With 19 cases, ranks 10 and 19 cap the total at 10*a + 9*b.
+        # The final span puts the total exactly one tick above that cap.
+        short = sample(ns=100, visible=None)
+        long = sample(ns=200, visible=None)
+        check_claim([short] * 10 + [long] * 8 + [sample(ns=201, visible=None)],
+                    'occupied_latency', p95_ns=200)
+
+        # At 20, rank 19 leaves room for one arbitrarily longer case.
+        # Its visible tick can exceed both occupied ranks by itself.
+        tiny = replace(short, span=Span(0, 2, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, None))
+        tail = [tiny] * 9 + [short] * 10 + [sample(ns=large, visible=large)]
+        check_claim(tail, 'visible_ttft', p50_ns=large + 1, p95_ns=large + 1)
+        check_claim(tail, 'visible_ttft', samples=2, p50_ns=101, p95_ns=101)
+        # Nine mandatory two-tick spans, nine medians and two p95 spans
+        # would require one more tick than the actual total.
+        check_claim([tiny] * 9 + [short] * 9 + [sample(ns=199, visible=None), long],
+                    'occupied_latency', p95_ns=200)
+
+    def test_latency_large_sample_count_uses_exact_integer_ranks(self):
+        from measurement import canonical
+        from .metrics import encode_report
+        from .oracles import LANES
+
+        # 20*k + 1 cases have ranks 10*k + 1 and 19*k + 1. The minimum
+        # includes 10*k twos, 9*k threes and k + 1 fives.
+        k = 2**70
+        n, total = 20 * k + 1, 52 * k + 5
+        lane = summarize([sample(correct=False, visible=None)])
+        lane.update(cases=n, positive=n, calls=n, occupied_ns=total)
+        lane['variant_accuracy']['base']['cases'] = n
+        lane['family_accuracy']['mock']['cases'] = n
+        lane['phases'] = dict.fromkeys(PHASES, 0)
+        lane['phases'].update(verification_ns=n, grading_ns=n, loading_ns=total - 2 * n)
+        lane['occupied_latency'].update(samples=n, p50_ns=3, p95_ns=5)
+        lane['visible_ttft'].update(samples=n, p50_ns=3, p95_ns=5)
+        report = comparison('confirmation', lane, lane)
+        self.assertEqual(encode_report(report), canonical(report))
+        for target in LANES:
+            phases = lane['phases'] | {'loading_ns': total - 2 * n - 1}
+            changed = lane | {'occupied_ns': total - 1, 'phases': phases}
+            with self.subTest(lane=target), self.assertRaises(ValueError):
+                encode_report(report | {target: changed})
 
     def test_report_lane_numeric_counters_reject_booleans(self):
         from copy import deepcopy
