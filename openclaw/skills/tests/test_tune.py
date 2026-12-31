@@ -67,6 +67,112 @@ class InstalledTuning(unittest.TestCase):
         self.assertTrue(events[2]['data']['result']['restored'])
         self.assertFalse(json.loads(self.invoke('verify', data=raw))['trials'])
 
+    def probe_campaign(self, *, action='baseline', drift_at=None, unavailable=False,
+                       cuda_error=None):
+        spec = importlib.util.spec_from_file_location('installed_tune_probe_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+        mask = '37,19,53'
+        changed = '53,19,37'
+        digest = tune.system.visibility_digest
+        calls = []
+        now = 0
+
+        def read_visibility():
+            # Read zero captures the campaign mask. Only one later read changes.
+            if visibility.call_count - 1 != drift_at:
+                return digest()
+            if unavailable:
+                raise OSError(changed)
+            with patch.dict(tune.os.environ, CUDA_VISIBLE_DEVICES=changed):
+                return digest()
+
+        def worker(payload, timeout_s):
+            nonlocal now
+            backend = payload['backend']
+            calls.append((payload['kind'], backend, timeout_s))
+            if payload['kind'] == 'probe':
+                elapsed = (6 if backend == 'cuda' else 1) * 1_000_000_000
+                now += elapsed
+                if backend == 'cuda' and cuda_error:
+                    if isinstance(cuda_error, Exception):
+                        raise cuda_error
+                    started = cuda_error != 'unsupported_visibility'
+                    return dict(error=cuda_error, started=started, elapsed_ns=elapsed,
+                                restored=True if started else None)
+                return dict(restored=True, elapsed_ns=elapsed, probe=dict(
+                    backend=backend, device_key='a' * 64, free_bytes=2**30,
+                    total_bytes=2**31, reserve_bytes=768 * 1024**2))
+            config = payload['config']
+            details = dict(executed_backend=backend, features=1024, classes=4,
+                           quantization_verified=True, packed_bytes=8192,
+                           cache_entries=0, cache_hits=0, engine=config['engine'],
+                           batch=config['batch'], context=config['context'], memory=config['memory'])
+            return dict(restored=True, elapsed_ns=10, correct=256, total=256, peak_bytes=1024,
+                        effective=config, case_digest='b' * 64, details=details)
+
+        output, errors = io.TextIOWrapper(BytesIO()), io.StringIO()
+        argv = ['tune.py', action, '--backend', 'auto', '--seconds', '20']
+        with (patch.object(sys, 'argv', argv),
+              patch.object(sys, 'stdin', io.TextIOWrapper(BytesIO())),
+              patch.object(sys, 'stdout', output), patch.object(sys, 'stderr', errors),
+              patch.dict(tune.os.environ, CUDA_VISIBLE_DEVICES=mask),
+              patch.object(tune.hardware, 'probe', return_value=tune.hardware.probe(object())),
+              patch.object(tune.time, 'monotonic_ns', side_effect=lambda: now),
+              patch.object(tune.system, 'visibility_digest', side_effect=read_visibility) as visibility,
+              patch.object(tune.system, 'run_worker', worker)):
+            code = tune.main()
+        if action == 'plan':
+            visibility.assert_called_once_with()
+        elif drift_at is not None:
+            self.assertEqual(visibility.call_count, drift_at + 1)
+        raw = output.buffer.getvalue()
+        for value in (mask, changed):
+            self.assertNotIn(value.encode(), raw + errors.getvalue().encode())
+        return code, calls, raw
+
+    def test_probe_visibility_drift_stops_admission(self):
+        cuda = ('probe', 'cuda', 15)
+        rocm = ('probe', 'rocm', 14)
+        for read, error, expected in (
+                (1, None, []),                     # before CUDA
+                (2, None, [cuda]),                 # after success
+                (2, 'probe_failed', [cuda]),       # after a worker error
+                (2, OSError('worker failed'), [cuda]),
+                (2, 'unsupported_visibility', [cuda]),
+                (3, None, [cuda]),                 # between backends
+                (4, None, [cuda, rocm])):          # after ROCm
+            for unavailable in (False, True):
+                with self.subTest(read=read, error=error, unavailable=unavailable):
+                    code, calls, raw = self.probe_campaign(
+                        drift_at=read, unavailable=unavailable, cuda_error=error)
+                    self.assertEqual(calls, expected)
+                    self.assertEqual(code, 2)
+                    kinds = [json.loads(line)['kind'] for line in raw.splitlines()]
+                    self.assertEqual(kinds, ['probe_begin', 'probe_end', 'probe_begin']
+                                     if read > 2 else ['probe_begin'])
+                    replay = json.loads(self.invoke('verify', data=raw, code=3))
+                    self.assertEqual(replay['status'], 'incomplete_hold')
+                    self.assertIsNone(replay['recommendation'])
+
+    def test_stable_probe_visibility_preserves_budget_and_replay(self):
+        for error in (None, 'unsupported_visibility'):
+            with self.subTest(error=error):
+                code, calls, raw = self.probe_campaign(cuda_error=error)
+                self.assertEqual(code, 0)
+                self.assertEqual(calls, [('probe', 'cuda', 15), ('probe', 'rocm', 14),
+                                         ('arm', 'cpu', 13)])
+                replay = json.loads(self.invoke('verify', data=raw))
+                self.assertEqual(replay['status'], 'replayed')
+                self.assertEqual(replay['selection']['reasons'],
+                                 {'cuda': error or 'eligible', 'rocm': 'eligible'})
+                self.assertEqual(replay['recommendation']['engine'], 'dense')
+
+    def test_probe_visibility_plan_starts_no_worker(self):
+        code, calls, raw = self.probe_campaign(action='plan')
+        self.assertEqual((code, calls), (0, []))
+        self.assertTrue(json.loads(raw)['route']['selection']['provisional'])
+
     def test_bounded_real_cpu_search_and_evidence(self):
         raw = self.invoke('run', '--trials', '1', '--axes', 'engine')
         lines = raw.splitlines(keepends=True)
