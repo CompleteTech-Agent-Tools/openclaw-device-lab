@@ -812,6 +812,70 @@ class DurabilityTests(Synthetic):
         warm = f.j.project()
         self.assertEqual(self.child(_REBUILD, f.base, f.j.verify()), warm)
 
+    def test_pending_after_outcome_recovery_preserves_costs_and_retry_identity(self):
+        cases = (
+            ('failed', 'partial', True, 6_000_000_000),
+            ('interrupted', 'synced', True, 6_000_000_000),
+            ('interrupted', 'partial', False, None),
+        )
+        for outcome, stage, known, elapsed in cases:
+            with self.subTest(outcome=outcome, stage=stage, known=known):
+                f = self.new()
+                f.dispatch()
+                if known:
+                    result = f.result()['result']
+                    result['resources']['occupied_ns'] = 1_500_000_000
+                    result['resources']['engine_ns'] = 80
+                    after = {'outcome': outcome, 'origin': 'dry_run',
+                             'reason': 'synthetic-interruption', 'basis': h('basis'),
+                             'result': result}
+                else:
+                    after = {'outcome': 'interrupted', 'origin': 'unknown',
+                             'reason': 'synthetic-interruption', 'basis': None,
+                             'result': None}
+                overrides = ({'clock_id': 'synthetic-next-epoch', 'monotonic_ns': 1}
+                             if not known else {})
+                event = f.event('after', after, **overrides)
+                before = f.j.verify()
+                self.child(_CRASH, f.base, stage, stdin=canonical(event), expected=73)
+
+                cold = Journal(f.base, f.realm)
+                snapshot = files(f.path)
+                for operation in (cold.verify, cold.records, cold.project):
+                    with self.assertRaises(Interrupted):
+                        operation()
+                    self.assertEqual(files(f.path), snapshot)
+
+                after_digest = cold.recover()
+                self.assertNotEqual(after_digest, before)
+                self.assertEqual(cold.append(event), after_digest)
+                records = cold.records()
+                self.assertEqual(records[-1]['event'], event)
+                self.assertEqual(sum(r['event']['kind'] == 'action' for r in records), 1)
+                self.assertEqual(sum(r['event']['kind'] == 'after' for r in records), 1)
+                row = json.loads(cold.project())['history'][0]
+                self.assertEqual(row['outcome'], outcome)
+                self.assertEqual(row['attempt_ns'], elapsed)
+                self.assertEqual(row['occupied_ns'], 1_500_000_000 if known else None)
+                self.assertEqual(row['stage'], 'restore_due')
+
+                f.last = after_digest
+                f.n += 1
+                changed = {**event, 'data': {**after, 'reason': 'different-outcome'}}
+                history = files(f.path)
+                with self.assertRaises(Invalid):
+                    cold.append(changed)
+                self.assertEqual(files(f.path), history)
+
+                f.restore()
+                f.close('stop')
+                reopened = Journal(f.base, f.realm)
+                reopened.verify(expected_tip=f.last)
+                final = json.loads(reopened.project())
+                self.assertEqual(final['history'][0]['occupied_ns'],
+                                 1_500_000_000 if known else None)
+                self.assertEqual(final['confirmed_frontier'], [])
+
     def test_damaged_prepared_record_with_empty_tail_is_integrity_failure(self):
         # Each mutation is made after a real durable prepare and before any
         # bytes of that record reach the committed log. Re-sealing the tip
