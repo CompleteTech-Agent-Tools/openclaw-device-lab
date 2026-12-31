@@ -274,6 +274,49 @@ def choose_baseline_only(control, candidate, budget, *, shared_accelerator_budge
 
 
 class ServerRecoveryTests(unittest.TestCase):
+    @staticmethod
+    def fault_observation(kind):
+        observation = dict(ScriptedService.EXPECTED)
+        if kind == 'busy':
+            observation['idle'] = False
+        elif kind == 'unloaded':
+            observation['loaded'] = False
+        elif kind == 'wrong_model':
+            observation['model'] = 'model-b'
+        else:
+            raise AssertionError(f'unknown synthetic fault: {kind}')
+        return observation
+
+    @staticmethod
+    def script_observations(service, scripts):
+        """Install ordered per-point observations, healthy after each script ends."""
+        queues = {point: list(values) for point, values in scripts.items()}
+        service.observation_reads = {'preflight': 0, 'completion': 0, 'operator': 0}
+
+        def observe(point):
+            service.observation_reads[point] += 1
+            values = queues.get(point, [])
+            if values:
+                value = values.pop(0)
+            else:
+                value = dict(ScriptedService.EXPECTED)
+            if value is None:
+                return None
+            if not observation_matches(value, ScriptedService.EXPECTED):
+                return ScriptedService.INVALID
+            return dict(value)
+
+        service.observe = observe
+
+    @staticmethod
+    def capacity_pair():
+        """A fresh, comfortably fitting pair with role-specific evidence."""
+        control = ScriptedService(record=server_record(
+            memory=1_000_000_000, fixture_id='synthetic-control'))
+        candidate = ScriptedService(record=server_record(
+            memory=1_000_000_000, fixture_id='synthetic-candidate'))
+        return control, candidate
+
     def failed_preflight(self, service, expected):
         self.assertEqual(service.request()['reason'], expected)
         self.assertEqual(service.requests, 0)
@@ -1340,6 +1383,171 @@ class ServerRecoveryTests(unittest.TestCase):
                     shared_accelerator_budget=budget)
                 self.assertEqual(choice['reason'], 'invalid_shared_accelerator_budget')
                 self.assertEqual((control.history, candidate.history), ([], []))
+
+    def test_capacity_pair_service_faults_at_each_selection_boundary(self):
+        faults = ('busy', 'unloaded', 'wrong_model')
+        for phase in ('initial', 'final_preflight', 'completion'):
+            for lane in ('control', 'candidate'):
+                for fault in faults:
+                    with self.subTest(phase=phase, lane=lane, fault=fault):
+                        control, candidate = self.capacity_pair()
+                        target = control if lane == 'control' else candidate
+                        bad = self.fault_observation(fault)
+                        healthy = dict(ScriptedService.EXPECTED)
+                        control_script = {'preflight': [healthy, healthy],
+                                          'completion': [healthy]}
+                        candidate_script = {'preflight': [healthy, healthy],
+                                            'completion': [healthy]}
+
+                        if phase == 'initial':
+                            target_script = (control_script if lane == 'control'
+                                             else candidate_script)
+                            target_script['preflight'][0] = bad
+                            # A subsequent read is healthy; it must not erase the first fault.
+                            target_script['preflight'].append(healthy)
+                        elif phase == 'final_preflight':
+                            target_script = (control_script if lane == 'control'
+                                             else candidate_script)
+                            target_script['preflight'][1] = bad
+                            target_script['preflight'].append(healthy)
+                        else:
+                            target_script = (control_script if lane == 'control'
+                                             else candidate_script)
+                            target_script['completion'][0] = bad
+                            target_script['completion'].append(healthy)
+
+                        self.script_observations(control, control_script)
+                        self.script_observations(candidate, candidate_script)
+                        choice = choose_baseline_only(control, candidate, 20_000_000_000)
+
+                        self.assertIsNone(choice['paired_result'])
+                        self.assertEqual(choice['decision'],
+                                         'baseline_only' if phase == 'initial' and lane == 'candidate'
+                                         else 'hold')
+                        if phase == 'initial' and lane == 'control':
+                            self.assertEqual(choice['reason'],
+                                             'control_not_ready:state_mismatch')
+                            self.assertEqual(choice['history'], [])
+                            expected_counts = (0, 0)
+                            expected_dispatches = (0, 0)
+                            expected_reads = ((1, 0), (0, 0))
+                        elif phase == 'initial':
+                            self.assertEqual(choice['reason'],
+                                             'candidate_not_ready:state_mismatch')
+                            self.assertEqual(choice['history'],
+                                             [('control', {'status': 'complete'})])
+                            expected_counts = (1, 0)
+                            expected_dispatches = (1, 0)
+                            expected_reads = ((2, 1), (1, 0))
+                        elif phase == 'final_preflight' and lane == 'control':
+                            self.assertEqual(choice['reason'],
+                                             'control_request_held:hold')
+                            self.assertEqual(choice['history'],
+                                             [('control', {'status': 'hold',
+                                                           'reason': 'state_mismatch'})])
+                            expected_counts = (0, 0)
+                            expected_dispatches = (0, 0)
+                            expected_reads = ((2, 1), (0, 0))
+                        elif phase == 'final_preflight':
+                            self.assertEqual(choice['reason'],
+                                             'candidate_request_held:hold')
+                            self.assertEqual(choice['history'], [
+                                ('control', {'status': 'complete'}),
+                                ('candidate', {'status': 'hold',
+                                               'reason': 'state_mismatch'}),
+                            ])
+                            expected_counts = (1, 0)
+                            expected_dispatches = (1, 0)
+                            expected_reads = ((2, 2), (1, 0))
+                        elif lane == 'control':
+                            self.assertEqual(choice['reason'],
+                                             'control_request_held:held_completion_state')
+                            self.assertEqual(choice['history'], [
+                                ('control', {'status': 'held_completion_state'})])
+                            expected_counts = (1, 0)
+                            expected_dispatches = (1, 0)
+                            expected_reads = ((2, 1), (1, 0))
+                        else:
+                            self.assertEqual(choice['reason'],
+                                             'candidate_request_held:held_completion_state')
+                            self.assertEqual(choice['history'], [
+                                ('control', {'status': 'complete'}),
+                                ('candidate', {'status': 'held_completion_state'}),
+                            ])
+                            expected_counts = (1, 1)
+                            expected_dispatches = (1, 1)
+                            expected_reads = ((2, 2), (1, 1))
+
+                        self.assertEqual((control.requests, candidate.requests),
+                                         expected_counts)
+                        self.assertEqual((len(control.history), len(candidate.history)),
+                                         expected_dispatches)
+                        self.assertEqual(control.history, ['dispatch'] * expected_dispatches[0])
+                        self.assertEqual(candidate.history, ['dispatch'] * expected_dispatches[1])
+                        self.assertEqual(
+                            (control.observation_reads['preflight'],
+                             candidate.observation_reads['preflight']), expected_reads[0])
+                        self.assertEqual(
+                            (control.observation_reads['completion'],
+                             candidate.observation_reads['completion']), expected_reads[1])
+
+    def test_candidate_initial_exclusion_keeps_control_baseline_but_late_fault_holds(self):
+        # A failed candidate readiness check still allows a clean control baseline.
+        control, candidate = self.capacity_pair()
+        self.script_observations(control, {'preflight': [dict(ScriptedService.EXPECTED),
+                                                         dict(ScriptedService.EXPECTED)],
+                                           'completion': [dict(ScriptedService.EXPECTED)]})
+        self.script_observations(candidate, {'preflight': [self.fault_observation('busy'),
+                                                           dict(ScriptedService.EXPECTED)]})
+        before_dispatch = choose_baseline_only(control, candidate, 20_000_000_000)
+        self.assertEqual(before_dispatch['decision'], 'baseline_only')
+        self.assertEqual(before_dispatch['history'], [('control', {'status': 'complete'})])
+        self.assertIsNone(before_dispatch['paired_result'])
+        self.assertEqual((control.requests, candidate.requests), (1, 0))
+        self.assertEqual((control.history, candidate.history), (['dispatch'], []))
+
+        # If candidate becomes unavailable at completion, the completed control remains
+        # in history, while the chooser holds and never creates a pair.
+        control, candidate = self.capacity_pair()
+        self.script_observations(control, {'preflight': [dict(ScriptedService.EXPECTED),
+                                                         dict(ScriptedService.EXPECTED)],
+                                           'completion': [dict(ScriptedService.EXPECTED)]})
+        self.script_observations(candidate, {'preflight': [dict(ScriptedService.EXPECTED),
+                                                           dict(ScriptedService.EXPECTED)],
+                                             'completion': [self.fault_observation('unloaded'),
+                                                            dict(ScriptedService.EXPECTED)]})
+        after_control = choose_baseline_only(control, candidate, 20_000_000_000)
+        self.assertEqual(after_control['decision'], 'hold')
+        self.assertEqual(after_control['history'], [
+            ('control', {'status': 'complete'}),
+            ('candidate', {'status': 'held_completion_state'}),
+        ])
+        self.assertIsNone(after_control['paired_result'])
+        self.assertEqual((control.requests, candidate.requests), (1, 1))
+        self.assertEqual((control.history, candidate.history), (['dispatch'], ['dispatch']))
+
+    def test_all_ready_pair_is_not_retried_or_changed_by_later_healthy_observation(self):
+        control, candidate = self.capacity_pair()
+        healthy = dict(ScriptedService.EXPECTED)
+        self.script_observations(control, {'preflight': [healthy, healthy],
+                                           'completion': [healthy, healthy]})
+        self.script_observations(candidate, {'preflight': [healthy, healthy],
+                                             'completion': [healthy, healthy]})
+        choice = choose_baseline_only(control, candidate, 20_000_000_000)
+        self.assertEqual(choice, {
+            'history': [('control', {'status': 'complete'}),
+                        ('candidate', {'status': 'complete'})],
+            'decision': 'paired', 'reason': None,
+            'paired_result': ('complete', 'complete'),
+        })
+        choice_before = dict(choice)
+        later = (control.observe('operator'), candidate.observe('operator'))
+        self.assertEqual(later, (healthy, healthy))
+        self.assertEqual((control.requests, candidate.requests), (1, 1))
+        self.assertEqual((control.history, candidate.history), (['dispatch'], ['dispatch']))
+        self.assertEqual(choice, choice_before)
+        self.assertEqual(control.observation_reads['operator'], 1)
+        self.assertEqual(candidate.observation_reads['operator'], 1)
 
 
 if __name__ == '__main__':
