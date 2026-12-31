@@ -501,7 +501,6 @@ class Checker(unittest.TestCase):
 
         receipts({}, times=ordered_times())
         self.check()
-
         # Each receipt is independently necessary.
         required = ['task/root', 'task/middle', 'task/extra', 'task/extra-two',
                     'task/' + package, 'task/' + installation,
@@ -613,6 +612,101 @@ class Checker(unittest.TestCase):
         self.select('action', 'extension', variant='base')
         self.held()
 
+
+    def test_named_stage_closures_are_independent_and_reuse_shared_parent(self):
+        # Each named stage adds its own branch. Readiness also reaches a
+        # conditional task, whose evidence is needed only once readiness runs.
+        shared, cert_parent, ready_parent, ready_sibling, exec_parent = (
+            'stage-shared', 'certificate-parent', 'readiness-parent',
+            'readiness-sibling', 'execution-parent')
+        self.raw['dispatch'].extend((
+            dict(id=shared, requires=[]),
+            dict(id=cert_parent, requires=[shared]),
+            dict(id=ready_sibling, requires=[shared]),
+            dict(id=ready_parent, requires=[shared, self.roles['branch'], ready_sibling]),
+            dict(id=exec_parent, requires=[shared]),
+        ))
+        self.raw['dispatch'] = [
+            row | {'requires': [cert_parent]}
+            if row['id'] == self.roles['certificate'] else
+            row | {'requires': [self.roles['certificate'], ready_parent]}
+            if row['id'] == self.roles['readiness'] else
+            row | {'requires': [self.roles['readiness'], exec_parent]}
+            if row['id'] == self.roles['execution'] else row
+            for row in self.raw['dispatch']]
+
+        self.select('action', 'survey')
+        self.tasks('ballot')
+        self.add('evidence/eligible')
+        self.assertEqual({'task/ballot', 'evidence/eligible'}, set(self.check()))
+        self.assertNotIn('task/' + shared, self.data)
+
+        self.add('task/' + shared, issued='2001-01-02T00:00:00Z')
+        self.add('task/' + cert_parent, issued='2001-01-03T00:00:00Z')
+        self.add('task/' + self.roles['certificate'], issued='2001-01-04T00:00:00Z')
+        self.add('decision/certificate', issued='2001-01-05T00:00:00Z')
+        cert_used = self.check('certify')
+        self.assertIn('task/' + cert_parent, cert_used)
+        self.assertNotIn('task/' + ready_parent, cert_used)
+        self.assertNotIn('task/' + exec_parent, cert_used)
+        self.assertNotIn('task/' + self.roles['branch'], cert_used)
+
+        # A successful certification cannot replace the independent parents
+        # needed when readiness is reached.
+        self.held('ready')
+        # The stage acceptance must follow its entire parent closure. Equality
+        # at the boundary is accepted; a later parent receipt is premature.
+        self.add('task/' + self.roles['branch'], issued='2001-01-06T00:00:00Z')
+        self.checks(self.roles['branch'], SIMPLE['branch'])
+        self.add('task/' + ready_sibling, issued='2001-01-06T00:00:00Z')
+        self.add('task/' + ready_parent, issued='2001-01-09T00:00:00Z')
+        self.add('task/' + self.roles['readiness'], issued='2001-01-08T00:00:00Z')
+        self.add('decision/readiness', issued='2001-01-08T00:00:00Z')
+        self.held('ready', reason='premature')
+        self.add('task/' + self.roles['readiness'], issued='2001-01-09T00:00:00Z')
+        self.add('decision/readiness', issued='2001-01-09T00:00:00Z')
+        ready_used = self.check('ready')
+        self.assertIn('task/' + shared, ready_used)
+        self.assertIn('task/' + self.roles['branch'], ready_used)
+        self.assertNotIn('task/' + exec_parent, ready_used)
+        readiness_row = next(row for row in self.raw['dispatch'] if row['id'] == ready_parent)
+        readiness_row['requires'].reverse()
+        reverse_used = self.check('ready')
+        self.assertIn('task/' + ready_sibling, reverse_used)
+        self.assertIn('task/' + self.roles['branch'], reverse_used)
+
+        self.add('action/explicit-grant', issued='2001-01-09T00:00:00Z')
+        self.add('action/attempt', issued='2001-01-10T00:00:00Z')
+        self.add('task/' + exec_parent, issued='2001-01-11T00:00:00Z')
+        self.add('task/' + self.roles['execution'], issued='2001-01-15T00:00:00Z')
+        self.add('decision/execution', issued='2001-01-16T00:00:00Z')
+        self.add('post/survey/filed', issued='2001-01-14T00:00:00Z')
+        post_used = self.check('post')
+        self.assertIn('task/' + exec_parent, post_used)
+        self.assertEqual(1, list(post_used).count('task/' + shared))
+
+    def test_certification_only_milestone_stops_after_certificate(self):
+        self.raw['dispatch'].extend((
+            dict(id='cert-only-parent', requires=[]),
+            dict(id='cert-only-readiness-parent', requires=[]),
+        ))
+        self.raw['dispatch'] = [
+            row | {'requires': ['cert-only-parent']}
+            if row['id'] == self.roles['certificate'] else
+            row | {'requires': [self.roles['certificate'], 'cert-only-readiness-parent']}
+            if row['id'] == self.roles['readiness'] else row
+            for row in self.raw['dispatch']]
+        self.raw['milestones']['certificate-only'] = dict(
+            gate='portable-only', requiredForCertificate=[self.roles['certificate']])
+        self.select('milestone', 'certificate-only')
+        self.portable()
+        self.add('task/cert-only-parent', issued='2001-01-02T00:00:00Z')
+        self.add('task/' + self.roles['certificate'], issued='2001-01-03T00:00:00Z')
+        self.add('decision/certificate', issued='2001-01-04T00:00:00Z')
+        used = self.check('certify')
+        self.assertIn('task/cert-only-parent', used)
+        self.assertNotIn('task/cert-only-readiness-parent', used)
+        self.assertNotIn('task/' + self.roles['readiness'], used)
     def live(self, task, classes=None, **kw):
         self.select('task', task, classes=classes or ['restart'], devices=[h('unit')],
                     release=h('active'), **kw)
@@ -1524,6 +1618,202 @@ class Checker(unittest.TestCase):
             'check/' + promotion + '/' + h('unit') + '/' + tag for tag in tags.split()
         }
         self.assertEqual(set(used), expected)
+
+    def test_cli_requires_exact_single_options_before_loading_inputs(self):
+        import contextlib
+        import io
+        import routes as routes_cli
+        from unittest.mock import patch
+
+        marker = 'PRIVATE_ROUTE_MARKER_9b31'
+        base = ['routes.py', '--routes', 'r', '--bindings', 'b', '--catalog', 'c',
+                '--pin', 'p', '--bundle', 'u', '--stage', 'pre']
+        invalid = [
+            ['--r', marker],
+            ['--routes', marker, '--routes', marker],
+            ['--routes=' + marker, '--routes', marker],
+            ['--bindings=' + marker, '--bindings', marker],
+            ['--catalog', marker, '--catalog=' + marker],
+            ['--stage', 'pre', '--stage=pre'],
+            ['--pin=' + marker, '--pin', marker],
+            ['--bundle', marker, '--bundle=' + marker],
+        ]
+        for extra in invalid:
+            with self.subTest(extra=extra):
+                argv = base + extra
+                # Replace a base scalar if the case is testing that option.
+                if extra[0] in ('--r', '--routes', '--routes=' + marker):
+                    argv = [arg for arg in argv if arg not in ('--routes', 'r')]
+                elif extra[0].startswith('--bindings'):
+                    argv = [arg for arg in argv if arg not in ('--bindings', 'b')]
+                elif extra[0].startswith('--catalog'):
+                    argv = [arg for arg in argv if arg not in ('--catalog', 'c')]
+                elif extra[0].startswith('--stage'):
+                    # Keep the base stage and both repeated forms so the
+                    # parser sees a valid but ambiguous scalar option.
+                    pass
+                elif extra[0].startswith('--pin'):
+                    argv = [arg for arg in argv if arg not in ('--pin', 'p')]
+                elif extra[0].startswith('--bundle'):
+                    argv = [arg for arg in argv if arg not in ('--bundle', 'u')]
+                err = io.StringIO()
+                with patch.object(sys, 'argv', argv), patch.object(routes_cli, 'load') as load, \
+                        contextlib.redirect_stderr(err):
+                    with self.assertRaises(SystemExit):
+                        routes_cli.main()
+                load.assert_not_called()
+                self.assertNotIn(marker, err.getvalue())
+
+        err = io.StringIO()
+        with patch.object(sys, 'argv', ['routes.py', '--help']), \
+                patch.object(routes_cli, 'load') as load, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as raised:
+                routes_cli.main()
+        self.assertEqual(raised.exception.code, 0)
+        load.assert_not_called()
+
+    def test_action_authority_transfer_from_prerequisite_device_receipt(self):
+        operation, treatment = self.roles['operation'], 'hot'
+        cases = (
+            ('fresh-grant', [h('unit')], None),
+            ('fenced-lease', [h('unit'), h('second-unit')], h('retry-previous')),
+        )
+
+        for reused_tag, devices, previous in cases:
+            with self.subTest(reused_tag=reused_tag, devices=devices, retry=previous):
+                self.raw['scopedGates']['authority-prerequisite'] = scope(
+                    [operation, treatment], ['ordinary'])
+                self.raw['actionGates']['survey']['scopes'] = ['authority-prerequisite']
+                self.select('action', 'survey', classes=['speed'], devices=devices,
+                            release=h('active'), previous=previous)
+                self.tasks('ballot', operation, treatment)
+                self.add('evidence/eligible')
+                shared = h('ordinary-shares-authority-evidence')
+                target = None
+                authority_keys = set()
+                for device in devices:
+                    op_prefix = 'check/' + operation + '/' + device
+                    hot_prefix = 'check/' + treatment + '/' + device
+                    for tag in SIMPLE['operation'].split():
+                        key = op_prefix + '/' + tag
+                        evidence = h('op:' + device + ':' + tag)
+                        if device == devices[-1] and tag == reused_tag:
+                            evidence = shared
+                            target = key
+                        self.add(key, evidence=evidence)
+                        if tag in ('fresh-grant', 'fenced-lease'):
+                            authority_keys.add(key)
+                    for tag in ('class-controls actual-treatment independent-readback recovery-reserve '
+                                'operation-recheck fresh-grant fenced-lease').split():
+                        key = hot_prefix + '/' + tag
+                        self.add(key, evidence=h('hot:' + device + ':' + tag))
+                        if tag in ('fresh-grant', 'fenced-lease'):
+                            authority_keys.add(key)
+                self.assertIsNotNone(target)
+                # Ordinary scope evidence can share bytes with an authority
+                # receipt without registering as a use of authority.
+                self.add('evidence/ordinary', evidence=shared)
+
+                pre = self.check('pre')
+                prereq = ({'task/ballot', 'task/' + operation, 'task/' + treatment,
+                           'evidence/eligible', 'evidence/ordinary'} |
+                          authority_keys | {
+                              'check/' + operation + '/' + device + '/' + tag
+                              for device in devices for tag in SIMPLE['operation'].split()
+                          } | {
+                              'check/' + treatment + '/' + device + '/' + tag
+                              for device in devices for tag in
+                              'class-controls actual-treatment independent-readback recovery-reserve '
+                              'operation-recheck fresh-grant fenced-lease'.split()
+                          })
+                self.assertEqual(set(pre), prereq)
+
+                self.add('task/' + self.roles['certificate'], issued='2001-01-02T00:00:00Z')
+                self.add('decision/certificate', issued='2001-01-03T00:00:00Z')
+                certified = self.check('certify')
+                certificate_receipts = {'task/' + self.roles['certificate'],
+                                        'decision/certificate'}
+                self.assertEqual(set(certified), prereq | certificate_receipts)
+
+                self.add('task/' + self.roles['readiness'], issued='2001-01-04T00:00:00Z')
+                self.add('decision/readiness', issued='2001-01-05T00:00:00Z')
+                ready = self.check('ready')
+                readiness_receipts = {'task/' + self.roles['readiness'], 'decision/readiness'}
+                through_ready = prereq | certificate_receipts | readiness_receipts
+                self.assertEqual(set(ready), through_ready)
+
+                if previous is not None:
+                    self.add('previous/reconciled', issued='2001-01-06T00:00:00Z')
+                self.add('action/explicit-grant', issued='2001-01-07T00:00:00Z')
+                explicit_proof = self.data['action/explicit-grant']
+                explicit_proof['evidence'] = self.data[target]['evidence']
+                # Re-pin the intentional evidence reuse so transfer, rather
+                # than a stale catalog fingerprint, is the failing check.
+                self.catalog['receipts']['action/explicit-grant'] = sha(encode(explicit_proof))
+                self.add('action/attempt', issued='2001-01-08T00:00:00Z')
+                self.add('post/survey/filed', issued='2001-01-09T00:00:00Z')
+                self.add('task/' + self.roles['execution'], issued='2001-01-10T00:00:00Z')
+                self.add('decision/execution', issued='2001-01-11T00:00:00Z')
+                execute_expected = set(through_ready)
+                if previous is not None:
+                    execute_expected.add('previous/reconciled')
+
+                for stage in ('execute', 'post'):
+                    with self.subTest(stage=stage):
+                        proofs = Proofs(self.s, self.catalog, self.data,
+                                        utc('2002-01-01T00:00:00Z'))
+                        with self.assertRaisesRegex(Hold, 'authority cannot transfer'):
+                            Gate(Routes(self.raw, self.bindings), self.s, proofs).check(stage)
+                        self.assertEqual(set(proofs.used), execute_expected)
+
+    def test_action_authority_distinct_grants_and_ordinary_shared_evidence(self):
+        operation, treatment, device = self.roles['operation'], 'hot', h('unit')
+        self.raw['scopedGates']['authority-prerequisite'] = scope(
+            [operation, treatment], ['ordinary'])
+        self.raw['actionGates']['survey']['scopes'] = ['authority-prerequisite']
+        self.select('action', 'survey', classes=['speed'], devices=[device], release=h('active'))
+        self.tasks('ballot', operation, treatment)
+        self.add('evidence/eligible')
+        shared = h('ordinary-shares-authority-evidence')
+        reused = None
+        for tag in SIMPLE['operation'].split():
+            key = 'check/' + operation + '/' + device + '/' + tag
+            evidence = h('operation:' + tag)
+            if tag == 'fresh-grant':
+                evidence = shared
+                reused = evidence
+            self.add(key, evidence=evidence)
+        for tag in 'class-controls actual-treatment independent-readback recovery-reserve operation-recheck fresh-grant fenced-lease'.split():
+            self.add('check/' + treatment + '/' + device + '/' + tag,
+                     evidence=h('treatment:' + tag))
+        self.add('evidence/ordinary', evidence=shared)
+        prereq = self.check('pre')
+        self.assertEqual(prereq['evidence/ordinary'], utc(WHEN))
+        self.assertEqual(prereq['check/' + operation + '/' + device + '/fresh-grant'], utc(WHEN))
+
+        self.add('task/' + self.roles['certificate'], issued='2001-01-02T00:00:00Z')
+        self.add('decision/certificate', issued='2001-01-03T00:00:00Z')
+        certified = self.check('certify')
+        self.assertEqual(set(certified) - set(prereq),
+                         {'task/' + self.roles['certificate'], 'decision/certificate'})
+        self.add('task/' + self.roles['readiness'], issued='2001-01-04T00:00:00Z')
+        self.add('decision/readiness', issued='2001-01-05T00:00:00Z')
+        ready = self.check('ready')
+        self.assertEqual(set(ready) - set(certified),
+                         {'task/' + self.roles['readiness'], 'decision/readiness'})
+        self.add('action/explicit-grant', issued='2001-01-07T00:00:00Z')
+        self.add('action/attempt', issued='2001-01-08T00:00:00Z')
+        self.add('post/survey/filed', issued='2001-01-09T00:00:00Z')
+        self.add('task/' + self.roles['execution'], issued='2001-01-10T00:00:00Z')
+        self.add('decision/execution', issued='2001-01-11T00:00:00Z')
+        executed = self.check('execute')
+        self.assertEqual(set(executed) - set(ready), {'action/explicit-grant'})
+        posted = self.check('post')
+        self.assertEqual(set(posted) - set(executed),
+                         {'action/attempt', 'post/survey/filed',
+                          'task/' + self.roles['execution'], 'decision/execution'})
+        self.assertEqual(self.data['evidence/ordinary']['evidence'], reused)
 
     def test_promotion_source_receipt_is_the_per_device_cutoff(self):
         promotion = self.roles['promotion']

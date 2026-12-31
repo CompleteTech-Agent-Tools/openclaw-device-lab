@@ -1,10 +1,37 @@
 """Reproduce the original blank-candidate prerequisite audit, not a delivery check."""
 import argparse
+import sys
 from pathlib import Path
 
 from common import cli, encode, fields, load, now, require, text, utc
 from ledger import complete, journal, kind
 from routes import Routes, ordered
+
+
+class ExactParser(argparse.ArgumentParser):
+    """Keep the operator CLI unambiguous and errors free of argument values."""
+    def __init__(self, *args, **kwargs):
+        kwargs['allow_abbrev'] = False
+        super().__init__(*args, **kwargs)
+
+    def error(self, message):
+        # argparse includes unrecognized tokens in its default diagnostic.
+        raise ValueError('invalid command line')
+
+    def parse_args(self, args=None, namespace=None):
+        tokens = sys.argv[1:] if args is None else list(args)
+        known = {option for action in self._actions for option in action.option_strings}
+        seen = set()
+        for token in tokens:
+            if not token.startswith('--'):
+                continue
+            option = token.partition('=')[0]
+            if option not in known:
+                continue
+            if option in seen:
+                self.error('duplicate option')
+            seen.add(option)
+        return super().parse_args(tokens, namespace)
 
 
 def identity(dest, ready, intent, turn, accepted):
@@ -105,7 +132,7 @@ def bootstrap(routes, data, intent):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = ExactParser(description=__doc__)
     for name in ('db', 'head', 'handoff', 'intent', 'pin', 'bindings', 'bindings-pin'):
         parser.add_argument('--' + name, required=True)
     args = parser.parse_args()

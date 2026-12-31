@@ -548,6 +548,127 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(clean['restoration']['status'], 'match')
         self.assertFalse(tracemalloc.is_tracing())
 
+    def test_control_entry_budget_recheck_blocks_action_and_engine(self):
+        """Successful entry probes are followed by a final resource check."""
+        time_cap = bench.LIMITS['max_occupied_ns']
+        memory_cap = bench.LIMITS['max_peak_bytes']
+        baseline = self.raw
+
+        for plan, engine_type in (('scan', nn.Scan), ('cached', nn.Cached)):
+            for resource, amount in (('time', time_cap), ('time', time_cap + 1),
+                                     ('memory', memory_cap + 1)):
+                with self.subTest(plan=plan, resource=resource, amount=amount):
+                    state = bench.initial_state()
+                    source = BytesIO() if plan == 'scan' else BytesIO(baseline)
+                    now, peak, probes = {'value': 0}, {'value': 0}, []
+                    incumbent = []
+                    clock_state = {'entry_reads': 0}
+                    original_readback = bench.Control.readback
+
+                    def readback(control, task):
+                        if not probes:
+                            incumbent.append(control.active)
+                        result = original_readback(control, task)
+                        probes.append(control.active)
+                        if len(probes) == 1:
+                            if resource == 'time':
+                                now['value'] = amount
+                            else:
+                                peak['value'] = amount
+                        return result
+
+                    constructions, predictions, grades = [], [], []
+                    original_init, original_predict = engine_type.__init__, engine_type.predict
+
+                    def construct(engine, docs):
+                        constructions.append(engine)
+                        return original_init(engine, docs)
+
+                    def predict(engine, query):
+                        if engine is not incumbent[0]:
+                            predictions.append(query)
+                        return original_predict(engine, query)
+
+                    def grade(*args, **kwargs):
+                        grades.append(args)
+                        return wire.grade(*args, **kwargs)
+
+                    def scripted_clock():
+                        if resource == 'time' and len(probes) == 1:
+                            if clock_state['entry_reads'] < 2:
+                                clock_state['entry_reads'] += 1
+                                return amount
+                            return time_cap
+                        return now['value']
+
+                    with patch.object(bench, 'clock', side_effect=scripted_clock), \
+                         patch.object(bench.Control, 'readback', readback), \
+                         patch.object(engine_type, '__init__', construct), \
+                         patch.object(engine_type, 'predict', predict), \
+                         patch.object(bench, 'grade', grade), \
+                         patch.object(bench.tracemalloc, 'get_traced_memory',
+                                      side_effect=lambda: (0, peak['value'])):
+                        with self.assertRaises((TimeoutError, MemoryError)):
+                            bench.experiment(plan, source, state)
+
+                    self.assertEqual(state['action'], 'none')
+                    self.assertEqual(state['restoration']['status'], 'match')
+                    self.assertEqual(state['cleanup'], 'released_no_persistence')
+                    self.assertEqual(len(probes), 2)
+                    self.assertEqual(len(constructions), 1 if plan == 'scan' else 0)
+                    self.assertEqual(predictions, [])
+                    self.assertEqual(grades, [])
+                    self.assertFalse(tracemalloc.is_tracing())
+
+        # One tick below the time cutoff passes the entry guard and authorizes
+        # construction; later work can still exhaust the total occupied budget.
+        for plan, engine_type in (('scan', nn.Scan), ('cached', nn.Cached)):
+            state, now, probes, constructions = bench.initial_state(), {'value': 0}, [], []
+            entry_clock_reads = {'count': 0}
+            original_readback, original_init = bench.Control.readback, engine_type.__init__
+
+            def readback(control, task):
+                result = original_readback(control, task)
+                probes.append(control.active)
+                if len(probes) == 1:
+                    now['value'] = time_cap - 1
+                return result
+
+            def scripted_clock():
+                if len(probes) == 1:
+                    entry_clock_reads['count'] += 1
+                    return time_cap - 1 if entry_clock_reads['count'] <= 2 else time_cap
+                return now['value']
+
+            def construct(engine, docs):
+                constructions.append(engine)
+                return original_init(engine, docs)
+
+            with patch.object(bench, 'clock', side_effect=scripted_clock), \
+                 patch.object(bench.Control, 'readback', readback), \
+                 patch.object(engine_type, '__init__', construct):
+                with self.assertRaises(TimeoutError):
+                    bench.experiment(plan, BytesIO() if plan == 'scan' else BytesIO(baseline), state)
+            self.assertEqual(state['action'], 'local_' + plan)
+            self.assertEqual(len(constructions), 2 if plan == 'scan' else 1)
+            self.assertEqual(len(probes), 2)
+            self.assertEqual(state['restoration']['status'], 'match')
+            self.assertEqual(state['cleanup'], 'released_no_persistence')
+            self.assertFalse(tracemalloc.is_tracing())
+
+        # A low elapsed clock and peak exactly on the inclusive cap complete
+        # a normal comparison with valid synthetic baseline evidence.
+        for peak in (memory_cap - 1, memory_cap):
+            with self.subTest(successful_peak=peak):
+                state, clock_ticks = bench.initial_state(), iter(range(1000))
+                with patch.object(bench, 'clock', side_effect=lambda: next(clock_ticks)), \
+                     patch.object(bench.tracemalloc, 'get_traced_memory',
+                                  side_effect=lambda: (0, peak)):
+                    result = bench.experiment('cached', BytesIO(baseline), state)
+                self.assertEqual(state['restoration']['status'], 'match')
+                self.assertEqual(state['cleanup'], 'released_no_persistence')
+                self.assertEqual(result['kind'], 'comparison')
+
     def test_raised_restoration_readback_keeps_entry_but_claims_no_match(self):
         entry = wire.expected_control(self.record['context'])
         state = bench.initial_state(); probes = []; builds = []
@@ -844,9 +965,9 @@ class MainWatchdogTests(unittest.TestCase):
     def test_entry_rechecks_deadline_and_inclusive_peak_before_trial(self):
         cap = bench.LIMITS['max_peak_bytes']
         cases = (('deadline', bench.LIMITS['max_occupied_ns'], cap, 1,
-                  'interrupted', 'budget_or_stop', 'not_activated'),
+                  'interrupted', 'budget_or_stop', 'match'),
                  ('peak_cap', 0, cap, 0, None, None, 'match'),
-                 ('peak_over', 0, cap + 1, 2, 'denied', 'allocation_limit', 'not_activated'))
+                 ('peak_over', 0, cap + 1, 2, 'denied', 'allocation_limit', 'match'))
         for name, entry_clock, peak, expected_code, outcome, reason, restoration in cases:
             with self.subTest(case=name):
                 now = [0]
@@ -918,7 +1039,7 @@ class MainWatchdogTests(unittest.TestCase):
                     self.assertEqual(predictions, [])
                     self.assertEqual(grades, [])
                     if name == 'deadline':
-                        self.assertEqual(len(reads), 1)
+                        self.assertEqual(len(reads), 2)
                     if name == 'peak_over':
                         self.assertEqual(len(peak_reads), 2)
                 self.assertFalse(tracemalloc.is_tracing())
@@ -951,6 +1072,103 @@ class MainWatchdogTests(unittest.TestCase):
         self.assertEqual((e['authority'], e['decision'], e['cleanup'], e['restoration']['status']),
                          ('none', 'stop', 'released_no_persistence', 'not_activated'))
         self.assert_watchdog_restored(calls, old)
+
+
+class ScriptedEvidenceStreamTests(MainWatchdogTests):
+    """Exercise byte-stream fragmentation and failure at the CLI boundary."""
+    class Input:
+        def __init__(self, chunks):
+            self.chunks = list(chunks)
+            self.reads = 0
+        def read(self, size=-1):
+            self.reads += 1
+            if not self.chunks:
+                return b''
+            item = self.chunks.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+    class Output:
+        def __init__(self, mode='short'):
+            self.data = bytearray()
+            self.mode = mode
+            self.calls = 0
+        def write(self, data):
+            self.calls += 1
+            if self.mode == 'stall': return 0
+            if self.mode == 'impossible': return len(data) + 1
+            if self.mode == 'raise': raise OSError('write failed')
+            n = max(1, len(data) // 3) if self.mode == 'short' else len(data)
+            self.data.extend(data[:n])
+            return n
+        def flush(self):
+            if self.mode == 'flush': raise OSError('flush failed')
+        def getvalue(self):
+            return bytes(self.data)
+
+    def test_fragmented_valid_input_runs_once_and_writes_exact_sealed_line(self):
+        raw = CLITests.raw
+        source = self.Input([raw[:1], raw[1:7], raw[7:31], raw[31:]])
+        output = self.Output()
+        code, sent, err, calls, old = self.run_main(
+            ['compare', '--candidate', 'cached'], source, output)
+        self.assertEqual((code, err), (0, b''))
+        self.assertEqual(sent, output.getvalue())
+        record = wire.open_wire(sent)
+        self.assertEqual(sent, wire.seal(record))
+        self.assertEqual(record['before']['binding']['treatment'], 'cached')
+        self.assertGreater(source.reads, 1)
+        self.assertGreater(output.calls, 1)
+        self.assert_watchdog_restored(calls, old)
+
+    def test_late_extra_input_and_read_failure_never_start_candidate(self):
+        raw = CLITests.raw
+        for chunks in ([raw, b'x'], [raw[:9], OSError('read failed')]):
+            with self.subTest(chunks=len(chunks)):
+                source = self.Input(chunks); output = self.Output()
+                with patch.object(bench, 'prepare') as prepare:
+                    code, sent, err, calls, old = self.run_main(
+                        ['compare', '--candidate', 'index'], source, output)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(sent, b'')
+                self.assertEqual(output.getvalue(), b'')
+                self.assertEqual(prepare.call_count, 0)
+                self.assert_watchdog_restored(calls, old)
+
+    def test_output_stall_impossible_write_and_flush_failure_fail_once(self):
+        record = bench.experiment('scan', BytesIO(), bench.initial_state())
+        for mode in ('stall', 'impossible', 'raise', 'flush'):
+            with self.subTest(mode=mode):
+                output = self.Output(mode)
+                with patch.object(bench, 'experiment', return_value=record) as experiment:
+                    code, _, err, calls, old = self.run_main(['baseline'], BytesIO(), output)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(experiment.call_count, 1)
+                self.assert_watchdog_restored(calls, old)
+
+    def test_diagnostic_stream_failure_is_bounded_and_alarm_is_restored(self):
+        class BrokenError:
+            def write(self, data): raise OSError('stderr failed')
+            def flush(self): raise OSError('stderr failed')
+        flags = type('Flags', (), {'isolated': 1, 'dont_write_bytecode': 1, 'optimize': 0})()
+        calls = []; old_handler = object()
+        def signal_call(which, handler):
+            calls.append(('signal', which, handler)); return old_handler
+        def timer_call(which, seconds):
+            calls.append(('timer', which, seconds)); return (0, 0)
+        with patch.object(bench.sys, 'platform', 'linux'), patch.object(bench.sys, 'flags', flags), \
+             patch.object(bench.signal, 'signal', side_effect=signal_call), \
+             patch.object(bench.signal, 'setitimer', side_effect=timer_call), \
+             patch.object(bench.sys, 'stdin', type('Input', (), {'buffer': self.Input([b'bad'])})()), \
+             patch.object(bench.sys, 'stdout', type('Output', (), {'buffer': self.Output()})()), \
+             patch.object(bench.sys, 'stderr', type('Error', (), {'buffer': BrokenError()})()):
+            code = bench.main(['compare', '--candidate', 'index'])
+        self.assertNotEqual(code, 0)
+        self.assertEqual(calls, [('signal', bench.signal.SIGALRM, bench.deadline),
+                                 ('timer', bench.signal.ITIMER_REAL, bench.LIMITS['wall_seconds']),
+                                 ('timer', bench.signal.ITIMER_REAL, 0),
+                                 ('signal', bench.signal.SIGALRM, old_handler)])
 
     def test_deadline_during_candidate_cleans_up_without_grade(self):
         source = BytesIO(CLITests.raw)

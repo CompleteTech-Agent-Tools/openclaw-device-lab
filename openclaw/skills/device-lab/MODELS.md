@@ -263,6 +263,97 @@ and lock revisions, every dependency input pin, selected target and options,
 and the output digest. Nix availability alone does not prove that the build
 is supported or reproducible.
 
+### Synthetic native and Nix output selection
+
+This offline example compares two already recorded synthetic outputs for one
+source revision. It demonstrates record consistency only; it does not build,
+run, or establish any Strata option or support claim. Version strings alone
+cannot identify an executable: options, bytes, and help output are all part
+of the selected evidence set. The help text and option names below are
+synthetic labels, not proposed upstream flags.
+
+Treat a selection as complete only when its source, output reference, output
+digest, options, captured help, and capability evidence all belong to the
+same build record. Repeat the local identity, version, help, byte digest,
+strict-model, and overlong-request checks against the selected output before
+any authorized service preparation. A previous check of the other output
+does not carry over.
+
+```json
+{
+  "builds": [
+    {
+      "id": "native-a",
+      "source_revision": "<synthetic-source-r1>",
+      "version": "<synthetic-version-1>",
+      "options": ["<synthetic-option-native>", "<synthetic-option-common>"],
+      "output_ref": "<synthetic-output-native>",
+      "output_sha256": "fd87c9c9f792e698c8aa83cbc14a7872645fc227956275306e82a219dc5c51f4",
+      "output_bytes_hex": "4e4154495645",
+      "help": "<synthetic-help-native: common-help-only>",
+      "strict_model": {"result": "unknown", "evidence_build": "native-a"}
+    },
+    {
+      "id": "nix-a",
+      "source_revision": "<synthetic-source-r1>",
+      "version": "<synthetic-version-1>",
+      "options": ["<synthetic-option-nix>", "<synthetic-option-common>"],
+      "output_ref": "<synthetic-output-nix>",
+      "output_sha256": "4905d3ec7b17cc8d4b26fbf9494179f3a9655522a61bd34e9d63e2ef77759198",
+      "output_bytes_hex": "4e49582d4255494c44",
+      "help": "<synthetic-help-nix: common-help-and-strict-model-evidence>",
+      "strict_model": {"result": "pass", "evidence_build": "nix-a"}
+    }
+  ],
+  "cases": {
+    "selected": {
+      "build_id": "nix-a",
+      "output_ref": "<synthetic-output-nix>",
+      "help": "<synthetic-help-nix: common-help-and-strict-model-evidence>",
+      "model_evidence_build": "nix-a",
+      "fresh_checks": "required-on-selected-output",
+      "conclusion": "complete"
+    },
+    "mixed": {
+      "build_id": "nix-a",
+      "output_ref": "<synthetic-output-nix>",
+      "help": "<synthetic-help-nix: common-help-and-strict-model-evidence>",
+      "model_evidence_build": "native-a",
+      "conclusion": "inconsistent"
+    },
+    "native_fallback": {
+      "availability": "Nix unavailable",
+      "build_id": "native-a",
+      "output_ref": "<synthetic-output-native>",
+      "help": "<synthetic-help-native: common-help-only>",
+      "model_evidence_build": "native-a",
+      "fresh_checks": "required-and-pending-on-native-output",
+      "conclusion": "incomplete-until-fresh-checks"
+    },
+    "missing_locked_inputs": {
+      "availability": "offline input missing",
+      "build_id": "nix-a",
+      "output_ref": "<synthetic-output-nix>",
+      "help": "<synthetic-help-nix: common-help-and-strict-model-evidence>",
+      "model_evidence_build": "nix-a",
+      "conclusion": "stop-nix-path"
+    }
+  }
+}
+```
+
+In the selected case, all selected evidence points to `nix-a`. The mixed
+record is inconsistent because it pairs the Nix output and help with
+strict-model evidence from `native-a`; matching versions do not repair that
+break. When Nix is unavailable, select the native record as its own build
+identity, but leave its strict-model result unknown until fresh checks on
+that exact output establish it. If Nix exists but a pinned input is absent
+from the offline store, record `offline input missing` and stop the Nix path;
+that does not mean Nix is unavailable and does not permit quietly switching
+or substituting inputs. Hardware-derived unknowns remain unknown for either
+output, including effective memory availability, GPU placement, and backend
+readiness; this record comparison supplies none of those observations.
+
 ### Synthetic artifact byte comparison
 
 This example checks comparison mechanics only. It is not a Strata binary or
@@ -985,3 +1076,101 @@ Keep pinned source, model, tokenizer, and build artifacts intact; they are
 inputs or evidence, not run scratch. Preserve pre-existing operator data.
 When ownership or disposition is unclear, leave the item untouched and
 preserve the unresolved evidence privately for operator reconciliation.
+
+### Sanitized preparation summary
+
+An operator can share a preparation outcome without sharing the completed
+worksheet. Keep local artifact locations, the service instance identity and
+start marker, and private pin values in the operator's private notes. The
+summary below is synthetic. Its allowlist is explicit: copy only the listed
+fields, and do not copy values from other worksheet fields. Capability facts
+come from the two synthetic inventories above; their provisional targets and
+hold decisions retain the worksheet's actual decisions. Pin states and
+prerequisites are synthetic examples, not claims about a real build.
+
+`unknown` means evidence is missing or was not established. `mismatch` means
+two available values differed. They are distinct outcomes; both can block
+preparation. Removing private detail from the summary must not remove a block.
+
+```json
+{
+  "safe_fields": [
+    "summary.capability_categories.inventory_cases[].name",
+    "summary.capability_categories.inventory_cases[].provisional_target",
+    "summary.capability_categories.inventory_cases[].provisional_status",
+    "summary.capability_categories.inventory_cases[].capabilities[]",
+    "summary.pin_comparisons[].item",
+    "summary.pin_comparisons[].outcome",
+    "summary.unresolved_prerequisites[].case",
+    "summary.unresolved_prerequisites[].category",
+    "summary.unresolved_prerequisites[].status",
+    "summary.decision[]"
+  ],
+  "private_record": {
+    "local_artifact_locations": ["<synthetic-private-path-a>", "<synthetic-private-path-b>"],
+    "service_identity": "<synthetic-service-a>",
+    "service_started_at": "<synthetic-time-a>",
+    "pin_evidence": [
+      {"item": "source", "private_pin_record": "<synthetic-record-a>", "private_observed_value": "<synthetic-value-a>", "outcome": "match"},
+      {"item": "tokenizer", "private_pin_record": "<synthetic-record-b>", "private_observed_value": "<synthetic-value-c>", "outcome": "mismatch"},
+      {"item": "model", "private_pin_record": "<synthetic-record-c>", "private_observed_value": null, "outcome": "unknown"}
+    ]
+  },
+  "summary": {
+    "capability_categories": {
+      "inventory_cases": [
+        {
+          "name": "x86_64",
+          "provisional_target": "x86_64",
+          "provisional_status": "investigate",
+          "capabilities": [
+            "linux supported",
+            "4 of 8 logical CPUs allowed; shared features avx2 and sse4_2",
+            "visible quota 3/2 cores; effective CPU quota unknown",
+            "8 MiB total and 4 MiB available in synthetic inventory; effective available memory unknown",
+            "PCI and DRM GPU views unknown; backend not checked"
+          ]
+        },
+        {
+          "name": "aarch64",
+          "provisional_target": "aarch64",
+          "provisional_status": "research",
+          "capabilities": [
+            "linux supported",
+            "4 CPUs allowed; shared features asimd and neon",
+            "total, available, visible-limit, and effective memory unknown",
+            "one Intel PCI view and one Intel DRM view; overlapping views, backend not checked"
+          ]
+        }
+      ]
+    },
+    "pin_comparisons": [
+      {"item": "source", "outcome": "match"},
+      {"item": "tokenizer", "outcome": "mismatch"},
+      {"item": "model", "outcome": "unknown"}
+    ],
+    "unresolved_prerequisites": [
+      {"case": "x86_64", "category": "memory budget", "status": "unknown"},
+      {"case": "x86_64", "category": "upstream target support, build flags, pinned source, and toolchain", "status": "unknown"},
+      {"case": "aarch64", "category": "memory budget", "status": "unknown"},
+      {"case": "aarch64", "category": "accelerator placement", "status": "unknown"},
+      {"case": "aarch64", "category": "upstream target support, offline operation, strict model matching, and overlong-request behavior", "status": "unknown"},
+      {"case": "both", "category": "tokenizer pin discrepancy", "status": "mismatch"},
+      {"case": "both", "category": "model pin evidence", "status": "unknown"}
+    ],
+    "decision": [
+      "x86_64: provisional native target to investigate; hold the 8K decision because effective available memory is unknown, and leave target support and build flags unknown until independently verified.",
+      "aarch64: provisional native target to research; hold the 8K decision because memory and accelerator placement evidence are missing, and independently verify the listed upstream and service prerequisites.",
+      "Both cases: do not treat unknown as a match; resolve the tokenizer mismatch and obtain missing model pin evidence before preparation."
+    ]
+  }
+}
+```
+
+The safe output records capability categories, pin comparison outcomes, and
+every unresolved prerequisite while excluding local paths, private pin values,
+service identity, and start marker. Changing any private placeholder values
+does not change the allowlisted summary. The first inventory's `x86_64` target
+is only a target to investigate; the second's `aarch64` target is only a target
+to research. Both retain their 8K hold. The mismatch and missing evidence
+remain explicit blocks after sanitization.

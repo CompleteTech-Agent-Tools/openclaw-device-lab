@@ -1,5 +1,6 @@
 """Index operations run only against disposable new repositories."""
 import copy
+import contextlib
 import io
 import os
 import shlex
@@ -19,6 +20,135 @@ import control
 import evidence
 from common import MAX_FILE_BYTES, Hold, decode, encode, load, now, save, sha
 from control import BRANCH, HOOKS, Repo, checked_paths, message, scan
+
+
+class ExactControlArguments(unittest.TestCase):
+    def parse_rejected(self, argv, value):
+        stderr = io.StringIO()
+        with (patch.object(sys, 'argv', ['control.py', *argv]),
+              patch.object(control, 'load', side_effect=AssertionError('loaded private input')),
+              patch.object(control, 'Repo', side_effect=AssertionError('inspected Git')),
+              patch.object(control, 'save', side_effect=AssertionError('created manifest')),
+              patch.object(control, 'raw_file', side_effect=AssertionError('opened message')),
+              patch.object(sys, 'stderr', stderr), self.assertRaises(SystemExit)):
+            control.main('synthetic-root')
+        self.assertNotIn(value, stderr.getvalue())
+
+    def test_options_are_exact_and_scalar_values_are_single_use(self):
+        sentinel = '/synthetic/private/path-value'
+        pairs = (
+            ('manifest', '--intent'),
+            ('manifest', '--intent-pin'),
+            ('manifest', '--manifest'),
+            ('manifest', '--parent-proof'),
+            ('manifest', '--parent-proof-pin'),
+            ('index', '--message-file'),
+        )
+        for operation, option in pairs:
+            with self.subTest(operation=operation, option=option):
+                self.parse_rejected([operation, option, sentinel, option + '=' + sentinel], sentinel)
+        self.parse_rejected(['manifest', '--inten=' + sentinel], sentinel)
+        self.parse_rejected(['message', sentinel, sentinel], sentinel)
+        self.parse_rejected(['stage', 'stage'], 'stage')
+
+    def test_help_is_available_without_loading_private_inputs(self):
+        for argv in (['--help'], ['message', '--help'], ['manifest', '--help'], ['index', '--help']):
+            with self.subTest(argv=argv):
+                output = io.StringIO()
+                with (patch.object(sys, 'argv', ['control.py', *argv]),
+                      patch.object(control, 'load', side_effect=AssertionError('loaded private input')),
+                      patch.object(control, 'Repo', side_effect=AssertionError('inspected Git')),
+                      contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as caught):
+                    control.main('synthetic-root')
+                self.assertEqual(caught.exception.code, 0)
+
+    def test_environment_defaults_and_one_explicit_override(self):
+        env = {
+            'LAB_INTENT': '/synthetic/env/intent',
+            'LAB_INTENT_PIN': 'a' * 64,
+            'LAB_MANIFEST': '/synthetic/env/manifest',
+            'LAB_PARENT_PROOF': '',
+            'LAB_PARENT_PROOF_PIN': '',
+        }
+        calls = []
+
+        class FakeRepo:
+            def __init__(self, root, proof):
+                self.root, self.proof = root, proof
+
+            def snapshot(self, intent, pin, clean=False):
+                calls.append(('snapshot', intent, pin, clean))
+                return {'files': []}
+
+        def fake_load(path, pin):
+            calls.append(('load', path, pin))
+            return {'parent': None}
+
+        with (patch.dict(os.environ, env, clear=False),
+              patch.object(sys, 'argv', ['control.py', 'manifest', '--intent', '/synthetic/explicit/intent']),
+              patch.object(control, 'load', side_effect=fake_load),
+              patch.object(control, 'Repo', FakeRepo),
+              patch.object(control, 'save', return_value='b' * 64)):
+            result = control.main('synthetic-root')
+        self.assertEqual(result, {'paths': 0, 'sha256': 'b' * 64})
+        self.assertEqual(calls, [
+            ('load', '/synthetic/explicit/intent', 'a' * 64),
+            ('snapshot', {'parent': None}, 'a' * 64, True),
+        ])
+
+    def test_evidence_options_are_exact_single_use_and_fail_before_io(self):
+        sentinel = '/synthetic/private/evidence-value'
+        values = {
+            '--db': sentinel,
+            '--head': 'c' * 64,
+            '--handoff': sentinel,
+            '--intent': sentinel,
+            '--pin': 'd' * 64,
+            '--bindings': sentinel,
+            '--bindings-pin': 'e' * 64,
+        }
+        for option, value in values.items():
+            with self.subTest(option=option):
+                stderr = io.StringIO()
+                argv = []
+                for key, item in values.items():
+                    if key == option:
+                        argv.extend((key, item, key + '=' + item))
+                    else:
+                        argv.extend((key, item))
+                with (patch.object(sys, 'argv', ['evidence.py', *argv]),
+                      patch.object(evidence, 'load', side_effect=AssertionError('loaded private input')),
+                      patch.object(evidence, 'journal', side_effect=AssertionError('opened SQLite')),
+                      patch.object(evidence, 'Routes', side_effect=AssertionError('built routes')),
+                      patch.object(sys, 'stderr', stderr), self.assertRaises(ValueError) as caught):
+                    evidence.main()
+                self.assertNotIn(value, str(caught.exception))
+                self.assertNotIn(value, stderr.getvalue())
+
+        argv = ['evidence.py']
+        for key, value in values.items():
+            argv.extend((key, value))
+        with (patch.object(sys, 'argv', ['evidence.py', '--han=' + sentinel]),
+              patch.object(evidence, 'load', side_effect=AssertionError('loaded private input')),
+              self.assertRaises(ValueError) as caught):
+            evidence.main()
+        self.assertNotIn(sentinel, str(caught.exception))
+
+    def test_evidence_help_and_complete_options_parse_without_side_effects(self):
+        with (patch.object(sys, 'argv', ['evidence.py', '--help']),
+              patch.object(evidence, 'load', side_effect=AssertionError('loaded private input')),
+              contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as caught):
+            evidence.main()
+        self.assertEqual(caught.exception.code, 0)
+
+        stop = RuntimeError('parser accepted all options')
+        with (patch.object(sys, 'argv', [
+                'evidence.py', '--db', '/synthetic/db', '--head', 'c' * 64,
+                '--handoff', '/synthetic/handoff', '--intent', '/synthetic/intent', '--pin', 'd' * 64,
+                '--bindings', '/synthetic/bindings', '--bindings-pin', 'e' * 64]),
+              patch.object(evidence, 'load', side_effect=stop), self.assertRaises(RuntimeError) as caught):
+            evidence.main()
+        self.assertIs(caught.exception, stop)
 
 
 def oc(number):
@@ -495,6 +625,139 @@ class HistoricalOpenReservation(unittest.TestCase):
         files[str(root / 'metadata-hashes.json')] = original_hashes
         intent['inputs'] = original_intent_inputs
 
+    def test_pinned_handoff_uses_real_files_and_fails_closed(self):
+        """The evidence CLI must preserve the complete pinned file chain."""
+        from ledger import journal, number
+
+        def fixture():
+            temp = tempfile.TemporaryDirectory(dir=os.environ['LAB_SCRATCH'], prefix='handoff-')
+            root = Path(temp.name)
+            db = root / 'ledger.sqlite3'
+            def row(i, plan, actor, model, at, parent=None):
+                return dict(id=number(i), plan=plan, parentOC=parent, actor=actor, utc=at,
+                            model=model, effort='fixture', prompt_sha256=sha((str(i) + ':p').encode()),
+                            source_sha256=sha((str(i) + ':s').encode()), scope='bootstrap', lease='none',
+                            base_revision=None, paths=[], seconds=10, concurrency=1, remainingUSD=1,
+                            privateReference='private-fixture-' + str(i))
+            native = dict(sessionId='synthetic', session_key='synthetic', runId='identity-run',
+                          model='synthetic', effort='fixture', start='1999-01-01T00:00:00Z',
+                          end='1999-01-01T00:01:00Z', requestCount=1, history_sha256=sha(b'history'),
+                          response_sha256=sha(b'response'), terminalStop='stop', client_sha256=sha(b'client'),
+                          finalLFomitted=True, costType='unknown')
+            identity = row(1, 'Z90', 'writer', 'synthetic', '1999-01-01T00:00:00Z') | {
+                'native': native, 'reportedUSD': None, 'tools': 0}
+            review_native = native | {RUN_ID: 'review-run', 'start': '1999-01-01T00:01:00Z',
+                                      'end': '1999-01-01T00:02:00Z', 'model': 'reviewer-model',
+                                      'response_sha256': sha(b'review-response')}
+            review = row(2, 'Z90', 'reviewer', 'reviewer-model', '1999-01-01T00:01:00Z',
+                         identity['id']) | {'native': review_native, 'reportedUSD': None, 'tools': 0}
+            review['verdict'] = dict(review=review['id'], target=identity['id'],
+                                     digest=native['response_sha256'],
+                                     reviewDigest=review_native['response_sha256'], verdict='ACCEPT',
+                                     appliesTo='Z90', operatorChecks='synthetic',
+                                     time='1999-01-01T00:03:00Z')
+            turn = row(3, 'Z91', 'writer', 'synthetic', '2000-01-01T00:01:30Z') | {'status': 'reserved'}
+            data = dict(source='synthetic-register', prerequisites={'Z90': review['verdict']},
+                        current=number(3), records=[identity, review, turn])
+            register_pin = save(root / 'register.json', data)
+            with journal(db, create=True) as log:
+                log.migrate(data, register_pin)
+                head = log.head
+            dest, ready, intent, _turn = HistoricalIdentity().fixture()
+            ready['oc'] = intent['oc'] = intent['recheck']['oc'] = number(3)
+            hashes = {'register.json': register_pin}
+            for name, value in (('routes.json', {}), ('destination.json', dest)):
+                hashes[name] = save(root / name, value)
+            ready_pin = save(root / 'ready.json', ready)
+            bindings_pin = save(root / 'checks.json', {})
+            metadata = save(root / 'metadata-hashes.json', hashes)
+            intent.update(metadata=metadata, ready=ready_pin, inputs=hashes,
+                plan='Z91', parent=None, model='synthetic')
+            intent_pin = save(root / 'intent.json', intent)
+            argv = ['evidence.py', '--db', str(db), '--head', head, '--handoff', str(root),
+                    '--intent', str(root / 'intent.json'), '--pin', intent_pin,
+                    '--bindings', str(root / 'checks.json'), '--bindings-pin', bindings_pin]
+            return temp, root, db, data, register_pin, head, hashes, intent, argv
+
+        def invoke(case):
+            _temp, _root, _db, _data, _regpin, head, _hashes, _intent, argv = case
+            output = io.StringIO()
+            with patch.object(sys, 'argv', argv), \
+                    patch.object(evidence, 'Routes', return_value=type('RoutesFixture', (), {
+                        'roles': {'identity': 'Z90'}, 'graph': {'Z90': [], 'Z91': ['Z90']},
+                        'conditions': {'Z90': 'identity'}})()), \
+                    patch.object(evidence, 'now', return_value=datetime(2001, 1, 1, 0, 3, tzinfo=UTC)), \
+                    contextlib.redirect_stdout(output):
+                evidence.cli(evidence.main)
+            return decode(output.getvalue().encode()), head
+
+        base = fixture()
+        self.addCleanup(base[0].cleanup)
+        result, head = invoke(base)
+        self.assertEqual(result['authority'], 'NONE')
+        self.assertEqual(result['current'], 'reserved')
+        self.assertEqual(result['candidate'], 'unborn')
+        from ledger import journal
+        with journal(base[2], head=head) as log:
+            self.assertEqual(log.head, head)
+        original = {p.name: p.read_bytes() for p in base[1].iterdir()
+                    if p.is_file() and p.name != 'ledger.sqlite3'}
+        for name in ('intent.json', 'metadata-hashes.json', 'register.json', 'routes.json',
+                     'destination.json', 'ready.json', 'checks.json'):
+            with self.subTest(changed=name):
+                path = base[1] / name
+                path.write_bytes(original[name] + b' ')
+                output = io.StringIO()
+                with self.assertRaises(SystemExit) as caught, contextlib.redirect_stdout(output):
+                    invoke(base)
+                self.assertIn('HOLD:', str(caught.exception))
+                self.assertEqual(output.getvalue(), '')
+                path.write_bytes(original[name])
+                with journal(base[2], head=head) as log:
+                    self.assertEqual(log.head, head)
+
+        # Re-pin swapped file contents with each other's pins; chain mismatch fails.
+        for name in ('routes.json', 'destination.json'):
+            (base[1] / name).write_bytes(original['destination.json' if name == 'routes.json'
+                                                     else 'routes.json'])
+        output = io.StringIO()
+        with self.assertRaises(SystemExit) as caught, contextlib.redirect_stdout(output):
+            invoke(base)
+        self.assertIn('HOLD:', str(caught.exception))
+        self.assertEqual(output.getvalue(), '')
+        with journal(base[2], head=head) as log:
+            self.assertEqual(log.head, head)
+        for name in ('routes.json', 'destination.json'):
+            (base[1] / name).write_bytes(original[name])
+
+        # Missing a required file is independently refused before success output.
+        (base[1] / 'ready.json').unlink()
+        output = io.StringIO()
+        with self.assertRaises(SystemExit) as caught, contextlib.redirect_stdout(output):
+            invoke(base)
+        self.assertIn('HOLD:', str(caught.exception))
+        self.assertEqual(output.getvalue(), '')
+        with journal(base[2], head=head) as log:
+            self.assertEqual(log.head, head)
+        (base[1] / 'ready.json').write_bytes(original['ready.json'])
+
+        # A fresh metadata pin cannot authorize inputs that differ from intent.inputs.
+        hashes = dict(base[6])
+        hashes['routes.json'], hashes['destination.json'] = hashes['destination.json'], hashes['routes.json']
+        (base[1] / 'metadata-hashes.json').write_bytes(encode(hashes) + b'\n')
+        changed_metadata_pin = sha((base[1] / 'metadata-hashes.json').read_bytes())
+        intent = dict(base[7], metadata=changed_metadata_pin)
+        (base[1] / 'intent.json').write_bytes(encode(intent) + b'\n')
+        argv = base[8]
+        argv[argv.index('--pin') + 1] = sha((base[1] / 'intent.json').read_bytes())
+        output = io.StringIO()
+        with self.assertRaises(SystemExit) as caught, contextlib.redirect_stdout(output):
+            invoke(base)
+        self.assertIn('HOLD:', str(caught.exception))
+        self.assertEqual(output.getvalue(), '')
+        with journal(base[2], head=head) as log:
+            self.assertEqual(log.head, head)
+
 
 class HistoricalBootstrap(unittest.TestCase):
     """Exercise the real bootstrap closure audit with a small ledger-shaped graph."""
@@ -904,6 +1167,98 @@ class Content(unittest.TestCase):
         for bad in (b'', b'update', b'fix: ', b'feat: title\nbody', b'feat: ' + b'x' * 80):
             with self.assertRaises(Hold):
                 message(bad)
+
+
+class MessageCommands(unittest.TestCase):
+    """Run the same synthetic messages through both public message gates."""
+
+    def setUp(self):
+        scratch = Path(os.environ['LAB_SCRATCH'])
+        self.root = Path(tempfile.mkdtemp(dir=scratch, prefix='message-repo-'))
+        self.private = Path(tempfile.mkdtemp(dir=scratch, prefix='message-private-'))
+        self.addCleanup(shutil.rmtree, self.root)
+        self.addCleanup(shutil.rmtree, self.private)
+        self.repo = Repo(self.root)
+        url = 'https://github.com/synthetic-example/message-fixture.git'
+        self.repo.git('init', '-b', 'main', '--template=')
+        self.repo.git('remote', 'add', 'origin', url)
+        self.repo.git('config', 'commit.gpgsign', 'true')
+        self.doc = self.root / 'README.md'
+        self.doc.write_bytes(b'synthetic message fixture\n')
+        self.doc.chmod(0o644)
+        self.intent = dict(recorded='2000-01-01T00:00:00Z', parent=None,
+                           paths=['README.md'], recheck=dict(destination=dict(clone_url=url)))
+        self.intent_pin = save(self.private / 'intent.json', self.intent)
+        self.manifest = self.repo.snapshot(self.intent, self.intent_pin)
+        self.manifest_pin = save(self.private / 'manifest.json', self.manifest)
+        self.repo.git('add', '--', 'README.md')
+
+    def run_command(self, operation, path):
+        args = ['control.py', operation]
+        if operation == 'message':
+            args.append(str(path))
+        else:
+            args.extend(['--intent', str(self.private / 'intent.json'),
+                         '--intent-pin', self.intent_pin,
+                         '--manifest', str(self.private / 'manifest.json'),
+                         '--manifest-pin', self.manifest_pin,
+                         '--message-file', str(path)])
+        stdout, stderr = io.StringIO(), io.StringIO()
+        status = 0
+        with patch.object(sys, 'argv', args), patch.object(control, 'Repo', return_value=self.repo), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                control.cli(lambda: control.main(root=self.root))
+            except SystemExit as error:
+                status = error.code if type(error.code) is int else 1
+                if error.code:
+                    print(error.code, file=stderr)
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def index_state(self):
+        return (self.repo.git('ls-files', '--stage', '-z'),
+                self.repo.git('for-each-ref', '--format=%(refname) %(objectname) %(symref)'))
+
+    def test_message_and_index_commands_share_validation_and_preserve_repo_state(self):
+        # Assemble the forbidden marker at runtime so it is not itself a source
+        # literal that resembles the marker the scanner must reject.
+        forbidden_body = b'private body ' + b'api' + b'_key=' + b'X' * 32
+        exact_limit = b'feat: limit\n\n' + b'x' * ((512 << 10) - len(b'feat: limit\n\n'))
+        cases = (
+            ('subject at 72 characters', b'feat: ' + b'x' * 66, True, None),
+            ('subject over 72 characters', b'feat: ' + b'x' * 67, False, None),
+            ('scope and bang syntax', b'feat(core/api)!: break interface\n\nBody.\n', True, None),
+            ('scope capitalization', b'feat(Core): invalid scope', False, None),
+            ('missing blank separator', b'fix: title\nbody text', False, None),
+            ('multiline body', b'docs(readme): update guide\n\nFirst line.\nSecond line.\n', True, None),
+            ('malformed UTF-8', b'fix: invalid bytes\n\n' + bytes((0xff,)), False, None),
+            ('NUL byte', b'fix: nul\n\nprivate\0body', False, None),
+            ('runtime disallowed body marker', b'fix: reject marker\n\n' + forbidden_body, False,
+             forbidden_body.decode('ascii')),
+            ('source byte limit exact fit', exact_limit, True, None),
+            ('source byte limit plus one', exact_limit + b'x', False, None),
+        )
+        baseline = self.index_state()
+        for label, raw, accepted, private_text in cases:
+            with self.subTest(case=label):
+                message_file = self.private / 'message.txt'
+                message_file.write_bytes(raw)
+                for operation in ('message', 'index'):
+                    status, stdout, stderr = self.run_command(operation, message_file)
+                    if accepted:
+                        expected = ({'message': 'valid'} if operation == 'message' else
+                                    {'paths': 1, 'operation': 'index'})
+                        self.assertEqual(status, 0)
+                        self.assertEqual(decode(stdout.encode()), expected)
+                        self.assertEqual(stderr, '')
+                    else:
+                        self.assertNotEqual(status, 0)
+                        self.assertTrue(stderr.startswith('HOLD:'), stderr)
+                        if private_text is not None:
+                            self.assertNotIn(private_text, stdout + stderr)
+                        if label == 'malformed UTF-8':
+                            self.assertEqual(stderr, 'HOLD: invalid input, storage or tool failure\n')
+                    self.assertEqual(self.index_state(), baseline)
 
 
 class PrivateFiles(unittest.TestCase):

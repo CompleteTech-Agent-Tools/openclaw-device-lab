@@ -831,3 +831,83 @@ os._exit(73)'''
         out = self.root / 'preview'
         index = run('index', '--out', out, '--head', end['head'])
         self.assertEqual(len(load(out, index['pending_sha256'])['entries']), 4)
+
+    def test_four_digit_transition_preserves_replay_and_pending_order(self):
+        target_id, review_id, imported_id, expected_next_id = (
+            number(n) for n in (999, 1000, 998, 1001))
+        padded_alias = number(999).replace('OC-', 'OC-0', 1)
+        # Import 998 synthetic rows in one bounded migration. The final imported
+        # slot stays open so it can be reconciled after later allocations exist.
+        rows = []
+        for position in range(1, 999):
+            tag = 'boundary-' + str(position)
+            row = request(tag)
+            del row['kind']
+            row['id'] = number(position)
+            if position < 998:
+                row.update(outcome(tag))
+            else:
+                row['status'] = 'reserved'
+            rows.append(row)
+        imported = dict(source='synthetic', prerequisites={}, current=imported_id, records=rows)
+        imported_pin = save(self.root / 'boundary-projection', imported)
+        db = self.root / 'boundary-ledger'
+        with journal(db, create=True) as log:
+            log.migrate(imported, imported_pin)
+            head = log.head
+            self.assertEqual((len(log.records), log.index()['entries'][-1]['position']), (998, 998))
+
+        def append(op, body):
+            nonlocal head
+            with journal(db, head=head, write=True) as log:
+                result = log.append(op, body)
+                head = log.head
+            return result
+
+        # The first allocation after import has a three-digit literal ID.
+        target = append('reserve', request('across-target'))
+        self.assertEqual(target, target_id)
+        append('outcome', dict(id=target, value=outcome('across-target')))
+        review = append('reserve', request('across-review', 'review', target))
+        self.assertEqual(review, review_id)
+        append('outcome', dict(id=review, value=outcome('across-review', reviewer=True)))
+        verdict = dict(target=target_id, digest=h('across-target:response'), review=review_id,
+                       reviewDigest=h('across-review:response'), verdict='CHANGES REQUIRED',
+                       appliesTo='Z90', operatorChecks='synthetic boundary review', time=WHEN)
+        append('decision', dict(id=review, value=verdict))
+
+        # Reconcile the imported slot after identifiers beyond the boundary exist.
+        append('outcome', dict(id=imported_id, value=outcome('boundary-reconciled')))
+        prior = head
+        with self.assertRaises(Hold):
+            with journal(db, head=prior, write=True) as log:
+                log.append('outcome', dict(id=padded_alias, value=outcome('padded-alias')))
+        self.assertEqual(head, prior)
+        with self.assertRaises(Hold):
+            with journal(db, head='0' * 64, write=True):
+                pass
+        self.assertEqual(head, prior)
+
+        # A further reservation proves refused aliases and stale checkpoints did
+        # not consume a sequence number or disturb allocation order.
+        next_id = append('reserve', request('after-boundary'))
+        self.assertEqual(next_id, expected_next_id)
+        with journal(db, head=head) as log:
+            self.assertEqual(log.head, head)
+            self.assertEqual((log.seq, len(log.records)), (2004, 1001))
+            self.assertEqual(log.records[review_id]['verdict'], verdict)
+            self.assertEqual(log.records[review_id]['parentOC'], target_id)
+            self.assertEqual(log.records[imported_id]['native']['response_sha256'],
+                             h('boundary-reconciled:response'))
+            self.assertEqual(log.imported, imported)
+            log.compare(imported, imported_pin)
+            index = log.index()
+            self.assertEqual([entry['position'] for entry in index['entries'][-4:]],
+                             [998, 999, 1000, 1001])
+            self.assertEqual([(entry['state'], entry['kind']) for entry in index['entries'][-4:]],
+                             [('completed', 'turn'), ('completed', 'turn'),
+                              ('completed', 'review'), ('reserved', 'turn')])
+            public = encode(index)
+            for secret in (b'boundary-reconciled', b'across-target', b'across-review',
+                           b'privateReference', b'prompt_sha256'):
+                self.assertNotIn(secret, public)
