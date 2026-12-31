@@ -675,19 +675,117 @@ other run artifacts under local handling rules, then verify the private
 scratch area is empty. Record shutdown and cleanup observations privately;
 do not put paths or live commands in this worksheet.
 
+### Worked context fit decision
+
+This separate synthetic decision uses the worksheet's hypothetical 6 GiB
+requirement. The arithmetic is exact: 1 GiB is 1,073,741,824 bytes. Equal
+capacity is an exact fit, one byte less is a shortfall, and missing capacity
+is unknown. These values are operator-supplied examples, not probe output or
+platform claims.
+
+If the 8192-token budget is short, the example supplies a distinct 4096-token
+budget with its own estimates. Its 512 MiB context component is supplied
+independently; it is not inferred by scaling the 8192 estimate. Use the
+smaller budget only if documentation for the exact pinned build supports
+4096 tokens. Prior service approval does not carry forward: record a new
+intended context and fresh observation, then repeat all service checks.
+
+```json
+{
+  "requirement_bytes": 6442450944,
+  "cases": {
+    "exact_fit": {
+      "components_bytes": {"weights": 3221225472, "runtime": 536870912, "context": 1073741824, "other_allocations": 536870912, "reserve": 1073741824},
+      "available_bytes": 6442450944,
+      "decision": "fit"
+    },
+    "shortfall": {
+      "components_bytes": {"weights": 3221225472, "runtime": 536870912, "context": 1073741824, "other_allocations": 536870912, "reserve": 1073741824},
+      "available_bytes": 6442450943,
+      "decision": "shortfall"
+    },
+    "unknown_capacity": {
+      "components_bytes": {"weights": 3221225472, "runtime": 536870912, "context": 1073741824, "other_allocations": 536870912, "reserve": 1073741824},
+      "available_bytes": null,
+      "decision": "unknown"
+    }
+  },
+  "lower_context": {
+    "context_budget_bytes": {
+      "context_tokens": 4096,
+      "components_bytes": {"weights": 3221225472, "runtime": 536870912, "context": 536870912, "other_allocations": 536870912, "reserve": 1073741824},
+      "total_bytes": 5905580032,
+      "documented_support": true
+    },
+    "new_intended": {
+      "offline": true, "strict_model": true, "reject_overlong_input": true,
+      "bind_scope": "loopback", "text_slots": 1, "drafting": false,
+      "context_tokens": 4096, "version": "<synthetic-version-a>",
+      "model": "<synthetic-model-b>", "identity": "<synthetic-service-b>",
+      "started_at": "<synthetic-time-b>"
+    },
+    "observations": {
+      "matching": {
+        "offline": true, "strict_model": true, "reject_overlong_input": true,
+        "bind_scope": "loopback", "text_slots": 1, "drafting": false,
+        "context_tokens": 4096, "version": "<synthetic-version-a>",
+        "model": "<synthetic-model-b>", "identity": "<synthetic-service-b>",
+        "started_at": "<synthetic-time-b>", "available_service_memory_bytes": 5905580032,
+        "idle": true, "documented_support": true
+      },
+      "stale_8192": {
+        "offline": true, "strict_model": true, "reject_overlong_input": true,
+        "bind_scope": "loopback", "text_slots": 1, "drafting": false,
+        "context_tokens": 8192, "version": "<synthetic-version-a>",
+        "model": "<synthetic-model-b>", "identity": "<synthetic-service-b>",
+        "started_at": "<synthetic-time-b>", "available_service_memory_bytes": 5905580032,
+        "idle": true, "documented_support": true
+      },
+      "missing_support": {
+        "offline": true, "strict_model": true, "reject_overlong_input": true,
+        "bind_scope": "loopback", "text_slots": 1, "drafting": false,
+        "context_tokens": 4096, "version": "<synthetic-version-a>",
+        "model": "<synthetic-model-b>", "identity": "<synthetic-service-b>",
+        "started_at": "<synthetic-time-b>", "available_service_memory_bytes": 5905580032,
+        "idle": true, "documented_support": null
+      }
+    },
+    "outcomes": {
+      "matching": "allow only after all new intended fields match, documented support is established, the service is idle, and available bytes meet the new budget",
+      "stale_8192": "stop: observed context is still 8192, not the new intended 4096",
+      "missing_support": "stop: support for the smaller context is not documented"
+    }
+  }
+}
+```
+
+The lower-context record is a new gate. The matching case must satisfy the
+same offline, strict-model, overlong-input, loopback, one-slot, no-drafting,
+identity, start-time, version, model, context, idle, and capacity checks as
+the original gate. A shortfall at 8192 can lead only to a fresh fit
+calculation with the separately supplied budget; it does not authorize a
+smaller context. If support is absent or unknown, or the new observation
+still reports 8192, stop without prompts.
+
 ### Worked service closeout
 
 Closeout applies only to the instance admitted by the pre-prompt check. Keep
-its identity and start-time pair together in the private record. First
-establish that this exact instance is idle; a report that it is no longer
-busy is idle evidence only. Then have the authorized operator use the locally
-verified shutdown procedure and independently establish that the same
-instance has stopped. A stopped observation is separate evidence and does
-not follow from an idle observation.
+its identity and start-time pair together in the private record. The
+authorized operator first verifies that this exact instance is idle, then
+requests shutdown using the locally verified procedure. The idle check must
+match both identity and start time. Idle evidence is not stop evidence. After
+the request, independently observe whether that same pair is stopped. A
+missing observation, a still-running observation, or a stopped observation
+for another start time leaves closeout unresolved. A later confirmation for
+the intended pair can resolve a delay; it cannot make an observation about a
+different generation relevant.
 
 The examples use synthetic placeholders only. A null evidence value means
 that observation has not been established. Keep unresolved evidence private
-for operator reconciliation.
+for operator reconciliation. Until the intended instance is confirmed stopped,
+disposable prompts, outputs, logs, and scratch files must wait; preserve them
+as private evidence under local handling rules. Do not act on a replacement
+instance.
 
 ```json
 {
@@ -696,46 +794,32 @@ for operator reconciliation.
     "started_at": "<synthetic-time-a>"
   },
   "cases": {
-    "normal_completion": {
-      "workload_complete": true,
-      "idle_evidence": {
-        "identity": "<synthetic-service-a>",
-        "started_at": "<synthetic-time-a>",
-        "busy": false
-      },
-      "stopped_evidence": {
-        "identity": "<synthetic-service-a>",
-        "started_at": "<synthetic-time-a>",
-        "stopped": true
-      }
+    "missing_stop_evidence": {
+      "idle_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "busy": false},
+      "stopped_evidence": null,
+      "decision": {"idle_matches_intended": true, "stopped_matches_intended": false, "closed_out": false}
     },
-    "busy_interruption": {
-      "workload_complete": false,
-      "idle_evidence": {
-        "identity": "<synthetic-service-a>",
-        "started_at": "<synthetic-time-a>",
-        "busy": true
-      },
-      "stopped_evidence": null
+    "still_running": {
+      "idle_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "busy": false},
+      "stopped_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "stopped": false},
+      "decision": {"idle_matches_intended": true, "stopped_matches_intended": false, "closed_out": false}
     },
-    "apparent_replacement": {
-      "idle_evidence": {
-        "identity": "<synthetic-service-a>",
-        "started_at": "<synthetic-time-a>",
-        "busy": false
-      },
-      "observed_instance": {
-        "identity": "<synthetic-service-a>",
-        "started_at": "<synthetic-time-b>",
-        "busy": false
-      },
-      "stopped_evidence": null
+    "different_generation": {
+      "idle_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "busy": false},
+      "stopped_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-b>", "stopped": true},
+      "decision": {"idle_matches_intended": true, "stopped_matches_intended": false, "closed_out": false}
+    },
+    "delayed_confirmation": {
+      "idle_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "busy": false},
+      "stopped_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "stopped": true},
+      "decision": {"idle_matches_intended": true, "stopped_matches_intended": true, "closed_out": true}
     }
   },
   "outcomes": {
-    "normal_completion": "record idle, then shutdown and verify stopped; close out only when both observations match the intended pair",
-    "busy_interruption": "hold; operator reconciles interrupted work and obtains fresh evidence; do not claim shutdown",
-    "apparent_replacement": "hold for operator reconciliation; do not act on the apparent replacement or use its idle state as evidence about the intended instance"
+    "missing_stop_evidence": "hold: stop is unconfirmed; preserve private evidence and wait before removing disposable run files",
+    "still_running": "hold: the intended instance is still running; preserve private evidence and wait before removing disposable run files",
+    "different_generation": "hold: a different generation was observed stopped; preserve private evidence and do not act on the replacement",
+    "delayed_confirmation": "close out after delayed confirmation: both observations match the intended identity and start time"
   },
   "cleanup_categories": {
     "disposable_run_files": ["<temporary-prompts>", "<run-outputs>", "<run-logs>", "<scratch-files>"],
@@ -745,19 +829,21 @@ for operator reconciliation.
 }
 ```
 
-For normal completion, finish the workload, verify the intended instance is
-idle, then shut it down and verify it is stopped. If an interrupted service
-is busy, hold for the operator to reconcile the workload; do not infer that
-shutdown succeeded or remove evidence needed to understand the interruption.
-If a later observation has a different start time, treat it as a different
-instance even when its identity label matches. Do not send work to it, shut
-it down, or count its state toward the intended instance's closeout. The
-operator must reconcile the instance change from private evidence before
-proceeding.
+After the authorized operator finishes the workload, verifies the intended
+instance is idle, and requests shutdown, verify it is stopped using both
+identity fields.
+If stop evidence is missing or says the intended instance is still running,
+hold closeout. If the stopped observation has another start time, it belongs
+to another generation even if the identity label matches; do not act on that
+instance or count its state toward closeout. A delayed stopped confirmation
+for the original identity and start time is valid evidence for that intended
+instance. An interrupted busy service still requires operator reconciliation
+and fresh evidence.
 
 After verified closeout, remove only disposable run files confirmed as
-created for this run, under local handling rules. Keep pinned source, model,
-tokenizer, and build artifacts intact; they are inputs or evidence, not run
-scratch. Preserve pre-existing operator data. When ownership or disposition
-is unclear, leave the item untouched and preserve the unresolved evidence
-privately for operator reconciliation.
+created for this run, under local handling rules. Until then, keep those
+files private and intact so unresolved closeout evidence remains available.
+Keep pinned source, model, tokenizer, and build artifacts intact; they are
+inputs or evidence, not run scratch. Preserve pre-existing operator data.
+When ownership or disposition is unclear, leave the item untouched and
+preserve the unresolved evidence privately for operator reconciliation.

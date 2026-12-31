@@ -435,14 +435,183 @@ class Checker(unittest.TestCase):
         self.check()
         self.phase('certificate')
         self.check('certify')
-        self.select('action', 'extension', variant='plugin')
-        self.simple('installation')
-        self.simple('package')
-        self.held()
-        self.tasks('extra')
-        for role in ('installation', 'package'):
-            self.checks(self.roles[role], 'plugin-specific')
+        # Build a distinct synthetic graph: two plugin tasks, with the second
+        # depending transitively on root -> middle. Every case below starts
+        # from fresh selection and catalog pins.
+        def plugin_case():
+            raw, bindings = fixture()
+            bindings['pluginTasks'] = ['extra', 'extra-two']
+            graph = {row['id']: row['requires'] for row in raw['dispatch']}
+            graph['extra'] = ['middle']
+            graph['extra-two'] = ['extra']
+            raw['dispatch'] = [dict(id=k, requires=v) for k, v in graph.items()]
+            self.raw, self.bindings = raw, bindings
+            self.select('action', 'extension', variant='plugin')
+            return graph
+
+        def receipts(graph, omitted=(), plugin_checks=True, times=None):
+            # Rebuild the complete selection and catalog for each independent
+            # omission or boundary case, so no previous receipt can satisfy it.
+            graph = plugin_case()
+            times = times or {}
+            for task in ('root', 'middle', 'extra', 'extra-two',
+                         self.roles['package'], self.roles['installation']):
+                if 'task/' + task not in omitted:
+                    self.tasks(task)
+            # All required ordinary role checks are present unless individually
+            # omitted. The task timestamps let tests isolate each ordering edge.
+            for role in ('package', 'installation'):
+                tag = 'check/' + self.roles[role] + '/package-scope' if role == 'package' else \
+                      'check/' + self.roles[role] + '/isolated-install'
+                if tag not in omitted:
+                    self.checks(self.roles[role], SIMPLE[role])
+            if plugin_checks:
+                for role in ('package', 'installation'):
+                    key = 'check/' + self.roles[role] + '/plugin-specific'
+                    if key not in omitted:
+                        self.add(key, issued=times.get(key, '2001-03-01T00:00:00Z'))
+            for key, issued in times.items():
+                if key in self.data:
+                    self.add(key, issued=issued)
+            return graph
+
+        # A valid extension proves both plugin tasks, both ordinary package
+        # checks, and plugin-specific checks after the latest plugin prerequisite.
+        package, installation = self.roles['package'], self.roles['installation']
+        package_plugin = 'check/' + package + '/plugin-specific'
+        install_plugin = 'check/' + installation + '/plugin-specific'
+        package_check = 'check/' + package + '/package-scope'
+        install_check = 'check/' + installation + '/isolated-install'
+
+        def ordered_times(**overrides):
+            times = {
+                'task/root': '2001-01-01T00:00:00Z',
+                'task/middle': '2001-01-02T00:00:00Z',
+                'task/extra': '2001-01-03T00:00:00Z',
+                'task/extra-two': '2001-01-04T00:00:00Z',
+                package_plugin: '2001-01-04T00:00:00Z',
+                package_check: '2001-01-05T00:00:00Z',
+                'task/' + package: '2001-01-06T00:00:00Z',
+                install_plugin: '2001-01-06T00:00:00Z',
+                install_check: '2001-01-07T00:00:00Z',
+                'task/' + installation: '2001-01-08T00:00:00Z',
+            }
+            times.update(overrides)
+            return times
+
+        receipts({}, times=ordered_times())
         self.check()
+
+        # Each receipt is independently necessary.
+        required = ['task/root', 'task/middle', 'task/extra', 'task/extra-two',
+                    'task/' + package, 'task/' + installation,
+                    package_check, install_check, package_plugin, install_plugin]
+        for missing in required:
+            with self.subTest(missing=missing):
+                receipts({}, omitted={missing})
+                self.held()
+
+        # Both plugin proofs must be no earlier than the latest prerequisite:
+        # immediately before fails, while equality is admissible.
+        for key, before, equal in (
+                (package_plugin, '2001-01-03T23:59:59Z', '2001-01-04T00:00:00Z'),
+                (install_plugin, '2001-01-05T23:59:59Z', '2001-01-06T00:00:00Z')):
+            receipts({}, times=ordered_times(**{key: before}))
+            self.held(reason='premature')
+            receipts({}, times=ordered_times(**{key: equal}))
+            self.check()
+
+        # Ordinary role checks and final acceptance must follow plugin proof.
+        for key, before, equal in (
+                (package_check, '2001-01-03T23:59:59Z', '2001-01-04T00:00:00Z'),
+                (install_check, '2001-01-05T23:59:59Z', '2001-01-06T00:00:00Z')):
+            receipts({}, times=ordered_times(**{key: before}))
+            self.held(reason='premature')
+            receipts({}, times=ordered_times(**{key: equal}))
+            self.check()
+
+        # Ordinary package/install acceptance also follows plugin-specific proof.
+        for task, before, equal in (
+                ('task/' + package, '2001-01-03T23:59:59Z', '2001-01-05T00:00:00Z'),
+                ('task/' + installation, '2001-01-05T23:59:59Z', '2001-01-07T00:00:00Z')):
+            receipts({}, times=ordered_times(**{task: before}))
+            self.held(reason='premature')
+            receipts({}, times=ordered_times(**{task: equal}))
+            self.check()
+
+        # The portable base path remains valid without any extension evidence.
+        self.raw, self.bindings = fixture()
+        self.select('scope', 'portable-only', variant='base')
+        self.portable()
+        self.check()
+
+        def portable_plugin_case(omitted=(), times=None):
+            raw, bindings = fixture()
+            bindings['pluginTasks'] = ['extra', 'extra-two']
+            graph = {row['id']: row['requires'] for row in raw['dispatch']}
+            graph['extra'] = ['middle']
+            graph['extra-two'] = ['extra']
+            raw['dispatch'] = [dict(id=k, requires=v) for k, v in graph.items()]
+            self.raw, self.bindings = raw, bindings
+            self.select('scope', 'portable-only', variant='plugin')
+            times = times or {}
+
+            def add(key, verdict=None):
+                if key not in omitted:
+                    fields = {'issued': times.get(key, WHEN)}
+                    if verdict is not None:
+                        fields['verdict'] = verdict
+                    self.add(key, **fields)
+
+            for task in ('root', 'middle', 'extra', 'extra-two', bindings['roles']['branch'],
+                         'portable', bindings['roles']['package'],
+                         bindings['roles']['installation']):
+                add('task/' + task, 'ACCEPT')
+            add('evidence/clean')
+            add('check/' + bindings['roles']['branch'] + '/selected-inputs')
+            add('check/' + bindings['roles']['branch'] + '/exact-artifact-review')
+            for role in ('package', 'installation'):
+                for tag in SIMPLE[role].split():
+                    add('check/' + bindings['roles'][role] + '/' + tag)
+                add('check/' + bindings['roles'][role] + '/plugin-specific')
+
+        portable_times = {
+            'task/root': '2001-01-01T00:00:00Z',
+            'task/middle': '2001-01-02T00:00:00Z',
+            'task/extra': '2001-01-03T00:00:00Z',
+            'task/extra-two': '2001-01-04T00:00:00Z',
+            'check/' + package + '/plugin-specific': '2001-01-04T00:00:00Z',
+            'check/' + package + '/package-scope': '2001-01-05T00:00:00Z',
+            'task/' + package: '2001-01-06T00:00:00Z',
+            'check/' + installation + '/plugin-specific': '2001-01-06T00:00:00Z',
+            'check/' + installation + '/isolated-install': '2001-01-07T00:00:00Z',
+            'task/' + installation: '2001-01-08T00:00:00Z',
+            'task/portable': '2001-01-09T00:00:00Z',
+        }
+        portable_plugin_case(times=portable_times)
+        self.check()
+        for missing in ('task/extra-two', 'check/' + package + '/plugin-specific',
+                        'check/' + installation + '/plugin-specific',
+                        'check/' + package + '/package-scope',
+                        'check/' + installation + '/isolated-install',
+                        'task/' + package, 'task/' + installation):
+            with self.subTest(portable_missing=missing):
+                portable_plugin_case(omitted={missing}, times=portable_times)
+                self.held()
+        portable_plugin_case(times=portable_times | {
+            'check/' + package + '/plugin-specific': '2001-01-03T23:59:59Z'})
+        self.held(reason='premature')
+        portable_plugin_case(times=portable_times | {
+            'check/' + installation + '/plugin-specific': '2001-01-05T23:59:59Z'})
+        self.held(reason='premature')
+        for key, before in ((package_check, '2001-01-03T23:59:59Z'),
+                            (install_check, '2001-01-05T23:59:59Z'),
+                            ('task/' + package, '2001-01-03T23:59:59Z'),
+                            ('task/' + installation, '2001-01-05T23:59:59Z')):
+            portable_plugin_case(times=portable_times | {key: before})
+            self.held(reason='premature')
+        self.select('action', 'extension', variant='base')
+        self.held()
 
     def live(self, task, classes=None, **kw):
         self.select('task', task, classes=classes or ['restart'], devices=[h('unit')],
