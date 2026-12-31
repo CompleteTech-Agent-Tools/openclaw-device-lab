@@ -408,6 +408,7 @@ def measure(manifest, config, split, seed):
     raw = _artifact(manifest['models'][config['model']])
     predict = _open(config['engine'], raw, config['memory'])
     correct = 0
+    class_count = None
     dispatch = None
     finished = False
     try:
@@ -418,6 +419,10 @@ def measure(manifest, config, split, seed):
             shape = logits.shape
             _need(len(shape) == 2 and type(shape[0]) is int and shape[0] == 1 and type(shape[1]) is int and
                   2 <= shape[1] <= 65536, 'invalid_output')
+            if class_count is None:
+                class_count = shape[1]
+            _need(shape[1] == class_count and type(row['expected']) is int and
+                  0 <= row['expected'] < class_count, 'invalid_output')
             values = logits[0]
             _need(not isinstance(values, (Mapping, Set, bytes, bytearray, str)), 'invalid_output')
             try:
