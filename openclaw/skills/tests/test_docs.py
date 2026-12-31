@@ -84,6 +84,110 @@ def _assert_published_inventory(expected, actual, required_paths):
 
 
 class DocumentationLinkTests(unittest.TestCase):
+    def test_worked_context_fit_decision_recomputes_byte_budgets(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Worked context fit decision"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0])
+        self.assertEqual(set(example), {"requirement_bytes", "cases", "lower_context"})
+        requirement = example["requirement_bytes"]
+        self.assertEqual(type(requirement), int)
+        self.assertEqual(requirement, 6 * 1024 ** 3)
+
+        component_names = {"weights", "runtime", "context", "other_allocations", "reserve"}
+        cases = example["cases"]
+        self.assertEqual(set(cases), {"exact_fit", "shortfall", "unknown_capacity"})
+        for name, decision in (("exact_fit", "fit"), ("shortfall", "shortfall"),
+                               ("unknown_capacity", "unknown")):
+            case = cases[name]
+            self.assertEqual(set(case), {"components_bytes", "available_bytes", "decision"})
+            components = case["components_bytes"]
+            self.assertEqual(set(components), component_names)
+            self.assertTrue(all(type(value) is int and value >= 0 for value in components.values()))
+            total = sum(components.values())
+            self.assertEqual(total, requirement)
+            available = case["available_bytes"]
+            self.assertTrue(available is None or (type(available) is int and available >= 0))
+            recomputed = "unknown" if available is None else "fit" if available >= total else "shortfall"
+            self.assertEqual(case["decision"], recomputed, name)
+            self.assertEqual(case["decision"], decision, name)
+        self.assertEqual(cases["exact_fit"]["available_bytes"], requirement)
+        self.assertEqual(cases["shortfall"]["available_bytes"], requirement - 1)
+        self.assertIsNone(cases["unknown_capacity"]["available_bytes"])
+
+        lower = example["lower_context"]
+        self.assertEqual(set(lower), {"context_budget_bytes", "new_intended", "observations", "outcomes"})
+        budget = lower["context_budget_bytes"]
+        self.assertEqual(set(budget), {"context_tokens", "components_bytes", "total_bytes", "documented_support"})
+        self.assertEqual(budget["context_tokens"], 4096)
+        self.assertIs(type(budget["documented_support"]), bool)
+        budget_components = budget["components_bytes"]
+        self.assertEqual(set(budget_components), component_names)
+        self.assertTrue(all(type(value) is int and value >= 0 for value in budget_components.values()))
+        self.assertEqual(type(budget["total_bytes"]), int)
+        self.assertEqual(sum(budget_components.values()), budget["total_bytes"])
+        self.assertLess(budget["total_bytes"], requirement)
+
+        intended = lower["new_intended"]
+        intended_fields = {
+            "offline", "strict_model", "reject_overlong_input", "bind_scope",
+            "text_slots", "drafting", "context_tokens", "version", "model",
+            "identity", "started_at",
+        }
+        self.assertEqual(set(intended), intended_fields)
+        self.assertEqual(intended["context_tokens"], budget["context_tokens"])
+        self.assertTrue(intended["offline"])
+        self.assertTrue(intended["strict_model"])
+        self.assertTrue(intended["reject_overlong_input"])
+        self.assertEqual(intended["bind_scope"], "loopback")
+        self.assertEqual(intended["text_slots"], 1)
+        self.assertFalse(intended["drafting"])
+
+        observations = lower["observations"]
+        self.assertEqual(set(observations), {"matching", "stale_8192", "missing_support"})
+        observation_fields = intended_fields | {
+            "available_service_memory_bytes", "idle", "documented_support",
+        }
+        for name, observation in observations.items():
+            self.assertEqual(set(observation), observation_fields, name)
+            self.assertIs(type(observation["available_service_memory_bytes"]), int)
+            self.assertIs(type(observation["idle"]), bool)
+            self.assertTrue(observation["documented_support"] is None or
+                            type(observation["documented_support"]) is bool)
+        expected = dict(intended)
+        expected.update(available_service_memory_bytes=budget["total_bytes"], idle=True,
+                        documented_support=True)
+        self.assertEqual(observations["matching"], expected)
+        self.assertGreaterEqual(observations["matching"]["available_service_memory_bytes"],
+                                budget["total_bytes"])
+        self.assertTrue(budget["documented_support"])
+
+        stale = observations["stale_8192"]
+        self.assertEqual(stale["context_tokens"], 8192)
+        self.assertNotEqual(stale["context_tokens"], intended["context_tokens"])
+        for field in observation_fields - {"context_tokens"}:
+            self.assertEqual(stale[field], expected[field], field)
+        missing = observations["missing_support"]
+        self.assertIsNone(missing["documented_support"])
+        for field in observation_fields - {"documented_support"}:
+            self.assertEqual(missing[field], expected[field], field)
+
+        outcomes = lower["outcomes"]
+        self.assertEqual(set(outcomes), set(observations))
+        self.assertTrue(all(type(value) is str for value in outcomes.values()))
+        self.assertIn("allow", outcomes["matching"].lower())
+        self.assertIn("stop", outcomes["stale_8192"].lower())
+        self.assertIn("8192", outcomes["stale_8192"])
+        self.assertIn("stop", outcomes["missing_support"].lower())
+        self.assertIn("support", outcomes["missing_support"].lower())
+        normalized_section = " ".join(section.split()).lower()
+        for phrase in ("new intended", "fresh observation", "repeat", "offline", "strict-model",
+                       "overlong", "loopback", "idle"):
+            self.assertIn(phrase, normalized_section)
+
     def test_worked_service_closeout_documents_safe_decisions(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
         heading = "### Worked service closeout"
@@ -107,7 +211,9 @@ class DocumentationLinkTests(unittest.TestCase):
 
         cases = example["cases"]
         expected_cases = {
-            "normal_completion", "busy_interruption", "apparent_replacement"
+            "normal_completion", "busy_interruption", "apparent_replacement",
+            "missing_stop_evidence", "still_running", "different_generation",
+            "delayed_confirmation",
         }
         self.assertEqual(set(cases), expected_cases)
         evidence_matches = (
@@ -147,6 +253,24 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertIn("hold", outcomes["busy_interruption"])
         self.assertIn("reconciles", outcomes["busy_interruption"])
         self.assertIn("do not act", outcomes["apparent_replacement"])
+        self.assertIsNone(cases["missing_stop_evidence"]["stopped_evidence"])
+        running = cases["still_running"]["stopped_evidence"]
+        self.assertEqual(running["identity"], intended["identity"])
+        self.assertEqual(running["started_at"], intended["started_at"])
+        self.assertIs(running["stopped"], False)
+        replacement = cases["different_generation"]["stopped_evidence"]
+        self.assertEqual(replacement["identity"], intended["identity"])
+        self.assertEqual(replacement["started_at"], intended["started_at"])
+        self.assertNotEqual(replacement["instance_evidence"], intended["instance_evidence"])
+        self.assertNotEqual(replacement["start_evidence"], intended["start_evidence"])
+        delayed = cases["delayed_confirmation"]["stopped_evidence"]
+        self.assertEqual(delayed["identity"], intended["identity"])
+        self.assertEqual(delayed["started_at"], intended["started_at"])
+        self.assertIs(delayed["stopped"], True)
+        self.assertIn("hold", outcomes["missing_stop_evidence"].lower())
+        self.assertIn("hold", outcomes["still_running"].lower())
+        self.assertIn("do not act", outcomes["different_generation"].lower())
+        self.assertIn("close", outcomes["delayed_confirmation"].lower())
 
         categories = example["cleanup_categories"]
         self.assertEqual(set(categories), {
@@ -157,6 +281,7 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertTrue(categories["pre_existing_operator_data"])
         normalized_section = " ".join(section.split())
         self.assertIn("remove only disposable run files", normalized_section)
+        self.assertIn("wait", normalized_section.lower())
         self.assertIn("Keep pinned", normalized_section)
         self.assertIn("Preserve pre-existing operator data", normalized_section)
         self.assertIn("preserve the unresolved evidence privately", normalized_section)
@@ -348,6 +473,84 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertEqual(match.group(1), heading_anchor)
         self.assertRegex(models, r"(?m)^## Strata preparation worksheet$")
 
+    def test_strata_context_ceiling_reconciliation_is_self_consistent(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Worked context ceiling reconciliation"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0], object_pairs_hook=_unique_object)
+        self.assertEqual(set(example), {"cases"})
+        cases = example["cases"]
+        self.assertEqual(set(cases), {
+            "exact_8192_fit", "model_ceiling_below_request",
+            "missing_or_conflicting_ceiling",
+        })
+
+        expected_fields = {
+            "inventory", "advertised_model_tokens", "advertised_build_tokens",
+            "affordable_per_slot_tokens", "selected_context_tokens",
+            "observed_context_tokens", "capacity_components_gib",
+            "affordable_per_slot_gib", "service_accepts_selected",
+            "ceiling_evidence_status", "expected_decision",
+        }
+        for name, case in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(set(case), expected_fields)
+                self.assertRegex(case["inventory"], r"^<synthetic-(?:x86|arm|x86-or-arm)-inventory>$")
+                components = case["capacity_components_gib"]
+                self.assertEqual(set(components), {
+                    "weights", "runtime", "context_cache", "other_allocations",
+                    "safety_reserve",
+                })
+                self.assertTrue(all(type(value) in (int, float) and value >= 0
+                                    for value in components.values()))
+                self.assertAlmostEqual(sum(components.values()),
+                                       case["affordable_per_slot_gib"])
+                self.assertEqual(case["affordable_per_slot_gib"], 6.0)
+                self.assertTrue(type(case["affordable_per_slot_tokens"]) is int)
+                self.assertTrue(type(case["selected_context_tokens"]) is int)
+                self.assertTrue(type(case["observed_context_tokens"]) is int)
+                self.assertIs(type(case["service_accepts_selected"]), bool)
+                self.assertTrue(case["service_accepts_selected"])
+
+                if case["ceiling_evidence_status"] == "verified":
+                    ceilings = (
+                        case["advertised_model_tokens"],
+                        case["advertised_build_tokens"],
+                        case["affordable_per_slot_tokens"],
+                    )
+                    self.assertTrue(all(type(value) is int and value > 0 for value in ceilings))
+                    allowed = min(ceilings)
+                    self.assertEqual(
+                        case["expected_decision"],
+                        "allow" if case["selected_context_tokens"] <= allowed
+                        and case["observed_context_tokens"] == case["selected_context_tokens"]
+                        else "hold",
+                    )
+                else:
+                    self.assertEqual(case["ceiling_evidence_status"], "missing-or-conflicting")
+                    self.assertEqual(case["expected_decision"], "hold")
+                    self.assertIsNone(case["advertised_model_tokens"])
+
+        exact = cases["exact_8192_fit"]
+        self.assertEqual(exact["expected_decision"], "allow")
+        self.assertEqual(exact["affordable_per_slot_tokens"], 8192)
+        self.assertEqual(exact["selected_context_tokens"], 8192)
+        self.assertEqual(exact["observed_context_tokens"], 8192)
+        self.assertEqual(exact["advertised_model_tokens"], 12288)
+        self.assertEqual(exact["advertised_build_tokens"], 16384)
+
+        lower_model = cases["model_ceiling_below_request"]
+        self.assertEqual(lower_model["advertised_model_tokens"], 4096)
+        self.assertGreater(lower_model["advertised_build_tokens"], 8192)
+        self.assertGreater(lower_model["affordable_per_slot_tokens"], 8192)
+        self.assertEqual(lower_model["selected_context_tokens"], 8192)
+        self.assertEqual(lower_model["observed_context_tokens"], 8192)
+        self.assertEqual(lower_model["expected_decision"], "hold")
+        self.assertIn("even though the service", section.lower())
+
     def test_published_strata_inventories_match_synthetic_probe(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
         dry_run = models.split("### Offline synthetic hardware dry run", 1)[1]
@@ -454,6 +657,35 @@ class DocumentationLinkTests(unittest.TestCase):
                 )
                 for name, contents in sentinels.items():
                     self.assertEqual((work / name).read_bytes(), contents)
+
+    def test_strata_offline_relocation_worksheet(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Worked offline relocation"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        code_blocks = re.findall(r"```python\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(code_blocks), 1)
+
+        with tempfile.TemporaryDirectory(prefix="relocation worksheet ") as scratch:
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", code_blocks[0]],
+                cwd=scratch,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            observed = {}
+            for line in result.stdout.splitlines():
+                label, value = line.split(maxsplit=1)
+                observed[label] = value
+            self.assertEqual(set(observed), {
+                "stale_reference", "missing_dependency", "clean_relocation",
+            })
+            self.assertIn("resolves in first tree", observed["stale_reference"])
+            self.assertIn("missing in second tree", observed["missing_dependency"])
+            self.assertIn("survives original removal", observed["clean_relocation"])
+            self.assertNotIn(str(scratch), result.stdout + result.stderr)
+            self.assertNotRegex(result.stdout + result.stderr, r"/[A-Za-z0-9 _.-]+/")
 
     def test_this_test_is_included_in_source_archives(self):
         repo = SKILL_DIR.parents[2]

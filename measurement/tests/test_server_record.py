@@ -10,6 +10,10 @@ from measurement.schema import Invalid
 from measurement.tests.server_record import compare
 
 
+class EqualString(str):
+    """String value that compares equal but is outside the wire contract."""
+
+
 def record():
     return {
         'schema': 'lab/server-record/1.0.0',
@@ -180,6 +184,120 @@ class ServerRecordTests(unittest.TestCase):
         self.assertEqual(result['cold_start']['duration_ms'], before['cold_start']['duration_ms'])
         self.assertEqual(result['steady_state'], before['steady_state'])
         self.assertEqual(sample, before)
+
+    def test_relaxing_limits_cannot_clear_unknowns_or_contradictory_placement(self):
+        maximum = 2**64 - 1
+        for fixture_id in ('synthetic-control', 'synthetic-candidate'):
+            with self.subTest(fixture_id=fixture_id):
+                sample, cap = record(), limits()
+                sample['fixture_id'] = fixture_id
+                sample['cold_start']['duration_ms'] = cap['max_cold_start_ms'] + 1
+                sample['cold_start']['server_ram_bytes'] = cap['max_cold_server_ram_bytes'] + 1
+                sample['cold_start']['accelerator_memory_bytes'] = None
+                sample['cold_start']['throttling'] = True
+                sample['steady_state']['available_headroom_bytes'] = cap['min_steady_headroom_bytes'] - 1
+                sample['steady_state']['storage_read_bytes'] = None
+                sample['steady_state']['throttling'] = True
+                sample['placement']['observed'] = 'cpu'
+
+                summaries = []
+
+                def observe(expected):
+                    previous = deepcopy(summaries)
+                    result = compare(sample, cap)
+                    self.assertEqual(result['hold_reasons'], expected)
+                    summaries.append(deepcopy(result))
+                    self.assertEqual(summaries[:-1], previous)
+                    return result
+
+                observe([
+                    'insufficient_cold_start_duration_ms',
+                    'insufficient_cold_start_server_ram_bytes',
+                    'missing_cold_start_accelerator_memory_bytes',
+                    'cold_start_throttled',
+                    'insufficient_steady_state_available_headroom_bytes',
+                    'missing_steady_state_storage_read_bytes',
+                    'steady_state_throttled',
+                    'contradictory_placement',
+                    'required_placement_mismatch',
+                ])
+
+                cap['max_cold_server_ram_bytes'] = maximum
+                observe([
+                    'insufficient_cold_start_duration_ms',
+                    'missing_cold_start_accelerator_memory_bytes',
+                    'cold_start_throttled',
+                    'insufficient_steady_state_available_headroom_bytes',
+                    'missing_steady_state_storage_read_bytes',
+                    'steady_state_throttled',
+                    'contradictory_placement',
+                    'required_placement_mismatch',
+                ])
+
+                cap['min_steady_headroom_bytes'] = 0
+                observe([
+                    'insufficient_cold_start_duration_ms',
+                    'missing_cold_start_accelerator_memory_bytes',
+                    'cold_start_throttled',
+                    'missing_steady_state_storage_read_bytes',
+                    'steady_state_throttled',
+                    'contradictory_placement',
+                    'required_placement_mismatch',
+                ])
+
+                cap['max_cold_start_ms'] = maximum
+                observe([
+                    'missing_cold_start_accelerator_memory_bytes',
+                    'cold_start_throttled',
+                    'missing_steady_state_storage_read_bytes',
+                    'steady_state_throttled',
+                    'contradictory_placement',
+                    'required_placement_mismatch',
+                ])
+
+                cap['allow_throttling'] = True
+                observe([
+                    'missing_cold_start_accelerator_memory_bytes',
+                    'missing_steady_state_storage_read_bytes',
+                    'contradictory_placement',
+                    'required_placement_mismatch',
+                ])
+
+                cap['required_placement'] = None
+                observe([
+                    'missing_cold_start_accelerator_memory_bytes',
+                    'missing_steady_state_storage_read_bytes',
+                    'contradictory_placement',
+                ])
+
+                sample['cold_start']['accelerator_memory_bytes'] = 6_000_000_000
+                observe([
+                    'missing_steady_state_storage_read_bytes',
+                    'contradictory_placement',
+                ])
+
+                sample['steady_state']['storage_read_bytes'] = 0
+                observe(['contradictory_placement'])
+
+                sample['placement']['observed'] = 'accelerator'
+                ready = observe([])
+                self.assertEqual(ready['status'], 'ready')
+                self.assertTrue(all(summary['status'] == 'hold' for summary in summaries[:-1]))
+                self.assertEqual(summaries[0]['cold_start']['accelerator_memory_bytes'], None)
+                self.assertEqual(summaries[0]['steady_state']['storage_read_bytes'], None)
+                self.assertEqual(summaries[0]['placement']['observed'], 'cpu')
+                self.assertEqual(summaries[0]['hold_reasons'][-2:], [
+                    'contradictory_placement', 'required_placement_mismatch'])
+                self.assertEqual(summaries[1]['hold_reasons'], [
+                    'insufficient_cold_start_duration_ms',
+                    'missing_cold_start_accelerator_memory_bytes',
+                    'cold_start_throttled',
+                    'insufficient_steady_state_available_headroom_bytes',
+                    'missing_steady_state_storage_read_bytes',
+                    'steady_state_throttled',
+                    'contradictory_placement',
+                    'required_placement_mismatch',
+                ])
 
     def test_contradictory_placement_is_held_and_not_inferred(self):
         sample = record()
@@ -370,6 +488,58 @@ class ServerRecordTests(unittest.TestCase):
                     compare(None, cap)
                 self.assertEqual(str(raised.exception), reason)
                 self.assertNotIn(str(bad_value), str(raised.exception))
+
+    def test_schema_requires_an_exact_builtin_string(self):
+        sample = record()
+        sample['schema'] = EqualString('lab/server-record/1.0.0')
+        with self.assertRaises(Invalid) as raised:
+            compare(sample, limits())
+        self.assertEqual(str(raised.exception), 'unsupported_schema')
+
+        sample['schema'] = 7
+        with self.assertRaises(Invalid) as raised:
+            compare(sample, limits())
+        self.assertEqual(str(raised.exception), 'unsupported_schema')
+
+    def test_equal_string_subclass_field_names_are_rejected_at_each_level(self):
+        cases = (
+            ('record', lambda value: value, 'schema'),
+            ('placement', lambda value: value['placement'], 'configured'),
+            ('cold_start', lambda value: value['cold_start'], 'duration_ms'),
+            ('steady_state', lambda value: value['steady_state'], 'storage_write_bytes'),
+        )
+        for level, get_object, field in cases:
+            with self.subTest(level=level):
+                sample = record()
+                target = get_object(sample)
+                target[EqualString(field)] = target.pop(field)
+                with self.assertRaises(Invalid) as raised:
+                    compare(sample, limits())
+                self.assertEqual(str(raised.exception), 'invalid_fields')
+                self.assertNotIn(field, str(raised.exception))
+
+        cap = limits()
+        cap[EqualString('max_cold_start_ms')] = cap.pop('max_cold_start_ms')
+        with self.assertRaises(Invalid) as raised:
+            compare(None, cap)
+        self.assertEqual(str(raised.exception), 'invalid_fields')
+        self.assertNotIn('max_cold_start_ms', str(raised.exception))
+
+    def test_json_roundtrip_preserves_ready_and_held_unknowns_and_zeroes(self):
+        held_sample = record()
+        held_sample['cold_start']['storage_write_bytes'] = None
+        ready_sample = record()
+        ready_sample['cold_start']['storage_write_bytes'] = 0
+        for sample, expected_status, expected_cold_write in (
+                (held_sample, 'hold', None), (ready_sample, 'ready', 0)):
+            with self.subTest(status=expected_status):
+                summary = compare(sample, limits())
+                restored = json.loads(json.dumps(summary))
+                self.assertEqual(restored, summary)
+                self.assertEqual(restored['status'], expected_status)
+                self.assertEqual(restored['cold_start']['storage_write_bytes'], expected_cold_write)
+                self.assertEqual(restored['steady_state']['storage_read_bytes'], 0)
+                self.assertEqual(restored['steady_state']['storage_write_bytes'], 0)
 
     def test_returned_summary_mutation_does_not_change_inputs_or_comparisons(self):
         sample, cap = record(), limits()

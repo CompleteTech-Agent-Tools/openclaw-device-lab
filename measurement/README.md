@@ -216,6 +216,128 @@ missing required reading or any supplied limit breach yields a specific hold rea
 Limits and record values are synthetic inputs; no server use is inferred from worker
 RSS.
 
+## Staged synthetic evidence reviews
+
+Each comparison below is a separate review of an independent snapshot under the same
+operator policy. A recovered value can expose a limit breach; an observed zero is
+different from an unknown value. Resolving one hold reason does not clear unrelated
+evidence problems.
+
+```pycon
+>>> from copy import deepcopy
+>>> from measurement.tests.server_record import compare
+>>> def retained(summary):
+...     return (summary['placement'], summary['cold_start'], summary['steady_state'])
+>>> limits = {
+...     'max_cold_start_ms': 2000,
+...     'max_cold_server_ram_bytes': 10000000000,
+...     'max_cold_accelerator_memory_bytes': 8000000000,
+...     'min_cold_headroom_bytes': 1000000000,
+...     'max_cold_storage_read_bytes': 100000000,
+...     'max_cold_storage_write_bytes': 2000000,
+...     'max_steady_server_ram_bytes': 9000000000,
+...     'max_steady_accelerator_memory_bytes': 7000000000,
+...     'min_steady_headroom_bytes': 1000000000,
+...     'max_steady_storage_read_bytes': 10000000,
+...     'max_steady_storage_write_bytes': 10000000,
+...     'allow_throttling': False,
+...     'required_placement': 'accelerator',
+... }
+>>> initial = {
+...     'schema': 'lab/server-record/1.0.0',
+...     'fixture_id': 'synthetic-candidate',
+...     'placement': {'configured': 'full', 'observed': 'cpu'},
+...     'cold_start': {
+...         'duration_ms': 1500, 'server_ram_bytes': 8000000000,
+...         'accelerator_memory_bytes': 6000000000,
+...         'available_headroom_bytes': 2000000000,
+...         'storage_read_bytes': 90000000, 'storage_write_bytes': None,
+...         'throttling': False,
+...     },
+...     'steady_state': {
+...         'server_ram_bytes': 7500000000,
+...         'accelerator_memory_bytes': 5500000000,
+...         'available_headroom_bytes': 2500000000,
+...         'storage_read_bytes': None, 'storage_write_bytes': 0,
+...         'throttling': None,
+...     },
+... }
+>>> review_1 = deepcopy(initial)
+>>> summary_1 = compare(review_1, limits)
+>>> summary_1['hold_reasons'] == [
+...     'missing_cold_start_storage_write_bytes', 'missing_steady_state_storage_read_bytes',
+...     'missing_steady_state_throttling', 'contradictory_placement',
+...     'required_placement_mismatch',
+... ]
+True
+>>> summary_1['cold_start']['storage_write_bytes'] is None and summary_1['steady_state']['storage_write_bytes'] == 0
+True
+>>> retained(summary_1) == (
+...     {'configured': 'full', 'observed': 'cpu'},
+...     {'accelerator_memory_bytes': 6000000000, 'available_headroom_bytes': 2000000000, 'duration_ms': 1500, 'server_ram_bytes': 8000000000, 'storage_read_bytes': 90000000, 'storage_write_bytes': None, 'throttling': False},
+...     {'accelerator_memory_bytes': 5500000000, 'available_headroom_bytes': 2500000000, 'server_ram_bytes': 7500000000, 'storage_read_bytes': None, 'storage_write_bytes': 0, 'throttling': None},
+... )
+True
+>>> review_2 = deepcopy(initial)
+>>> review_2['cold_start']['storage_write_bytes'] = 3000000
+>>> summary_2 = compare(review_2, limits)
+>>> summary_2['hold_reasons'] == [
+...     'insufficient_cold_start_storage_write_bytes', 'missing_steady_state_storage_read_bytes',
+...     'missing_steady_state_throttling', 'contradictory_placement',
+...     'required_placement_mismatch',
+... ]
+True
+>>> summary_2['cold_start']['storage_write_bytes'] == 3000000 and summary_2['steady_state']['storage_write_bytes'] == 0
+True
+>>> retained(summary_2) == (
+...     {'configured': 'full', 'observed': 'cpu'},
+...     {'accelerator_memory_bytes': 6000000000, 'available_headroom_bytes': 2000000000, 'duration_ms': 1500, 'server_ram_bytes': 8000000000, 'storage_read_bytes': 90000000, 'storage_write_bytes': 3000000, 'throttling': False},
+...     {'accelerator_memory_bytes': 5500000000, 'available_headroom_bytes': 2500000000, 'server_ram_bytes': 7500000000, 'storage_read_bytes': None, 'storage_write_bytes': 0, 'throttling': None},
+... )
+True
+>>> review_3 = deepcopy(review_2)
+>>> review_3['cold_start']['storage_write_bytes'] = 0
+>>> summary_3 = compare(review_3, limits)
+>>> summary_3['hold_reasons'] == [
+...     'missing_steady_state_storage_read_bytes', 'missing_steady_state_throttling',
+...     'contradictory_placement', 'required_placement_mismatch',
+... ]
+True
+>>> summary_3['cold_start']['storage_write_bytes'] == 0 and summary_3['steady_state']['storage_write_bytes'] == 0
+True
+>>> retained(summary_3) == (
+...     {'configured': 'full', 'observed': 'cpu'},
+...     {'accelerator_memory_bytes': 6000000000, 'available_headroom_bytes': 2000000000, 'duration_ms': 1500, 'server_ram_bytes': 8000000000, 'storage_read_bytes': 90000000, 'storage_write_bytes': 0, 'throttling': False},
+...     {'accelerator_memory_bytes': 5500000000, 'available_headroom_bytes': 2500000000, 'server_ram_bytes': 7500000000, 'storage_read_bytes': None, 'storage_write_bytes': 0, 'throttling': None},
+... )
+True
+>>> review_4 = deepcopy(review_3)
+>>> review_4['steady_state']['storage_read_bytes'] = 0
+>>> review_4['cold_start']['throttling'] = False
+>>> review_4['steady_state']['throttling'] = False
+>>> review_4['placement']['observed'] = 'accelerator'
+>>> summary_4 = compare(review_4, limits)
+>>> summary_4['status'] == 'ready' and summary_4['hold_reasons'] == []
+True
+>>> summary_4['cold_start']['storage_write_bytes'] == 0 and summary_4['steady_state']['storage_read_bytes'] == 0
+True
+>>> retained(summary_4) == (
+...     {'configured': 'full', 'observed': 'accelerator'},
+...     {'accelerator_memory_bytes': 6000000000, 'available_headroom_bytes': 2000000000, 'duration_ms': 1500, 'server_ram_bytes': 8000000000, 'storage_read_bytes': 90000000, 'storage_write_bytes': 0, 'throttling': False},
+...     {'accelerator_memory_bytes': 5500000000, 'available_headroom_bytes': 2500000000, 'server_ram_bytes': 7500000000, 'storage_read_bytes': 0, 'storage_write_bytes': 0, 'throttling': False},
+... )
+True
+>>> summary_1['hold_reasons'] == [
+...     'missing_cold_start_storage_write_bytes', 'missing_steady_state_storage_read_bytes',
+...     'missing_steady_state_throttling', 'contradictory_placement',
+...     'required_placement_mismatch',
+... ]
+True
+>>> summary_1['cold_start']['storage_write_bytes'] is None and summary_1['steady_state']['storage_write_bytes'] == 0
+True
+
+```
+
 ## Complete synthetic server record and limits
 
 This closed fixture has distinct cold and steady readings, an unknown cold storage
@@ -329,11 +451,19 @@ no LF); external capture links name immutable private evidence, not paths to ope
   Vulkan identifiers; none is support by name. If the requested profile is unknown,
   missing or incompatible, only an independently evidenced CPU profile at the same
   batch can substitute. The candidate must actually have used the selected profile.
+  A missing probe is insufficient evidence. A probe capture cannot qualify profiles
+  at different `(backend,batch)` settings, even when one is the CPU fallback; reuse
+  of that capture is shared evidence and holds the comparison. The verifier also
+  holds if either benchmark result claims a capture used as a qualification probe.
 - `baseline` and `candidate.run` bind the same contract and complete capability snapshot.
   `candidate` also seals the original baseline and names the requested backend and batch.
   Each completed result names a distinct capture and observed profile. Its serial samples
   must cover *all* inputs in order. Negative controls consume time but earn no useful units.
   Denial/no-run is `unknown` with a null result, never zero cost. Incomplete runs cannot win.
+  Both arms may use the same qualified profile setting when their benchmark captures
+  are distinct and the qualification evidence is independent. Holds for missing probes
+  and holds for shared capture evidence are separate outcomes. These checks expose only
+  fixed reason codes; verdicts do not disclose probe or benchmark capture digests.
 - The verifier regrades both arms, enforces worst-case latency, occupied time and peak
   bytes, and uses the exact grading rate: verified positive units per **occupied** minute.
   `time_error_ns` is a nonnegative absolute bound on each reported latency and total

@@ -1,6 +1,7 @@
 """The documented demo entry point is a deterministic offline process."""
 
 import json
+from base64 import b64encode
 from fractions import Fraction
 import io
 from pathlib import Path
@@ -14,6 +15,7 @@ from unittest.mock import patch
 from measurement import canonical
 
 from . import demo
+from .oracles import LANES, VARIANTS, cases
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,6 +37,131 @@ def copy_source(destination):
 
 
 class DemoTests(unittest.TestCase):
+    @staticmethod
+    def _packet_with_data(packet, **changes):
+        envelope = json.loads(packet)
+        if 'tool' in envelope or 'arguments' in envelope:
+            data = envelope['arguments']['data']
+        else:
+            data = envelope['data']
+        data.update(changes)
+        return json.dumps(envelope, separators=(',', ':'))
+
+    def test_raster_and_audio_packets_are_validated_before_reply(self):
+        raster = next(case for case in cases('development') if case.skill == 'raster')
+        audio = next(case for case in cases('development') if case.skill == 'audio')
+        raster_invalid = (
+            {'gray8': b64encode(bytes(34)).decode('ascii')},  # truncated: 7 * 5 required
+            {'gray8': b64encode(bytes(36)).decode('ascii')},  # surplus
+            {'gray8': '!!!!'},
+            {'width': True},
+            {'height': False},
+            {'width': 0},
+            {'height': -1},
+            {'width': 7.0},
+            {'height': '5'},
+        )
+        audio_invalid = (
+            {'pcm16le': b64encode(b'\x7f').decode('ascii')},  # incomplete PCM16 sample
+            {'pcm16le': '!!!!'},
+            {'sample_hz': True},
+            {'sample_hz': 0},
+            {'sample_hz': -8000},
+            {'sample_hz': 8000.0},
+            {'sample_hz': '8000'},
+        )
+        for lane in ('direct_tool', 'fresh_openclaw'):
+            for changes in raster_invalid:
+                packet = self._packet_with_data(raster.prompt(lane), **changes)
+                with self.subTest(kind='raster', lane=lane, changes=changes):
+                    with patch.object(demo, '_solve', wraps=demo._solve) as solve:
+                        with self.assertRaisesRegex(ValueError, '^invalid synthetic media packet$'):
+                            demo.scripted(packet, 0, faults=True)
+                        solve.assert_not_called()
+            for changes in audio_invalid:
+                packet = self._packet_with_data(audio.prompt(lane), **changes)
+                with self.subTest(kind='audio', lane=lane, changes=changes):
+                    with patch.object(demo, '_solve', wraps=demo._solve) as solve:
+                        with self.assertRaisesRegex(ValueError, '^invalid synthetic media packet$'):
+                            demo.scripted(packet, 0, faults=True)
+                        solve.assert_not_called()
+
+    def test_audio_signed_boundaries_and_threshold_are_decoded_as_pcm16le(self):
+        audio = next(case for case in cases('development') if case.skill == 'audio')
+        # -32768, +32767, -999, +999, -1000, +1000 in little-endian PCM16.
+        pcm = bytes.fromhex('0080 ff7f 19fc e703 18fc e803')
+        packet_changes = {'sample_hz': 16000,
+                          'pcm16le': b64encode(pcm).decode('ascii')}
+        for lane in ('direct_tool', 'fresh_openclaw'):
+            packet = self._packet_with_data(audio.prompt(lane), **packet_changes)
+            with self.subTest(lane=lane):
+                observation = demo.scripted(packet, 0)
+                self.assertEqual(json.loads(observation['reply']),
+                                 {'answer': [0, 1, 4, 5]})
+
+    def test_scripted_fault_attribution_and_clean_control(self):
+        # Expected denominators come from the published development cases;
+        # expected losses come from demo.scripted's documented fault scenarios.
+        published = cases('development')
+        family_sizes = {name: sum(c.skill == name for c in published)
+                        for name in sorted({c.skill for c in published})}
+        variant_sizes = {name: sum(c.variant == name for c in published)
+                         for name in VARIANTS}
+        expected_faults = {
+            'coding': {'base': 1, 'perturbed': 0},
+            'reasoning': {'base': 1, 'perturbed': 0},
+            'recall': {'base': 0, 'perturbed': 1},
+            'mock': {'base': 1, 'perturbed': 2},
+        }
+        with TemporaryDirectory() as scratch:
+            summaries = {}
+            for label, faults in (('faults', True), ('clean', False)):
+                root = Path(scratch, label)
+                root.mkdir()
+                journal = demo.Journal.create(root, 'fixture')
+                summaries[label] = json.loads(demo.exercise(journal, faults=faults))
+
+        fault = summaries['faults']
+        direct, fresh = (fault[name] for name in LANES)
+        # Each family/variant count and loss is checked separately, so correct
+        # headline totals cannot conceal a failure moving to another case.
+        self.assertEqual(set(fresh['family_accuracy']), set(family_sizes))
+        for family, total in family_sizes.items():
+            expected_loss = sum(expected_faults.get(family, {}).values())
+            self.assertEqual(fresh['family_accuracy'][family]['cases'], total)
+            self.assertEqual(fresh['family_accuracy'][family]['correct'], total - expected_loss,
+                             family)
+            fraction = Fraction(total - expected_loss, total)
+            self.assertEqual(fresh['family_accuracy'][family]['accuracy'],
+                             [fraction.numerator, fraction.denominator], family)
+        for variant, total in variant_sizes.items():
+            expected_loss = sum(values.get(variant, 0) for values in expected_faults.values())
+            self.assertEqual(fresh['variant_accuracy'][variant]['cases'], total)
+            self.assertEqual(fresh['variant_accuracy'][variant]['correct'], total - expected_loss,
+                             variant)
+            fraction = Fraction(total - expected_loss, total)
+            self.assertEqual(fresh['variant_accuracy'][variant]['accuracy'],
+                             [fraction.numerator, fraction.denominator], variant)
+        self.assertEqual(direct, summaries['clean']['direct_tool'])
+        self.assertEqual((summaries['clean']['direct_tool']['accuracy'],
+                          summaries['clean']['fresh_openclaw']['accuracy']), ([1, 1], [1, 1]))
+        for family, total in family_sizes.items():
+            self.assertEqual(summaries['clean']['fresh_openclaw']['family_accuracy'][family],
+                             {'cases': total, 'correct': total, 'accuracy': [1, 1]})
+        for variant, total in variant_sizes.items():
+            self.assertEqual(summaries['clean']['fresh_openclaw']['variant_accuracy'][variant],
+                             {'cases': total, 'correct': total, 'accuracy': [1, 1]})
+        self.assertEqual((direct['verdict'], fresh['verdict']), ('pass', 'fail'))
+        self.assertEqual((summaries['clean']['direct_tool']['verdict'],
+                          summaries['clean']['fresh_openclaw']['verdict']), ('pass', 'pass'))
+        self.assertEqual((direct['calls'], direct['occupied_ns'], direct['visible_ttft']['samples']),
+                         (16, 16_000_000_000, 16))
+        self.assertEqual((fresh['calls'], fresh['occupied_ns'], fresh['visible_ttft']['samples']),
+                         (17, 37_000_000_000, 14))
+        self.assertEqual((direct['tool_calls'], fresh['tool_calls']), (2, 4))
+        self.assertEqual((fresh['expired'], fresh['expired_before_call']), (2, 1))
+        self.assertEqual((direct['refusal_accuracy'], fresh['refusal_accuracy']), ([1, 1], [1, 2]))
+
     def test_module_process_is_compact_clean_and_byte_deterministic(self):
         outputs = []
         with TemporaryDirectory() as scratch:
