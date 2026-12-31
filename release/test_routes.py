@@ -628,6 +628,99 @@ class Checker(unittest.TestCase):
         self.checks(task + '/' + h('other'), 'enrolled independent-platform-proof')
         self.check()
 
+    def platform_receipts(self, devices, *, first='2001-01-01T00:01:00Z',
+                          second='2001-01-01T00:02:00Z', acceptance='2001-01-01T00:02:00Z',
+                          sibling='2001-01-01T00:03:00Z'):
+        """Pin a synthetic parent, platform receipts and unrelated sibling."""
+        task = self.roles['platform']
+        routes = {row['id']: row for row in self.raw['dispatch']}
+        routes[task]['requires'] = ['parent-old', 'parent']
+        for name in ('parent-old', 'parent'):
+            if name not in routes:
+                self.raw['dispatch'].append(dict(id=name, requires=[]))
+        if 'sibling' not in routes:
+            self.raw['dispatch'].append(dict(id='sibling', requires=['parent-old']))
+        self.select('task', task, devices=devices, release=h('live'))
+        self.tasks('parent-old', 'parent', 'sibling', task)
+        self.add('task/parent-old', issued=WHEN)
+        self.add('task/parent', issued='2001-01-01T00:01:00Z')
+        self.add('task/sibling', issued=sibling)
+        times = (first, second)
+        for device, issued in zip(devices, times):
+            for tag in ('enrolled', 'independent-platform-proof'):
+                self.add('check/' + task + '/' + device + '/' + tag, issued=issued)
+        self.add('task/' + task, issued=acceptance)
+
+    def test_platform_device_receipts_and_acceptance_follow_dependency(self):
+        task, devices = self.roles['platform'], [h('unit'), h('other-unit')]
+        needed = {'task/parent-old', 'task/parent', 'task/' + task}
+        for device in devices:
+            needed.update('check/' + task + '/' + device + '/' + tag
+                          for tag in ('enrolled', 'independent-platform-proof'))
+
+        # Equality is valid for the latest device receipt and final acceptance.
+        self.platform_receipts(devices)
+        self.assertEqual(set(self.check()), needed)
+        self.assertNotIn('task/sibling', self.check())
+
+        # Each selected device is checked against its parent, regardless of order.
+        for ordered_devices in (devices, list(reversed(devices))):
+            with self.subTest(device_order=ordered_devices):
+                self.platform_receipts(ordered_devices)
+                self.assertEqual(set(self.check()), needed)
+
+        # A receipt one microsecond before the latest parent acceptance is held.
+        self.platform_receipts(devices, first='2001-01-01T00:00:59.999999Z')
+        self.held(reason='premature')
+
+        # Platform acceptance one microsecond before the last device receipt is held.
+        self.platform_receipts(devices, acceptance='2001-01-01T00:01:59.999999Z')
+        self.held(reason='premature')
+
+        # A later sibling is independent and must not delay the platform task.
+        self.platform_receipts(devices, sibling='2001-01-01T00:30:00Z')
+        self.assertEqual(set(self.check()), needed)
+
+    def test_production_scope_checks_platform_only_for_multiple_devices(self):
+        task = self.roles['platform']
+        devices = [h('unit'), h('other-unit')]
+
+        def production(device_list):
+            operation = self.roles['operation']
+            routes = {row['id']: row for row in self.raw['dispatch']}
+            routes[task]['requires'] = ['cold']
+            if 'sibling' not in routes:
+                self.raw['dispatch'].append(dict(id='sibling', requires=['cold']))
+            self.raw['scopedGates']['claims']['tasks'] = []
+            self.select('scope', 'claims', classes=['restart'], devices=device_list,
+                        release=h('live'))
+            self.add('evidence/observed')
+            self.tasks(operation, 'cold', 'sibling', task)
+            for device in device_list:
+                self.checks(operation + '/' + device, SIMPLE['operation'])
+                self.checks('cold/' + device, 'class-controls actual-treatment independent-readback '
+                            'recovery-reserve operation-recheck fresh-grant fenced-lease boot-inverse')
+            self.add('task/' + operation, issued='2001-01-01T00:00:00Z')
+            self.add('task/cold', issued='2001-01-01T00:01:00Z')
+            self.add('task/sibling', issued='2001-01-01T00:30:00Z')
+            for device, issued in zip(device_list, ('2001-01-01T00:01:01Z',
+                                                    '2001-01-01T00:01:02Z')):
+                for tag in ('enrolled', 'independent-platform-proof'):
+                    self.add('check/' + task + '/' + device + '/' + tag, issued=issued)
+            self.add('task/' + task, issued='2001-01-01T00:01:02Z')
+
+        production(devices)
+        used = self.check()
+        self.assertIn('task/' + task, used)
+        self.assertIn('check/' + task + '/' + devices[0] + '/enrolled', used)
+        self.assertIn('check/' + task + '/' + devices[1] + '/independent-platform-proof', used)
+        self.assertNotIn('task/sibling', used)
+
+        production(devices[:1])
+        used = self.check()
+        self.assertNotIn('task/' + task, used)
+        self.assertFalse(any(key.startswith('check/' + task + '/') for key in used))
+
     def test_every_simple_rule_blocks_incomplete_evidence(self):
         for role, needed in SIMPLE.items():
             with self.subTest(role=role):
