@@ -103,6 +103,111 @@ def files(path):
 
 
 class DurabilityTests(Synthetic):
+    def test_transient_tip_and_log_read_errors_are_integrity_failures(self):
+        real_fdopen = os.fdopen
+
+        class FaultStream:
+            def __init__(self, stream, fault, target):
+                self.stream, self.fault, self.target = stream, fault, target
+                self.log_lines = 0
+
+            def __enter__(self):
+                self.stream.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self.stream.__exit__(*args)
+
+            def read(self, size=-1):
+                if self.target == 'tip' and self.fault == 'tip':
+                    raise OSError(errno.EIO, 'synthetic tip read failure')
+                if self.target == 'log' and self.fault == 'tail':
+                    raise OSError(errno.EIO, 'synthetic tail read failure')
+                return self.stream.read(size)
+
+            def readline(self, size=-1):
+                if self.target == 'log' and self.fault == 'record':
+                    raise OSError(errno.EIO, 'synthetic record read failure')
+                result = self.stream.readline(size)
+                if self.target == 'log':
+                    self.log_lines += 1
+                return result
+
+        for fault in ('tip', 'record', 'tail'):
+            for operation in ('verify', 'project', 'append', 'recover'):
+                with self.subTest(fault=fault, operation=operation):
+                    f = self.new()
+                    if fault != 'tail':
+                        f.send('before', context())
+                    before = files(f.path)
+                    log = f.path / 'events.jsonl'
+                    tip = f.path / 'tip.json'
+
+                    def faulty_fdopen(fd, mode='r', *args, **kwargs):
+                        stream = real_fdopen(fd, mode, *args, **kwargs)
+                        try:
+                            st = os.fstat(fd)
+                            which = ('tip' if os.path.samestat(st, tip.stat()) else
+                                     'log' if os.path.samestat(st, log.stat()) else None)
+                        except FileNotFoundError:
+                            which = None
+                        return FaultStream(stream, fault, which) if which else stream
+
+                    j = Journal(f.base, f.realm)
+                    with patch.object(storage.os, 'fdopen', faulty_fdopen), \
+                            self.assertRaises(IntegrityError):
+                        if operation == 'append':
+                            j.append(f.event('before', context()))
+                        else:
+                            getattr(j, operation)()
+                    self.assertEqual(files(f.path), before)
+                    # A fresh opener proves the failed read released the lock.
+                    clean = Journal(f.base, f.realm)
+                    self.assertEqual(clean.verify(), clean.recover())
+                    if fault == 'tail':
+                        self.assertEqual(clean.records(), ())
+
+    def test_prepared_partial_tail_read_error_preserves_bytes_and_recovers_once(self):
+        f = self.new()
+        event = f.event('before', context())
+        self.child(_CRASH, f.base, 'partial', stdin=canonical(event), expected=73)
+        before = files(f.path)
+        tip_path, log_path = f.path / 'tip.json', f.path / 'events.jsonl'
+        real_fdopen = os.fdopen
+
+        def faulty_fdopen(fd, mode='r', *args, **kwargs):
+            stream = real_fdopen(fd, mode, *args, **kwargs)
+            if os.path.samestat(os.fstat(fd), log_path.stat()):
+                class BrokenTail:
+                    def __enter__(self):
+                        stream.__enter__()
+                        return self
+
+                    def __exit__(self, *args):
+                        return stream.__exit__(*args)
+
+                    def readline(self, size=-1):
+                        return stream.readline(size)
+
+                    def read(self, size=-1):
+                        raise OSError(errno.EIO, 'synthetic prepared tail read failure')
+                return BrokenTail()
+            return stream
+
+        cold = Journal(f.base, f.realm)
+        with patch.object(storage.os, 'fdopen', faulty_fdopen), \
+                self.assertRaises(IntegrityError):
+            cold.recover()
+        self.assertEqual(files(f.path), before)
+        cold = Journal(f.base, f.realm)
+        with self.assertRaises(Interrupted):
+            cold.verify()
+        expected = cold.recover()
+        self.assertEqual(cold.recover(), expected)
+        self.assertEqual(cold.verify(expected_tip=expected), expected)
+        self.assertEqual(cold.records()[0]['event'], event)
+        self.assertEqual(len(cold.records()), 1)
+
     def test_sibling_checkpoint_pins_and_file_substitution(self):
         source = self.new()
         source.begin()
