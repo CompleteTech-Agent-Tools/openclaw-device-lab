@@ -455,11 +455,68 @@ class MetricTests(unittest.TestCase):
             current = large[lane_name]
             current['occupied_ns'] = large_total
             current['phases'] = {phase: 0 for phase in PHASES}
-            current['phases']['queue_ns'] = large_total - 1
-            current['phases']['loading_ns'] = 1
+            current['phases']['queue_ns'] = large_total - 2
+            current['phases']['verification_ns'] = 1
+            current['phases']['grading_ns'] = 1
             rate = Fraction(60_000_000_000, large_total)
             current['vu_per_min_ratio'] = [rate.numerator, rate.denominator]
         self.assertEqual(encode_report(large), canonical(large))
+
+    def test_report_mandatory_phase_floors_cover_cases_with_history(self):
+        from copy import deepcopy
+        from measurement import canonical
+        from .metrics import budget_history, encode_report
+        from .oracles import LANES
+
+        direct, fresh = LANES
+
+        def exact_row(*, duration=2, queue=0, verification=1, correct=True, positive=True):
+            span = Span(0, duration, queue, 0, 0, 0, 0, verification, 0,
+                        duration - queue - verification, 0, 1, None)
+            return replace(sample(correct=correct, positive=positive), span=span)
+
+        # One case and two cases each have exactly one verification and grading
+        # tick per case. Include failed and expired rows in the real summaries.
+        one = summarize([exact_row(correct=False, positive=False)])
+        two = summarize([exact_row(), exact_row(duration=DEADLINE_NS, queue=DEADLINE_NS - 2,
+                                                 correct=False)])
+        self.assertEqual((one['cases'], one['phases']['verification_ns'],
+                          one['phases']['grading_ns']), (1, 1, 1))
+        self.assertEqual((two['cases'], two['expired']), (2, 1))
+        self.assertEqual((two['phases']['verification_ns'], two['phases']['grading_ns']), (2, 2))
+
+        for lane in (one, two):
+            report = comparison('development', lane, lane)
+            report['comparison_history'] = budget_history([
+                (direct, 80_000_000_000, None), (direct, 1000, 0),
+                (fresh, 1000, 0)])
+            self.assertEqual(encode_report(report), canonical(report))
+
+            # A balanced total is still invalid when either mandatory phase is
+            # short of the case count in either lane when history is present.
+            for lane_name in LANES:
+                for phase in ('verification_ns', 'grading_ns'):
+                    altered = deepcopy(report)
+                    altered[lane_name]['phases'][phase] -= 1
+                    altered[lane_name]['phases']['queue_ns'] += 1
+                    with self.subTest(cases=lane['cases'], lane=lane_name, phase=phase), \
+                            self.assertRaises(ValueError):
+                        encode_report(altered)
+
+
+        # An extra verification tick can move into an optional bucket while all
+        # real summary statistics derived from the rows stay fixed.
+        flexible = summarize([exact_row(duration=3, verification=2), exact_row()])
+        flexible_report = comparison('development', flexible, flexible)
+        original = flexible_report[direct]
+        redistributed = deepcopy(flexible_report)
+        phases = redistributed[direct]['phases']
+        phases['queue_ns'] += 1
+        phases['verification_ns'] -= 1
+        self.assertEqual(encode_report(redistributed), canonical(redistributed))
+        updated = redistributed[direct]
+        for field in ('occupied_ns', 'vu_per_min_ratio', 'visible_ttft', 'occupied_latency'):
+            self.assertEqual(updated[field], original[field])
 
     def test_report_accuracy_is_exact_for_both_lanes_and_breakdowns(self):
         from copy import deepcopy

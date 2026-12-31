@@ -269,6 +269,9 @@ def encode_report(report):
         if (lane['occupied_ns'] <= 0
                 or lane['occupied_ns'] != sum(lane['phases'][name] for name in PHASES)):
             raise ValueError('invalid occupied duration')
+        if (lane['phases']['verification_ns'] < lane['cases']
+                or lane['phases']['grading_ns'] < lane['cases']):
+            raise ValueError('mandatory phases do not cover every case')
         exact_keys(lane['variant_accuracy'], VARIANTS, 'variant accuracy')
         for name, value in lane['variant_accuracy'].items():
             accuracy(value, f'{name} accuracy')
