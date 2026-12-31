@@ -341,6 +341,92 @@ class Checker(unittest.TestCase):
         self.add('evidence/eligible', expires='2002-01-01T00:00:00Z')
         self.held(reason='stale')
 
+    def test_independent_review_receipt_content_for_each_role(self):
+        # Exercise the same independent review predicate on accepted task
+        # receipts, conditional check receipts, and explicit action grants.
+        for key, verdict, authority in (
+                ('task/root', 'ACCEPT', False),
+                ('check/mock-branch/exact-artifact-review', 'PASS', False),
+                ('action/explicit-grant', 'PASS', True)):
+            with self.subTest(key=key):
+                self.select('scope', 'portable-only')
+                self.add(key, verdict=verdict)
+                control = Proofs(self.s, self.catalog, self.data,
+                                 utc('2002-01-01T00:00:00Z'))
+                control.need(key, verdict, authority=authority)
+                self.assertIn(key, control.used)
+
+                good = copy.deepcopy(self.data[key])
+                mutations = (
+                    dict(evidence=good['review']),
+                    dict(review=good['evidence']),
+                    dict(review='not-a-digest'),
+                    dict(review=None),
+                    dict(issuer=''),
+                    dict(issuer='reviewer\n'),
+                    dict(reviewer=' '),
+                    dict(reviewer='reviewer\x7f'),
+                    dict(reviewer=good['issuer']),
+                )
+                for change in mutations:
+                    with self.subTest(change=change):
+                        bad = good | change
+                        self.data[key] = bad
+                        # Recompute the pin so need() reaches the content
+                        # predicate instead of rejecting stale catalog bytes.
+                        self.catalog['receipts'][key] = sha(encode(bad))
+                        proofs = Proofs(self.s, self.catalog, self.data,
+                                        utc('2002-01-01T00:00:00Z'))
+                        with self.assertRaisesRegex(Hold, 'independent evidence required'):
+                            proofs.need(key, verdict, authority=authority)
+                        self.assertNotIn(key, proofs.used)
+
+                missing_review = good.copy()
+                del missing_review['review']
+                self.data[key] = missing_review
+                self.catalog['receipts'][key] = sha(encode(missing_review))
+                proofs = Proofs(self.s, self.catalog, self.data,
+                                utc('2002-01-01T00:00:00Z'))
+                with self.assertRaisesRegex(Hold, 'missing or unexpected field'):
+                    proofs.need(key, verdict, authority=authority)
+                self.assertNotIn(key, proofs.used)
+
+                # A bad authority receipt cannot claim its shared digest;
+                # after refusal a distinct, valid authority receipt can.
+                if authority:
+                    bad = good | dict(review=good['evidence'])
+                    other = 'action/other-grant'
+                    other_receipt = good | dict(key=other, evidence=good['evidence'])
+                    self.data[key], self.data[other] = bad, other_receipt
+                    self.catalog['receipts'][key] = sha(encode(bad))
+                    self.catalog['receipts'][other] = sha(encode(other_receipt))
+                    proofs = Proofs(self.s, self.catalog, self.data,
+                                    utc('2002-01-01T00:00:00Z'))
+                    with self.assertRaisesRegex(Hold, 'independent evidence required'):
+                        proofs.need(key, verdict, authority=True)
+                    self.assertNotIn(key, proofs.used)
+                    proofs.need(other, authority=True)
+                    self.assertIn(other, proofs.used)
+
+                # A current pin with a receipt for another role must fail on
+                # verdict validation, before independent-review validation.
+                wrong = good | dict(verdict='PASS' if verdict == 'ACCEPT' else 'ACCEPT')
+                self.data[key] = wrong
+                self.catalog['receipts'][key] = sha(encode(wrong))
+                proofs = Proofs(self.s, self.catalog, self.data,
+                                utc('2002-01-01T00:00:00Z'))
+                with self.assertRaisesRegex(Hold, 'wrong branch or non-passing decision'):
+                    proofs.need(key, verdict, authority=authority)
+                stale = good | dict(review=h('changed-review'))
+                self.catalog['receipts'][key] = sha(encode(good))
+                self.data[key] = stale
+                # Deliberately retain the original pin to distinguish stale
+                # bytes from a current pin whose content fails review checks.
+                proofs = Proofs(self.s, self.catalog, self.data,
+                                utc('2002-01-01T00:00:00Z'))
+                with self.assertRaisesRegex(Hold, 'missing or unverified receipt'):
+                    proofs.need(key, verdict, authority=authority)
+
     def test_milestone_and_optional_extension_isolation(self):
         self.select('milestone', 'sample')
         self.portable()
@@ -349,14 +435,183 @@ class Checker(unittest.TestCase):
         self.check()
         self.phase('certificate')
         self.check('certify')
-        self.select('action', 'extension', variant='plugin')
-        self.simple('installation')
-        self.simple('package')
-        self.held()
-        self.tasks('extra')
-        for role in ('installation', 'package'):
-            self.checks(self.roles[role], 'plugin-specific')
+        # Build a distinct synthetic graph: two plugin tasks, with the second
+        # depending transitively on root -> middle. Every case below starts
+        # from fresh selection and catalog pins.
+        def plugin_case():
+            raw, bindings = fixture()
+            bindings['pluginTasks'] = ['extra', 'extra-two']
+            graph = {row['id']: row['requires'] for row in raw['dispatch']}
+            graph['extra'] = ['middle']
+            graph['extra-two'] = ['extra']
+            raw['dispatch'] = [dict(id=k, requires=v) for k, v in graph.items()]
+            self.raw, self.bindings = raw, bindings
+            self.select('action', 'extension', variant='plugin')
+            return graph
+
+        def receipts(graph, omitted=(), plugin_checks=True, times=None):
+            # Rebuild the complete selection and catalog for each independent
+            # omission or boundary case, so no previous receipt can satisfy it.
+            graph = plugin_case()
+            times = times or {}
+            for task in ('root', 'middle', 'extra', 'extra-two',
+                         self.roles['package'], self.roles['installation']):
+                if 'task/' + task not in omitted:
+                    self.tasks(task)
+            # All required ordinary role checks are present unless individually
+            # omitted. The task timestamps let tests isolate each ordering edge.
+            for role in ('package', 'installation'):
+                tag = 'check/' + self.roles[role] + '/package-scope' if role == 'package' else \
+                      'check/' + self.roles[role] + '/isolated-install'
+                if tag not in omitted:
+                    self.checks(self.roles[role], SIMPLE[role])
+            if plugin_checks:
+                for role in ('package', 'installation'):
+                    key = 'check/' + self.roles[role] + '/plugin-specific'
+                    if key not in omitted:
+                        self.add(key, issued=times.get(key, '2001-03-01T00:00:00Z'))
+            for key, issued in times.items():
+                if key in self.data:
+                    self.add(key, issued=issued)
+            return graph
+
+        # A valid extension proves both plugin tasks, both ordinary package
+        # checks, and plugin-specific checks after the latest plugin prerequisite.
+        package, installation = self.roles['package'], self.roles['installation']
+        package_plugin = 'check/' + package + '/plugin-specific'
+        install_plugin = 'check/' + installation + '/plugin-specific'
+        package_check = 'check/' + package + '/package-scope'
+        install_check = 'check/' + installation + '/isolated-install'
+
+        def ordered_times(**overrides):
+            times = {
+                'task/root': '2001-01-01T00:00:00Z',
+                'task/middle': '2001-01-02T00:00:00Z',
+                'task/extra': '2001-01-03T00:00:00Z',
+                'task/extra-two': '2001-01-04T00:00:00Z',
+                package_plugin: '2001-01-04T00:00:00Z',
+                package_check: '2001-01-05T00:00:00Z',
+                'task/' + package: '2001-01-06T00:00:00Z',
+                install_plugin: '2001-01-06T00:00:00Z',
+                install_check: '2001-01-07T00:00:00Z',
+                'task/' + installation: '2001-01-08T00:00:00Z',
+            }
+            times.update(overrides)
+            return times
+
+        receipts({}, times=ordered_times())
         self.check()
+        # Each receipt is independently necessary.
+        required = ['task/root', 'task/middle', 'task/extra', 'task/extra-two',
+                    'task/' + package, 'task/' + installation,
+                    package_check, install_check, package_plugin, install_plugin]
+        for missing in required:
+            with self.subTest(missing=missing):
+                receipts({}, omitted={missing})
+                self.held()
+
+        # Both plugin proofs must be no earlier than the latest prerequisite:
+        # immediately before fails, while equality is admissible.
+        for key, before, equal in (
+                (package_plugin, '2001-01-03T23:59:59Z', '2001-01-04T00:00:00Z'),
+                (install_plugin, '2001-01-05T23:59:59Z', '2001-01-06T00:00:00Z')):
+            receipts({}, times=ordered_times(**{key: before}))
+            self.held(reason='premature')
+            receipts({}, times=ordered_times(**{key: equal}))
+            self.check()
+
+        # Ordinary role checks and final acceptance must follow plugin proof.
+        for key, before, equal in (
+                (package_check, '2001-01-03T23:59:59Z', '2001-01-04T00:00:00Z'),
+                (install_check, '2001-01-05T23:59:59Z', '2001-01-06T00:00:00Z')):
+            receipts({}, times=ordered_times(**{key: before}))
+            self.held(reason='premature')
+            receipts({}, times=ordered_times(**{key: equal}))
+            self.check()
+
+        # Ordinary package/install acceptance also follows plugin-specific proof.
+        for task, before, equal in (
+                ('task/' + package, '2001-01-03T23:59:59Z', '2001-01-05T00:00:00Z'),
+                ('task/' + installation, '2001-01-05T23:59:59Z', '2001-01-07T00:00:00Z')):
+            receipts({}, times=ordered_times(**{task: before}))
+            self.held(reason='premature')
+            receipts({}, times=ordered_times(**{task: equal}))
+            self.check()
+
+        # The portable base path remains valid without any extension evidence.
+        self.raw, self.bindings = fixture()
+        self.select('scope', 'portable-only', variant='base')
+        self.portable()
+        self.check()
+
+        def portable_plugin_case(omitted=(), times=None):
+            raw, bindings = fixture()
+            bindings['pluginTasks'] = ['extra', 'extra-two']
+            graph = {row['id']: row['requires'] for row in raw['dispatch']}
+            graph['extra'] = ['middle']
+            graph['extra-two'] = ['extra']
+            raw['dispatch'] = [dict(id=k, requires=v) for k, v in graph.items()]
+            self.raw, self.bindings = raw, bindings
+            self.select('scope', 'portable-only', variant='plugin')
+            times = times or {}
+
+            def add(key, verdict=None):
+                if key not in omitted:
+                    fields = {'issued': times.get(key, WHEN)}
+                    if verdict is not None:
+                        fields['verdict'] = verdict
+                    self.add(key, **fields)
+
+            for task in ('root', 'middle', 'extra', 'extra-two', bindings['roles']['branch'],
+                         'portable', bindings['roles']['package'],
+                         bindings['roles']['installation']):
+                add('task/' + task, 'ACCEPT')
+            add('evidence/clean')
+            add('check/' + bindings['roles']['branch'] + '/selected-inputs')
+            add('check/' + bindings['roles']['branch'] + '/exact-artifact-review')
+            for role in ('package', 'installation'):
+                for tag in SIMPLE[role].split():
+                    add('check/' + bindings['roles'][role] + '/' + tag)
+                add('check/' + bindings['roles'][role] + '/plugin-specific')
+
+        portable_times = {
+            'task/root': '2001-01-01T00:00:00Z',
+            'task/middle': '2001-01-02T00:00:00Z',
+            'task/extra': '2001-01-03T00:00:00Z',
+            'task/extra-two': '2001-01-04T00:00:00Z',
+            'check/' + package + '/plugin-specific': '2001-01-04T00:00:00Z',
+            'check/' + package + '/package-scope': '2001-01-05T00:00:00Z',
+            'task/' + package: '2001-01-06T00:00:00Z',
+            'check/' + installation + '/plugin-specific': '2001-01-06T00:00:00Z',
+            'check/' + installation + '/isolated-install': '2001-01-07T00:00:00Z',
+            'task/' + installation: '2001-01-08T00:00:00Z',
+            'task/portable': '2001-01-09T00:00:00Z',
+        }
+        portable_plugin_case(times=portable_times)
+        self.check()
+        for missing in ('task/extra-two', 'check/' + package + '/plugin-specific',
+                        'check/' + installation + '/plugin-specific',
+                        'check/' + package + '/package-scope',
+                        'check/' + installation + '/isolated-install',
+                        'task/' + package, 'task/' + installation):
+            with self.subTest(portable_missing=missing):
+                portable_plugin_case(omitted={missing}, times=portable_times)
+                self.held()
+        portable_plugin_case(times=portable_times | {
+            'check/' + package + '/plugin-specific': '2001-01-03T23:59:59Z'})
+        self.held(reason='premature')
+        portable_plugin_case(times=portable_times | {
+            'check/' + installation + '/plugin-specific': '2001-01-05T23:59:59Z'})
+        self.held(reason='premature')
+        for key, before in ((package_check, '2001-01-03T23:59:59Z'),
+                            (install_check, '2001-01-05T23:59:59Z'),
+                            ('task/' + package, '2001-01-03T23:59:59Z'),
+                            ('task/' + installation, '2001-01-05T23:59:59Z')):
+            portable_plugin_case(times=portable_times | {key: before})
+            self.held(reason='premature')
+        self.select('action', 'extension', variant='base')
+        self.held()
+
 
     def test_named_stage_closures_are_independent_and_reuse_shared_parent(self):
         # Each named stage adds its own branch. Readiness also reaches a
@@ -452,7 +707,6 @@ class Checker(unittest.TestCase):
         self.assertIn('task/cert-only-parent', used)
         self.assertNotIn('task/cert-only-readiness-parent', used)
         self.assertNotIn('task/' + self.roles['readiness'], used)
-
     def live(self, task, classes=None, **kw):
         self.select('task', task, classes=classes or ['restart'], devices=[h('unit')],
                     release=h('active'), **kw)
@@ -587,6 +841,93 @@ class Checker(unittest.TestCase):
         del self.data['task/sample']
         self.held()
 
+    def test_reboot_retention_waits_for_prerequisites_and_boot_class(self):
+        retention = self.roles['retention']
+        promotion = self.roles['promotion']
+        devices = [h('unit'), h('second-unit')]
+        winner_tags = 'signed-winner verified-winner matching-readback'
+
+        def stamp(key, when):
+            self.add(key, issued=when)
+
+        def complete(boot_last=False, variant='reboot'):
+            self.select('task', retention, classes=['restart'], devices=devices,
+                        release=h('active'), source='sample', variant=variant)
+            # The retention task's ordinary source prerequisite is a complete
+            # promotion task, including its per-device evidence.
+            stamp('task/sample', '2001-01-01T00:00:00Z')
+            stamp('task/' + promotion, '2001-01-02T00:00:00Z' if boot_last else '2001-02-01T00:00:00Z')
+            for device in devices:
+                stamp('check/' + promotion + '/' + device + '/actual-matching-source', '2001-01-01T00:00:00Z')
+                stamp('check/' + promotion + '/' + device + '/fresh-confirmation', '2001-01-01T00:00:00Z')
+                stamp('check/' + promotion + '/' + device + '/scientific-decision', '2001-01-01T00:00:00Z')
+                stamp('check/' + promotion + '/' + device + '/verified-promotion', '2001-01-01T00:00:00Z')
+            # Both device treatment and boot-inverse receipts are present; the
+            # selected boot class can independently be the last prerequisite.
+            stamp('task/' + self.roles['operation'], '2001-01-03T00:00:00Z')
+            stamp('task/cold', '2001-02-01T00:00:00Z' if boot_last else '2001-01-04T00:00:00Z')
+            for device in devices:
+                for tag in SIMPLE['operation'].split():
+                    stamp('check/' + self.roles['operation'] + '/' + device + '/' + tag, '2001-01-02T00:00:00Z')
+                for tag in ('class-controls', 'actual-treatment', 'independent-readback',
+                            'recovery-reserve', 'operation-recheck', 'fresh-grant', 'fenced-lease', 'boot-inverse'):
+                    stamp('check/cold/' + device + '/' + tag, '2001-01-03T00:00:00Z')
+            cutoff = '2001-02-01T00:00:00Z'
+            for device in devices:
+                for tag in winner_tags.split():
+                    stamp('check/' + retention + '/' + device + '/' + tag, cutoff)
+            stamp('task/' + retention, '2001-02-02T00:00:00Z')
+            return cutoff
+
+        # Each winner receipt is independently checked at all three positions
+        # around the later prerequisite, with its catalog pin refreshed each time.
+        for boot_last in (False, True):
+            for tag in winner_tags.split():
+                for delta, should_hold in ((-1, True), (0, False), (1, False)):
+                    with self.subTest(boot_last=boot_last, tag=tag, delta=delta):
+                        cutoff = complete(boot_last=boot_last)
+                        # Keep these deliberately fixed UTC values so all other
+                        # selected prerequisites are earlier than this cutoff.
+                        adjacent = ('2001-01-31T23:59:59Z', '2001-02-01T00:00:00Z',
+                                    '2001-02-01T00:00:01Z')
+                        when = adjacent[delta + 1]
+                        for device in devices:
+                            stamp('check/' + retention + '/' + device + '/' + tag, when)
+                        if should_hold:
+                            self.held(reason='premature')
+                        else:
+                            self.check()
+
+        # Per-device checks are siblings: receipt arrival order has no effect.
+        for order in (devices, list(reversed(devices))):
+            with self.subTest(order=order):
+                complete(boot_last=True)
+                # Rebuild the per-device siblings in the requested arrival
+                # order while retaining the already complete prerequisites.
+                for device in devices:
+                    for tag in winner_tags.split():
+                        key = 'check/' + retention + '/' + device + '/' + tag
+                        del self.data[key]
+                        del self.catalog['receipts'][key]
+                for device in order:
+                    for tag in winner_tags.split():
+                        stamp('check/' + retention + '/' + device + '/' + tag,
+                              '2001-02-01T00:00:00Z')
+                self.check()
+                # Move second device readback beyond the accepted task. Its
+                # receipt is re-pinned, so the hold is solely its timestamp.
+                key = 'check/' + retention + '/' + order[1] + '/matching-readback'
+                stamp(key, '2001-02-03T00:00:00Z')
+                self.held(reason='premature')
+                stamp('task/' + retention, '2001-02-04T00:00:00Z')
+                self.check()
+
+        # Base retention uses the ordinary source prerequisite and does not
+        # wait for a reboot class receipt.
+        complete(boot_last=False, variant='base')
+        self.add('task/cold', issued='2001-03-01T00:00:00Z')
+        self.check()
+
     def test_combination_needs_distinct_actual_classes(self):
         self.live(self.roles['combine'], ['speed'])
         self.held(reason='distinct')
@@ -636,6 +977,99 @@ class Checker(unittest.TestCase):
         self.checks(task + '/' + h('other'), 'enrolled independent-platform-proof')
         self.check()
 
+    def platform_receipts(self, devices, *, first='2001-01-01T00:01:00Z',
+                          second='2001-01-01T00:02:00Z', acceptance='2001-01-01T00:02:00Z',
+                          sibling='2001-01-01T00:03:00Z'):
+        """Pin a synthetic parent, platform receipts and unrelated sibling."""
+        task = self.roles['platform']
+        routes = {row['id']: row for row in self.raw['dispatch']}
+        routes[task]['requires'] = ['parent-old', 'parent']
+        for name in ('parent-old', 'parent'):
+            if name not in routes:
+                self.raw['dispatch'].append(dict(id=name, requires=[]))
+        if 'sibling' not in routes:
+            self.raw['dispatch'].append(dict(id='sibling', requires=['parent-old']))
+        self.select('task', task, devices=devices, release=h('live'))
+        self.tasks('parent-old', 'parent', 'sibling', task)
+        self.add('task/parent-old', issued=WHEN)
+        self.add('task/parent', issued='2001-01-01T00:01:00Z')
+        self.add('task/sibling', issued=sibling)
+        times = (first, second)
+        for device, issued in zip(devices, times):
+            for tag in ('enrolled', 'independent-platform-proof'):
+                self.add('check/' + task + '/' + device + '/' + tag, issued=issued)
+        self.add('task/' + task, issued=acceptance)
+
+    def test_platform_device_receipts_and_acceptance_follow_dependency(self):
+        task, devices = self.roles['platform'], [h('unit'), h('other-unit')]
+        needed = {'task/parent-old', 'task/parent', 'task/' + task}
+        for device in devices:
+            needed.update('check/' + task + '/' + device + '/' + tag
+                          for tag in ('enrolled', 'independent-platform-proof'))
+
+        # Equality is valid for the latest device receipt and final acceptance.
+        self.platform_receipts(devices)
+        self.assertEqual(set(self.check()), needed)
+        self.assertNotIn('task/sibling', self.check())
+
+        # Each selected device is checked against its parent, regardless of order.
+        for ordered_devices in (devices, list(reversed(devices))):
+            with self.subTest(device_order=ordered_devices):
+                self.platform_receipts(ordered_devices)
+                self.assertEqual(set(self.check()), needed)
+
+        # A receipt one microsecond before the latest parent acceptance is held.
+        self.platform_receipts(devices, first='2001-01-01T00:00:59.999999Z')
+        self.held(reason='premature')
+
+        # Platform acceptance one microsecond before the last device receipt is held.
+        self.platform_receipts(devices, acceptance='2001-01-01T00:01:59.999999Z')
+        self.held(reason='premature')
+
+        # A later sibling is independent and must not delay the platform task.
+        self.platform_receipts(devices, sibling='2001-01-01T00:30:00Z')
+        self.assertEqual(set(self.check()), needed)
+
+    def test_production_scope_checks_platform_only_for_multiple_devices(self):
+        task = self.roles['platform']
+        devices = [h('unit'), h('other-unit')]
+
+        def production(device_list):
+            operation = self.roles['operation']
+            routes = {row['id']: row for row in self.raw['dispatch']}
+            routes[task]['requires'] = ['cold']
+            if 'sibling' not in routes:
+                self.raw['dispatch'].append(dict(id='sibling', requires=['cold']))
+            self.raw['scopedGates']['claims']['tasks'] = []
+            self.select('scope', 'claims', classes=['restart'], devices=device_list,
+                        release=h('live'))
+            self.add('evidence/observed')
+            self.tasks(operation, 'cold', 'sibling', task)
+            for device in device_list:
+                self.checks(operation + '/' + device, SIMPLE['operation'])
+                self.checks('cold/' + device, 'class-controls actual-treatment independent-readback '
+                            'recovery-reserve operation-recheck fresh-grant fenced-lease boot-inverse')
+            self.add('task/' + operation, issued='2001-01-01T00:00:00Z')
+            self.add('task/cold', issued='2001-01-01T00:01:00Z')
+            self.add('task/sibling', issued='2001-01-01T00:30:00Z')
+            for device, issued in zip(device_list, ('2001-01-01T00:01:01Z',
+                                                    '2001-01-01T00:01:02Z')):
+                for tag in ('enrolled', 'independent-platform-proof'):
+                    self.add('check/' + task + '/' + device + '/' + tag, issued=issued)
+            self.add('task/' + task, issued='2001-01-01T00:01:02Z')
+
+        production(devices)
+        used = self.check()
+        self.assertIn('task/' + task, used)
+        self.assertIn('check/' + task + '/' + devices[0] + '/enrolled', used)
+        self.assertIn('check/' + task + '/' + devices[1] + '/independent-platform-proof', used)
+        self.assertNotIn('task/sibling', used)
+
+        production(devices[:1])
+        used = self.check()
+        self.assertNotIn('task/' + task, used)
+        self.assertFalse(any(key.startswith('check/' + task + '/') for key in used))
+
     def test_every_simple_rule_blocks_incomplete_evidence(self):
         for role, needed in SIMPLE.items():
             with self.subTest(role=role):
@@ -650,6 +1084,88 @@ class Checker(unittest.TestCase):
                 else:
                     self.simple(role)
                 self.check()
+
+    def timed_simple(self, role, parent_order=('root', 'middle'), devices=None,
+                     check_time='2001-01-02T00:00:00Z', task_time='2001-01-04T00:00:00Z'):
+        """Pin a role's checks independently against two dated graph parents."""
+        task = self.roles[role]
+        rows = {row['id']: row for row in self.raw['dispatch']}
+        rows[task]['requires'] = list(parent_order)
+        self.select('task', task, classes=['restart'], devices=devices or [h('unit')],
+                    release=h('active'))
+        parent_times = {'root': '2001-01-01T00:00:00Z',
+                        'middle': '2001-01-03T00:00:00Z'}
+        for parent in parent_order:
+            self.add('task/' + parent, issued=parent_times[parent])
+        if role == 'operation':
+            for device in self.s['devices']:
+                for tag in SIMPLE[role].split():
+                    self.add('check/' + task + '/' + device + '/' + tag, issued=check_time)
+        else:
+            for tag in SIMPLE[role].split():
+                self.add('check/' + task + '/' + tag, issued=check_time)
+        self.add('task/' + task, issued=task_time)
+
+    def test_simple_role_checks_follow_later_parent_acceptance(self):
+        # Every role has otherwise complete, currently pinned receipts. A check
+        # one day before the later parent cannot satisfy its conditional task.
+        for role in ('runtime', 'enrollment', 'provision', 'baselineCheck', 'baseline', 'operation'):
+            with self.subTest(role=role):
+                self.timed_simple(role)
+                self.held(reason='premature')
+
+                # A task acceptance immediately before the latest check also
+                # fails; equality at the parent/check boundary is admissible.
+                self.timed_simple(role, check_time='2001-01-03T00:00:00Z',
+                                  task_time='2001-01-02T23:59:59Z')
+                self.held(reason='premature')
+                self.timed_simple(role, check_time='2001-01-03T00:00:00Z',
+                                  task_time='2001-01-03T00:00:00Z')
+                used = self.check()
+                expected = {'task/root', 'task/middle', 'task/' + self.roles[role]}
+                if role == 'operation':
+                    expected |= {'check/' + self.roles[role] + '/' + h('unit') + '/' + tag
+                                 for tag in SIMPLE[role].split()}
+                else:
+                    expected |= {'check/' + self.roles[role] + '/' + tag
+                                 for tag in SIMPLE[role].split()}
+                self.assertEqual(set(used), expected)
+
+    def test_simple_role_parent_order_and_operation_device_latest_check(self):
+        # Parent traversal order must not change the latest prerequisite time.
+        for order in (('root', 'middle'), ('middle', 'root')):
+            with self.subTest(order=order):
+                self.timed_simple('runtime', parent_order=order,
+                                  check_time='2001-01-03T00:00:00Z',
+                                  task_time='2001-01-03T00:00:00Z')
+                used = self.check()
+                self.assertEqual(set(used), {'task/root', 'task/middle',
+                                             'task/' + self.roles['runtime']} |
+                                 {'check/' + self.roles['runtime'] + '/' + tag
+                                  for tag in SIMPLE['runtime'].split()})
+
+        # Operation is satisfied by the later of the per-device check sets.
+        # Exercise each device as the one carrying that latest timestamp.
+        task = self.roles['operation']
+        devices = [h('unit'), h('other-unit')]
+        for latest in devices:
+            with self.subTest(latest=latest):
+                self.select('task', task, classes=['restart'], devices=devices, release=h('active'))
+                rows = {row['id']: row for row in self.raw['dispatch']}
+                rows[task]['requires'] = ['root', 'middle']
+                self.add('task/root', issued='2001-01-01T00:00:00Z')
+                self.add('task/middle', issued='2001-01-03T00:00:00Z')
+                for device in devices:
+                    timestamp = '2001-01-04T00:00:00Z' if device == latest else '2001-01-03T00:00:00Z'
+                    for tag in SIMPLE['operation'].split():
+                        self.add('check/' + task + '/' + device + '/' + tag, issued=timestamp)
+                self.add('task/' + task, issued='2001-01-03T23:59:59Z')
+                self.held(reason='premature')
+                self.add('task/' + task, issued='2001-01-04T00:00:00Z')
+                used = self.check()
+                self.assertEqual(set(used), {'task/root', 'task/middle', 'task/' + task} |
+                                 {'check/' + task + '/' + d + '/' + tag
+                                  for d in devices for tag in SIMPLE['operation'].split()})
 
     def test_alias_unknown_rule_direct_stage_and_cycle(self):
         self.select('task', 'alias')
@@ -695,6 +1211,86 @@ class Checker(unittest.TestCase):
         used = self.check()
         self.assertIn('task/other', used)
         self.assertNotIn('task/' + self.roles['branch'], used)
+
+    def test_class_alias_uses_target_checks_and_its_own_acceptance(self):
+        target, alias = 'cold', 'cold-alias'
+        devices = [h('unit'), h('other-unit')]
+        rows = {row['id']: row for row in self.raw['dispatch']}
+        self.raw['dispatch'].append(dict(id=alias, requires=list(rows[target]['requires'])))
+        self.raw['equivalentRequests'] = {alias: target}
+        tags = ('class-controls actual-treatment independent-readback recovery-reserve '
+                'operation-recheck fresh-grant fenced-lease boot-inverse').split()
+
+        def build(classes=('restart',), omit=None, alias_evidence=False, shared_grant=False,
+                  release=h('active')):
+            # Rebuild selection and every receipt pin for each independent case.
+            self.select('task', alias, classes=list(classes), devices=devices, release=release)
+            self.tasks(self.roles['operation'], alias)
+            for device in devices:
+                self.checks(self.roles['operation'] + '/' + device, SIMPLE['operation'])
+                for tag in tags:
+                    prefix = alias if alias_evidence else target
+                    key = 'check/' + prefix + '/' + device + '/' + tag
+                    if key == omit:
+                        continue
+                    evidence = h('shared-grant') if shared_grant and tag == 'fresh-grant' else h(key)
+                    self.add(key, evidence=evidence)
+            if shared_grant:
+                key = 'check/' + target + '/' + devices[1] + '/fresh-grant'
+                self.add(key, evidence=h('shared-grant'))
+            self.tasks(target)
+
+        build()
+        used = self.check()
+        self.assertIn('task/' + alias, used)
+        self.assertNotIn('task/' + target, used)
+        self.assertIn('check/' + target + '/' + devices[0] + '/boot-inverse', used)
+        self.assertIn('check/' + target + '/' + devices[1] + '/independent-readback', used)
+        self.assertNotIn('check/' + alias + '/' + devices[0] + '/class-controls', used)
+
+        for missing in ('boot-inverse', 'independent-readback'):
+            with self.subTest(missing=missing):
+                key = 'check/' + target + '/' + devices[1] + '/' + missing
+                build(omit=key)
+                self.held()
+
+        build(alias_evidence=True)
+        self.held()
+
+        # A valid target receipt set cannot satisfy the class claim when the
+        # selected classes omit the target's assigned class.
+        build(classes=('speed',))
+        self.held(reason='class outside selected claims')
+
+        build(release=None)
+        self.held(reason='missing active device binding')
+
+        # Identical evidence cannot transfer the fresh grant between devices.
+        build(shared_grant=True)
+        self.held(reason='authority cannot transfer')
+
+    def test_ordinary_class_alias_and_scope_require_distinct_acceptances(self):
+        target, alias = 'hot', 'hot-alias'
+        rows = {row['id']: row for row in self.raw['dispatch']}
+        self.raw['dispatch'].append(dict(id=alias, requires=list(rows[target]['requires'])))
+        self.raw['equivalentRequests'] = {alias: target}
+        device = h('unit')
+        tags = ('class-controls actual-treatment independent-readback recovery-reserve '
+                'operation-recheck fresh-grant fenced-lease').split()
+
+        self.select('scope', 'both-class-requests', classes=['speed'], devices=[device],
+                    release=h('active'))
+        self.raw['scopedGates']['both-class-requests'] = scope([alias, target], [])
+        self.tasks(self.roles['operation'], alias, target)
+        self.checks(self.roles['operation'] + '/' + device, SIMPLE['operation'])
+        for tag in tags:
+            self.add('check/' + target + '/' + device + '/' + tag)
+        self.tasks(target, alias)
+        used = self.check()
+        self.assertIn('task/' + alias, used)
+        self.assertIn('task/' + target, used)
+        self.assertNotIn('check/' + alias + '/' + device + '/class-controls', used)
+        self.assertNotIn('check/' + target + '/' + device + '/boot-inverse', used)
 
     def test_alias_ids_and_chains_are_validated_before_lookup(self):
         mutations = (
@@ -923,6 +1519,41 @@ class Checker(unittest.TestCase):
             tampered[root]['evidence'] = marker
             refused(run(receipts=tampered))
 
+    def test_cli_holds_sanitized_for_re_pinned_independence_failure(self):
+        self.select('task', 'root')
+        self.tasks('root')
+        with tempfile.TemporaryDirectory(dir=os.environ['LAB_SCRATCH'], prefix='fixture-') as tmp:
+            directory = Path(tmp)
+            graph, adapter = directory / 'graph', directory / 'adapter'
+            good_catalog, good_bundle = directory / 'catalog-good', directory / 'bundle-good'
+            bad_catalog, bad_bundle = directory / 'catalog-bad', directory / 'bundle-bad'
+            self.catalog['routes'] = save(graph, self.raw)
+            self.catalog['bindings'] = save(adapter, self.bindings)
+            root = 'task/root'
+            good_pin = save(good_catalog, self.catalog)
+            good_bundle.write_bytes(encode(dict(selection=self.s, receipts=self.data)) + b'\n')
+            command = [
+                sys.executable, '-BEs', Path(__file__).with_name('routes.py'),
+                '--routes', graph, '--bindings', adapter, '--catalog', good_catalog,
+                '--bundle', good_bundle, '--stage', 'pre', '--pin', good_pin,
+            ]
+            result = subprocess.run(command, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(decode(result.stdout), dict(stage='pre', matched=1, authority='NONE'))
+
+            bad = self.data[root] | dict(review=self.data[root]['evidence'])
+            bad_receipts = self.data | {root: bad}
+            self.catalog['receipts'][root] = sha(encode(bad))
+            bad_pin = save(bad_catalog, self.catalog)
+            bad_bundle.write_bytes(encode(dict(selection=self.s, receipts=bad_receipts)) + b'\n')
+            command[command.index('--catalog') + 1] = bad_catalog
+            command[command.index('--bundle') + 1] = bad_bundle
+            command[command.index('--pin') + 1] = bad_pin
+            result = subprocess.run(command, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b'')
+            self.assertEqual(result.stderr.strip(), b'HOLD: independent evidence required')
+
     def test_plugin_task_cycle_is_conditional_and_unwinds(self):
         # Static dispatch stays acyclic: only the plugin condition adds the
         # edge from package to extra, whose ordinary parent returns to package.
@@ -987,3 +1618,95 @@ class Checker(unittest.TestCase):
             'check/' + promotion + '/' + h('unit') + '/' + tag for tag in tags.split()
         }
         self.assertEqual(set(used), expected)
+
+    def test_promotion_source_receipt_is_the_per_device_cutoff(self):
+        promotion = self.roles['promotion']
+        tags = 'actual-matching-source fresh-confirmation scientific-decision verified-promotion'
+        cutoff = '2001-02-10T00:00:00Z'
+        final = '2001-02-11T00:00:00Z'
+        devices = [h('unit'), h('second-unit')]
+
+        # Every catalog alternative is exercised with a claim class that is
+        # already declared for the synthetic route. Each selection gets fresh
+        # bindings and receipt pins through select/add.
+        for source, classes in (('sample', ['restart']), ('hot', ['speed']),
+                                ('cold', ['restart'])):
+            with self.subTest(source=source):
+                self.select('task', promotion, classes=classes, devices=devices,
+                            release=h('active'), source=source)
+                self.tasks('sample', 'hot', 'cold', promotion)
+                self.tasks(self.roles['operation'])
+                for device in devices:
+                    self.checks(self.roles['operation'] + '/' + device,
+                                SIMPLE['operation'])
+                if source in ('hot', 'cold'):
+                    self.treatment(source)
+                    if source == 'cold':
+                        self.device('cold', 'boot-inverse')
+                    source_tags = ('class-controls actual-treatment independent-readback '
+                                   'recovery-reserve operation-recheck fresh-grant fenced-lease' +
+                                   (' boot-inverse' if source == 'cold' else '')).split()
+                    for device in devices:
+                        for tag in source_tags:
+                            self.add('check/' + source + '/' + device + '/' + tag,
+                                     issued=cutoff)
+                self.add('task/' + self.roles['operation'], issued='2001-02-01T00:00:00Z')
+                self.add('task/' + source, issued=cutoff)
+                self.add('task/' + promotion, issued=final)
+                # A much later unselected source is present and pinned. It must
+                # neither stand in for the chosen source nor move its cutoff.
+                other = next(x for x in ('sample', 'hot', 'cold') if x != source)
+                self.add('task/' + other, issued='2001-02-12T00:00:00Z')
+                for device in devices:
+                    for tag in tags.split():
+                        self.add('check/' + promotion + '/' + device + '/' + tag,
+                                 issued=cutoff)
+                used = self.check()
+                expected = {'task/' + source, 'task/' + promotion} | {
+                    'check/' + promotion + '/' + d + '/' + tag
+                    for d in devices for tag in tags.split()
+                }
+                if source in ('hot', 'cold'):
+                    expected.add('task/' + self.roles['operation'])
+                    expected |= {'check/' + self.roles['operation'] + '/' + d + '/' + tag
+                                 for d in devices for tag in SIMPLE['operation'].split()}
+                    expected |= {'check/' + source + '/' + d + '/' + tag
+                                 for d in devices for tag in
+                                 ('class-controls actual-treatment independent-readback '
+                                  'recovery-reserve operation-recheck fresh-grant fenced-lease' +
+                                  (' boot-inverse' if source == 'cold' else '')).split()}
+                self.assertEqual(set(used), expected)
+                # Every promotion check on every device must meet the selected
+                # source acceptance cutoff. Equality passes; one tick early holds.
+                for device in devices:
+                    for tag in tags.split():
+                        key = 'check/' + promotion + '/' + device + '/' + tag
+                        self.add(key, issued='2001-02-09T23:59:59Z')
+                        self.held(reason='premature')
+                        self.add(key, issued=cutoff)
+                        self.check()
+
+        # A selected source's task receipt is required even when another
+        # declared source has complete, later evidence. Re-pin under this
+        # selection, but leave the chosen source absent.
+        self.select('task', promotion, classes=['speed', 'restart'], devices=devices,
+                    release=h('active'), source='sample')
+        self.tasks('hot', 'cold', promotion)
+        self.tasks(self.roles['operation'])
+        self.treatment('hot')
+        self.treatment('cold')
+        self.device('cold', 'boot-inverse')
+        self.add('task/hot', issued='2001-02-12T00:00:00Z')
+        self.add('task/cold', issued='2001-02-12T00:00:00Z')
+        self.add('task/' + promotion, issued=final)
+        for device in devices:
+            for tag in tags.split():
+                self.add('check/' + promotion + '/' + device + '/' + tag, issued=final)
+        self.held(reason='missing or unverified receipt')
+
+        # With the selected source present, one tick before its acceptance is
+        # too early on either device, even though the promotion task is later.
+        self.add('task/sample', issued=cutoff)
+        first_check = 'check/' + promotion + '/' + devices[0] + '/actual-matching-source'
+        self.add(first_check, issued='2001-02-09T23:59:59Z')
+        self.held(reason='premature')
