@@ -206,6 +206,88 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(r['stop'], 'space_exhausted')
         self.assertTrue(verify_report(r))
 
+    def test_coverage_revisits_losing_value_after_promotion(self):
+        base = {'engine': 0, 'model': 0, 'memory': 0}
+        space = {'engine': [0, 1], 'model': [0, 1, 2], 'memory': [0]}
+
+        def measured(c, s, seed, timeout):
+            # engine=1 loses alone, model=1 wins, and their combination wins.
+            elapsed = 110 if c['engine'] else 100
+            if c['model'] == 1:
+                elapsed -= 20
+                if c['engine']:
+                    elapsed -= 40
+            elif c['model'] == 2:
+                elapsed += 10
+            return dict(elapsed_ns=elapsed, correct=1, total=1, peak_bytes=1,
+                        effective=c, case_digest=hashlib.sha256(s.encode()).hexdigest(),
+                        restored=True, details={})
+
+        def run(max_trials):
+            requests = []
+
+            def record(c, s, seed, timeout):
+                requests.append((copy.deepcopy(c), s, seed, timeout))
+                return measured(c, s, seed, timeout)
+
+            report = search(base, space, record, strategy='coverage', clock=Ticks(),
+                            max_trials=max_trials)
+            return json.loads(json.dumps(report, sort_keys=True)), requests
+
+        limited, limited_requests = run(2)
+        self.assertEqual([t['reason'] for t in limited['trials']],
+                         ['insufficient_gain', 'confirmed_gain'])
+        self.assertEqual(limited['incumbent'], {'engine': 0, 'model': 1, 'memory': 0})
+        self.assertEqual(limited['coverage']['engine']['candidate_count'], 1)
+        self.assertEqual(limited['coverage']['engine']['attempted'], [1])
+        self.assertEqual(limited['coverage']['model']['candidate_count'], 1)
+        self.assertEqual(limited['coverage']['model']['attempted'], [1])
+        self.assertEqual(limited['coverage']['model']['deferred'],
+                         [{'value': 2, 'reason': 'trial_limit'}])
+        self.assertTrue(limited['coverage']['memory']['fixed'])
+        self.assertEqual([s for _, s, _, _ in limited_requests if s.startswith('confirm-')],
+                         ['confirm-2', 'confirm-2'])
+        self.assertTrue(verify_report(limited))
+
+        exhausted, requests = run(10)
+        self.assertEqual(exhausted['stop'], 'space_exhausted')
+        self.assertEqual([t['candidate'] for t in exhausted['trials'][:3]],
+                         [{'engine': 1, 'model': 0, 'memory': 0},
+                          {'engine': 0, 'model': 1, 'memory': 0},
+                          {'engine': 1, 'model': 1, 'memory': 0}])
+        self.assertEqual(exhausted['trials'][0]['after'], base)
+        self.assertEqual(exhausted['trials'][1]['after'],
+                         {'engine': 0, 'model': 1, 'memory': 0})
+        self.assertEqual(exhausted['trials'][2]['before'], exhausted['trials'][1]['after'])
+        self.assertEqual(exhausted['trials'][2]['after'],
+                         {'engine': 1, 'model': 1, 'memory': 0})
+        promoted = {'engine': 0, 'model': 1, 'memory': 0}
+        combined = {'engine': 1, 'model': 1, 'memory': 0}
+        self.assertTrue(any(
+            before[0] == promoted and before[1:3] == ('dev', 17)
+            and after[0] == combined and after[1:3] == ('dev', 17)
+            for before, after in zip(requests, requests[1:])))
+        self.assertEqual(exhausted['coverage']['engine']['attempted'], [1])
+        self.assertEqual(exhausted['coverage']['engine']['candidate_count'], 2)
+        self.assertEqual(exhausted['coverage']['model']['candidate_count'], 2)
+        self.assertEqual(exhausted['coverage']['model']['attempted'], [1, 2])
+        self.assertEqual(exhausted['coverage']['model']['deferred'], [])
+        candidates = [tuple(sorted(t['candidate'].items())) for t in exhausted['trials']]
+        self.assertEqual(len(candidates), len(set(candidates)))
+        for trial in exhausted['trials']:
+            self.assertTrue(any(c == trial['candidate'] and s == 'dev'
+                                for c, s, _, _ in requests))
+        confirms = [s for _, s, _, _ in requests if s.startswith('confirm-')]
+        self.assertEqual(confirms, ['confirm-2'] * 2 + ['confirm-3'] * 2)
+        self.assertTrue(verify_report(exhausted))
+
+        altered = copy.deepcopy(exhausted)
+        altered['trials'][2]['before']['model'] = 0
+        self.assertFalse(verify_report(altered))
+        altered = copy.deepcopy(exhausted)
+        altered['coverage']['engine']['candidate_count'] += 1
+        self.assertFalse(verify_report(altered))
+
     def test_coverage_consumes_failed_confirmation_and_preserves_classic(self):
         def failing_confirmation(c, s, seed, timeout):
             r = runner(c, s, seed, timeout)
@@ -274,6 +356,68 @@ class SearchTests(unittest.TestCase):
                          ['quality_failed', 'confirmation_not_fresh'])
         self.assertEqual(r['incumbent'], {'x': 1})
         self.assertTrue(verify_report(r))
+
+    def test_total_count_cohort_mismatch_stops_and_replays(self):
+        # Exercise both arm orders and each point at which a classic search
+        # can compare a cohort. The digest deliberately matches: only totals
+        # distinguish these individually successful measurements.
+        scenarios = (
+            ('early_dev_incumbent_fewer', 'dev', 17, 'incumbent', 3),
+            ('middle_dev_incumbent_fewer_reversed', 'dev', 29, 'incumbent', 3),
+            ('late_dev_candidate_fewer', 'dev', 43, 'candidate', 3),
+            ('reversed_confirm_candidate_fewer', 'confirm-1', 101, 'candidate', 3),
+        )
+        for name, split, seed, fewer_lane, fewer_total in scenarios:
+            with self.subTest(name=name):
+                def measured(c, s, trial_seed, timeout):
+                    result = runner(c, s, trial_seed, timeout)
+                    # Make the candidate look like an overwhelming speed win,
+                    # so a rejected comparison cannot be attributed to timing.
+                    result['elapsed_ns'] = 1 if c['x'] == 2 else 100
+                    if s == split and trial_seed == seed and c['x'] == (1 if fewer_lane == 'incumbent' else 2):
+                        result['total'] = fewer_total
+                        result['correct'] = fewer_total
+                    return result
+
+                report = self.run_search(measured, strategy='classic')
+                trial = report['trials'][0]
+                self.assertEqual(trial['reason'], 'cohort_mismatch')
+                self.assertEqual(trial['decision'], 'reject')
+                self.assertEqual(trial['after'], {'x': 1})
+                self.assertEqual(report['incumbent'], {'x': 1})
+                # The mismatching pair is retained as two successful samples.
+                pair = [sample for sample in trial['samples']
+                        if sample['split'] == split and sample['seed'] == seed]
+                self.assertEqual([sample['lane'] for sample in pair],
+                                 ['candidate', 'incumbent'] if split.startswith('confirm-')
+                                 else (['candidate', 'incumbent'] if seed == 29
+                                       else ['incumbent', 'candidate']))
+                self.assertEqual([sample['status'] for sample in pair], ['ok', 'ok'])
+                by_lane = {sample['lane']: sample['result'] for sample in pair}
+                self.assertEqual(by_lane['incumbent']['case_digest'], by_lane['candidate']['case_digest'])
+                self.assertNotEqual(by_lane['incumbent']['total'], by_lane['candidate']['total'])
+                self.assertEqual(by_lane[fewer_lane]['total'], fewer_total)
+                self.assertEqual(len(trial['samples']), 8 if split.startswith('confirm-') else
+                                 (2 if seed == 17 else 4 if seed == 29 else 6))
+                self.assertTrue(verify_report(json.loads(json.dumps(report))))
+
+                promoted = copy.deepcopy(report)
+                promoted['trials'][0]['decision'] = 'promote'
+                self.assertFalse(verify_report(promoted))
+
+    def test_total_count_matching_control_classic_and_coverage(self):
+        def same_cohort(c, s, seed, timeout):
+            result = runner(c, s, seed, timeout)
+            result['elapsed_ns'] = 80 if c['x'] == 2 else 100
+            result['total'] = result['correct'] = 4
+            return result
+
+        for strategy in ('classic', 'coverage'):
+            with self.subTest(strategy=strategy):
+                report = self.run_search(same_cohort, strategy=strategy)
+                self.assertEqual(report['incumbent'], {'x': 2})
+                self.assertEqual(report['trials'][0]['reason'], 'confirmed_gain')
+                self.assertTrue(verify_report(json.loads(json.dumps(report))))
 
     def test_pre_policy_coverage_win_is_archival_only(self):
         def measured(c, s, seed, timeout):
@@ -630,6 +774,86 @@ class SearchTests(unittest.TestCase):
         altered = copy.deepcopy(timed_out)
         altered['coverage']['engine']['attempted'] = [1]
         self.assertFalse(verify_report(altered))
+
+    def test_callbacks_and_reused_runner_data_cannot_change_search_report(self):
+        def clean_runner(config, split, seed, timeout):
+            original_x = config['x']
+            config['x'] = 999
+            return dict(elapsed_ns=80 if original_x == 3 else 100,
+                        correct=3 if original_x == 2 else 4, total=4,
+                        peak_bytes=100, effective={'x': original_x},
+                        case_digest=hashlib.sha256(split.encode()).hexdigest(),
+                        restored=True, details={'seen': original_x})
+
+        for strategy in ('classic', 'coverage'):
+            with self.subTest(strategy=strategy):
+                expected = search({'x': 1}, {'x': [1, 2, 3]}, clean_runner,
+                                  strategy=strategy, clock=Ticks(), max_trials=2)
+                shared_details = {'seen': None}
+                shared_result = {}
+                prior_refs = []
+
+                def reused_runner(config, split, seed, timeout):
+                    original_x = config['x']
+                    config['x'] = 999
+                    if prior_refs:
+                        prior_refs[-1]['details']['seen'] = 'later mutation'
+                        prior_refs[-1]['elapsed_ns'] = 7
+                    shared_details['seen'] = original_x
+                    shared_result.clear()
+                    shared_result.update(
+                        elapsed_ns=80 if original_x == 3 else 100,
+                        correct=3 if original_x == 2 else 4, total=4,
+                        peak_bytes=100, effective={'x': original_x},
+                        case_digest=hashlib.sha256(split.encode()).hexdigest(),
+                        restored=True, details=shared_details)
+                    prior_refs.append(shared_result)
+                    return shared_result
+
+                caller_space = {'x': [1, 2, 3]}
+                callback_refs = []
+
+                def observe(event):
+                    callback_refs.append(event)
+                    if event['kind'] == 'before':
+                        event['config']['x'] = 700
+                        caller_space['x'][:] = [1]
+                    elif event['kind'] == 'after' and event['result'] is not None:
+                        event['result']['details']['seen'] = 'callback mutation'
+                        event['result']['elapsed_ns'] = 2
+                    elif event['kind'] == 'decision':
+                        event['incumbent']['x'] = 800
+
+                actual = search({'x': 1}, caller_space, reused_runner,
+                                strategy=strategy, clock=Ticks(), on_event=observe,
+                                max_trials=2)
+                self.assertEqual(actual, expected)
+                self.assertEqual(actual['incumbent'], {'x': 3})
+                self.assertEqual([trial['reason'] for trial in actual['trials']],
+                                 ['quality_failed', 'confirmed_gain'])
+                self.assertEqual([trial['candidate'] for trial in actual['trials']],
+                                 [{'x': 2}, {'x': 3}])
+                self.assertEqual([sample['result']['effective']['x']
+                                  for sample in actual['trials'][0]['samples']],
+                                 [1, 2])
+                if strategy == 'coverage':
+                    self.assertEqual(actual['coverage']['x']['attempted'], [2, 3])
+                self.assertEqual([event['kind'] for event in actual['events']],
+                                 [event['kind'] for event in expected['events']])
+                self.assertTrue(verify_report(actual))
+
+                for event in callback_refs:
+                    if event['kind'] == 'before':
+                        event['config']['x'] = 901
+                    elif event['kind'] == 'after' and event['result'] is not None:
+                        event['result']['details']['seen'] = 'retained mutation'
+                    elif event['kind'] == 'decision':
+                        event['incumbent']['x'] = 902
+                for result in prior_refs:
+                    result['elapsed_ns'] = 3
+                    result['details']['seen'] = 'runner retained mutation'
+                self.assertEqual(actual, expected)
+                self.assertTrue(verify_report(actual))
 
     def test_run_one_and_unversioned_none_reports_keep_result_based_coverage(self):
         base = {'engine': 0, 'memory': 0}

@@ -492,6 +492,93 @@ class Checker(unittest.TestCase):
         del self.data['task/sample']
         self.held()
 
+    def test_reboot_retention_waits_for_prerequisites_and_boot_class(self):
+        retention = self.roles['retention']
+        promotion = self.roles['promotion']
+        devices = [h('unit'), h('second-unit')]
+        winner_tags = 'signed-winner verified-winner matching-readback'
+
+        def stamp(key, when):
+            self.add(key, issued=when)
+
+        def complete(boot_last=False, variant='reboot'):
+            self.select('task', retention, classes=['restart'], devices=devices,
+                        release=h('active'), source='sample', variant=variant)
+            # The retention task's ordinary source prerequisite is a complete
+            # promotion task, including its per-device evidence.
+            stamp('task/sample', '2001-01-01T00:00:00Z')
+            stamp('task/' + promotion, '2001-01-02T00:00:00Z' if boot_last else '2001-02-01T00:00:00Z')
+            for device in devices:
+                stamp('check/' + promotion + '/' + device + '/actual-matching-source', '2001-01-01T00:00:00Z')
+                stamp('check/' + promotion + '/' + device + '/fresh-confirmation', '2001-01-01T00:00:00Z')
+                stamp('check/' + promotion + '/' + device + '/scientific-decision', '2001-01-01T00:00:00Z')
+                stamp('check/' + promotion + '/' + device + '/verified-promotion', '2001-01-01T00:00:00Z')
+            # Both device treatment and boot-inverse receipts are present; the
+            # selected boot class can independently be the last prerequisite.
+            stamp('task/' + self.roles['operation'], '2001-01-03T00:00:00Z')
+            stamp('task/cold', '2001-02-01T00:00:00Z' if boot_last else '2001-01-04T00:00:00Z')
+            for device in devices:
+                for tag in SIMPLE['operation'].split():
+                    stamp('check/' + self.roles['operation'] + '/' + device + '/' + tag, '2001-01-02T00:00:00Z')
+                for tag in ('class-controls', 'actual-treatment', 'independent-readback',
+                            'recovery-reserve', 'operation-recheck', 'fresh-grant', 'fenced-lease', 'boot-inverse'):
+                    stamp('check/cold/' + device + '/' + tag, '2001-01-03T00:00:00Z')
+            cutoff = '2001-02-01T00:00:00Z'
+            for device in devices:
+                for tag in winner_tags.split():
+                    stamp('check/' + retention + '/' + device + '/' + tag, cutoff)
+            stamp('task/' + retention, '2001-02-02T00:00:00Z')
+            return cutoff
+
+        # Each winner receipt is independently checked at all three positions
+        # around the later prerequisite, with its catalog pin refreshed each time.
+        for boot_last in (False, True):
+            for tag in winner_tags.split():
+                for delta, should_hold in ((-1, True), (0, False), (1, False)):
+                    with self.subTest(boot_last=boot_last, tag=tag, delta=delta):
+                        cutoff = complete(boot_last=boot_last)
+                        # Keep these deliberately fixed UTC values so all other
+                        # selected prerequisites are earlier than this cutoff.
+                        adjacent = ('2001-01-31T23:59:59Z', '2001-02-01T00:00:00Z',
+                                    '2001-02-01T00:00:01Z')
+                        when = adjacent[delta + 1]
+                        for device in devices:
+                            stamp('check/' + retention + '/' + device + '/' + tag, when)
+                        if should_hold:
+                            self.held(reason='premature')
+                        else:
+                            self.check()
+
+        # Per-device checks are siblings: receipt arrival order has no effect.
+        for order in (devices, list(reversed(devices))):
+            with self.subTest(order=order):
+                complete(boot_last=True)
+                # Rebuild the per-device siblings in the requested arrival
+                # order while retaining the already complete prerequisites.
+                for device in devices:
+                    for tag in winner_tags.split():
+                        key = 'check/' + retention + '/' + device + '/' + tag
+                        del self.data[key]
+                        del self.catalog['receipts'][key]
+                for device in order:
+                    for tag in winner_tags.split():
+                        stamp('check/' + retention + '/' + device + '/' + tag,
+                              '2001-02-01T00:00:00Z')
+                self.check()
+                # Move second device readback beyond the accepted task. Its
+                # receipt is re-pinned, so the hold is solely its timestamp.
+                key = 'check/' + retention + '/' + order[1] + '/matching-readback'
+                stamp(key, '2001-02-03T00:00:00Z')
+                self.held(reason='premature')
+                stamp('task/' + retention, '2001-02-04T00:00:00Z')
+                self.check()
+
+        # Base retention uses the ordinary source prerequisite and does not
+        # wait for a reboot class receipt.
+        complete(boot_last=False, variant='base')
+        self.add('task/cold', issued='2001-03-01T00:00:00Z')
+        self.check()
+
     def test_combination_needs_distinct_actual_classes(self):
         self.live(self.roles['combine'], ['speed'])
         self.held(reason='distinct')
@@ -555,6 +642,88 @@ class Checker(unittest.TestCase):
                 else:
                     self.simple(role)
                 self.check()
+
+    def timed_simple(self, role, parent_order=('root', 'middle'), devices=None,
+                     check_time='2001-01-02T00:00:00Z', task_time='2001-01-04T00:00:00Z'):
+        """Pin a role's checks independently against two dated graph parents."""
+        task = self.roles[role]
+        rows = {row['id']: row for row in self.raw['dispatch']}
+        rows[task]['requires'] = list(parent_order)
+        self.select('task', task, classes=['restart'], devices=devices or [h('unit')],
+                    release=h('active'))
+        parent_times = {'root': '2001-01-01T00:00:00Z',
+                        'middle': '2001-01-03T00:00:00Z'}
+        for parent in parent_order:
+            self.add('task/' + parent, issued=parent_times[parent])
+        if role == 'operation':
+            for device in self.s['devices']:
+                for tag in SIMPLE[role].split():
+                    self.add('check/' + task + '/' + device + '/' + tag, issued=check_time)
+        else:
+            for tag in SIMPLE[role].split():
+                self.add('check/' + task + '/' + tag, issued=check_time)
+        self.add('task/' + task, issued=task_time)
+
+    def test_simple_role_checks_follow_later_parent_acceptance(self):
+        # Every role has otherwise complete, currently pinned receipts. A check
+        # one day before the later parent cannot satisfy its conditional task.
+        for role in ('runtime', 'enrollment', 'provision', 'baselineCheck', 'baseline', 'operation'):
+            with self.subTest(role=role):
+                self.timed_simple(role)
+                self.held(reason='premature')
+
+                # A task acceptance immediately before the latest check also
+                # fails; equality at the parent/check boundary is admissible.
+                self.timed_simple(role, check_time='2001-01-03T00:00:00Z',
+                                  task_time='2001-01-02T23:59:59Z')
+                self.held(reason='premature')
+                self.timed_simple(role, check_time='2001-01-03T00:00:00Z',
+                                  task_time='2001-01-03T00:00:00Z')
+                used = self.check()
+                expected = {'task/root', 'task/middle', 'task/' + self.roles[role]}
+                if role == 'operation':
+                    expected |= {'check/' + self.roles[role] + '/' + h('unit') + '/' + tag
+                                 for tag in SIMPLE[role].split()}
+                else:
+                    expected |= {'check/' + self.roles[role] + '/' + tag
+                                 for tag in SIMPLE[role].split()}
+                self.assertEqual(set(used), expected)
+
+    def test_simple_role_parent_order_and_operation_device_latest_check(self):
+        # Parent traversal order must not change the latest prerequisite time.
+        for order in (('root', 'middle'), ('middle', 'root')):
+            with self.subTest(order=order):
+                self.timed_simple('runtime', parent_order=order,
+                                  check_time='2001-01-03T00:00:00Z',
+                                  task_time='2001-01-03T00:00:00Z')
+                used = self.check()
+                self.assertEqual(set(used), {'task/root', 'task/middle',
+                                             'task/' + self.roles['runtime']} |
+                                 {'check/' + self.roles['runtime'] + '/' + tag
+                                  for tag in SIMPLE['runtime'].split()})
+
+        # Operation is satisfied by the later of the per-device check sets.
+        # Exercise each device as the one carrying that latest timestamp.
+        task = self.roles['operation']
+        devices = [h('unit'), h('other-unit')]
+        for latest in devices:
+            with self.subTest(latest=latest):
+                self.select('task', task, classes=['restart'], devices=devices, release=h('active'))
+                rows = {row['id']: row for row in self.raw['dispatch']}
+                rows[task]['requires'] = ['root', 'middle']
+                self.add('task/root', issued='2001-01-01T00:00:00Z')
+                self.add('task/middle', issued='2001-01-03T00:00:00Z')
+                for device in devices:
+                    timestamp = '2001-01-04T00:00:00Z' if device == latest else '2001-01-03T00:00:00Z'
+                    for tag in SIMPLE['operation'].split():
+                        self.add('check/' + task + '/' + device + '/' + tag, issued=timestamp)
+                self.add('task/' + task, issued='2001-01-03T23:59:59Z')
+                self.held(reason='premature')
+                self.add('task/' + task, issued='2001-01-04T00:00:00Z')
+                used = self.check()
+                self.assertEqual(set(used), {'task/root', 'task/middle', 'task/' + task} |
+                                 {'check/' + task + '/' + d + '/' + tag
+                                  for d in devices for tag in SIMPLE['operation'].split()})
 
     def test_alias_unknown_rule_direct_stage_and_cycle(self):
         self.select('task', 'alias')

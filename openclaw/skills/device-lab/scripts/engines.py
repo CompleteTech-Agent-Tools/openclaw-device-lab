@@ -289,10 +289,12 @@ def _open(engine, raw, memory):
             options.intra_op_num_threads = 1
             options.inter_op_num_threads = 1
             scratch = None
+            profile_prefix = None
             if cuda:
                 scratch = tempfile.TemporaryDirectory(prefix='ort-profile-')
                 options.enable_profiling = True
-                options.profile_file_prefix = os.path.join(scratch.name, 'profile')
+                profile_prefix = os.path.join(scratch.name, 'profile')
+                options.profile_file_prefix = profile_prefix
                 options.add_session_config_entry('session.disable_cpu_ep_fallback', '1')
             try:
                 session = ort.InferenceSession(raw, sess_options=options,
@@ -324,7 +326,7 @@ def _open(engine, raw, memory):
                       'profile_mismatch')
                 if cuda:
                     _need(type(actual.enable_profiling) is bool and actual.enable_profiling is True and
-                          actual.profile_file_prefix == options.profile_file_prefix and
+                          actual.profile_file_prefix == profile_prefix and
                           actual.get_session_config_entry('session.disable_cpu_ep_fallback') == '1',
                           'profile_mismatch')
 
@@ -342,7 +344,7 @@ def _open(engine, raw, memory):
                   'unsupported_model')
             _need(len(session.get_outputs()) == 1, 'unsupported_model')
             if cuda:
-                return _CudaPredictor(session, input_names, np, scratch, memory, options.profile_file_prefix)
+                return _CudaPredictor(session, input_names, np, scratch, memory, profile_prefix)
             def predict(ids, mask):
                 feed = {'input_ids': np.asarray([ids], dtype=np.int64), 'attention_mask': np.asarray([mask], dtype=np.int64)}
                 if 'token_type_ids' in input_names:
