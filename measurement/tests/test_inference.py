@@ -1126,6 +1126,86 @@ class PairTests(unittest.TestCase):
 
 
 class CliTests(Synthetic):
+    def test_valid_decisions_through_module_entry_point(self):
+        cases = []
+        rebind = PairTests().rebind
+
+        tie = fixture()
+        tie['candidate']['run']['result']['occupied_ns'] = tie['baseline']['result']['occupied_ns']
+        rebind(tie)
+        cases.append(('tie', tie, 'keep_incumbent', ['no_useful_rate_gain'],
+                      {'status': 'supported', 'backend': 'cuda',
+                       'reasons': ['requested_probe_match']}, 'fixture_only', True))
+
+        overlap = fixture()
+        overlap['baseline']['result'].update(occupied_ns=2 * SECOND, time_error_ns=7)
+        overlap['candidate']['run']['result'].update(occupied_ns=2 * SECOND - 10, time_error_ns=3)
+        rebind(overlap)
+        cases.append(('uncertainty overlap', overlap, 'keep_incumbent', ['gain_within_uncertainty'],
+                      {'status': 'supported', 'backend': 'cuda',
+                       'reasons': ['requested_probe_match']}, 'fixture_only', True))
+
+        negative = fixture()
+        negative['candidate']['run']['result']['occupied_ns'] = SECOND // 2
+        negative['candidate']['run']['result']['samples'][1]['answer_sha256'] = h('wrong negative control')
+        rebind(negative)
+        cases.append(('faster candidate fails negative control', negative, 'reject_candidate',
+                      ['candidate_quality_failed'], {'status': 'supported', 'backend': 'cuda',
+                                                       'reasons': ['requested_probe_match']},
+                      'fixture_only', True))
+
+        incumbent = fixture()
+        profile = next(row for row in incumbent['capability']['profiles']
+                       if (row['backend'], row['batch']) == ('cpu', 1))
+        profile['probe_capture_sha256'] = None
+        rebind(incumbent)
+        cases.append(('unqualified incumbent', incumbent, 'hold', ['baseline_profile_unqualified'],
+                      {'status': 'supported', 'backend': 'cuda',
+                       'reasons': ['requested_probe_match']},
+                      'inadmissible', False))
+
+        denied = fixture()
+        denied['candidate']['run'].update(origin='unknown', outcome='denied', result=None)
+        rebind(denied, candidate_setting=None)
+        cases.append(('denied run', denied, 'hold', ['candidate_denied'],
+                      {'status': 'not_evaluated', 'backend': None, 'reasons': []},
+                      'inadmissible', False))
+
+        fallback = fixture(requested='cuda', accelerator=None, observed='cpu')
+        rebind(fallback, candidate_setting=('cpu', 2))
+        cases.append(('qualified same-batch CPU fallback', fallback, 'prefer_candidate',
+                      ['bounded_correct_work_gain'], {'status': 'cpu_fallback', 'backend': 'cpu',
+                                                       'reasons': ['requested_profile_missing', 'cpu_probe_match']},
+                      'fixture_only', True))
+
+        root = Path(__file__).resolve().parents[2]
+        argv = [sys.executable, '-IB', '-c',
+                'import sys,runpy; sys.path.insert(0,sys.argv[1]); del sys.argv[1]; '
+                'runpy.run_module("measurement.inference",run_name="__main__",alter_sys=True)', str(root)]
+        for label, packet, decision, reasons, support, admissibility, has_metrics in cases:
+            with self.subTest(case=label):
+                expected = verify(packet)
+                self.assertEqual((expected['decision'], expected['reasons']), (decision, reasons))
+                self.assertEqual(expected['support'], support)
+                self.assertEqual(expected['benchmark_admissibility'], admissibility)
+                self.assertEqual(expected['metrics'] is not None, has_metrics)
+                self.assertEqual((expected['action'], expected['device_authority'],
+                                  expected['restoration'], expected['confirmation']),
+                                 ('none', 'none', 'not_verified', 'not_verified'))
+                if has_metrics:
+                    self.assertEqual(expected['metrics']['baseline']['vu_per_min_ratio'], [30, 1])
+                    if label == 'faster candidate fails negative control':
+                        self.assertEqual(expected['metrics']['candidate']['negative_failures'], 1)
+                    else:
+                        self.assertEqual(expected['metrics']['candidate']['negative_failures'], 0)
+                    self.assertEqual(expected['benchmark_admissibility'], 'fixture_only')
+                self.assertEqual(packet['capability']['origin'], 'dry_run')
+                child = subprocess.run(argv, input=canonical(packet), cwd=self.area,
+                                       capture_output=True, timeout=15)
+                self.assertEqual((child.returncode, child.stdout, child.stderr),
+                                 (0, canonical(expected) + b'\n', b''))
+                self.assertEqual(list(self.area.iterdir()), [])
+
     def test_two_cold_rebuilds_from_empty_cwd_and_read_only_failure(self):
         root = Path(__file__).resolve().parents[2]
         argv = [sys.executable, '-IB', '-c', 'import sys,runpy; sys.path.insert(0,sys.argv[1]); del sys.argv[1]; '

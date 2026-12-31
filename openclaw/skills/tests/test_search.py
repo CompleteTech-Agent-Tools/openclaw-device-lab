@@ -206,6 +206,88 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(r['stop'], 'space_exhausted')
         self.assertTrue(verify_report(r))
 
+    def test_coverage_revisits_losing_value_after_promotion(self):
+        base = {'engine': 0, 'model': 0, 'memory': 0}
+        space = {'engine': [0, 1], 'model': [0, 1, 2], 'memory': [0]}
+
+        def measured(c, s, seed, timeout):
+            # engine=1 loses alone, model=1 wins, and their combination wins.
+            elapsed = 110 if c['engine'] else 100
+            if c['model'] == 1:
+                elapsed -= 20
+                if c['engine']:
+                    elapsed -= 40
+            elif c['model'] == 2:
+                elapsed += 10
+            return dict(elapsed_ns=elapsed, correct=1, total=1, peak_bytes=1,
+                        effective=c, case_digest=hashlib.sha256(s.encode()).hexdigest(),
+                        restored=True, details={})
+
+        def run(max_trials):
+            requests = []
+
+            def record(c, s, seed, timeout):
+                requests.append((copy.deepcopy(c), s, seed, timeout))
+                return measured(c, s, seed, timeout)
+
+            report = search(base, space, record, strategy='coverage', clock=Ticks(),
+                            max_trials=max_trials)
+            return json.loads(json.dumps(report, sort_keys=True)), requests
+
+        limited, limited_requests = run(2)
+        self.assertEqual([t['reason'] for t in limited['trials']],
+                         ['insufficient_gain', 'confirmed_gain'])
+        self.assertEqual(limited['incumbent'], {'engine': 0, 'model': 1, 'memory': 0})
+        self.assertEqual(limited['coverage']['engine']['candidate_count'], 1)
+        self.assertEqual(limited['coverage']['engine']['attempted'], [1])
+        self.assertEqual(limited['coverage']['model']['candidate_count'], 1)
+        self.assertEqual(limited['coverage']['model']['attempted'], [1])
+        self.assertEqual(limited['coverage']['model']['deferred'],
+                         [{'value': 2, 'reason': 'trial_limit'}])
+        self.assertTrue(limited['coverage']['memory']['fixed'])
+        self.assertEqual([s for _, s, _, _ in limited_requests if s.startswith('confirm-')],
+                         ['confirm-2', 'confirm-2'])
+        self.assertTrue(verify_report(limited))
+
+        exhausted, requests = run(10)
+        self.assertEqual(exhausted['stop'], 'space_exhausted')
+        self.assertEqual([t['candidate'] for t in exhausted['trials'][:3]],
+                         [{'engine': 1, 'model': 0, 'memory': 0},
+                          {'engine': 0, 'model': 1, 'memory': 0},
+                          {'engine': 1, 'model': 1, 'memory': 0}])
+        self.assertEqual(exhausted['trials'][0]['after'], base)
+        self.assertEqual(exhausted['trials'][1]['after'],
+                         {'engine': 0, 'model': 1, 'memory': 0})
+        self.assertEqual(exhausted['trials'][2]['before'], exhausted['trials'][1]['after'])
+        self.assertEqual(exhausted['trials'][2]['after'],
+                         {'engine': 1, 'model': 1, 'memory': 0})
+        promoted = {'engine': 0, 'model': 1, 'memory': 0}
+        combined = {'engine': 1, 'model': 1, 'memory': 0}
+        self.assertTrue(any(
+            before[0] == promoted and before[1:3] == ('dev', 17)
+            and after[0] == combined and after[1:3] == ('dev', 17)
+            for before, after in zip(requests, requests[1:])))
+        self.assertEqual(exhausted['coverage']['engine']['attempted'], [1])
+        self.assertEqual(exhausted['coverage']['engine']['candidate_count'], 2)
+        self.assertEqual(exhausted['coverage']['model']['candidate_count'], 2)
+        self.assertEqual(exhausted['coverage']['model']['attempted'], [1, 2])
+        self.assertEqual(exhausted['coverage']['model']['deferred'], [])
+        candidates = [tuple(sorted(t['candidate'].items())) for t in exhausted['trials']]
+        self.assertEqual(len(candidates), len(set(candidates)))
+        for trial in exhausted['trials']:
+            self.assertTrue(any(c == trial['candidate'] and s == 'dev'
+                                for c, s, _, _ in requests))
+        confirms = [s for _, s, _, _ in requests if s.startswith('confirm-')]
+        self.assertEqual(confirms, ['confirm-2'] * 2 + ['confirm-3'] * 2)
+        self.assertTrue(verify_report(exhausted))
+
+        altered = copy.deepcopy(exhausted)
+        altered['trials'][2]['before']['model'] = 0
+        self.assertFalse(verify_report(altered))
+        altered = copy.deepcopy(exhausted)
+        altered['coverage']['engine']['candidate_count'] += 1
+        self.assertFalse(verify_report(altered))
+
     def test_coverage_consumes_failed_confirmation_and_preserves_classic(self):
         def failing_confirmation(c, s, seed, timeout):
             r = runner(c, s, seed, timeout)
