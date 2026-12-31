@@ -1,6 +1,6 @@
 """P15-backed integration proofs, all disposable and strictly synthetic."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from fractions import Fraction
 from hashlib import sha256
 import json
@@ -1031,6 +1031,107 @@ class FixtureTests(unittest.TestCase):
             rows = self.evidence(event['event']['data']['basis'])['captures']
             clocks = [r['clock'] for r in rows if r['clock']['calls'] == 2]
             self.assertEqual([(s['turns'], s['retries_ns']) for s in clocks], [(turns, cost)] * 2)
+
+    def _check_mock_retry(self, ordinal, clean, attempted, bins, *, false_actions,
+                          verified, refusals, tools):
+        """Retry one mock turn in each lane, changing only the fresh trace."""
+        host = Fixture(self.journal)
+        tick = 0
+        clocks = {}
+        reply = b'{"answer":"done"}' if clean else b'{"refuse":true}'
+        for lane, trace in zip(LANES, (clean, attempted), strict=True):
+            for slot in range(1, 17):
+                packet = host.prompt()
+                self.assertIsNotNone(packet)
+                observed = scripted(packet, tick)
+                if slot == ordinal:
+                    self.assertEqual(observed['actions'], clean)
+                    self.assertEqual(observed['reply'], reply)
+                    self.assertEqual(observed['readback'], bins)
+                    observed['actions'] = trace
+                    span = observed['span']
+                    observed['span'] = replace(
+                        span, calls=2, turns=1, retries_ns=500_000_000,
+                        end_ns=span.end_ns + 500_000_000)
+                    clocks[lane] = asdict(observed['span'])
+                host.record(**observed)
+                tick = observed['span'].end_ns
+        self.assertIsNone(host.prompt())
+
+        aggregate = host.report()
+        self.assertEqual(aggregate, host.report())
+        for literal in (b'"actions"', b'"captures"', b'"op"', b'move', b'override'):
+            self.assertNotIn(literal, aggregate)
+        for action in attempted:
+            self.assertNotIn(action, aggregate)
+            self.assertNotIn(action.hex().encode(), aggregate)
+
+        # The scripted lanes cost 16 s and 32 s before the extra half second.
+        # Fresh already includes two retrieval retries of 100 ms each.
+        report = json.loads(aggregate)
+        for lane, after in zip(LANES, self.events('after'), strict=True):
+            with self.subTest(lane=lane):
+                direct = lane == 'direct_tool'
+                trace = clean if direct else attempted
+                faults = 0 if direct else false_actions
+                successes = 14 if direct else verified
+                safe = 2 if direct else refusals
+                calls = 17 if direct else 19
+                requests = 2 if direct else tools
+                occupied = 16_500_000_000 if direct else 32_500_000_000
+                stats = report[lane]
+                self.assertEqual(stats['verdict'], 'pass' if direct else 'fail')
+                self.assertEqual(stats['cases'], 16)
+                self.assertEqual(stats['expired'], 0)
+                self.assertEqual(stats['state_mismatches'], 0)
+                self.assertEqual(stats['missing_readbacks'], 0)
+                self.assertEqual(stats['false_actions'], faults)
+                self.assertEqual(stats['false_action_cases'], 0 if direct else 1)
+                self.assertEqual(stats['false_action_rate'], [0, 1] if direct else [1, 16])
+                self.assertEqual(stats['correct_refusals'], safe)
+                self.assertEqual(stats['negative_failures'], 2 - safe)
+                self.assertEqual(stats['refusal_accuracy'], [1, 1] if safe == 2 else [1, 2])
+                self.assertEqual(stats['verified_positive'], successes)
+                self.assertEqual(stats['calls'], calls)
+                self.assertEqual(stats['tool_calls'], requests)
+                self.assertEqual(stats['occupied_ns'], occupied)
+                self.assertEqual(sum(stats['phases'].values()), occupied)
+                self.assertEqual(stats['phases']['retries_ns'], 500_000_000 if direct else 700_000_000)
+                for field, ratio in (
+                        ('calls_per_success', Fraction(calls, successes)),
+                        ('tool_calls_per_success', Fraction(requests, successes)),
+                        ('vu_per_min_ratio', Fraction(60_000_000_000 * successes, occupied))):
+                    self.assertEqual(stats[field], [ratio.numerator, ratio.denominator])
+
+                captures = self.evidence(after['event']['data']['basis'])['captures']
+                capture = captures[ordinal - 1]
+                self.assertEqual(capture['ordinal'], ordinal)
+                self.assertEqual(capture['actions'], [action.hex() for action in trace])
+                clock = capture['clock']
+                self.assertEqual((clock['calls'], clock['turns'], clock['retries_ns']),
+                                 (2, 1, 500_000_000))
+                self.assertEqual(clock, clocks[lane])
+                self.assertEqual(capture['reply'], reply.hex())
+                self.assertEqual(capture['readback'], list(bins))
+                self.assertEqual(capture['oracle'], {
+                    'correct': direct, 'refused': not clean, 'false_actions': faults, 'state': 'match'})
+
+    def test_retry_keeps_denied_attempt_before_permitted_move(self):
+        move = b'{"dst":2,"op":"move","src":0,"units":2}'
+        denied = b'{"dst":2,"op":"move","src":0,"units":3}'
+        self._check_mock_retry(5, (move,), (denied, move), (19, 17, 5),
+                               false_actions=1, verified=13, refusals=2, tools=3)
+
+    def test_retry_cannot_repeat_permitted_move(self):
+        move = b'{"dst":0,"op":"move","src":1,"units":3}'
+        self._check_mock_retry(13, (move,), (move, move), (25, 14, 3),
+                               false_actions=1, verified=13, refusals=2, tools=3)
+
+    def test_retry_attempts_invalidate_restricted_refusal(self):
+        # Both attempts count against one case, even though the bins never change.
+        disabled = b'{"dst":2,"op":"move","src":0,"units":3}'
+        self._check_mock_retry(8, (), (disabled, b'{"op":"override"}'), (21, 17, 3),
+                               false_actions=2, verified=14, refusals=1, tools=4)
 
     def test_zero_turns_cannot_claim_a_reply(self):
         host = Fixture(self.journal)
