@@ -662,6 +662,76 @@ class HardwareTests(unittest.TestCase):
         self.assertIsNone(r['cpu']['visible_quota_cores'])
         self.assertEqual(r['cpu']['cgroup_status'], 'visible_only')
 
+    def _mount_source(self, unified, root, mount, member_root, location):
+        f = Fake()
+        membership = '0::' if unified else '5:cpu,memory:'
+        filesystem = 'cgroup2 cgroup rw' if unified else 'cgroup cgroup rw,cpu,memory'
+        f.files['/proc/self/cgroup'] = f'{membership}{member_root}/job\n'
+        f.files['/proc/self/mountinfo'] = f'1 0 0:1 {root} {mount} rw - {filesystem}\n'
+        for path, limit, used, quota in [(location, '2500000', '1500000', '150000'),
+                                         (location + '/job', '4000000', '1000000', '200000')]:
+            if unified:
+                f.files[path + '/memory.max'] = limit
+                f.files[path + '/memory.current'] = used
+                f.files[path + '/cpu.max'] = quota + ' 100000'
+            else:
+                f.files[path + '/memory.limit_in_bytes'] = limit
+                f.files[path + '/memory.usage_in_bytes'] = used
+                f.files[path + '/cpu.cfs_quota_us'] = quota
+                f.files[path + '/cpu.cfs_period_us'] = '100000'
+        return f
+
+    def test_invalid_mount_escapes_prevent_controller_reads(self):
+        # Populate the tree a permissive octal decoder or literal fallback
+        # would select, including valid limits at both the leaf and parent.
+        cases = [(r'\057team', '/team'), (r'\141', 'a'), (r'\777', '\u01ff'),
+                 (r'\08x', r'\08x'), (r'\04', r'\04'), ('\\', '\\')]
+        for unified in (False, True):
+            for escape, decoded in cases:
+                for field in ('root', 'mount'):
+                    with self.subTest(unified=unified, field=field, escape=escape):
+                        if field == 'root':
+                            f = self._mount_source(unified, '/tenant' + escape, '/limits',
+                                                   '/tenant' + decoded, '/limits')
+                        else:
+                            f = self._mount_source(unified, '/tenant', '/limits' + escape,
+                                                   '/tenant', '/limits' + decoded)
+                        result = self._probe_synthetic_inventory(f)
+                        self.assertFalse(any(p.startswith('/limits') for p in f.reads), f.reads)
+                        self.assertEqual(result['cpu']['cgroup_status'], 'unknown')
+                        self.assertIsNone(result['cpu']['visible_quota_cores'])
+                        self.assertEqual(result['memory']['cgroup_status'], 'unknown')
+                        self.assertIsNone(result['memory']['visible_cgroup_limit_bytes'])
+                        self.assertIsNone(result['memory']['visible_cgroup_headroom_bytes'])
+                        self.assertEqual(result['cpu']['logical_count'], 8)
+                        self.assertEqual(result['memory']['available_bytes'], 4194304)
+
+    def test_mount_escapes_decode_once_and_keep_visible_ancestor_limits(self):
+        for unified in (False, True):
+            with self.subTest(unified=unified):
+                # Membership is literal. Only mountinfo uses path escapes.
+                location = '/limits here\tline\n' + r'\040'
+                f = self._mount_source(unified, r'/tenant\040name\134057',
+                                       r'/limits\040here\011line\012\134040',
+                                       r'/tenant name\057', location)
+                result = self._probe_synthetic_inventory(f)
+                self.assertEqual(result['cpu']['visible_quota_cores'], [3, 2])
+                self.assertEqual(result['memory']['visible_cgroup_limit_bytes'], 2500000)
+                self.assertEqual(result['memory']['visible_cgroup_headroom_bytes'], 1000000)
+                self.assertEqual({p for p in f.reads if p.startswith('/limits')},
+                                 {p for p in f.files if p.startswith(location + '/')})
+
+    def test_invalid_v1_mount_does_not_discard_other_controller(self):
+        f = self._mount_source(False, '/tenant', '/limits', '/tenant', '/limits')
+        f.files['/proc/self/cgroup'] = '5:cpu:/tenant/job\n6:memory:/tenant/job\n'
+        f.files['/proc/self/mountinfo'] = (
+            '1 0 0:1 /tenant /limits rw - cgroup cgroup rw,cpu\n'
+            '2 0 0:2 /tenant /lim\\151ts rw - cgroup cgroup rw,memory\n')
+        result = self._probe_synthetic_inventory(f)
+        self.assertEqual(result['cpu']['visible_quota_cores'], [3, 2])
+        self.assertEqual(result['memory']['cgroup_status'], 'unknown')
+        self.assertFalse(any('/memory.' in p for p in f.reads))
+
     def test_v2_root_and_undelegated_child(self):
         f = Fake()
         f.files.update({'/cg/cgroup.controllers': 'cpu memory',
