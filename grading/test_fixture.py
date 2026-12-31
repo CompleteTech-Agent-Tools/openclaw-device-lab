@@ -489,6 +489,113 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(IntegrityError):
             host.report()
 
+    def _raw_path(self, key):
+        return self.base / 'fixture' / 'raw' / key
+
+    def test_prompt_rechecks_pinned_journal_when_setup_or_prior_observation_is_lost(self):
+        """A stable event tip does not make missing private evidence durable."""
+        host = Fixture(self.journal)
+        first = scripted(host.prompt(), 0)
+        host.record(**first)
+        next_tick = first['span'].end_ns
+        next_packet = host._cases[1].prompt(host._lane)
+
+        # Lose a setup proof after the first prompt.  A failed prompt must not
+        # reserve a slot; restoring the exact bytes permits that same ordinal.
+        setup_key = self.events('snapshot')[0]['event']['data']['entry']
+        setup_path = self._raw_path(setup_key)
+        setup_bytes = setup_path.read_bytes()
+        tip = self.journal.verify()
+        records = self.journal.records()
+        setup_path.unlink()
+        with self.assertRaises(IntegrityError):
+            host.prompt()
+        self.assertIsNone(host._pending)
+        self.assertEqual(len(host._rows), 1)
+        self.assertEqual(self.journal.records(), records)
+        self.assertFalse(self.events('grade'))
+        self.assertEqual(host._tip, tip)
+        with self.assertRaises(RuntimeError):
+            host.report()
+        self.assertEqual(self.journal.put_raw(setup_bytes), setup_key)
+        self.journal.verify(expected_tip=tip)
+        packet = host.prompt()
+        self.assertEqual(packet, next_packet)
+        second = scripted(packet, next_tick)
+        host.record(**second)
+
+        # Complete direct.  While fresh is open, remove the durable direct
+        # observation object and verify the pin blocks the next fresh packet.
+        tick = second['span'].end_ns
+        while not self.events('after'):
+            packet = host.prompt()
+            data = scripted(packet, tick)
+            tick = data['span'].end_ns
+            host.record(**data)
+        self.assertEqual(len(self.events('after')), 1)
+        observation_key = self.events('after')[0]['event']['data']['basis']
+        observation_path = self._raw_path(observation_key)
+        observation_bytes = observation_path.read_bytes()
+        fresh_first = scripted(host.prompt(), tick)
+        host.record(**fresh_first)
+        fresh_tick = fresh_first['span'].end_ns
+        fresh_packet = host._cases[1].prompt(host._lane)
+        stable_records = self.journal.records()
+        observation_path.unlink()
+        stable_tip = host._tip
+        with self.assertRaises(IntegrityError):
+            host.prompt()
+        self.assertIsNone(host._pending)
+        self.assertEqual(host._tip, stable_tip)
+        self.assertEqual(self.journal.records(), stable_records)
+        self.assertEqual(len(self.events('after')), 1)
+        with self.assertRaises(RuntimeError):
+            host.report()
+        self.assertEqual(self.journal.put_raw(observation_bytes), observation_key)
+        self.journal.verify(expected_tip=stable_tip)
+        packet = host.prompt()
+        self.assertEqual(packet, fresh_packet)
+        data = scripted(packet, fresh_tick)
+        host.record(**data)
+        tick = data['span'].end_ns
+        while (packet := host.prompt()) is not None:
+            data = scripted(packet, tick)
+            tick = data['span'].end_ns
+            host.record(**data)
+        result = json.loads(host.report())
+        self.assertEqual([result[lane]['cases'] for lane in LANES], [16, 16])
+        for after in self.events('after'):
+            captures = self.evidence(after['event']['data']['basis'])['captures']
+            self.assertEqual([c['ordinal'] for c in captures], list(range(1, 17)))
+            self.assertTrue(all(left['clock']['end_ns'] == right['clock']['start_ns']
+                                for left, right in zip(captures, captures[1:])))
+
+    def test_missing_evidence_at_lane_close_keeps_record_blocked_without_duplicate_work(self):
+        host = Fixture(self.journal)
+        tick = 0
+        for _ in range(15):
+            data = scripted(host.prompt(), tick)
+            tick = data['span'].end_ns
+            host.record(**data)
+        data = scripted(host.prompt(), tick)
+        setup_key = self.events('snapshot')[0]['event']['data']['entry']
+        setup_path = self._raw_path(setup_key)
+        setup_bytes = setup_path.read_bytes()
+        before = self.journal.records()
+        setup_path.unlink()
+        with self.assertRaises(IntegrityError):
+            host.record(**data)
+        self.assertTrue(host._blocked)
+        self.assertEqual(len(host._rows), 16)
+        self.assertEqual(len(self.events('after')), 0)
+        self.assertEqual(self.journal.put_raw(setup_bytes), setup_key)
+        self.journal.verify(expected_tip=host._tip)
+        with self.assertRaises(RuntimeError):
+            host.record(**data)
+        self.assertEqual(len(host._rows), 16)
+        self.assertEqual(self.journal.records(), before)
+        self.assertFalse(self.events('grade'))
+
     def _run_with_action_fault(self, field, *, reopen=False, budget_failure=False):
         """Append a well-formed but unrelated action during fixture setup."""
         from unittest.mock import patch
