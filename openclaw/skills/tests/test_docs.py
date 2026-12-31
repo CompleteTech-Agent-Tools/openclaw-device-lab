@@ -348,6 +348,109 @@ class DocumentationLinkTests(unittest.TestCase):
                        "overlong", "loopback", "idle"):
             self.assertIn(phrase, normalized_section)
 
+    def test_strata_memory_pool_fit_uses_physical_allocations(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+
+        def examples(heading):
+            marker = "### " + heading + "\n"
+            self.assertEqual(models.count(marker), 1, heading)
+            section = models.split(marker)[1].split("\n### ", 1)[0]
+            return [json.loads(block, object_pairs_hook=_unique_object)
+                    for block in re.findall(r"```json\s*([\s\S]*?)\s*```", section)]
+
+        inventories = examples("Offline synthetic hardware dry run")
+        architectures = {item["platform"]["architecture"] for item in inventories}
+        budget, = examples("Worked context fit decision")
+        base = budget["cases"]["exact_fit"]["components_bytes"]
+        example, = examples("Worked memory pool comparison")
+        _assert_exact_json({"context_tokens": 8192, "text_slots": 1}, example)
+        plans = example["operator_plans"]
+        self.assertEqual({plan["inventory"] for plan in plans.values()}, architectures)
+        self.assertEqual(set(plans), {"shared", "separate", "unknown_topology", "unknown_allocation"})
+
+        gib = 1024 ** 3
+        expected_margins = {
+            "double_count": {"ram": -2 * gib},
+            "shared_exact": {"ram": 0},
+            "shared_short": {"ram": -1},
+            "separate_exact": {"ram": 0, "vram": 0},
+            "device_short": {"ram": 3 * gib // 2, "vram": -1},
+            "missing_device_limit": {"ram": 3 * gib // 2, "vram": None},
+            "unknown_topology": None,
+            "unknown_allocation": {"ram": None},
+        }
+        checks = example["checks"]
+        self.assertEqual(set(checks), set(expected_margins))
+        self.assertEqual({check["plan"] for check in checks.values()}, set(plans))
+        for name, check in checks.items():
+            with self.subTest(case=name):
+                plan_name = check["plan"]
+                plan = plans[plan_name]
+                pools = plan["pool_by_view"]
+                advertised = check["advertised_bytes"]
+                self.assertEqual(set(pools), {"host", "device"})
+                self.assertEqual(pools["host"], "ram")
+                self.assertEqual(set(advertised), set(pools))
+                self.assertTrue(all(type(n) is int and n > 0 for n in advertised.values()))
+                self.assertGreater(sum(advertised.values()), budget["requirement_bytes"])
+                available = check["available_bytes"]
+                if pools["device"] is None:
+                    self.assertEqual(name, "unknown_topology")
+                    self.assertEqual(plan_name, name)
+                    for field in ("resident_bytes", "reserve_bytes", "required_bytes"):
+                        self.assertIsNone(plan[field])
+                    self.assertIsNone(available)
+                    self.assertEqual(check["decision"], "hold")
+                    continue
+
+                separate = plan_name == "separate"
+                self.assertEqual(pools["device"], "vram" if separate else "ram")
+                resident = plan["resident_bytes"]
+                self.assertEqual(set(resident), set(pools))
+                self.assertEqual(set(resident["host"]), {"weights", "runtime", "other_allocations"})
+                self.assertEqual(set(resident["device"]),
+                                 {"weights_copy" if separate else "weights", "context"})
+                # Merge only identical allocation IDs within the same physical pool.
+                charges = {pool: {} for pool in pools.values()}
+                for view, allocations in resident.items():
+                    for allocation, size in allocations.items():
+                        component = "weights" if allocation == "weights_copy" else allocation
+                        if plan_name == "unknown_allocation" and component == "context":
+                            self.assertIsNone(size)
+                        else:
+                            self.assertIs(type(size), int)
+                            self.assertEqual(size, base[component])
+                        previous = charges[pools[view]].setdefault(allocation, size)
+                        self.assertEqual(previous, size)
+
+                reserves = plan["reserve_bytes"]
+                for record in (reserves, plan["required_bytes"], available):
+                    self.assertEqual(set(record), set(charges))
+                margins = {}
+                for pool, allocations in charges.items():
+                    self.assertIs(type(reserves[pool]), int)
+                    self.assertEqual(reserves[pool], base["reserve"] // len(charges))
+                    sizes = list(allocations.values()) + [reserves[pool]]
+                    required = None if None in sizes else sum(sizes)
+                    _assert_exact_json(required, plan["required_bytes"][pool], pool)
+                    limit = available[pool]
+                    if limit is not None:
+                        self.assertIs(type(limit), int)
+                        self.assertGreaterEqual(limit, 0)
+                        for view, mapped in pools.items():
+                            if mapped == pool:
+                                self.assertLessEqual(limit, advertised[view])
+                    margins[pool] = None if limit is None or required is None else limit - required
+                self.assertEqual(margins, expected_margins[name])
+                fits = all(margin is not None and margin >= 0 for margin in margins.values())
+                self.assertEqual(check["decision"], "fit" if fits else "hold")
+                if name == "double_count":
+                    self.assertEqual(advertised, {"host": 4 * gib, "device": 4 * gib})
+                if name == "device_short":
+                    self.assertGreater(sum(available.values()), sum(plan["required_bytes"].values()))
+                if name == "unknown_allocation":
+                    self.assertEqual(available["ram"], budget["requirement_bytes"])
+
     def test_worked_service_closeout_documents_safe_decisions(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
         heading = "### Worked service closeout"

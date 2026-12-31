@@ -986,6 +986,156 @@ calculation with the separately supplied budget; it does not authorize a
 smaller context. If support is absent or unknown, or the new observation
 still reports 8192, stop without prompts.
 
+### Worked memory pool comparison
+
+Can two advertised 4 GiB capacities cover the 6 GiB plan above? If the host
+and accelerator both describe the same 4 GiB of RAM, adding them gives an
+apparent 8 GiB. The 8192-token plan is actually **2 GiB short**.
+
+Start with the two dry runs. On `x86_64` even the GPU views are unknown.
+On `aarch64` the PCI and DRM entries overlap. Neither inventory establishes
+effective service memory, physical pool identity or placement. Both remain
+on hold. Architecture, vendor and matching capacity numbers cannot establish
+whether storage is shared.
+
+Everything below except the inventory references is **fictional operator
+evidence** for other intended systems, separate from `hardware.probe`.
+For a real decision, use the system's memory map and the pinned backend's
+allocation records for one text slot with drafting disabled.
+
+1. Trace each view to its backing storage. If the device draws from system
+   RAM, record one pool. If the map documents dedicated device memory and
+   the backend places allocations there, keep a separate device pool.
+   For each pool, verify the bytes available to this service after other
+   users and applicable cgroup, address, service and device limits. Keep
+   advertised sizes separate. Check any extra per-view limits independently.
+2. List allocations resident together at peak, including temporary copies.
+   The same allocation ID in both views means the operator verified the
+   same backing bytes. Count it once. Charge distinct copies separately
+   even if their contents and sizes match.
+3. Add the safety reserve once per pool to the resident bytes. Compare each
+   result with that pool's available bytes before reserve. Every pool must
+   fit. Hold if a mapping, allocation size, copy identity, reserve or limit
+   needed to prove fit is unknown or conflicting. A `null` marks missing
+   evidence. Never substitute zero.
+
+The following plans reuse the 8192-token component sizes from the context
+fit decision. Each check supplies a different capacity record in bytes.
+
+```json
+{
+  "context_tokens": 8192,
+  "text_slots": 1,
+  "operator_plans": {
+    "shared": {
+      "inventory": "aarch64",
+      "pool_by_view": {"host": "ram", "device": "ram"},
+      "resident_bytes": {
+        "host": {"weights": 3221225472, "runtime": 536870912, "other_allocations": 536870912},
+        "device": {"weights": 3221225472, "context": 1073741824}
+      },
+      "reserve_bytes": {"ram": 1073741824},
+      "required_bytes": {"ram": 6442450944}
+    },
+    "separate": {
+      "inventory": "x86_64",
+      "pool_by_view": {"host": "ram", "device": "vram"},
+      "resident_bytes": {
+        "host": {"weights": 3221225472, "runtime": 536870912, "other_allocations": 536870912},
+        "device": {"weights_copy": 3221225472, "context": 1073741824}
+      },
+      "reserve_bytes": {"ram": 536870912, "vram": 536870912},
+      "required_bytes": {"ram": 4831838208, "vram": 4831838208}
+    },
+    "unknown_topology": {
+      "inventory": "aarch64",
+      "pool_by_view": {"host": "ram", "device": null},
+      "resident_bytes": null,
+      "reserve_bytes": null,
+      "required_bytes": null
+    },
+    "unknown_allocation": {
+      "inventory": "aarch64",
+      "pool_by_view": {"host": "ram", "device": "ram"},
+      "resident_bytes": {
+        "host": {"weights": 3221225472, "runtime": 536870912, "other_allocations": 536870912},
+        "device": {"weights": 3221225472, "context": null}
+      },
+      "reserve_bytes": {"ram": 1073741824},
+      "required_bytes": {"ram": null}
+    }
+  },
+  "checks": {
+    "double_count": {
+      "plan": "shared",
+      "advertised_bytes": {"host": 4294967296, "device": 4294967296},
+      "available_bytes": {"ram": 4294967296},
+      "decision": "hold"
+    },
+    "shared_exact": {
+      "plan": "shared",
+      "advertised_bytes": {"host": 6442450944, "device": 6442450944},
+      "available_bytes": {"ram": 6442450944},
+      "decision": "fit"
+    },
+    "shared_short": {
+      "plan": "shared",
+      "advertised_bytes": {"host": 6442450944, "device": 6442450944},
+      "available_bytes": {"ram": 6442450943},
+      "decision": "hold"
+    },
+    "separate_exact": {
+      "plan": "separate",
+      "advertised_bytes": {"host": 8589934592, "device": 5368709120},
+      "available_bytes": {"ram": 4831838208, "vram": 4831838208},
+      "decision": "fit"
+    },
+    "device_short": {
+      "plan": "separate",
+      "advertised_bytes": {"host": 8589934592, "device": 5368709120},
+      "available_bytes": {"ram": 6442450944, "vram": 4831838207},
+      "decision": "hold"
+    },
+    "missing_device_limit": {
+      "plan": "separate",
+      "advertised_bytes": {"host": 8589934592, "device": 5368709120},
+      "available_bytes": {"ram": 6442450944, "vram": null},
+      "decision": "hold"
+    },
+    "unknown_topology": {
+      "plan": "unknown_topology",
+      "advertised_bytes": {"host": 6442450944, "device": 6442450944},
+      "available_bytes": null,
+      "decision": "hold"
+    },
+    "unknown_allocation": {
+      "plan": "unknown_allocation",
+      "advertised_bytes": {"host": 6442450944, "device": 6442450944},
+      "available_bytes": {"ram": 6442450944},
+      "decision": "hold"
+    }
+  }
+}
+```
+
+**Shared pool.** Both views map the same 3 GiB of weights. Runtime and
+other allocations add 0.5 GiB each, the context cache adds 1 GiB and the
+reserve adds 1 GiB. Exactly 6,442,450,944 bytes fit. One byte less means
+hold, even with both views advertising 6 GiB.
+
+**Separate pools.** The host retains the weights while the device holds a
+second copy. With 0.5 GiB reserved in each pool, the host needs
+3 + 0.5 + 0.5 + 0.5 = 4.5 GiB and the device needs 3 + 1 + 0.5 = 4.5 GiB.
+In `device_short` the host has 1.5 GiB to spare. The device still lacks one
+byte. Even the sum of the available bytes exceeds the combined 9 GiB
+requirement, but spare RAM cannot satisfy this placement.
+
+**Missing evidence.** Obtain the effective device allowance, the missing
+pool mapping or the context allocation for the exact configuration as
+applicable. The earlier cache estimate cannot fill a gap in a different
+record. A fit here clears only the memory calculation. Build support,
+context ceilings and all pre-prompt checks still apply.
+
 ### Worked service closeout
 
 Closeout applies only to the instance admitted by the pre-prompt check. Keep
