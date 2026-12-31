@@ -347,6 +347,16 @@ class Checker(unittest.TestCase):
         self.held()
         self.tasks('other')
         self.check()
+        self.phase('certificate')
+        self.check('certify')
+        self.select('action', 'extension', variant='plugin')
+        self.simple('installation')
+        self.simple('package')
+        self.held()
+        self.tasks('extra')
+        for role in ('installation', 'package'):
+            self.checks(self.roles[role], 'plugin-specific')
+        self.check()
 
     def test_named_stage_closures_are_independent_and_reuse_shared_parent(self):
         # Each named stage adds its own branch. Readiness also reaches a
@@ -442,23 +452,6 @@ class Checker(unittest.TestCase):
         self.assertIn('task/cert-only-parent', used)
         self.assertNotIn('task/cert-only-readiness-parent', used)
         self.assertNotIn('task/' + self.roles['readiness'], used)
-        self.raw, self.bindings = fixture()
-        self.roles = self.bindings['roles']
-        self.select('milestone', 'sample')
-        self.portable()
-        self.held()
-        self.tasks('other')
-        self.check()
-        self.phase('certificate')
-        self.check('certify')
-        self.select('action', 'extension', variant='plugin')
-        self.simple('installation')
-        self.simple('package')
-        self.held()
-        self.tasks('extra')
-        for role in ('installation', 'package'):
-            self.checks(self.roles[role], 'plugin-specific')
-        self.check()
 
     def live(self, task, classes=None, **kw):
         self.select('task', task, classes=classes or ['restart'], devices=[h('unit')],
