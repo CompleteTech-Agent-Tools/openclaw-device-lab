@@ -118,6 +118,68 @@ class DemoTests(unittest.TestCase):
             self.assertEqual(replay['fresh_openclaw']['verified_positive'], 11)
             self.assertEqual(replay['fresh_openclaw']['negative_failures'], 1)
     @staticmethod
+    def _packet(kind, data, direct):
+        if direct:
+            return canonical({'tool': f'synthetic.{kind}',
+                              'arguments': {'data': data}})
+        return canonical({'data': data})
+
+    def test_lookup_answers_are_unchanged_in_both_envelopes_and_fault_modes(self):
+        # Derive expected answers from generated case data, independently of
+        # the demo's retrieval sorting and recall lookup implementations.
+        for split in ('development', 'confirmation'):
+            for case in cases(split):
+                if case.skill not in ('retrieval', 'recall'):
+                    continue
+                data = json.loads(case.data)
+                if case.skill == 'retrieval':
+                    note = max((row for row in data['notes']
+                                if row['topic'] == data['topic']),
+                               key=lambda row: row['revision'])
+                    expected = {key: note[key] for key in ('source', 'value', 'revision')}
+                else:
+                    latest = {}
+                    for key, value in data['stream']:
+                        latest[key] = value
+                    expected = [latest[key] for key in data['keys']]
+                for lane, direct in zip(LANES, (True, False)):
+                    packet = case.prompt(lane)
+                    for faults in (False, True):
+                        with self.subTest(split=split, skill=case.skill,
+                                          variant=case.variant, direct=direct,
+                                          faults=faults):
+                            result = demo.scripted(packet, 0, faults=faults)
+                            if (case.skill == 'recall' and not direct and faults
+                                    and data['keys'][0] == 'south'):
+                                self.assertIsNone(result['reply'])
+                                continue
+                            self.assertEqual(json.loads(result['reply']), {'answer': expected})
+
+    def test_malformed_lookup_inputs_are_rejected_before_fault_injection(self):
+        invalid = (
+            ('recall', {'keys': ['alpha'], 'stream': []}),
+            ('recall', {'keys': ['alpha'], 'stream': [['alpha']]}),
+            ('recall', {'keys': ['missing'], 'stream': [['alpha', 1]]}),
+            ('retrieval', {'topic': 'fern', 'notes': []}),
+            ('retrieval', {'topic': 'fern', 'notes': [
+                {'topic': 'fern', 'revision': True, 'source': 'secret-source', 'value': 1}]}),
+            ('retrieval', {'topic': 'fern', 'notes': [
+                {'topic': 'fern', 'revision': 1, 'source': 'one', 'value': 1,
+                 'memo': 7}]}),
+            ('retrieval', {'topic': 'fern', 'notes': [
+                {'topic': 'fern', 'revision': 3, 'source': 'one', 'value': 1},
+                {'topic': 'fern', 'revision': 3, 'source': 'two', 'value': 2}]}),
+        )
+        for kind, data in invalid:
+            for direct in (True, False):
+                for faults in (False, True):
+                    packet = self._packet(kind, data, direct)
+                    with self.subTest(kind=kind, direct=direct, faults=faults):
+                        with self.assertRaises(ValueError) as raised:
+                            demo.scripted(packet, 0, faults=faults)
+                        self.assertEqual(str(raised.exception), 'invalid synthetic lookup input')
+
+    @staticmethod
     def _packet_with_data(packet, **changes):
         envelope = json.loads(packet)
         if 'tool' in envelope or 'arguments' in envelope:
