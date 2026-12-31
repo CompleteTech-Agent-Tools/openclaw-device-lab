@@ -948,6 +948,82 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertEqual((control.requests, candidate.requests), (1, 0))
         self.assertEqual((control.history, candidate.history), (['dispatch'], []))
 
+    def test_control_preflight_failure_blocks_candidate_and_leaves_it_unobserved(self):
+        candidate_record = server_record(memory=10_000_000_000,
+                                         fixture_id='synthetic-candidate')
+        cases = (
+            ('busy', dict(ScriptedService.EXPECTED, idle=False)),
+            ('unloaded', dict(ScriptedService.EXPECTED, loaded=False)),
+            ('restarted', dict(ScriptedService.EXPECTED, start_generation=2)),
+            ('wrong model', dict(ScriptedService.EXPECTED, model='model-b')),
+        )
+        for label, control_state in cases:
+            with self.subTest(control_failure=label):
+                control = ScriptedService(state=control_state)
+                candidate = ScriptedService(
+                    record=candidate_record,
+                    preflight_observation=dict(ScriptedService.EXPECTED),
+                    ticks=(10, 20, 30))
+                original_observations = dict(candidate.observations)
+                choice = choose_baseline_only(control, candidate, MAX_COUNTER)
+
+                self.assertEqual(choice['decision'], 'hold')
+                self.assertTrue(choice['reason'].startswith('control_not_ready:'))
+                self.assertIsNone(choice['paired_result'])
+                self.assertEqual((control.requests, candidate.requests), (0, 0))
+                self.assertEqual((control.history, candidate.history), ([], []))
+                self.assertIsNone(candidate.clock.previous)
+                self.assertEqual(candidate.observations, original_observations)
+
+    def test_invalid_candidate_fallback_holds_if_control_fails_and_succeeds_otherwise(self):
+        candidate_record = server_record(memory=10_000_000_000,
+                                         fixture_id='synthetic-candidate')
+        candidate_reasons = set(compare(candidate_record, limits())['hold_reasons'])
+
+        def assert_candidate_resource_failure(choice):
+            self.assertTrue(choice['reason'].startswith('candidate_not_ready:'))
+            self.assertIn(choice['reason'].partition(':')[2], candidate_reasons)
+
+        # Candidate independently requires baseline-only operation. The valid control
+        # can complete that fallback, so no candidate request or paired result exists.
+        control = ScriptedService()
+        candidate = ScriptedService(record=candidate_record)
+        choice = choose_baseline_only(control, candidate, MAX_COUNTER)
+        self.assertEqual(choice['decision'], 'baseline_only')
+        assert_candidate_resource_failure(choice)
+        self.assertEqual(choice['history'], [('control', {'status': 'complete'})])
+        self.assertIsNone(choice['paired_result'])
+        self.assertEqual((control.requests, candidate.requests), (1, 0))
+        self.assertEqual((control.history, candidate.history), (['dispatch'], []))
+
+        # A control that expires after dispatch cannot complete fallback. The
+        # candidate's invalid preflight remains a no-dispatch outcome.
+        control = ScriptedService(deadline=25, ticks=(10, 20, 30))
+        candidate = ScriptedService(record=candidate_record)
+        choice = choose_baseline_only(control, candidate, MAX_COUNTER)
+        self.assertEqual(choice['decision'], 'hold')
+        self.assertEqual(choice['reason'],
+                         'control_request_held:held_completion_deadline')
+        self.assertEqual(choice['history'], [
+            ('control', {'status': 'held_completion_deadline'})])
+        self.assertIsNone(choice['paired_result'])
+        self.assertEqual((control.requests, candidate.requests), (1, 0))
+        self.assertEqual((control.history, candidate.history), (['dispatch'], []))
+
+        # Losing the control model at completion has the same held outcome.
+        changed_model = dict(ScriptedService.EXPECTED, model='model-b')
+        control = ScriptedService(completion_observation=changed_model)
+        candidate = ScriptedService(record=candidate_record)
+        choice = choose_baseline_only(control, candidate, MAX_COUNTER)
+        self.assertEqual(choice['decision'], 'hold')
+        self.assertEqual(choice['reason'],
+                         'control_request_held:held_completion_state')
+        self.assertEqual(choice['history'], [
+            ('control', {'status': 'held_completion_state'})])
+        self.assertIsNone(choice['paired_result'])
+        self.assertEqual((control.requests, candidate.requests), (1, 0))
+        self.assertEqual((control.history, candidate.history), (['dispatch'], []))
+
     def test_insufficient_memory_holds_without_dispatch(self):
         self.failed_preflight(
             ScriptedService(memory=10_000_000_000),

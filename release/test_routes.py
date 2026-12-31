@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from common import Hold, decode, encode, save, sha, utc
@@ -92,8 +93,7 @@ class Checker(unittest.TestCase):
 
     def check(self, stage='pre'):
         p = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
-        Gate(Routes(self.raw, self.bindings), self.s, p).check(stage)
-        return p.used
+        return Gate(Routes(self.raw, self.bindings), self.s, p).check(stage)
 
     def held(self, stage='pre', reason=None):
         with self.assertRaisesRegex(Hold, reason or '.'):
@@ -1330,18 +1330,18 @@ class Checker(unittest.TestCase):
 
         proofs = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
         calls = {}
-        need = proofs.need
+        need = Proofs.need
 
-        def counted(key, *args, **kwargs):
+        def counted(instance, key, *args, **kwargs):
             calls[key] = calls.get(key, 0) + 1
-            return need(key, *args, **kwargs)
+            return need(instance, key, *args, **kwargs)
 
-        proofs.need = counted
-        Gate(Routes(self.raw, self.bindings), self.s, proofs).check('pre')
+        with patch.object(Proofs, 'need', counted):
+            used = Gate(Routes(self.raw, self.bindings), self.s, proofs).check('pre')
         expected = {'evidence/' + key for key in scopes} | {'evidence/eligible'}
         self.assertEqual(expected, set(k for k in calls if k.startswith('evidence/')))
         self.assertTrue(all(calls[key] == 1 for key in expected))
-        self.assertTrue(expected <= set(proofs.used))
+        self.assertTrue(expected <= set(used))
 
     def test_failed_scope_visit_is_not_cached_and_selections_are_isolated(self):
         self.raw['scopedGates'] = self.raw['scopedGates'] | {
@@ -1357,10 +1357,14 @@ class Checker(unittest.TestCase):
         gate = Gate(Routes(self.raw, self.bindings), self.s, proofs)
         with self.assertRaisesRegex(Hold, 'missing or unverified'):
             gate.scope('left')
+        self.assertFalse(gate.scopes_done)
+        self.assertFalse(gate.scopes_active)
         self.add('evidence/shared')
-        gate.scope('right')
-        self.assertIn('evidence/shared', proofs.used)
-        self.assertIn('evidence/right', proofs.used)
+        retry_proofs = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        retry_gate = Gate(Routes(self.raw, self.bindings), self.s, retry_proofs)
+        retry_gate.scope('right')
+        self.assertIn('evidence/shared', retry_proofs.used)
+        self.assertIn('evidence/right', retry_proofs.used)
 
         # A new selection and Gate must revalidate the same shared scope.
         self.s['attempt'] = h('second-attempt')
@@ -1405,14 +1409,19 @@ class Checker(unittest.TestCase):
         gate = Gate(routes, self.s, proofs)
         with self.assertRaisesRegex(Hold, 'missing or unverified'):
             gate.scope('left-task')
+        self.assertFalse(gate.scopes_done)
+        self.assertFalse(gate.scopes_active)
+        self.assertNotIn('scope-child', gate.done)
         self.tasks('scope-parent')
-        gate.scope('right-task')
+        retry_proofs = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        retry_gate = Gate(routes, self.s, retry_proofs)
+        retry_gate.scope('right-task')
 
         fresh = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
         Gate(routes, self.s, fresh).scope('right-task')
-        self.assertEqual(proofs.used, fresh.used)
+        self.assertEqual(retry_proofs.used, fresh.used)
         self.assertEqual({'task/scope-parent', 'task/scope-child', 'evidence/shared',
-                          'evidence/right'}, set(proofs.used))
+                          'evidence/right'}, set(retry_proofs.used))
 
     def test_failed_task_condition_unwinds_and_cycle_is_rejected(self):
         task = self.roles['branch']
@@ -1422,15 +1431,128 @@ class Checker(unittest.TestCase):
                     Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z')))
         with self.assertRaisesRegex(Hold, 'missing or unverified'):
             gate.task(task)
+        self.assertFalse(gate.active)
+        self.assertNotIn(task, gate.done)
         self.checks(task, SIMPLE['branch'])
-        gate.task(task)
-        self.assertIn('task/' + task, gate.p.used)
+        retry = Gate(Routes(self.raw, self.bindings), self.s,
+                     Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z')))
+        retry.task(task)
+        self.assertIn('task/' + task, retry.p.used)
 
         raw = copy.deepcopy(self.raw)
         raw['dispatch'].append(dict(id='cycle-a', requires=['cycle-b']))
         raw['dispatch'].append(dict(id='cycle-b', requires=['cycle-a']))
         with self.assertRaisesRegex(Hold, 'cycle'):
             Routes(raw, self.bindings)
+
+    def test_evaluation_snapshots_route_and_proof_inputs(self):
+        self.select('action', 'survey')
+        self.tasks('ballot')
+        self.add('evidence/eligible')
+
+        # Keep an untouched evaluation as a control. Each constructor receives
+        # its own input objects, just as separate callers would.
+        raw = copy.deepcopy(self.raw)
+        bindings = copy.deepcopy(self.bindings)
+        selection = copy.deepcopy(self.s)
+        catalog = copy.deepcopy(self.catalog)
+        presented = copy.deepcopy(self.data)
+        control_raw = copy.deepcopy(raw)
+        control_bindings = copy.deepcopy(bindings)
+        control_selection = copy.deepcopy(selection)
+        control_catalog = copy.deepcopy(catalog)
+        control_presented = copy.deepcopy(presented)
+        routes = Routes(raw, bindings)
+        proofs = Proofs(selection, catalog, presented, utc('2002-01-01T00:00:00Z'))
+        gate = Gate(routes, selection, proofs)
+        control = Gate(Routes(control_raw, control_bindings), control_selection,
+                       Proofs(control_selection, control_catalog, control_presented,
+                              utc('2002-01-01T00:00:00Z')))
+
+        # Remove nested prerequisites and remove the matching presented proof
+        # from the caller's objects. Also add a newly pinned proof after
+        # Proofs was built. None of those edits may alter the existing check.
+        raw['actionGates']['survey']['tasks'].clear()
+        raw['actionGates']['survey']['preEvidence'].clear()
+        del presented['task/ballot']
+        inserted = dict(key='evidence/late', binding=catalog['selection'],
+                        issuer='synthetic', reviewer='separate', evidence=h('late'),
+                        review=h('late-review'), verdict='PASS', issued=WHEN, expires=UNTIL)
+        presented['evidence/late'] = inserted
+        catalog['receipts']['evidence/late'] = sha(encode(inserted))
+        raw['actionGates']['survey']['preEvidence'] = ['late']
+
+        control_used = control.check('pre')
+        used = gate.check('pre')
+        self.assertEqual(control_used, used)
+        self.assertEqual({'task/ballot', 'evidence/eligible'}, set(used))
+        self.assertNotIn('evidence/late', used)
+
+        # A separately constructed evaluation sees separately updated inputs.
+        # Its reduced route needs neither prerequisite and has its own binding.
+        fresh_selection = copy.deepcopy(selection)
+        fresh_raw = copy.deepcopy(raw)
+        fresh_bindings = copy.deepcopy(bindings)
+        fresh_catalog = copy.deepcopy(catalog)
+        fresh_catalog['routes'] = sha(encode(fresh_raw))
+        fresh_presented = copy.deepcopy(presented)
+        fresh = Proofs(fresh_selection, fresh_catalog, fresh_presented,
+                       utc('2002-01-01T00:00:00Z'))
+        fresh_used = Gate(Routes(fresh_raw, fresh_bindings), fresh_selection, fresh).check('pre')
+        self.assertEqual({'evidence/late'}, set(fresh_used))
+
+    def test_gate_selection_snapshot_keeps_plugin_variant_and_retry(self):
+        # The plugin variant is captured at Gate construction, even if the
+        # caller changes its selection dictionary before check.
+        self.select('action', 'extension', variant='plugin')
+        self.tasks('extra', self.roles['installation'], self.roles['package'])
+        for role in ('installation', 'package'):
+            self.checks(self.roles[role], SIMPLE[role])
+            self.checks(self.roles[role], 'plugin-specific')
+        selection = copy.deepcopy(self.s)
+        catalog = copy.deepcopy(self.catalog)
+        presented = copy.deepcopy(self.data)
+        control_selection = copy.deepcopy(selection)
+        gate = Gate(Routes(copy.deepcopy(self.raw), copy.deepcopy(self.bindings)), selection,
+                    Proofs(selection, catalog, presented, utc('2002-01-01T00:00:00Z')))
+        control = Gate(Routes(copy.deepcopy(self.raw), copy.deepcopy(self.bindings)), control_selection,
+                       Proofs(control_selection, copy.deepcopy(catalog), copy.deepcopy(presented),
+                              utc('2002-01-01T00:00:00Z')))
+        selection['variant'] = 'base'
+        used = gate.check('pre')
+        control_used = control.check('pre')
+        self.assertEqual(control_used, used)
+
+        # A retry's previous-attempt field is also fixed when Gate is built.
+        self.select('action', 'survey', previous=h('previous'))
+        self.tasks('ballot')
+        self.add('evidence/eligible', 'task/' + self.roles['certificate'],
+                 'decision/certificate', 'task/' + self.roles['readiness'],
+                 'decision/readiness', 'action/explicit-grant',
+                 'previous/reconciled')
+        self.add('task/' + self.roles['certificate'], issued='2001-02-01T00:00:00Z')
+        self.add('decision/certificate', issued='2001-02-02T00:00:00Z')
+        self.add('task/' + self.roles['readiness'], issued='2001-02-03T00:00:00Z')
+        self.add('decision/readiness', issued='2001-02-04T00:00:00Z')
+        self.add('previous/reconciled', issued='2001-02-06T00:00:00Z')
+        self.add('action/explicit-grant', issued='2001-02-07T00:00:00Z')
+        retry_selection = copy.deepcopy(self.s)
+        retry_catalog = copy.deepcopy(self.catalog)
+        retry_presented = copy.deepcopy(self.data)
+        retry_gate = Gate(Routes(copy.deepcopy(self.raw), copy.deepcopy(self.bindings)),
+                          retry_selection,
+                          Proofs(retry_selection, retry_catalog, retry_presented,
+                                 utc('2002-01-01T00:00:00Z')))
+        retry_control_selection = copy.deepcopy(retry_selection)
+        retry_control = Gate(Routes(copy.deepcopy(self.raw), copy.deepcopy(self.bindings)),
+                             retry_control_selection,
+                             Proofs(retry_control_selection, copy.deepcopy(retry_catalog),
+                                    copy.deepcopy(retry_presented), utc('2002-01-01T00:00:00Z')))
+        retry_selection['previous'] = None
+        retry_used = retry_gate.check('execute')
+        retry_control_used = retry_control.check('execute')
+        self.assertEqual(retry_control_used, retry_used)
+        self.assertIn('previous/reconciled', retry_used)
 
     def test_cli_cross_checks_inputs_against_separate_catalog(self):
         self.portable()

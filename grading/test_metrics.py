@@ -786,6 +786,56 @@ class MetricTests(unittest.TestCase):
             with self.subTest(lane=f'history {lane}'), self.assertRaises(ValueError):
                 encode_report(altered)
 
+    def test_report_rejects_different_workload_splits(self):
+        from .metrics import budget_history, encode_report
+        from .oracles import LANES
+
+        def workload(specs):
+            return summarize([replace(sample(correct=False), skill=family, variant=variant,
+                                      positive=positive)
+                              for family, variant, positive in specs])
+
+        # Every case is incorrect, so these individually valid summaries have
+        # equal total counts, correctness, and zero success rates. Only the
+        # workload composition differs in each pair.
+        same = [('coding', 'base', True), ('coding', 'base', True),
+                ('reasoning', 'perturbed', False), ('reasoning', 'perturbed', False)]
+        cases = {
+            'signs': (same, [('coding', 'base', True), ('coding', 'base', False),
+                             ('reasoning', 'perturbed', False),
+                             ('reasoning', 'perturbed', False)]),
+            'families': (same, [('coding', 'base', True), ('coding', 'base', True),
+                                ('retrieval', 'perturbed', False),
+                                ('retrieval', 'perturbed', False)]),
+            'family counts': (same, [('coding', 'base', True), ('coding', 'base', True),
+                                     ('coding', 'base', True),
+                                     ('reasoning', 'perturbed', False)]),
+            'variants': (same, [('coding', 'base', True), ('coding', 'perturbed', True),
+                                ('reasoning', 'perturbed', False),
+                                ('reasoning', 'perturbed', False)]),
+        }
+        direct_name, fresh_name = LANES
+        for reason, (left_rows, right_rows) in cases.items():
+            left, right = workload(left_rows), workload(right_rows)
+            self.assertEqual(left['cases'], right['cases'])
+            self.assertEqual(left['vu_per_min_ratio'], right['vu_per_min_ratio'])
+            for original, mismatch in ((left, right), (right, left)):
+                for split in ('development', 'confirmation'):
+                    report = comparison(split, original, original)
+                    for target in (direct_name, fresh_name):
+                        with self.subTest(reason=reason, split=split, target=target), \
+                                self.assertRaises(ValueError):
+                            encode_report(report | {target: mismatch})
+
+                history = budget_history([(direct_name, 80_000_000_000, None),
+                                          (direct_name, 1000, 0),
+                                          (fresh_name, 1000, 0)])
+                report = comparison('development', original, original) | {
+                    'comparison_history': history}
+                for target in (direct_name, fresh_name):
+                    with self.subTest(reason=reason, split='development history', target=target), \
+                            self.assertRaises(ValueError):
+                        encode_report(report | {target: mismatch})
     def test_report_occupied_denominator_matches_phase_breakdown(self):
         from copy import deepcopy
         import json
