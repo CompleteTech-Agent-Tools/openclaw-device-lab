@@ -117,6 +117,86 @@ class GGUFTests(unittest.TestCase):
         self.assertEqual(space['use_mmap'], [True, False])
         self.assertEqual(space['n_ctx'], [16])
 
+    def test_prompt_utf8_byte_ceiling_and_unencodable_surrogate(self):
+        at_limit = '\N{LATIN SMALL LETTER E WITH ACUTE}' * 32768
+        self.assertEqual(len(at_limit.encode('utf-8')), 65536)
+        over_limit = at_limit + 'x'
+        self.assertEqual(len(over_limit.encode('utf-8')), 65537)
+
+        for prompt, valid in ((at_limit, True), (over_limit, False), ('bad\ud800prompt', False)):
+            for group in ('baseline', 'dev', 'confirm-1'):
+                with self.subTest(byte_length=len(prompt.encode('utf-8', 'replace')), group=group):
+                    manifest = copy.deepcopy(self.manifest)
+                    manifest['cases'][group][0]['prompt'] = prompt
+                    # A malformed supplied group must fail while planning, before
+                    # the artifact path can be opened or the runtime imported.
+                    with mock.patch('os.open', side_effect=AssertionError('artifact accessed')) as opened:
+                        if valid:
+                            gguf.plan(manifest)
+                        else:
+                            with self.assertRaisesRegex(gguf.GGUFError, '^invalid_manifest$'):
+                                gguf.plan(manifest)
+                        opened.assert_not_called()
+
+    def test_tokenizer_receives_exact_utf8_bytes_and_fixed_options(self):
+        prompt = '\N{LATIN SMALL LETTER E WITH ACUTE}' * 32768
+        self.manifest['cases']['baseline'][0]['prompt'] = prompt
+        seen = []
+
+        def tokenize(model, raw, add_bos, special):
+            seen.append((raw, add_bos, special))
+            if raw == prompt.encode('utf-8'):
+                return [0, 1]
+            if raw.startswith(b'dev'):
+                return [0, 2]
+            return [0, 3]
+
+        with mock.patch.object(FakeLlama, 'tokenize', autospec=True, side_effect=tokenize):
+            result = self.measure()
+        self.assertEqual(seen[0], (prompt.encode('utf-8'), True, False))
+        self.assertEqual((result['correct'], result['total']), (1, 1))
+
+    def test_context_capacity_requires_one_prediction_slot_in_every_group(self):
+        original_cases = self.manifest['cases']
+        self.manifest['cases'] = {
+            'baseline': [{'prompt': 'a selected', 'expected_token': 2}],
+            'dev': [{'prompt': 'dev other', 'expected_token': 1}],
+            'confirm-1': [{'prompt': 'confirm capacity', 'expected_token': 3}],
+        }
+
+        def tokenize(model, raw, add_bos, special):
+            self.assertTrue(add_bos)
+            self.assertFalse(special)
+            if raw.startswith(b'confirm'):
+                return [0] * 16
+            if raw.startswith(b'a'):
+                return [0] * 15
+            return [0, 2]
+
+        try:
+            FakeLlama.instances = []
+            FakeLlama.evaluated = []
+            with mock.patch.object(FakeLlama, 'tokenize', autospec=True, side_effect=tokenize):
+                with self.assertRaisesRegex(gguf.GGUFError, '^context_exceeded$') as caught:
+                    self.measure(split='baseline')
+            self.assertEqual(str(caught.exception), 'context_exceeded')
+            self.assertEqual(FakeLlama.evaluated, [])
+            self.assertEqual(len(FakeLlama.instances), 1)
+            self.assertTrue(FakeLlama.instances[0].closed)
+
+            # Removing the over-capacity confirmation case proves context-1 is
+            # accepted and leaves the selected prompt available for scoring.
+            self.manifest['cases']['confirm-1'] = [{'prompt': 'confirm capacity', 'expected_token': 3}]
+            with mock.patch.object(FakeLlama, 'tokenize', autospec=True,
+                                   side_effect=lambda model, raw, **kw:
+                                   [0] * 15 if raw.startswith(b'a') else
+                                   [0, 2] if raw.startswith(b'dev') else [0, 3]):
+                result = self.measure(split='baseline')
+            self.assertEqual(result['total'], 1)
+            self.assertEqual(FakeLlama.evaluated, [(0,) * 15])
+        finally:
+            self.manifest['cases'] = original_cases
+
     def test_matched_digest_and_correctness(self):
         first = self.measure()
         candidate = dict(self.manifest['base'], n_threads=1, use_mmap=False)
