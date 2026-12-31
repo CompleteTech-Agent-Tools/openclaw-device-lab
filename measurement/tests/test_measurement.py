@@ -5,7 +5,9 @@ from dataclasses import replace
 import json
 from math import gcd
 
-from measurement import IntegrityError, Invalid, Journal, Review, canonical, validate
+from measurement import IntegrityError, Invalid, Journal, Review, canonical, digest, validate
+from measurement.projection import render
+from measurement.replay import History
 from measurement.schema import ORIGINS
 from .support import Synthetic, context, decision, empty, grade, h, treatment
 
@@ -165,6 +167,65 @@ class ContractTests(Synthetic):
         self.assertFalse(f.row()['action_recorded'])
         f.send('action', action)  # Same event and job IDs, independent worker.
         self.assertTrue(f.row()['action_recorded'])
+
+    def test_rejected_transitions_leave_reused_history_unchanged(self):
+        f = self.new()
+        f.complete()
+        first = f.j.records()
+        prior = {r['event']['kind']: r['event'] for r in first}
+        f.complete()
+        history = History(f.realm)
+        clean = History(f.realm)
+
+        def compare(tip):
+            self.assertEqual(list(history.by_id.items()), list(clean.by_id.items()))
+            self.assertEqual(history.jobs, clean.jobs)
+            self.assertEqual(history.leases, clean.leases)
+            self.assertEqual(history.fences, clean.fences)
+            self.assertEqual(history.revoked_proofs, clean.revoked_proofs)
+            self.assertEqual(list(history.attempts), list(clean.attempts))
+            for mid, attempt in history.attempts.items():
+                self.assertEqual(vars(attempt), vars(clean.attempts[mid]))
+            self.assertEqual(render(history, tip, set(), None), render(clean, tip, set(), None))
+
+        def reject(event, reason):
+            with self.assertRaisesRegex(Invalid, reason):
+                history.add({'event': event, 'digest': digest(event)})
+            compare(tip)
+
+        for record in first:
+            history.add(record)
+            clean.add(deepcopy(record))
+        tip = first[-1]['digest']
+        reject(prior['before'], 'duplicate event')
+
+        # Retry each rejected transition on the same History with the original IDs.
+        for record in f.j.records()[len(first):]:
+            event = record['event']
+            kind, data = event['kind'], event['data']
+            if kind == 'before':
+                old_mid = prior[kind]['measurement_id']
+                reject(dict(event, measurement_id=old_mid), 'duplicate intent')
+                reject(dict(event, producer='synthetic-other'), 'wrong controller')
+            elif kind == 'lease':
+                old = prior[kind]['data']
+                for key in ('lease_id', 'fence'):
+                    reused = {**data, key: old[key]}
+                    reject(dict(event, data=reused), 'lease or fence reuse')
+                reject(dict(event, cause=first[-1]['digest']), 'stale or unrelated cause')
+            elif kind == 'action':
+                old_job = prior[kind]['data']['job_id']
+                reject(dict(event, data=dict(data, job_id=old_job)), 'duplicate job')
+                issuer = clean.attempts[event['measurement_id']].producers['authority']
+                reject(dict(event, producer=issuer), 'distinct producers')
+            elif kind == 'after':
+                reject(dict(event, data=f.result(occupied_ns=7_000_000_000)),
+                       'occupied exceeds attempt interval')
+            history.add(record)
+            clean.add(deepcopy(record))
+            tip = record['digest']
+            compare(tip)
+        self.assertEqual(render(history, tip, set(), None), f.j.project())
 
     def test_producer_boundaries_preserve_prefix_and_replay_stage(self):
         # Each rejected append uses the exact event identity and cause again

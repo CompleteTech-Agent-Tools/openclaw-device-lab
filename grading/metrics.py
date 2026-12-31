@@ -7,7 +7,7 @@ from math import gcd
 
 from measurement import canonical
 
-from .oracles import Check, DEADLINE_NS, LANES, VARIANTS
+from .oracles import Check, DEADLINE_NS, LANES, MAX_ACTIONS, VARIANTS
 
 
 REPORT_SCHEMA = 'lab/useful-work/2.0.0'
@@ -434,7 +434,15 @@ def encode_report(report):
         if (expired > incorrect or false_cases > incorrect
                 or missing + mismatches > incorrect):
             raise ValueError('failure cases exceed incorrect population')
-        if false_actions < false_cases or (false_cases == 0 and false_actions != 0):
+        tool_calls = lane['tool_calls']
+        if tool_calls > lane['cases'] * MAX_ACTIONS:
+            raise ValueError('tool calls exceed trace capacity')
+        # Allow one fault per affected case, even for an unexplained change
+        # with no requests. Only requests after the first in a nonempty trace
+        # can add to that allowance. Pack traces to bound those extra requests.
+        min_nonempty = (tool_calls + MAX_ACTIONS - 1) // MAX_ACTIONS
+        max_false = min(false_cases * MAX_ACTIONS, false_cases + tool_calls - min_nonempty)
+        if not false_cases <= false_actions <= max_false:
             raise ValueError('inconsistent false action counters')
 
     # Ratios are claims about the counters above, not independent report

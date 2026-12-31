@@ -1095,12 +1095,73 @@ class HardwareTests(unittest.TestCase):
         self.assertIsNone(hardware.validate_inventory(duplicate_drm))
         self.assertEqual(duplicate_drm['gpu']['drm'], {'status': 'unknown', 'counts': None})
 
+    def _probe_synthetic_inventory(self, source):
+        result = hardware.probe(source)
+        self.assertIsNone(hardware.validate_inventory(result))
+        restored = json.loads(core.canonical(result))
+        self.assertEqual(restored, result)
+        self.assertIsNone(hardware.validate_inventory(restored))
+        self.assertEqual(result['gpu']['backend_status'], 'not_checked')
+        return result
+
+    def _assert_partial_display_inventory(self, source, baseline):
+        pci = '/sys/bus/pci/devices'
+        drm = '/sys/class/drm'
+        source.dirs[pci] = ['device0', 'audio', 'network', 'device1']
+        source.dirs[drm] = ['card0', 'card0-HDMI-A-1', 'renderD128', 'card1', 'card12']
+        source.files.update({
+            pci + '/device0/class': '0x030000',
+            pci + '/device0/vendor': '0x8086',
+            pci + '/audio/class': '0x040300',
+            pci + '/network/class': '0x020000',
+            pci + '/device1/class': '0x030200',
+            pci + '/device1/vendor': '0x1234',
+            drm + '/card0/device/vendor': '0x8086',
+            drm + '/card1/device/vendor': '0x1002',
+            drm + '/card12/device/vendor': '0x1234',
+        })
+        complete_pci = {'status': 'observed',
+                        'counts': {'nvidia': 0, 'amd': 0, 'intel': 1, 'other': 1}}
+        complete_drm = {'status': 'observed',
+                        'counts': {'nvidia': 0, 'amd': 1, 'intel': 1, 'other': 1}}
+        unknown = {'status': 'unknown', 'counts': None}
+
+        for path, value, expected_pci, expected_drm in (
+                (None, None, complete_pci, complete_drm),
+                (pci + '/device1/class', PermissionError(), unknown, complete_drm),
+                (pci + '/device1/class', '0x03000g', unknown, complete_drm),
+                (pci + '/device1/vendor', PermissionError(), unknown, complete_drm),
+                (pci + '/device1/vendor', '0x123g', unknown, complete_drm),
+                (drm + '/card12/device/vendor', PermissionError(), complete_pci, unknown),
+                (drm + '/card12/device/vendor', '0x123g', complete_pci, unknown)):
+            with self.subTest(path=path, value=value):
+                case = copy.deepcopy(source)
+                case.reads.clear()
+                if path is not None:
+                    case.files[path] = value
+                result = self._probe_synthetic_inventory(case)
+                self.assertEqual(result['gpu']['pci'], expected_pci)
+                self.assertEqual(result['gpu']['drm'], expected_drm)
+                for group in ('platform', 'cpu', 'memory'):
+                    self.assertEqual(result[group], baseline[group])
+
+                # Each fault follows a valid display on the same bus.
+                if path is not None:
+                    first = (pci + '/device0/vendor' if path.startswith(pci)
+                             else drm + '/card0/device/vendor')
+                    self.assertLess(case.reads.index(first), case.reads.index(path))
+                for entry in ('audio', 'network'):
+                    self.assertIn(f'{pci}/{entry}/class', case.reads)
+                    self.assertNotIn(f'{pci}/{entry}/vendor', case.reads)
+                for entry in ('card0-HDMI-A-1', 'renderD128'):
+                    self.assertNotIn(f'{drm}/{entry}/device/vendor', case.reads)
+
     def test_synthetic_linux_cpu_and_visible_limits(self):
         f = Fake()
         f.files['/proc/cpuinfo'] = '\n\n'.join(
             f'processor: {n}\nflags: sse4_2 avx2' for n in range(4))
 
-        result = hardware.probe(f)
+        result = self._probe_synthetic_inventory(f)
 
         self.assertEqual(result['platform'], {'os': 'linux', 'architecture': 'x86_64', 'supported': True})
         self.assertEqual(result['cpu']['features'], ['avx2', 'sse4_2'])
@@ -1112,6 +1173,7 @@ class HardwareTests(unittest.TestCase):
         self.assertEqual(result['memory']['visible_cgroup_limit_bytes'], 2500000)
         self.assertEqual(result['memory']['visible_cgroup_headroom_bytes'], 1000000)
         self.assertIsNone(result['memory']['effective_available_bytes'])
+        self._assert_partial_display_inventory(f, result)
 
     def test_synthetic_arm_inventory_overlaps_pci_drm_and_lacks_evidence(self):
         f = Fake()
@@ -1128,10 +1190,13 @@ class HardwareTests(unittest.TestCase):
         # establish memory availability or CPU instruction features.
         del f.files['/proc/meminfo']
 
-        result = hardware.probe(f)
+        result = self._probe_synthetic_inventory(f)
 
         self.assertEqual(result['platform']['architecture'], 'aarch64')
+        self.assertEqual(result['cpu']['affinity_count'], 4)
+        self.assertEqual(result['cpu']['visible_quota_cores'], [3, 2])
         self.assertIsNone(result['cpu']['features'])
+        self.assertEqual(result['memory']['address_limit_bytes'], 6000000)
         self.assertIsNone(result['memory']['total_bytes'])
         self.assertIsNone(result['memory']['available_bytes'])
         self.assertIsNone(result['memory']['visible_cgroup_limit_bytes'])
@@ -1144,6 +1209,7 @@ class HardwareTests(unittest.TestCase):
         self.assertEqual(result['gpu']['pci']['counts']['intel'], result['gpu']['drm']['counts']['intel'])
         self.assertEqual(result['gpu']['backend_status'], 'not_checked')
         self.assertNotIn('placement', result['gpu'])
+        self._assert_partial_display_inventory(f, result)
 
     def test_identity_excludes_live_observations_and_tracks_limits(self):
         a = hardware.probe(Fake()); b = copy.deepcopy(a)

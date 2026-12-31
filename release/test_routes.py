@@ -59,6 +59,63 @@ def fixture():
     return raw, bindings
 
 
+class RouteConstruction(unittest.TestCase):
+    def assert_held(self, raw, bindings):
+        before = copy.deepcopy((raw, bindings))
+        with self.assertRaises(Hold) as caught:
+            Routes(raw, bindings)
+        self.assertNotIn('private-marker', str(caught.exception))
+        self.assertEqual((raw, bindings), before)
+
+    def test_dispatch_requires_a_list_of_rows(self):
+        rows = fixture()[0]['dispatch']
+        for bad in (None, 7, 'private-marker', {'private-marker': rows}, tuple(rows)):
+            with self.subTest(container=type(bad).__name__):
+                raw, bindings = fixture()
+                raw['dispatch'] = bad
+                self.assert_held(raw, bindings)
+
+    def test_unused_dispatch_row_is_validated(self):
+        for field, bad in (('id', ['private-marker']), ('id', 'private-marker/task'),
+                           ('requires', None), ('requires', {'private-marker': []}),
+                           ('requires', [7]), ('requires', ['private-marker'])):
+            with self.subTest(field=field, bad=bad):
+                raw, bindings = fixture()
+                worker = next(row for row in raw['dispatch'] if row['id'] == 'worker')
+                worker[field] = bad
+                self.assert_held(raw, bindings)
+
+    def test_scalar_references_are_validated_at_construction(self):
+        for field in ('role', 'production', 'pluginAction', 'bootClass', 'gate'):
+            for bad in (['private-marker'], {'private-marker': 1}, None, 7, False,
+                        '', ' ', 'private-marker/ref', 'private-marker'):
+                with self.subTest(field=field, bad=bad):
+                    raw, bindings = fixture()
+                    if field == 'role':
+                        bindings['roles']['identity'] = bad
+                    elif field == 'gate':
+                        raw['milestones']['unused'] = dict(gate=bad, requiredForCertificate=[])
+                    else:
+                        bindings[field] = bad
+                    self.assert_held(raw, bindings)
+
+    def test_duplicate_role_targets_hold(self):
+        raw, bindings = fixture()
+        bindings['roles']['identity'] = bindings['roles']['runtime']
+        self.assert_held(raw, bindings)
+
+    def test_bound_references_and_shared_milestone_gate(self):
+        raw, bindings = fixture()
+        raw['milestones']['second'] = dict(gate='portable-only', requiredForCertificate=['other'])
+        routes = Routes(raw, bindings)
+        self.assertEqual(routes.role[bindings['roles']['identity']], 'identity')
+        self.assertIn(routes.production, routes.scopes)
+        self.assertIn(routes.plugin_action, routes.actions)
+        self.assertEqual(routes.classes[routes.boot], 'cold')
+        for name in ('sample', 'second'):
+            self.assertEqual(routes.milestones[name]['gate'], 'portable-only')
+
+
 class Checker(unittest.TestCase):
     def setUp(self):
         self.raw, self.bindings = fixture()
