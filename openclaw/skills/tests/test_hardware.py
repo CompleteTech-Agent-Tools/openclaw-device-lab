@@ -48,6 +48,30 @@ class Fake:
         return v
 
 
+class ScriptedCgroupSnapshots(Fake):
+    """Return successive proc snapshots while keeping cgroup files synthetic."""
+    def __init__(self, snapshots):
+        super().__init__()
+        self.snapshots = list(snapshots)
+        self.snapshot_reads = {'/proc/self/cgroup': 0,
+                               '/proc/self/mountinfo': 0}
+
+    def read(self, path):
+        if path in self.snapshot_reads:
+            index = self.snapshot_reads[path]
+            self.snapshot_reads[path] += 1
+            snapshot_index = min(index, len(self.snapshots) - 1)
+            snapshot = self.snapshots[snapshot_index]
+            value = snapshot.get(path)
+            if value is None:
+                raise OSError('scripted snapshot unavailable')
+            self.reads.append(path)
+            if isinstance(value, Exception):
+                raise value
+            return value
+        return super().read(path)
+
+
 class HardwareTests(unittest.TestCase):
     def test_v2_ancestors_and_limits(self):
         result = hardware.probe(Fake())
@@ -352,6 +376,102 @@ class HardwareTests(unittest.TestCase):
         self.assertTrue({'/mem/job/memory.limit_in_bytes', '/mem/job/memory.usage_in_bytes',
                          '/mem/memory.limit_in_bytes', '/mem/memory.usage_in_bytes'}.issubset(f.reads))
         self.assertFalse(any(path.startswith('/tenant') for path in f.reads))
+
+    def test_cgroup_limits_are_discarded_if_mapping_changes_during_read(self):
+        memberships = '5:memory:/tenant/job\n4:cpu,cpuacct:/tenant/job\n'
+        original_mounts = (
+            '1 0 0:1 /tenant /mem rw - cgroup cgroup rw,memory\n'
+            '2 0 0:2 /tenant /cpu rw - cgroup cgroup rw,cpu,cpuacct\n')
+        stable = {'/proc/self/cgroup': memberships,
+                  '/proc/self/mountinfo': original_mounts}
+        moved = {'/proc/self/cgroup':
+                 '5:memory:/tenant/moved\n4:cpu,cpuacct:/tenant/job\n',
+                 '/proc/self/mountinfo': original_mounts}
+        replaced_root = {'/proc/self/cgroup': memberships,
+                         '/proc/self/mountinfo': (
+                             '1 0 0:1 /job /mem rw - cgroup cgroup rw,memory\n'
+                             '2 0 0:2 /tenant /cpu rw - cgroup cgroup rw,cpu,cpuacct\n')}
+        ambiguous = {'/proc/self/cgroup': memberships,
+                     '/proc/self/mountinfo': original_mounts +
+                     '3 0 0:3 /tenant /mem2 rw - cgroup cgroup rw,memory\n'}
+
+        def source(second):
+            # Memory consumes the changed second snapshot; CPU gets a later
+            # stable view so the test can verify it remains independent.
+            f = ScriptedCgroupSnapshots([stable, second, stable])
+            f.files.update({
+                '/mem/job/memory.limit_in_bytes': '3000000',
+                '/mem/job/memory.usage_in_bytes': '1000000',
+                '/mem/memory.limit_in_bytes': '2500000',
+                '/mem/memory.usage_in_bytes': '1500000',
+                '/cpu/job/cpu.cfs_quota_us': '200000',
+                '/cpu/job/cpu.cfs_period_us': '100000',
+                '/cpu/cpu.cfs_quota_us': '-1',
+                '/cpu/cpu.cfs_period_us': '100000',
+            })
+            return f
+
+        cases = [('moved leaf', moved), ('replaced mount root', replaced_root),
+                 ('new ambiguity', ambiguous),
+                 ('unreadable second snapshot', {
+                     '/proc/self/cgroup': PermissionError(),
+                     '/proc/self/mountinfo': original_mounts})]
+        for label, second in cases:
+            with self.subTest(case=label):
+                inventory = hardware.probe(source(second))
+                self.assertEqual(inventory['memory']['cgroup_status'], 'unknown')
+                self.assertIsNone(inventory['memory']['visible_cgroup_limit_bytes'])
+                self.assertIsNone(inventory['memory']['visible_cgroup_headroom_bytes'])
+                self.assertIsNone(inventory['memory']['effective_available_bytes'])
+                # CPU mapping and ordinary memory observations are independent.
+                self.assertEqual(inventory['cpu']['visible_quota_cores'], [2, 1])
+                self.assertEqual(inventory['cpu']['cgroup_status'], 'visible_only')
+                self.assertEqual(inventory['memory']['total_bytes'], 8388608)
+                self.assertEqual(inventory['memory']['available_bytes'], 4194304)
+                self.assertIsNone(hardware.validate_inventory(inventory))
+
+    def test_stable_v1_and_v2_mappings_keep_visible_limits_non_effective(self):
+        v1_membership = '5:memory:/tenant/job\n4:cpu,cpuacct:/tenant/job\n'
+        v1_mounts = (
+            '1 0 0:1 /tenant /mem rw - cgroup cgroup rw,memory\n'
+            '2 0 0:2 /tenant /cpu rw - cgroup cgroup rw,cpu,cpuacct\n')
+        v1 = ScriptedCgroupSnapshots([
+            {'/proc/self/cgroup': v1_membership, '/proc/self/mountinfo': v1_mounts},
+            {'/proc/self/cgroup': v1_membership, '/proc/self/mountinfo': v1_mounts}])
+        v1.files.update({
+            '/mem/job/memory.limit_in_bytes': '3000000',
+            '/mem/job/memory.usage_in_bytes': '1000000',
+            '/mem/memory.limit_in_bytes': '2500000',
+            '/mem/memory.usage_in_bytes': '1500000',
+            '/cpu/job/cpu.cfs_quota_us': '200000',
+            '/cpu/job/cpu.cfs_period_us': '100000',
+            '/cpu/cpu.cfs_quota_us': '-1', '/cpu/cpu.cfs_period_us': '100000'})
+
+        v2_membership = '0::/tenant/job\n'
+        v2_mounts = '1 0 0:1 / /cg rw - cgroup2 cgroup rw\n'
+        v2 = ScriptedCgroupSnapshots([
+            {'/proc/self/cgroup': v2_membership, '/proc/self/mountinfo': v2_mounts},
+            {'/proc/self/cgroup': v2_membership, '/proc/self/mountinfo': v2_mounts}])
+        v2.files.update({
+            '/cg/tenant/job/memory.max': '3000000',
+            '/cg/tenant/job/memory.current': '1000000',
+            '/cg/tenant/memory.max': '2500000',
+            '/cg/tenant/memory.current': '1500000',
+            '/cg/tenant/job/cpu.max': '200000 100000',
+            '/cg/tenant/cpu.max': '150000 100000'})
+
+        for version, f in ((1, v1), (2, v2)):
+            with self.subTest(version=version):
+                inventory = hardware.probe(f)
+                self.assertEqual(inventory['memory']['visible_cgroup_limit_bytes'], 2500000)
+                self.assertEqual(inventory['memory']['visible_cgroup_headroom_bytes'], 1000000)
+                self.assertIsNone(inventory['memory']['effective_available_bytes'])
+                self.assertEqual(inventory['memory']['cgroup_status'], 'visible_only')
+                expected_cpu = [2, 1] if version == 1 else [3, 2]
+                self.assertEqual(inventory['cpu']['visible_quota_cores'], expected_cpu)
+                self.assertIsNone(inventory['cpu']['quota_cores'])
+                self.assertEqual(inventory['cpu']['cgroup_status'], 'visible_only')
+                self.assertIsNone(hardware.validate_inventory(inventory))
 
     def test_v1_membership_requires_positive_decimal_id_and_unambiguous_controllers(self):
         invalid_memberships = {
