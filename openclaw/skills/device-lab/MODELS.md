@@ -579,3 +579,101 @@ tokenizer, and build artifacts intact; they are inputs or evidence, not run
 scratch. Preserve pre-existing operator data. When ownership or disposition
 is unclear, leave the item untouched and preserve the unresolved evidence
 privately for operator reconciliation.
+
+### Sanitized preparation summary
+
+An operator can share a preparation outcome without sharing the completed
+worksheet. Keep local artifact locations, the service instance identity and
+start marker, and private pin values in the operator's private notes. The
+summary below is synthetic. Its allowlist is explicit: copy only the listed
+fields, and do not copy values from other worksheet fields. Capability facts
+come from the two synthetic inventories above; their provisional targets and
+hold decisions retain the worksheet's actual decisions. Pin states and
+prerequisites are synthetic examples, not claims about a real build.
+
+`unknown` means evidence is missing or was not established. `mismatch` means
+two available values differed. They are distinct outcomes; both can block
+preparation. Removing private detail from the summary must not remove a block.
+
+```json
+{
+  "safe_fields": [
+    "summary.capability_categories.inventory_cases[].name",
+    "summary.capability_categories.inventory_cases[].provisional_target",
+    "summary.capability_categories.inventory_cases[].provisional_status",
+    "summary.capability_categories.inventory_cases[].capabilities[]",
+    "summary.pin_comparisons[].item",
+    "summary.pin_comparisons[].outcome",
+    "summary.unresolved_prerequisites[].case",
+    "summary.unresolved_prerequisites[].category",
+    "summary.unresolved_prerequisites[].status",
+    "summary.decision[]"
+  ],
+  "private_record": {
+    "local_artifact_locations": ["<synthetic-private-path-a>", "<synthetic-private-path-b>"],
+    "service_identity": "<synthetic-service-a>",
+    "service_started_at": "<synthetic-time-a>",
+    "pin_evidence": [
+      {"item": "source", "private_pin_record": "<synthetic-record-a>", "private_observed_value": "<synthetic-value-a>", "outcome": "match"},
+      {"item": "tokenizer", "private_pin_record": "<synthetic-record-b>", "private_observed_value": "<synthetic-value-c>", "outcome": "mismatch"},
+      {"item": "model", "private_pin_record": "<synthetic-record-c>", "private_observed_value": null, "outcome": "unknown"}
+    ]
+  },
+  "summary": {
+    "capability_categories": {
+      "inventory_cases": [
+        {
+          "name": "x86_64",
+          "provisional_target": "x86_64",
+          "provisional_status": "investigate",
+          "capabilities": [
+            "linux supported",
+            "4 of 8 logical CPUs allowed; shared features avx2 and sse4_2",
+            "visible quota 3/2 cores; effective CPU quota unknown",
+            "8 MiB total and 4 MiB available in synthetic inventory; effective available memory unknown",
+            "PCI and DRM GPU views unknown; backend not checked"
+          ]
+        },
+        {
+          "name": "aarch64",
+          "provisional_target": "aarch64",
+          "provisional_status": "research",
+          "capabilities": [
+            "linux supported",
+            "4 CPUs allowed; shared features asimd and neon",
+            "total, available, visible-limit, and effective memory unknown",
+            "one Intel PCI view and one Intel DRM view; overlapping views, backend not checked"
+          ]
+        }
+      ]
+    },
+    "pin_comparisons": [
+      {"item": "source", "outcome": "match"},
+      {"item": "tokenizer", "outcome": "mismatch"},
+      {"item": "model", "outcome": "unknown"}
+    ],
+    "unresolved_prerequisites": [
+      {"case": "x86_64", "category": "memory budget", "status": "unknown"},
+      {"case": "x86_64", "category": "upstream target support, build flags, pinned source, and toolchain", "status": "unknown"},
+      {"case": "aarch64", "category": "memory budget", "status": "unknown"},
+      {"case": "aarch64", "category": "accelerator placement", "status": "unknown"},
+      {"case": "aarch64", "category": "upstream target support, offline operation, strict model matching, and overlong-request behavior", "status": "unknown"},
+      {"case": "both", "category": "tokenizer pin discrepancy", "status": "mismatch"},
+      {"case": "both", "category": "model pin evidence", "status": "unknown"}
+    ],
+    "decision": [
+      "x86_64: provisional native target to investigate; hold the 8K decision because effective available memory is unknown, and leave target support and build flags unknown until independently verified.",
+      "aarch64: provisional native target to research; hold the 8K decision because memory and accelerator placement evidence are missing, and independently verify the listed upstream and service prerequisites.",
+      "Both cases: do not treat unknown as a match; resolve the tokenizer mismatch and obtain missing model pin evidence before preparation."
+    ]
+  }
+}
+```
+
+The safe output records capability categories, pin comparison outcomes, and
+every unresolved prerequisite while excluding local paths, private pin values,
+service identity, and start marker. Changing any private placeholder values
+does not change the allowlisted summary. The first inventory's `x86_64` target
+is only a target to investigate; the second's `aarch64` target is only a target
+to research. Both retain their 8K hold. The mismatch and missing evidence
+remain explicit blocks after sanitization.
