@@ -1,6 +1,7 @@
 """Offline hardware tests using only synthetic OS and filesystem sources."""
 import copy
 import io
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -8,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'device-lab' / 'scripts'))
 import hardware
+import core
 
 
 class Fake:
@@ -49,6 +51,107 @@ class Fake:
 
 
 class HardwareTests(unittest.TestCase):
+    def test_wire_integer_boundaries_keep_observation_groups_safe(self):
+        maximum = 2**63 - 1
+
+        def round_trip(inventory):
+            self.assertIsNone(hardware.validate_inventory(inventory))
+            wire = core.canonical(inventory)
+            self.assertEqual(core.canonical(json.loads(wire)), wire)
+            self.assertEqual(core.digest(inventory), core.digest(json.loads(wire)))
+
+        # Linux reports memory in KiB, so check the product, not merely the
+        # decimal token. The largest exact representable conversion is safe.
+        linux = Fake()
+        largest_kib = maximum // 1024
+        linux.files['/proc/meminfo'] = (
+            f'MemTotal: {largest_kib} kB\nMemAvailable: 0 kB\n')
+        inventory = hardware.probe(linux)
+        self.assertEqual(inventory['memory']['total_bytes'], largest_kib * 1024)
+        self.assertEqual(inventory['memory']['available_bytes'], 0)
+        round_trip(inventory)
+
+        # One KiB beyond the portable byte range makes only the meminfo group
+        # unknown; independent cgroup and CPU observations remain available.
+        linux.files['/proc/meminfo'] = (
+            f'MemTotal: {largest_kib + 1} kB\nMemAvailable: 0 kB\n')
+        inventory = hardware.probe(linux)
+        self.assertIsNone(inventory['memory']['total_bytes'])
+        self.assertIsNone(inventory['memory']['available_bytes'])
+        self.assertEqual(inventory['cpu']['logical_count'], 8)
+        self.assertEqual(inventory['memory']['visible_cgroup_limit_bytes'], 2500000)
+        round_trip(inventory)
+
+        # Portable physical-memory readings use the same emitted-byte bound.
+        portable = Fake()
+        portable.os = 'darwin'
+        portable.physical_memory = lambda: maximum
+        inventory = hardware.probe(portable)
+        self.assertEqual(inventory['memory']['total_bytes'], maximum)
+        round_trip(inventory)
+        portable.physical_memory = lambda: maximum + 1
+        inventory = hardware.probe(portable)
+        self.assertIsNone(inventory['memory']['total_bytes'])
+        round_trip(inventory)
+
+        # Huge ASCII counters must not escape the group's unknown fallback.
+        # Memory cgroup failure leaves the CPU quota and ordinary memory data.
+        linux = Fake()
+        huge = '9' * 5000
+        linux.files['/cg/tenant/memory.max'] = huge
+        inventory = hardware.probe(linux)
+        self.assertEqual(inventory['memory']['cgroup_status'], 'unknown')
+        self.assertIsNone(inventory['memory']['visible_cgroup_limit_bytes'])
+        self.assertEqual(inventory['cpu']['visible_quota_cores'], [3, 2])
+        round_trip(inventory)
+
+        # Raw quota and period counters can exceed the wire range when their
+        # exact reduced fraction is small. Reduction happens before emission.
+        linux = Fake()
+        linux.files['/cg/tenant/job/cpu.max'] = f'{maximum * 3} {maximum * 6}'
+        linux.files['/cg/tenant/cpu.max'] = f'{maximum * 4} {maximum * 8}'
+        inventory = hardware.probe(linux)
+        self.assertEqual(inventory['cpu']['visible_quota_cores'], [1, 2])
+        self.assertEqual(inventory['memory']['effective_available_bytes'], None)
+        round_trip(inventory)
+
+        # A reduced fraction whose emitted numerator/denominator crosses the
+        # wire ceiling is unknown, while other groups remain usable.
+        linux.files['/cg/tenant/job/cpu.max'] = f'{maximum + 1} 1'
+        linux.files['/cg/tenant/cpu.max'] = 'max 100000'
+        inventory = hardware.probe(linux)
+        self.assertEqual(inventory['cpu']['cgroup_status'], 'unknown')
+        self.assertIsNone(inventory['cpu']['visible_quota_cores'])
+        self.assertEqual(inventory['memory']['total_bytes'], 8388608)
+        round_trip(inventory)
+
+    def test_validator_rejects_wire_integer_overflow_in_every_counter_group(self):
+        base = hardware.probe(Fake())
+        base['gpu']['pci'] = {
+            'status': 'observed',
+            'counts': {'nvidia': 1, 'amd': 0, 'intel': 0, 'other': 0}}
+        oversized = [
+            ('logical_count', lambda r: r['cpu'].__setitem__('logical_count', 2**63)),
+            ('affinity_count', lambda r: r['cpu'].__setitem__('affinity_count', 2**63)),
+            ('quota numerator', lambda r: r['cpu'].__setitem__('visible_quota_cores', [2**63, 1])),
+            ('quota denominator', lambda r: r['cpu'].__setitem__('visible_quota_cores', [1, 2**63])),
+            ('total bytes', lambda r: r['memory'].__setitem__('total_bytes', 2**63)),
+            ('available bytes', lambda r: r['memory'].__setitem__('available_bytes', 2**63)),
+            ('cgroup limit', lambda r: r['memory'].__setitem__('visible_cgroup_limit_bytes', 2**63)),
+            ('cgroup headroom', lambda r: r['memory'].__setitem__('visible_cgroup_headroom_bytes', 2**63)),
+            ('address limit', lambda r: r['memory'].__setitem__('address_limit_bytes', 2**63)),
+            ('GPU count', lambda r: r['gpu']['pci']['counts'].__setitem__('nvidia', 2**63)),
+        ]
+        for label, mutate in oversized:
+            with self.subTest(field=label):
+                candidate = copy.deepcopy(base)
+                mutate(candidate)
+                # The generic canonical encoder admits wider derived integers;
+                # replay's hardware schema must enforce its portable field cap.
+                core.canonical(candidate)
+                with self.assertRaises(ValueError):
+                    hardware.validate_inventory(candidate)
+
     def test_v2_ancestors_and_limits(self):
         result = hardware.probe(Fake())
         self.assertEqual(result['cpu'], {'affinity_count': 4, 'quota_cores': None, 'visible_quota_cores': [3, 2], 'cgroup_status': 'visible_only', 'logical_count': 8, 'features': None})
