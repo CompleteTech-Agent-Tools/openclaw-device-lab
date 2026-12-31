@@ -1,5 +1,7 @@
 """Fictional graph, receipts and operator pins. No deployment or authority."""
+import contextlib
 import copy
+import io
 import json
 import os
 import subprocess
@@ -9,6 +11,7 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
+import routes
 from common import Hold, decode, encode, save, sha, utc
 from routes import Gate, Proofs, Routes, SIMPLE, SPECIAL
 
@@ -1610,6 +1613,65 @@ class Checker(unittest.TestCase):
         retry_control_used = retry_control.check('execute')
         self.assertEqual(retry_control_used, retry_used)
         self.assertIn('previous/reconciled', retry_used)
+
+    def run_timed_cli(self, stage, finish, hold=None):
+        with tempfile.TemporaryDirectory(dir=os.environ['LAB_SCRATCH']) as tmp:
+            directory = Path(tmp)
+            self.catalog['routes'] = save(directory / 'graph', self.raw)
+            self.catalog['bindings'] = save(directory / 'adapter', self.bindings)
+            pin = save(directory / 'catalog', self.catalog)
+            save(directory / 'bundle', dict(selection=self.s, receipts=self.data))
+            argv = ['routes.py', '--routes', str(directory / 'graph'),
+                    '--bindings', str(directory / 'adapter'), '--catalog', str(directory / 'catalog'),
+                    '--pin', pin, '--bundle', str(directory / 'bundle'), '--stage', stage]
+            out, err = io.StringIO(), io.StringIO()
+            readings = [utc('2002-01-01T00:00:00Z'), utc(finish)]
+            with (patch.object(sys, 'argv', argv), patch.object(os, 'umask'),
+                  patch.object(routes, 'now', side_effect=readings),
+                  contextlib.redirect_stdout(out), contextlib.redirect_stderr(err)):
+                if hold:
+                    with self.assertRaises(SystemExit) as caught:
+                        routes.cli(routes.main)
+                    self.assertEqual(caught.exception.code, 'HOLD: ' + hold)
+                    self.assertEqual(out.getvalue(), '')
+                else:
+                    routes.cli(routes.main)
+            self.assertEqual(err.getvalue(), '')
+            if not hold:
+                self.assertEqual(json.loads(out.getvalue()),
+                                 dict(stage=stage, matched=len(self.check(stage)), authority='NONE'))
+
+    def test_cli_expiry_during_traversal(self):
+        boundary = '2002-01-01T00:00:01Z'
+        for stage, key in (('pre', 'task/root'), ('ready', 'decision/certificate'),
+                           ('post', 'action/explicit-grant')):
+            with self.subTest(stage=stage, key=key):
+                if stage == 'pre':
+                    self.portable()
+                else:
+                    self.complete_survey()
+                self.add(key, issued=self.data[key]['issued'], expires=boundary, issuer='private-marker')
+                with patch.object(routes, 'now', side_effect=AssertionError('unexpected clock read')):
+                    self.assertIn(key, self.check(stage))
+                self.run_timed_cli(stage, '2002-01-01T00:00:00.999999Z')
+                self.run_timed_cli(stage, boundary, 'stale, premature or expired evidence')
+
+    def test_cli_only_rechecks_used_receipts(self):
+        self.complete_survey()
+        self.add('action/explicit-grant', issued='2001-01-07T00:00:00Z',
+                 expires='2002-01-01T00:00:01Z', issuer='private-marker')
+        self.run_timed_cli('ready', '2002-01-01T00:00:02Z')
+        self.run_timed_cli('execute', '2002-01-01T00:00:02Z', 'stale, premature or expired evidence')
+
+    def test_cli_clock_regression(self):
+        self.complete_survey()
+        self.run_timed_cli('execute', '2002-01-01T00:00:00Z')
+        self.run_timed_cli('execute', '2001-12-31T23:59:59Z', 'clock moved backwards')
+
+    def test_cli_rejects_receipt_issued_during_traversal(self):
+        self.portable()
+        self.add('evidence/clean', issued='2002-01-01T00:00:01Z')
+        self.run_timed_cli('pre', '2002-01-01T00:00:02Z', 'stale, premature or expired evidence')
 
     def test_cli_cross_checks_inputs_against_separate_catalog(self):
         self.portable()
