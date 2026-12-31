@@ -22,8 +22,8 @@ import routing
 if sys.platform == 'linux':
     import system_tuning as system
 
-SCHEMA = 'device-lab/tuning/3'
-PRIOR = ('device-lab/tuning/1', 'device-lab/tuning/2')
+SCHEMA = 'device-lab/tuning/4'
+PRIOR = ('device-lab/tuning/1', 'device-lab/tuning/2', 'device-lab/tuning/3')
 FILES = ('core', 'search', 'model', 'kernels', 'system_tuning', 'worker', 'tune',
          'profiles', 'engines', 'gguf_adapter', 'hardware', 'routing', 'admission',
          'host_trials', 'host_bridge', 'host_controls', 'host_supervisor', 'host_service',
@@ -164,8 +164,20 @@ def validate_workload(header):
                         'invalid_workload_shape')
         require(base['n_batch'] <= base['n_ctx'], 'invalid_workload_shape')
     else:
-        allowed_runtime = {'numpy', 'onnx', 'onnxruntime', 'onnxruntime-gpu', 'openvino'}
-        require({'numpy', 'onnx'} <= set(runtimes) <= allowed_runtime, 'runtime_mismatch')
+        engine_packages = {'onnxruntime': 'onnxruntime', 'onnxruntime-cuda': 'onnxruntime-gpu',
+                           'openvino': 'openvino'}
+        runtime_options = header['route']['runtime_engine_options']
+        require(type(runtime_options) is list and
+                all(type(engine) is str and engine in engine_packages
+                    for engine in runtime_options) and
+                set(options) <= set(runtime_options), 'runtime_mismatch')
+        # profiles.versions records distributions for the complete original
+        # engine list. Admission may filter that list later, so replay must
+        # bind the exact pre-filter set rather than the selected provider.
+        expected_runtimes = {'numpy', 'onnx'} | {
+            engine_packages[engine] for engine in runtime_options
+        }
+        require(set(runtimes) == expected_runtimes, 'runtime_mismatch')
         allowed = {'padding': {'context', 'bucket'}, 'memory': {'default', 'optimized'}}
         for key, choices in allowed.items():
             require(all(type(v) is str and v in choices for v in space[key]), 'invalid_workload_shape')
@@ -175,10 +187,7 @@ def validate_workload(header):
                 'invalid_workload_shape')
         require(len(space['model']) <= 2 and len(space['context']) <= 16,
                 'invalid_workload_shape')
-        engine_packages = {'onnxruntime': 'onnxruntime', 'onnxruntime-cuda': 'onnxruntime-gpu',
-                           'openvino': 'openvino'}
-        require(initial in ('onnxruntime', 'openvino') and
-                all(engine_packages.get(v) in runtimes for v in options), 'runtime_mismatch')
+        require(initial in ('onnxruntime', 'openvino'), 'runtime_mismatch')
 
 
 def validate_gguf_evidence(events):
@@ -375,7 +384,7 @@ def replay(stream, expected_tip):
     require(canonical(report['plan']) == canonical(header['plan']) and
             search.verify_report(report, allow_legacy=True), 'replay_failed')
     if header['schema'] != PRIOR[0]:
-        admission.validate_route(header, probes, events)
+        admission.validate_route(header, probes, events, legacy=header['schema'] in PRIOR)
         if header['schema'] == SCHEMA:
             try:
                 hardware.validate_inventory(header['hardware'])
@@ -513,6 +522,10 @@ def execute(args, profile, mode, plan, missing, build, state, masks, inventory, 
         plan['base'], plan['space'], mode, args.device_index,
         run=None if args.action == 'plan' else system.run_worker, emit=evidence.send,
         deadline=start + plan['seconds'] * 1_000_000_000, build=build, state=state)
+    route['runtime_engine_options'] = (list(profile['space']['engine'])
+                                       if profile is not None and
+                                       profiles.name(profile) == 'device-lab/onnx-classifier/1'
+                                       else list(route['engine_options'] or []))
     search.validate_plan(**plan)
     header = dict(schema=SCHEMA, build=build, workload=profiles.name(profile), host=host,
                   manifest_sha256=args.manifest_sha256, binding=digest(profile),
