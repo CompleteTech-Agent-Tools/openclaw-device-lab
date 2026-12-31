@@ -35,8 +35,12 @@ SIMPLE_AUTHORITY = {
 }
 
 
+def is_label(value):
+    return text(value) and '/' not in value
+
+
 def labels(items):
-    require(type(items) is list and all(text(s) and '/' not in s for s in items)
+    require(type(items) is list and all(map(is_label, items))
             and len(set(items)) == len(items), 'invalid label list')
     return items
 
@@ -51,17 +55,18 @@ class Routes:
         require(type(raw['version']) is int and raw['version'] == 2)
         self.roles = bindings['roles']
         require(type(self.roles) is dict and self.roles.keys() == SIMPLE.keys() | SPECIAL)
+        labels(list(self.roles.values()))
         self.role = {v: k for k, v in self.roles.items()}
-        require(len(self.role) == len(self.roles))
         self.plugin_tasks = labels(bindings['pluginTasks'])
         self.plugin_action = bindings['pluginAction']
         self.production = bindings['production']
         self.boot = bindings['bootClass']
         self.graph = {}
+        require(type(raw['dispatch']) is list)
         for row in raw['dispatch']:
             fields(row, 'id requires')
             key = row['id']
-            require(text(key) and '/' not in key and key not in self.graph)
+            require(is_label(key) and key not in self.graph)
             self.graph[key] = labels(row['requires'])
         self.conditions = raw['conditions']
         self.classes = raw['classAssignments']
@@ -72,7 +77,7 @@ class Routes:
             require(type(table) is dict)
             labels(list(table))
         classes = set(labels(list(self.classes.values())))
-        require(self.boot in self.classes and not classes.intersection(self.role))
+        require(is_label(self.boot) and self.boot in self.classes and not classes.intersection(self.role))
         require(self.conditions.keys() == self.role.keys() | classes and
                 self.conditions.keys() <= self.graph.keys(), 'unbound conditional route')
         for k, v in self.conditions.items():
@@ -90,7 +95,7 @@ class Routes:
         # Resolve every reference before dereferencing it so malformed bindings
         # fail through require() as a controlled Hold rather than KeyError.
         targets = list(self.alias.values())
-        require(all(text(task) and '/' not in task for task in targets) and
+        require(all(map(is_label, targets)) and
                 set(self.alias) <= self.graph.keys() and
                 set(targets) <= self.graph.keys(),
                 'unbound equivalent request')
@@ -101,7 +106,8 @@ class Routes:
             require(k not in self.conditions, 'conditional request cannot be aliased')
             require(task not in self.alias and self.graph[k] == self.graph[task],
                     'invalid equivalent request')
-        require(self.production in self.scopes and self.plugin_action in self.actions and
+        require(is_label(self.production) and self.production in self.scopes and
+                is_label(self.plugin_action) and self.plugin_action in self.actions and
                 self.plugin_tasks and set(self.plugin_tasks) <= self.graph.keys())
         self.producer = {}
         for k, spec in self.actions.items():
@@ -119,7 +125,7 @@ class Routes:
             labels(spec['evidence'])
         for spec in self.milestones.values():
             fields(spec, 'gate requiredForCertificate')
-            require(spec['gate'] in self.scopes and
+            require(is_label(spec['gate']) and spec['gate'] in self.scopes and
                     set(labels(spec['requiredForCertificate'])) <= self.graph.keys())
         ordered(self.graph, self.graph)
         ordered({k: v['parents'] for k, v in self.scopes.items()}, self.scopes)
