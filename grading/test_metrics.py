@@ -381,6 +381,59 @@ class MetricTests(unittest.TestCase):
                                   (direct, 1000, 1), (fresh, 1000, 1)])
         return comparison('development', lane, lane) | {'comparison_history': history}
 
+    def test_encoder_recomputes_vu_rates_for_current_and_history_scopes(self):
+        from copy import deepcopy
+        from measurement import canonical
+        from .metrics import budget_history, encode_report
+        from .oracles import LANES
+
+        direct, fresh = LANES
+        large_ns = 2**60 + 3  # Above the exact integer range of IEEE-754 doubles.
+        successful = summarize([sample(ns=large_ns)])
+        unsuccessful = summarize([sample(ns=large_ns, correct=False)])
+        development = comparison('development', successful, successful)
+        confirmation = comparison('confirmation', successful, unsuccessful)
+        development['comparison_history'] = budget_history([
+            # Failed occupied time is already in the total denominator once.
+            (direct, 80_000_000_000, None), (direct, large_ns, 1),
+            (fresh, 80_000_000_000, None), (fresh, large_ns, 0),
+        ])
+
+        reports = (development, confirmation)
+        for base in reports:
+            self.assertEqual(encode_report(base), canonical(base))
+            # Change exactly one lane rate at a time, keeping every other field
+            # and the paired signed difference intact.
+            for lane_name in LANES:
+                altered = deepcopy(base)
+                rate = altered[lane_name]['vu_per_min_ratio']
+                wrong = [1, 1] if rate == [0, 1] else [0, 1]
+                altered[lane_name]['vu_per_min_ratio'] = wrong
+                with self.subTest(family=base['family'], lane=lane_name), \
+                        self.assertRaises(ValueError):
+                    encode_report(altered)
+
+        history_report = deepcopy(development)
+        for lane_name in LANES:
+            altered = deepcopy(history_report)
+            row = altered['comparison_history'][lane_name]
+            rate = row['vu_per_min_ratio']
+            wrong = [1, 1] if rate == [0, 1] else [0, 1]
+            row['vu_per_min_ratio'] = wrong
+            with self.subTest(scope='history', lane=lane_name), \
+                    self.assertRaises(ValueError):
+                encode_report(altered)
+
+        # A denominator error can be very small relative to the large total,
+        # but the integer ratio must still be exact.
+        altered = deepcopy(history_report)
+        row = altered['comparison_history'][direct]
+        wrong = Fraction(60_000_000_000 * row['verified_positive'],
+                         row['occupied_ns'] + 1)
+        row['vu_per_min_ratio'] = [wrong.numerator, wrong.denominator]
+        with self.assertRaises(ValueError):
+            encode_report(altered)
+
     def test_history_requires_a_completed_attempt_and_consistent_failures(self):
         from copy import deepcopy
         from measurement import canonical
