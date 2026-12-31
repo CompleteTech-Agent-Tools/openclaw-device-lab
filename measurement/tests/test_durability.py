@@ -17,7 +17,7 @@ from measurement import (IntegrityError, Interrupted, Invalid, Journal, SCHEMA_D
 from measurement import journal as storage
 from measurement import schema
 from measurement.schema import MAX_EVENT
-from .support import Synthetic, context, decision, empty, grade, h, treatment
+from .support import Flow, Synthetic, context, decision, empty, grade, h, treatment
 
 
 _REBUILD = '''
@@ -494,6 +494,102 @@ class DurabilityTests(Synthetic):
         with self.assertRaises(IntegrityError):
             f.j.put_raw(b'synthetic:readback')
         self.assertEqual(raw.read_bytes(), b'synthetic:tamper')
+
+    def test_identical_raw_digest_is_isolated_between_realms(self):
+        base = self.area / 'shared-private-base'
+        base.mkdir(mode=0o700)
+        fixture = Flow(base, 'fixture', seed_proofs=False)
+        live = Flow(base, 'live', seed_proofs=False)
+        blob = b'synthetic:shared-grant-proof'
+        key = sha256(blob).hexdigest()
+        for flow in (fixture, live):
+            for tag in ('lease', 'entry', 'armed', 'binding', 'basis', 'readback',
+                        'restore', 'grade', 'long_run', 'confirm'):
+                flow.j.put_raw(('synthetic:' + tag).encode())
+
+        # Start each attempt and prove that an object in the neighboring realm
+        # does not satisfy append. A refused append leaves the log and tip alone.
+        for flow in (fixture, live):
+            flow.begin()
+            flow.send('decision', decision('measure_once', flow.last))
+        fixture.j.put_raw(blob)
+        self.assertEqual(fixture.j._read_raw(key), blob)
+        fixture_state = files(fixture.path)
+        live_state = files(live.path)
+        with self.assertRaises(Invalid):
+            live.send('authority', {'status': 'granted', 'proof': key})
+        self.assertEqual(files(fixture.path), fixture_state)
+        self.assertEqual(files(live.path), live_state)
+
+        # Give both journals independent copies of the exact same bytes, then
+        # complete valid attempts and capture their distinct durable heads.
+        fixture.j.put_raw(blob)
+        live.j.put_raw(blob)
+        self.assertEqual(fixture.j._read_raw(key), blob)
+        self.assertEqual(live.j._read_raw(key), blob)
+        for flow in (fixture, live):
+            flow.send('authority', {'status': 'granted', 'proof': key})
+            flow.lease()
+            flow.arm_snapshot()
+            flow.action()
+            flow.send('after', flow.result())
+            flow.restore()
+            flow.send('grade', grade())
+            flow.confirm()
+            flow.close('retain')
+
+        heads = {flow.realm: flow.j.verify() for flow in (fixture, live)}
+        self.assertNotEqual(heads['fixture'], heads['live'])
+        projections = {flow.realm: flow.j.project() for flow in (fixture, live)}
+        histories = {flow.realm: flow.j.records() for flow in (fixture, live)}
+        fixture_object = fixture.path / 'raw' / key
+        live_object = live.path / 'raw' / key
+        self.assertNotEqual(fixture_object.stat().st_ino, live_object.stat().st_ino)
+        live_bytes = live_object.read_bytes()
+
+        # Removal is realm local: raw lookup and projection report the missing
+        # proof only for that realm, while the neighbor remains verifiable.
+        fixture_object.unlink()
+        with self.assertRaises(IntegrityError):
+            Journal(base, 'fixture').verify(expected_tip=heads['fixture'])
+        self.assertTrue(json.loads(Journal(base, 'fixture').project())['history'][-1]['missing_raw'])
+        with self.assertRaises(IntegrityError):
+            Journal(base, 'fixture')._read_raw(key)
+        self.assertEqual(Journal(base, 'fixture').records(), histories['fixture'])
+        healthy = Journal(base, 'live')
+        self.assertEqual(healthy.verify(expected_tip=heads['live']), heads['live'])
+        self.assertEqual(healthy.project(), projections['live'])
+        self.assertEqual(healthy._read_raw(key), blob)
+        self.assertEqual(healthy.records(), histories['live'])
+
+        # Wrong bytes are corruption rather than absence. Restore the exact
+        # fixture object and reopen both journals at their original heads.
+        fixture.j.put_raw(blob)
+        fixture_object.write_bytes(b'synthetic:corrupt-shared-proof')
+        with self.assertRaises(IntegrityError):
+            Journal(base, 'fixture').verify(expected_tip=heads['fixture'])
+        with self.assertRaises(IntegrityError):
+            Journal(base, 'fixture').project()
+        with self.assertRaises(IntegrityError):
+            Journal(base, 'fixture')._read_raw(key)
+        self.assertEqual(healthy.verify(expected_tip=heads['live']), heads['live'])
+        self.assertEqual(healthy._read_raw(key), blob)
+        self.assertEqual(live_object.read_bytes(), live_bytes)
+        with self.assertRaises(IntegrityError):
+            fixture.j.put_raw(blob)  # never repairs a corrupt named object
+        self.assertEqual(fixture_object.read_bytes(), b'synthetic:corrupt-shared-proof')
+        fixture_object.unlink()
+        self.assertEqual(fixture.j.put_raw(blob), key)
+        reopened_fixture = Journal(base, 'fixture')
+        reopened_live = Journal(base, 'live')
+        self.assertEqual(reopened_fixture.verify(expected_tip=heads['fixture']), heads['fixture'])
+        self.assertEqual(reopened_live.verify(expected_tip=heads['live']), heads['live'])
+        self.assertEqual(reopened_fixture.project(), projections['fixture'])
+        self.assertEqual(reopened_live.project(), projections['live'])
+        self.assertEqual(reopened_fixture.records(), histories['fixture'])
+        self.assertEqual(reopened_live.records(), histories['live'])
+        self.assertEqual(reopened_fixture._read_raw(key), blob)
+        self.assertEqual(reopened_live._read_raw(key), blob)
 
     def test_raw_retry_requires_directory_sync(self):
         f = self.new()
