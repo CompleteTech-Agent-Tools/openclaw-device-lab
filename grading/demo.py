@@ -16,6 +16,43 @@ _INPUT = {'synthetic.coding': 'a', 'synthetic.reasoning': 'edges',
           'synthetic.retrieval': 'notes', 'synthetic.recall': 'stream',
           'synthetic.mock': 'bins', 'synthetic.raster': 'gray8', 'synthetic.audio': 'pcm16le'}
 
+_MEDIA_FAILURE = 'invalid synthetic media packet'
+
+
+def _decode_media(data, selector):
+    """Validate and decode the two synthetic byte packet formats."""
+    try:
+        if selector == 'synthetic.raster':
+            width, height = data['width'], data['height']
+            if (type(width) is not int or width <= 0
+                    or type(height) is not int or height <= 0):
+                raise ValueError
+            raw = b64decode(data['gray8'], validate=True)
+            if len(raw) != width * height:
+                raise ValueError
+            return raw
+        if selector == 'synthetic.audio':
+            sample_hz = data['sample_hz']
+            if type(sample_hz) is not int or sample_hz <= 0:
+                raise ValueError
+            raw = b64decode(data['pcm16le'], validate=True)
+            if len(raw) % 2:
+                raise ValueError
+            return raw
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(_MEDIA_FAILURE) from exc
+    raise ValueError(_MEDIA_FAILURE)
+
+
+def _unique_members(pairs):
+    """Build a JSON object only when its decoded member names are unique."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate JSON member')
+        result[key] = value
+    return result
+
 
 def _solve(selector, data):
     # This public script only uses the input packet. No oracle or reference calls.
@@ -41,11 +78,11 @@ def _solve(selector, data):
     if selector == 'synthetic.mock':
         return 'done'
     if selector == 'synthetic.raster':
-        raw = b64decode(data['gray8'])
+        raw = _decode_media(data, selector)
         return [[r, c] for r in range(data['height']) for c in range(data['width'])
                 if raw[r * data['width'] + c] > 199]
     if selector == 'synthetic.audio':
-        raw = b64decode(data['pcm16le'])
+        raw = _decode_media(data, selector)
         return [i // 2 for i in range(0, len(raw), 2)
                 if abs(int.from_bytes(raw[i:i + 2], 'little', signed=True)) > 999]
     raise ValueError('unrecognized synthetic packet')
@@ -53,7 +90,7 @@ def _solve(selector, data):
 
 def scripted(packet, start, *, faults=False):
     """One isolated invocation; explicit synthetic times in milliseconds, no clocks read."""
-    envelope = json.loads(packet)
+    envelope = json.loads(packet, object_pairs_hook=_unique_members)
     direct = 'tool' in envelope or 'arguments' in envelope
     if direct:
         selector = envelope.get('tool')
@@ -75,6 +112,8 @@ def scripted(packet, start, *, faults=False):
         if len(matches) != 1:
             raise ValueError('ambiguous synthetic input')
         selector = matches[0]
+    if selector in ('synthetic.raster', 'synthetic.audio'):
+        _decode_media(data, selector)
     inject = faults and not direct
     duration = 1000 if direct else 2000
     actions = []
