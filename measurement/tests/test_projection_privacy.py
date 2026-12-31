@@ -1,8 +1,9 @@
 """Sanitized projections do not reveal private journal history details."""
 
 import json
+from dataclasses import replace
 from measurement import Journal
-from .support import Synthetic, grade, h, treatment
+from .support import Synthetic, context, decision, grade, h, treatment
 
 
 ROW_KEYS = {
@@ -57,6 +58,95 @@ def make_history(f, variant, count=7):
 
 
 class ProjectionPrivacyTests(Synthetic):
+    def test_interleaved_rows_keep_intent_ordinals_metrics_and_confirmation_frontier(self):
+        f = self.new('live')
+        # This earlier attempt remains open while the two later cohorts finish.
+        contexts = {
+            'open': {**context(),
+                     'request_id': 'private-z-open', 'session_id': 'private-z-session',
+                     'transaction_id': 'private-z-transaction', 'device_group': 'private-open-group'},
+            'first': {**context(),
+                      'request_id': 'private-y-first', 'session_id': 'private-y-session',
+                      'transaction_id': 'private-y-transaction', 'device_group': 'private-first-group'},
+            'second': {**context(),
+                       'request_id': 'private-a-second', 'session_id': 'private-a-session',
+                       'transaction_id': 'private-a-transaction', 'device_group': 'private-second-group'},
+        }
+        prior, ticks, numbers = {}, {}, {}
+
+        def append(which, kind, data, **event_fields):
+            numbers[which] = numbers.get(which, 0) + 1
+            ticks[which] = ticks.get(which, 0) + 1
+            event = f.event(kind, data, event_id=f'private-{which}-{numbers[which]}',
+                            measurement_id=f'private-measurement-{which}',
+                            cause=prior.get(which), clock_id=f'private-clock-{which}',
+                            monotonic_ns=ticks[which] * 1_000_000_000, **event_fields)
+            receipt = f.j.append(event)
+            prior[which] = receipt
+            return receipt
+
+        def begin(which):
+            append(which, 'before', contexts[which])
+            append(which, 'decision', decision('measure_once'))
+            append(which, 'authority', {'status': 'granted', 'proof': h('grant')})
+            append(which, 'lease', {'lease_id': f'private-lease-{which}',
+                                    'target_id': f'private-target-{which}',
+                                    'boot_id': f'private-boot-{which}', 'fence': 1,
+                                    'proof': h('lease')})
+            append(which, 'snapshot', {'entry': h('entry'), 'armed': h('armed')})
+            append(which, 'action', {'job_id': f'private-job-{which}', 'binding': h('binding'),
+                                     'resolved': contexts[which]['requested']})
+
+        def finish(which, occupied, peak, count):
+            result = f.result(occupied_ns=occupied, peak_bytes=peak)
+            result['result']['observed'] = contexts[which]['requested']
+            append(which, 'after', result)
+            append(which, 'restoration', {'status': 'match', 'readback': h('entry'),
+                                          'proof': h('restore')})
+            grade_receipt = append(which, 'grade', grade(verified_positive=count))
+            confirmation = append(which, 'confirmation', {
+                'grade': grade_receipt, 'status': 'confirmed', 'long_run': h('long_run'),
+                'proof': h('confirm')})
+            append(which, 'next_decision', decision('retain'))
+            return confirmation
+
+        begin('open')
+        begin('first')
+        begin('second')
+        # Completion and confirmation order differs from the order of first intent.
+        second_confirmation = finish('second', 2_000_000_000, 900, 11)
+        first_confirmation = finish('first', 5_000_000_000, 400, 5)
+
+        reopened = Journal(f.base, 'live')
+        tip = reopened.verify()
+        base_review = f.review()
+        self.assertEqual([row['ordinal'] for row in json.loads(reopened.project())['history']],
+                         [1, 2, 3])
+        expected = [(1, 'open', 'dispatched', None, None, None, None),
+                    (2, 'first', 'closed', 5_000_000_000, 400, 5, [60, 1]),
+                    (3, 'second', 'closed', 2_000_000_000, 900, 11, [330, 1])]
+        for ordinal, which, stage, occupied, peak, count, rate in expected:
+            review = replace(base_review, confirmations=frozenset())
+            row = json.loads(reopened.project(review))['history'][ordinal - 1]
+            self.assertEqual((row['ordinal'], row['stage'], row['occupied_ns'],
+                              row['peak_bytes'], row['verified_positive'],
+                              row['vu_per_min_ratio']),
+                             (ordinal, stage, occupied, peak, count, rate))
+
+        for receipt, ordinal in ((first_confirmation, 2), (second_confirmation, 3)):
+            review = replace(base_review, confirmations=frozenset([receipt]))
+            projection_bytes = reopened.project(review)
+            projection = json.loads(projection_bytes)
+            self.assertEqual(projection['confirmed_frontier'], [ordinal])
+            self.assertTrue(projection['history'][ordinal - 1]['eligible'])
+            self.assertFalse(projection['history'][4 - ordinal]['eligible'])
+            self.assertNotIn(b'private-', projection_bytes)
+            self.assertNotIn(b'private-', reopened.project(review))
+            self.assertEqual(reopened.verify(), tip)
+
+        self.assertNotIn(b'private-', reopened.project(base_review))
+        self.assertEqual(reopened.verify(), tip)
+
     def _boundary_history(self, f, variant, boundary):
         """Build one valid attempt stopped at a public lifecycle boundary."""
         private = lambda field: f.j.put_raw(f'private-{field}-{variant}'.encode())

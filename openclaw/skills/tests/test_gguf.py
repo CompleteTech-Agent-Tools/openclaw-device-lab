@@ -2,6 +2,7 @@ from array import array
 import copy
 import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import sys
@@ -384,6 +385,91 @@ class GGUFTests(unittest.TestCase):
         os.unlink(self.path)
         with self.assertRaisesRegex(gguf.GGUFError, '^invalid_artifact$'):
             self.measure()
+
+    def test_measure_binds_cases_config_variant_and_split_before_callbacks(self):
+        self.manifest['cases']['baseline'] = [
+            {'prompt': 'a first', 'expected_token': 1},
+            {'prompt': 'a later', 'expected_token': 2},
+        ]
+        alternate_path = os.path.join(self.temp.name, 'alternate.gguf')
+        with open(alternate_path, 'wb') as artifact:
+            artifact.write(b'alternate artifact')
+        alternate_variant = {
+            'id': 'q8', 'path': alternate_path, 'file_type': 3,
+            'sha256': hashlib.sha256(b'alternate artifact').hexdigest(),
+        }
+        self.manifest['model']['variants'].append(alternate_variant)
+        input_config = dict(self.manifest['base'])
+        expected_data = [[[0, 1], 1], [[0, 3], 2]]
+        expected_digest = hashlib.sha256(
+            json.dumps(expected_data, separators=(',', ':')).encode('ascii')
+        ).hexdigest()
+
+        def mutate_constructor(model):
+            # The constructor runs after measure entry. These changes must not
+            # redirect the chosen variant or change the selected split length.
+            input_config['variant'] = 'q8'
+            self.manifest['cases']['baseline'].append(
+                {'prompt': 'a appended', 'expected_token': 2})
+
+        def mutate_tokenizer(model, prompt):
+            if prompt == b'a first':
+                # Flip a wrong expected answer into the winning token and
+                # replace a prompt that has not yet been tokenized.
+                self.manifest['cases']['baseline'][0]['expected_token'] = 2
+                self.manifest['cases']['baseline'][1]['prompt'] = 'dev replaced'
+
+        def mutate_evaluation(model, count):
+            if count == 1:
+                self.manifest['cases']['baseline'][1]['prompt'] = 'a eval replacement'
+
+        FakeLlama.mutation = staticmethod(mutate_constructor)
+        FakeLlama.phase_mutations = {
+            'tokenize': mutate_tokenizer, 'eval': mutate_evaluation}
+
+        def tokenize_with_hook(model, raw, **kw):
+            hook = type(model).phase_mutations.get('tokenize')
+            if hook:
+                hook(model, raw)
+            return {
+                b'a first': [0, 1],
+                b'a later': [0, 3],
+                b'dev replaced': [0, 2],
+                b'a appended': [0, 2],
+                b'dev prompt': [0, 2],
+                b'confirm prompt': [1, 3],
+            }[raw]
+
+        with mock.patch.object(FakeLlama, 'tokenize', autospec=True,
+                               side_effect=tokenize_with_hook):
+            result = gguf.measure(self.manifest, input_config, 'baseline', 42)
+
+        self.assertEqual(result['correct'], 1)
+        self.assertEqual(result['total'], 2)
+        self.assertEqual(result['case_digest'], expected_digest)
+        self.assertEqual(result['effective']['variant'], 'q4')
+        self.assertEqual(result['details']['model_sha256'],
+                         self.manifest['model']['variants'][0]['sha256'])
+        self.assertEqual(result['details']['file_type'], 2)
+        self.assertEqual(FakeLlama.evaluated, [(0, 1), (0, 3)])
+        self.assertTrue(FakeLlama.instances[0].closed)
+        self.assertEqual(FakeLlama.instances[0].close_count, 1)
+
+    def test_mutating_callback_failure_closes_model_once(self):
+        def mutate_then_fail(model, prompt):
+            self.manifest['cases']['baseline'][0]['expected_token'] = 1
+            self.manifest['cases']['baseline'].append(
+                {'prompt': 'a appended', 'expected_token': 2})
+            raise RuntimeError('callback failed')
+
+        FakeLlama.phase_mutations = {'tokenize': mutate_then_fail}
+        with self.assertRaisesRegex(gguf.GGUFError, '^inference_failed$'):
+            self.measure()
+
+        self.assertEqual(FakeLlama.evaluated, [])
+        self.assertEqual(len(FakeLlama.instances), 1)
+        self.assertTrue(FakeLlama.instances[0].closed)
+        self.assertEqual(FakeLlama.instances[0].close_count, 1)
 
     def test_stable_artifact_identity_control(self):
         result = self.measure()

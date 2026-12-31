@@ -1,5 +1,6 @@
 """Index operations run only against disposable new repositories."""
 import copy
+import contextlib
 import io
 import os
 import shlex
@@ -904,6 +905,98 @@ class Content(unittest.TestCase):
         for bad in (b'', b'update', b'fix: ', b'feat: title\nbody', b'feat: ' + b'x' * 80):
             with self.assertRaises(Hold):
                 message(bad)
+
+
+class MessageCommands(unittest.TestCase):
+    """Run the same synthetic messages through both public message gates."""
+
+    def setUp(self):
+        scratch = Path(os.environ['LAB_SCRATCH'])
+        self.root = Path(tempfile.mkdtemp(dir=scratch, prefix='message-repo-'))
+        self.private = Path(tempfile.mkdtemp(dir=scratch, prefix='message-private-'))
+        self.addCleanup(shutil.rmtree, self.root)
+        self.addCleanup(shutil.rmtree, self.private)
+        self.repo = Repo(self.root)
+        url = 'https://github.com/synthetic-example/message-fixture.git'
+        self.repo.git('init', '-b', 'main', '--template=')
+        self.repo.git('remote', 'add', 'origin', url)
+        self.repo.git('config', 'commit.gpgsign', 'true')
+        self.doc = self.root / 'README.md'
+        self.doc.write_bytes(b'synthetic message fixture\n')
+        self.doc.chmod(0o644)
+        self.intent = dict(recorded='2000-01-01T00:00:00Z', parent=None,
+                           paths=['README.md'], recheck=dict(destination=dict(clone_url=url)))
+        self.intent_pin = save(self.private / 'intent.json', self.intent)
+        self.manifest = self.repo.snapshot(self.intent, self.intent_pin)
+        self.manifest_pin = save(self.private / 'manifest.json', self.manifest)
+        self.repo.git('add', '--', 'README.md')
+
+    def run_command(self, operation, path):
+        args = ['control.py', operation]
+        if operation == 'message':
+            args.append(str(path))
+        else:
+            args.extend(['--intent', str(self.private / 'intent.json'),
+                         '--intent-pin', self.intent_pin,
+                         '--manifest', str(self.private / 'manifest.json'),
+                         '--manifest-pin', self.manifest_pin,
+                         '--message-file', str(path)])
+        stdout, stderr = io.StringIO(), io.StringIO()
+        status = 0
+        with patch.object(sys, 'argv', args), patch.object(control, 'Repo', return_value=self.repo), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                control.cli(lambda: control.main(root=self.root))
+            except SystemExit as error:
+                status = error.code if type(error.code) is int else 1
+                if error.code:
+                    print(error.code, file=stderr)
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def index_state(self):
+        return (self.repo.git('ls-files', '--stage', '-z'),
+                self.repo.git('for-each-ref', '--format=%(refname) %(objectname) %(symref)'))
+
+    def test_message_and_index_commands_share_validation_and_preserve_repo_state(self):
+        # Assemble the forbidden marker at runtime so it is not itself a source
+        # literal that resembles the marker the scanner must reject.
+        forbidden_body = b'private body ' + b'api' + b'_key=' + b'X' * 32
+        exact_limit = b'feat: limit\n\n' + b'x' * ((512 << 10) - len(b'feat: limit\n\n'))
+        cases = (
+            ('subject at 72 characters', b'feat: ' + b'x' * 66, True, None),
+            ('subject over 72 characters', b'feat: ' + b'x' * 67, False, None),
+            ('scope and bang syntax', b'feat(core/api)!: break interface\n\nBody.\n', True, None),
+            ('scope capitalization', b'feat(Core): invalid scope', False, None),
+            ('missing blank separator', b'fix: title\nbody text', False, None),
+            ('multiline body', b'docs(readme): update guide\n\nFirst line.\nSecond line.\n', True, None),
+            ('malformed UTF-8', b'fix: invalid bytes\n\n' + bytes((0xff,)), False, None),
+            ('NUL byte', b'fix: nul\n\nprivate\0body', False, None),
+            ('runtime disallowed body marker', b'fix: reject marker\n\n' + forbidden_body, False,
+             forbidden_body.decode('ascii')),
+            ('source byte limit exact fit', exact_limit, True, None),
+            ('source byte limit plus one', exact_limit + b'x', False, None),
+        )
+        baseline = self.index_state()
+        for label, raw, accepted, private_text in cases:
+            with self.subTest(case=label):
+                message_file = self.private / 'message.txt'
+                message_file.write_bytes(raw)
+                for operation in ('message', 'index'):
+                    status, stdout, stderr = self.run_command(operation, message_file)
+                    if accepted:
+                        expected = ({'message': 'valid'} if operation == 'message' else
+                                    {'paths': 1, 'operation': 'index'})
+                        self.assertEqual(status, 0)
+                        self.assertEqual(decode(stdout.encode()), expected)
+                        self.assertEqual(stderr, '')
+                    else:
+                        self.assertNotEqual(status, 0)
+                        self.assertTrue(stderr.startswith('HOLD:'), stderr)
+                        if private_text is not None:
+                            self.assertNotIn(private_text, stdout + stderr)
+                        if label == 'malformed UTF-8':
+                            self.assertEqual(stderr, 'HOLD: invalid input, storage or tool failure\n')
+                    self.assertEqual(self.index_state(), baseline)
 
 
 class PrivateFiles(unittest.TestCase):
