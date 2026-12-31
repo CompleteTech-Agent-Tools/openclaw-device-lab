@@ -15,6 +15,7 @@ NATIVE = ('sessionId session_key runId model effort start end requestCount histo
           'response_sha256 terminalStop client_sha256 finalLFomitted costType')
 RESULT = 'native reportedUSD tools'
 ZERO = '0' * 64
+BOUND_DECISION_FORMAT = 'bound-decision-v1'
 SCHEMA = '''
 CREATE TABLE events(seq INTEGER PRIMARY KEY, op TEXT NOT NULL, ref INTEGER NOT NULL,
  body TEXT NOT NULL, previous TEXT NOT NULL, hash TEXT NOT NULL UNIQUE) STRICT;
@@ -37,6 +38,10 @@ def complete(rec):
 
 
 def kind(rec, records):
+    # Imported legacy reservations may omit kind. Cache the validated
+    # reservation-time inference on replay so a later verdict cannot change it.
+    if '_reserved_kind' in rec:
+        return rec['_reserved_kind']
     if 'kind' in rec:
         return rec['kind']
     if rec['actor'] == 'reviewer':
@@ -96,16 +101,27 @@ def result(rec, body, seen):
     rec.update(body)
 
 
-def decision(rec, v, records):
-    fields(v, 'target digest review reviewDigest verdict appliesTo operatorChecks time')
-    require(kind(rec, records) == 'review' and complete(rec) and 'verdict' not in rec)
-    target = records[rec['parentOC']]
+def root_plan(target, records):
     root = target
     while kind(root, records) == 'correction':
         root = records[records[root['parentOC']]['parentOC']]
+    return root['plan']
+
+
+def decision(rec, v, records):
+    require(kind(rec, records) == 'review' and complete(rec) and 'verdict' not in rec)
+    target = records[rec['parentOC']]
+    # Even unwrapped decisions must agree with the index and first-write gate.
+    plan = root_plan(target, records)
+    if type(v) is dict and 'format' in v:
+        require(v['format'] == BOUND_DECISION_FORMAT, 'unsupported decision event format')
+        fields(v, 'format decision boundPlan')
+        require(v['boundPlan'] == plan, 'decision binding mismatch')
+        v = v['decision']
+    fields(v, 'target digest review reviewDigest verdict appliesTo operatorChecks time')
     require(v['review'] == rec['id'] and v['target'] == target['id'] and
             v['digest'] == target['native']['response_sha256'] and
-            v['reviewDigest'] == rec['native']['response_sha256'] and v['appliesTo'] == root['plan'],
+            v['reviewDigest'] == rec['native']['response_sha256'] and v['appliesTo'] == plan,
             'review not bound to exact response')
     require(v['verdict'] in ('ACCEPT', 'CHANGES REQUIRED', 'REJECT', 'HOLD') and
             text(v['operatorChecks']) and utc(rec['native']['end']) <= utc(v['time']) <= now())
@@ -142,7 +158,9 @@ class Journal:
             reservation(value, self.records)
             require(value['privateReference'] not in self.refs, 'duplicate private reference')
             self.refs.add(value['privateReference'])
-            self.records[number(ref)] = dict(value)
+            record = dict(value)
+            record['_reserved_kind'] = kind(record, self.records)
+            self.records[number(ref)] = record
         elif op == 'seal':
             require(self.imported is None and ref == len(self.records) and value == {})
             self.imported = self.projection()
@@ -171,7 +189,8 @@ class Journal:
 
     def projection(self):
         require(self.meta and self.records and self.meta['current'] == number(len(self.records)))
-        rows = [dict(r) for r in self.records.values()]
+        rows = [{k: v for k, v in r.items() if k != '_reserved_kind'}
+                for r in self.records.values()]
         for rec in rows:
             if 'native' not in rec:
                 rec['status'] = 'reserved'
@@ -206,7 +225,13 @@ class Journal:
             fields(payload, 'id value')
             require(payload['id'] in self.records, 'unknown reservation')
             i = int(payload['id'][3:])
-            self.apply(op, i, payload['value'])
+            value = payload['value']
+            if op == 'decision':
+                rec = self.records[payload['id']]
+                require(kind(rec, self.records) == 'review' and rec['parentOC'] in self.records)
+                value = {'format': BOUND_DECISION_FORMAT, 'decision': value,
+                         'boundPlan': root_plan(self.records[rec['parentOC']], self.records)}
+            self.apply(op, i, value)
         return number(i)
 
     def index(self):

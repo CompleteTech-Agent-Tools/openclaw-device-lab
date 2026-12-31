@@ -354,6 +354,133 @@ class GGUFTests(unittest.TestCase):
         self.assertEqual(len(FakeLlama.instances), 1)
         self.assertTrue(FakeLlama.instances[0].closed)
 
+    def test_unreadable_initial_vocabulary_is_sanitized(self):
+        with mock.patch.object(FakeLlama, 'n_vocab', side_effect=RuntimeError('private detail')):
+            with self.assertRaisesRegex(gguf.GGUFError, '^invalid_vocabulary$'):
+                self.measure()
+        self.assertEqual(FakeLlama.evaluated, [])
+        self.assertEqual(FakeLlama.instances[0].close_count, 1)
+
+    def test_vocabulary_change_during_unselected_tokenization_is_rejected(self):
+        FakeLlama.instances = []
+        FakeLlama.evaluated = []
+
+        def change_on_dev(model, prompt):
+            if prompt.startswith(b'dev '):
+                model.n_vocab = lambda: 5
+
+        FakeLlama.phase_mutations = {'tokenize': change_on_dev}
+        with self.assertRaisesRegex(gguf.GGUFError, '^invalid_vocabulary$'):
+            self.measure(split='baseline')
+        self.assertEqual(FakeLlama.evaluated, [])
+        self.assertEqual(len(FakeLlama.instances), 1)
+        self.assertEqual(FakeLlama.instances[0].close_count, 1)
+
+    def test_vocabulary_change_at_reset_is_rejected_before_evaluation(self):
+        FakeLlama.instances = []
+        FakeLlama.evaluated = []
+        FakeLlama.phase_mutations = {
+            'reset': lambda model: setattr(model, 'n_vocab', lambda: 5)}
+        with self.assertRaisesRegex(gguf.GGUFError, '^invalid_vocabulary$'):
+            self.measure()
+        self.assertEqual(FakeLlama.evaluated, [])
+        self.assertEqual(len(FakeLlama.instances), 1)
+        self.assertEqual(FakeLlama.instances[0].close_count, 1)
+
+    def test_vocabulary_change_between_cases_stops_before_next_evaluation(self):
+        self.manifest['cases']['baseline'].append(
+            {'prompt': 'a second prompt', 'expected_token': 3})
+        FakeLlama.instances = []
+        FakeLlama.evaluated = []
+
+        def change_after_first_eval(model, count):
+            if count == 1:
+                model.n_vocab = lambda: 5
+
+        FakeLlama.phase_mutations = {'eval': change_after_first_eval}
+        with mock.patch.object(FakeLlama, 'tokenize', autospec=True,
+                               side_effect=lambda model, raw, **kw:
+                               ([0, 0] if raw == b'a second prompt' else
+                                [0, 2] if raw.startswith(b'dev') else
+                                [0, 3] if raw.startswith(b'confirm') else [0, 1])):
+            with self.assertRaisesRegex(gguf.GGUFError, '^invalid_vocabulary$'):
+                self.measure()
+        self.assertEqual(FakeLlama.evaluated, [(0, 1)])
+        self.assertEqual(len(FakeLlama.instances), 1)
+        self.assertEqual(FakeLlama.instances[0].close_count, 1)
+
+    def test_vocabulary_change_on_last_evaluation_returns_no_partial_score(self):
+        FakeLlama.instances = []
+        FakeLlama.evaluated = []
+
+        def change_after_last_eval(model, count):
+            model.n_vocab = lambda: 5
+
+        FakeLlama.phase_mutations = {'eval': change_after_last_eval}
+        with self.assertRaisesRegex(gguf.GGUFError, '^invalid_vocabulary$') as raised:
+            self.measure()
+        self.assertEqual(str(raised.exception), 'invalid_vocabulary')
+        self.assertEqual(FakeLlama.evaluated, [(0, 1)])
+        self.assertEqual(len(FakeLlama.instances), 1)
+        self.assertEqual(FakeLlama.instances[0].close_count, 1)
+
+    def test_vocabulary_change_during_option_readback_stops_before_eval_or_scores(self):
+        def install_mutating_n_ctx(model, *args):
+            def change_vocabulary_during_readback():
+                model.n_vocab = lambda: 5
+                return model.context_params.n_ctx
+
+            model.n_ctx = change_vocabulary_during_readback
+            model.scores = mock.MagicMock()
+
+        for phase, evaluated in (('reset', []), ('eval', [(0, 1)])):
+            with self.subTest(phase=phase):
+                FakeLlama.evaluated = []
+                FakeLlama.phase_mutations = {phase: install_mutating_n_ctx}
+                with self.assertRaisesRegex(gguf.GGUFError, '^invalid_vocabulary$'):
+                    self.measure()
+                self.assertEqual(FakeLlama.evaluated, evaluated)
+                model = FakeLlama.instances[-1]
+                model.scores.__len__.assert_not_called()
+                self.assertEqual(model.close_count, 1)
+
+    def test_vocabulary_change_during_score_row_lookup_is_rejected(self):
+        def install_rows(model, count):
+            class Rows(list):
+                def __getitem__(self, index):
+                    model.n_vocab = lambda: 5
+                    return super().__getitem__(index) + extra_scores
+
+            model.scores = Rows(model.scores)
+
+        FakeLlama.phase_mutations = {'eval': install_rows}
+        for extra_scores in ([], [0]):
+            with self.subTest(row_width=4 + len(extra_scores)):
+                with self.assertRaisesRegex(gguf.GGUFError, '^invalid_vocabulary$'):
+                    self.measure()
+                self.assertEqual(FakeLlama.instances[-1].close_count, 1)
+
+    def test_vocabulary_unreadable_on_last_score_stops_before_next_reset(self):
+        cases = self.manifest['cases']
+        cases['baseline'].extend(cases.pop('confirm-1'))
+        reset = mock.Mock()
+
+        def install_row(model, count):
+            class Row(list):
+                def __getitem__(self, index):
+                    if index == len(self) - 1:
+                        model.n_vocab = mock.Mock(side_effect=RuntimeError('private detail'))
+                    return super().__getitem__(index)
+
+            model.scores[1] = Row(model.scores[1])
+
+        FakeLlama.phase_mutations = {'reset': reset, 'eval': install_row}
+        with self.assertRaisesRegex(gguf.GGUFError, '^invalid_vocabulary$'):
+            self.measure()
+        reset.assert_called_once()
+        self.assertEqual(FakeLlama.evaluated, [(0, 1)])
+        self.assertEqual(FakeLlama.instances[0].close_count, 1)
+
     def test_zero_and_last_valid_effective_tokens_can_win(self):
         for expected in (0, 3):
             with self.subTest(expected=expected):

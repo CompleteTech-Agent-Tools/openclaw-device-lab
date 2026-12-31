@@ -31,6 +31,23 @@ ledger verify --head "$HEAD_PIN" --input "$H/register.json" --pin "$REGISTER_PIN
 # ledger index --head "$HEAD_PIN" --out "$NEW_PENDING_FILE"
 ```
 
+**Upgrade check.** Before using an existing journal, run `ledger verify` above
+with its independently saved head and original register pin. Replay fixes each
+legacy writer's kind when it reaches the reservation. A later `CHANGES REQUIRED`
+verdict cannot turn that reservation into a correction. The index, first-write
+check and all decisions, including old unwrapped decisions, use that same kind.
+If an old decision's `appliesTo` depended on reclassification, replay now
+holds before any index or gate result. Preserve the journal and checkpoints
+and reconcile with the independent register. Do not edit events or reimport.
+
+Newly appended decision events change journal encoding by using the
+`bound-decision-v1` envelope. Replay checks
+the stored `boundPlan` and the verdict's `appliesTo` against the root plan.
+The hash algorithm is unchanged, but the checkpoint calculation includes the
+new event bytes, so the resulting checkpoint hash differs. Existing events and
+the imported projection stay unchanged. Once a journal contains this format,
+rolling back to an older ledger without format support will fail replay.
+
 Keep each returned head independently, including after import. A write takes a
 SQLite `BEGIN IMMEDIATE` lock, replays the linked events, checks the expected
 head and commits once with full synchronization. A losing writer stops. Recheck
@@ -111,8 +128,8 @@ retain their original sensitive-path exclusions. They cannot certify a
 published checkout or grant permission to publish.
 
 Never rerun bootstrap, import history again or initialize another repository.
-The ledger, event encoding, replay, external head and single-writer discipline
-are unchanged. For **every** acceptance the operator independently checks the
+The external head and single-writer discipline are unchanged.
+For **every** acceptance the operator independently checks the
 reviewer's actual model family against the author's, including provider aliases;
 different strings do not establish independence. No physical/device authority
 is available. Author acceptance and separate release-control review are both

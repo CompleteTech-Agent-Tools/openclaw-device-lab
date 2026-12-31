@@ -481,6 +481,47 @@ class HistoricalIdentity(unittest.TestCase):
 
 
 class HistoricalOpenReservation(unittest.TestCase):
+    def test_bootstrap_uses_journal_reservation_kind_for_legacy_ancestry(self):
+        from ledger import number
+
+        def row(i, plan, parent, actor, model, minute, *, kind=None, verdict=None):
+            value = dict(id=number(i), plan=plan, parentOC=parent, actor=actor,
+                         model=model, effort='fixture', utc=f'2001-01-01T00:{minute:02d}:00Z',
+                         base_revision=None, scope='bootstrap', paths=[], remainingUSD=1,
+                         concurrency=1,
+                         native={'terminalStop': 'stop', 'end': f'2001-01-01T00:{minute:02d}:00Z'})
+            if kind:
+                value['kind'] = kind
+            if verdict:
+                value['verdict'] = verdict
+            return value
+
+        rejected = dict(verdict='CHANGES REQUIRED', appliesTo='Z90', time='2001-01-01T00:03:00Z')
+        accepted = dict(verdict='ACCEPT', appliesTo='identity', target=number(3),
+                        time='2001-01-01T00:07:00Z')
+        records = [
+            row(1, 'Z90', None, 'writer', 'synthetic', 1),
+            row(2, 'Z91', number(1), 'reviewer', 'other', 3, verdict=rejected),
+            row(3, 'identity', number(2), 'writer', 'synthetic', 5),
+            row(4, 'Z93', number(3), 'reviewer', 'other', 7, verdict=accepted),
+            row(5, 'Z92', None, 'writer', 'synthetic', 9, kind='turn'),
+        ]
+        records[-1]['status'] = 'reserved'
+        data = dict(records=records, current=number(5), prerequisites={'identity': accepted})
+        intent = dict(oc=number(5), plan='Z92', parent=None, model='synthetic', recorded='2001-01-01T00:10:00Z')
+        routes = type('RoutesFixture', (), {
+            'graph': {'Z90': [], 'Z91': [], 'identity': [], 'Z92': ['identity'], 'Z93': []},
+            'conditions': {'identity': {}}, 'roles': {'identity': 'identity'}})()
+
+        kinds = {number(1): 'turn', number(2): 'review', number(3): 'turn',
+                 number(4): 'review', number(5): 'turn'}
+        original = encode(data)
+        with self.assertRaises(Hold):
+            evidence.bootstrap(routes, data, intent, kinds | {number(3): 'correction'})
+        self.assertEqual(encode(data), original)
+        self.assertEqual(evidence.bootstrap(routes, data, intent, kinds), 1)
+        self.assertEqual(encode(data), original)
+
     def test_first_write_requires_current_ledger_slot_to_remain_open(self):
         from ledger import journal, number
 
@@ -546,11 +587,17 @@ class HistoricalOpenReservation(unittest.TestCase):
                 '--handoff', str(root), '--intent', str(root / 'intent.json'), '--pin', sha(b'intent'),
                 '--bindings', 'checks.json', '--bindings-pin', sha(b'checks')]
 
+        real_bootstrap = evidence.bootstrap
+
         def run(head, database=db):
             argv[argv.index('--head') + 1] = head
+            def bootstrap_fixture(_routes, register, _intent, kinds):
+                self.assertEqual(kinds, {number(1): 'turn', number(2): 'review', number(3): 'turn'})
+                return real_bootstrap(_routes, register, _intent, kinds)
             argv[argv.index('--db') + 1] = str(database)
             with patch.object(sys, 'argv', argv), \
                     patch.object(evidence, 'load', side_effect=loaded), \
+                    patch.object(evidence, 'bootstrap', side_effect=bootstrap_fixture), \
                     patch.object(evidence, 'Routes', return_value=type('RoutesFixture', (), {
                         'roles': {'identity': 'Z90'}, 'graph': {'Z90': [], 'Z91': ['Z90']},
                         'conditions': {'Z90': 'identity'}})()), \
@@ -808,9 +855,18 @@ class HistoricalBootstrap(unittest.TestCase):
                   'recorded': '2001-01-01T00:08:00Z'}
         return routes, data, intent
 
+    def reservation_kinds(self, data):
+        from ledger import kind
+
+        kinds, records = {}, {}
+        for row in data['records']:
+            kinds[row['id']] = kind(row, records)
+            records[row['id']] = row
+        return kinds
+
     def test_actual_bootstrap_counts_exact_closure_and_accepts_ordering_equality(self):
         routes, data, intent = self.fixture()
-        self.assertEqual(evidence.bootstrap(routes, data, intent), 2)
+        self.assertEqual(evidence.bootstrap(routes, data, intent, self.reservation_kinds(data)), 2)
 
     def test_parentless_intent_must_match_current_reservation_parent(self):
         # Both parents are completed ledger records. The historical intent
@@ -821,7 +877,7 @@ class HistoricalBootstrap(unittest.TestCase):
             turn = data['records'][-1]
             turn['parentOC'] = data['records'][parent_index]['id']
             with self.subTest(parent=turn['parentOC']), self.assertRaises(Hold):
-                evidence.bootstrap(routes, data, intent)
+                evidence.bootstrap(routes, data, intent, self.reservation_kinds(data))
 
     def test_rejects_non_null_intent_and_matching_reservation_parent(self):
         routes, data, intent = self.fixture()
@@ -829,13 +885,14 @@ class HistoricalBootstrap(unittest.TestCase):
         data['records'][-1]['parentOC'] = parent
         intent['parent'] = parent
         with self.assertRaises(Hold):
-            evidence.bootstrap(routes, data, intent)
+            evidence.bootstrap(routes, data, intent, self.reservation_kinds(data))
 
     def test_rejects_absent_current_reservation_parent(self):
         routes, data, intent = self.fixture()
+        kinds = self.reservation_kinds(data)
         del data['records'][-1]['parentOC']
         with self.assertRaises(Hold):
-            evidence.bootstrap(routes, data, intent)
+            evidence.bootstrap(routes, data, intent, kinds)
 
     def test_rejects_missing_or_additional_prerequisite(self):
         for edit in ('missing', 'additional'):
@@ -845,13 +902,13 @@ class HistoricalBootstrap(unittest.TestCase):
             else:
                 data['prerequisites']['extra'] = data['prerequisites']['work']
             with self.subTest(edit=edit), self.assertRaises(Hold):
-                evidence.bootstrap(routes, data, intent)
+                evidence.bootstrap(routes, data, intent, self.reservation_kinds(data))
 
     def test_rejects_parent_acceptance_after_dependent_work(self):
         routes, data, intent = self.fixture()
         data['prerequisites']['work']['time'] = '2001-01-01T00:04:00Z'
         with self.assertRaises(Hold):
-            evidence.bootstrap(routes, data, intent)
+            evidence.bootstrap(routes, data, intent, self.reservation_kinds(data))
 
     def test_accepts_corrected_prerequisite_after_changes_required(self):
         routes, data, intent = self.fixture()
@@ -891,7 +948,7 @@ class HistoricalBootstrap(unittest.TestCase):
         data['prerequisites']['identity'] = identity_review['verdict']
         intent['oc'] = turn['id']
         intent['recorded'] = '2001-01-01T00:13:00Z'
-        self.assertEqual(evidence.bootstrap(routes, data, intent), 2)
+        self.assertEqual(evidence.bootstrap(routes, data, intent, self.reservation_kinds(data)), 2)
 
     def test_rejects_superseded_acceptance(self):
         routes, data, intent = self.fixture()
@@ -913,7 +970,7 @@ class HistoricalBootstrap(unittest.TestCase):
         intent['oc'] = turn['id']
         intent['recorded'] = '2001-01-01T00:10:00Z'
         with self.assertRaises(Hold):
-            evidence.bootstrap(routes, data, intent)
+            evidence.bootstrap(routes, data, intent, self.reservation_kinds(data))
 
     def test_rejects_delayed_earlier_review_decision_after_later_acceptance(self):
         for verdict in ('HOLD', 'REJECT', 'CHANGES REQUIRED'):
@@ -951,21 +1008,21 @@ class HistoricalBootstrap(unittest.TestCase):
             intent['oc'] = turn['id']
             intent['recorded'] = '2001-01-01T00:10:00Z'
             with self.subTest(verdict=verdict), self.assertRaises(Hold):
-                evidence.bootstrap(routes, data, intent)
+                evidence.bootstrap(routes, data, intent, self.reservation_kinds(data))
 
     def test_rejects_shared_reviewer_model(self):
         routes, data, intent = self.fixture()
         data['records'][1]['model'] = 'writer-model'
         data['records'][3]['model'] = 'writer-model'
         with self.assertRaises(Hold):
-            evidence.bootstrap(routes, data, intent)
+            evidence.bootstrap(routes, data, intent, self.reservation_kinds(data))
 
     def test_rejects_overlapping_native_work(self):
         routes, data, intent = self.fixture()
         data['records'][1]['native']['end'] = '2001-01-01T00:04:00Z'
         data['records'][2]['utc'] = '2001-01-01T00:03:30Z'
         with self.assertRaises(Hold):
-            evidence.bootstrap(routes, data, intent)
+            evidence.bootstrap(routes, data, intent, self.reservation_kinds(data))
 
 
 
