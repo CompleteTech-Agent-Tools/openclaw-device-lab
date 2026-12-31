@@ -226,6 +226,67 @@ Use one row per source, build input, model, and tokenizer. Replace every example
 | Prompt template | `<template-revision-or-none>` | `<template-digest-or-record>` |
 | Built artifacts | `<artifact-identifiers>` | `<artifact-byte-digests>` |
 
+### Worked model bundle comparison
+
+This small synthetic example checks the model, tokenizer, quantization, and
+chat template as one intended bundle. The byte strings and revision labels
+below are invented fixtures. Their SHA-256 values are fixed so an operator can
+check the comparison logic without obtaining or using artifacts. In a real
+record, keep each intended revision and digest from an independent source;
+hash the exact local bytes and compare both the revision and digest.
+
+```json
+{
+  "intended": {
+    "model": {"revision": "<synthetic-model-r1>", "sha256": "bc0cedf681bcc6cd384c7a73c917f7c91b45f705957995b970fd3d90a85d82ab"},
+    "tokenizer": {"revision": "<synthetic-tokenizer-r1>", "sha256": "5f4f38e5058138b6585fb66935829e29a3b32f59781d0a4a47b82adc1bad9343"},
+    "quantization": "<q4-synthetic>",
+    "template": {"revision": "<synthetic-template-r1>", "sha256": "5882de45e042277a18f4e62eb907d4f83a0dc835e27effcf43a24a8e82211019"}
+  },
+  "cases": {
+    "matching": {
+      "model": {"revision": "<synthetic-model-r1>", "bytes": "synthetic-model-v1", "record_sha256": "bc0cedf681bcc6cd384c7a73c917f7c91b45f705957995b970fd3d90a85d82ab"},
+      "tokenizer": {"revision": "<synthetic-tokenizer-r1>", "bytes": "synthetic-tokenizer-v1", "record_sha256": "5f4f38e5058138b6585fb66935829e29a3b32f59781d0a4a47b82adc1bad9343"},
+      "quantization": "<q4-synthetic>",
+      "template": {"revision": "<synthetic-template-r1>", "bytes": "synthetic-template-v1", "record_sha256": "5882de45e042277a18f4e62eb907d4f83a0dc835e27effcf43a24a8e82211019"},
+      "decision": "all four intended pins match; byte consistency only"
+    },
+    "different_tokenizer_revision": {
+      "model": {"revision": "<synthetic-model-r1>", "bytes": "synthetic-model-v1", "record_sha256": "bc0cedf681bcc6cd384c7a73c917f7c91b45f705957995b970fd3d90a85d82ab"},
+      "tokenizer": {"revision": "<synthetic-tokenizer-r2>", "bytes": "synthetic-tokenizer-v2", "record_sha256": "3fcb66779f2c22775fb2e0cbf2f7c223cf23e44341e8d6e345220d379ebc987b"},
+      "quantization": "<q4-synthetic>",
+      "template": {"revision": "<synthetic-template-r1>", "bytes": "synthetic-template-v1", "record_sha256": "5882de45e042277a18f4e62eb907d4f83a0dc835e27effcf43a24a8e82211019"},
+      "decision": "stop: tokenizer revision differs even though its bytes match its own record"
+    },
+    "quantization_disagreement": {
+      "model": {"revision": "<synthetic-model-r1>", "bytes": "synthetic-model-v1", "record_sha256": "bc0cedf681bcc6cd384c7a73c917f7c91b45f705957995b970fd3d90a85d82ab"},
+      "tokenizer": {"revision": "<synthetic-tokenizer-r1>", "bytes": "synthetic-tokenizer-v1", "record_sha256": "5f4f38e5058138b6585fb66935829e29a3b32f59781d0a4a47b82adc1bad9343"},
+      "quantization": "<q5-synthetic>",
+      "template": {"revision": "<synthetic-template-r1>", "bytes": "synthetic-template-v1", "record_sha256": "5882de45e042277a18f4e62eb907d4f83a0dc835e27effcf43a24a8e82211019"},
+      "decision": "stop: quantization differs from intended quantization"
+    },
+    "missing_template_pin": {
+      "model": {"revision": "<synthetic-model-r1>", "bytes": "synthetic-model-v1", "record_sha256": "bc0cedf681bcc6cd384c7a73c917f7c91b45f705957995b970fd3d90a85d82ab"},
+      "tokenizer": {"revision": "<synthetic-tokenizer-r1>", "bytes": "synthetic-tokenizer-v1", "record_sha256": "5f4f38e5058138b6585fb66935829e29a3b32f59781d0a4a47b82adc1bad9343"},
+      "quantization": "<q4-synthetic>",
+      "template": null,
+      "decision": "stop: template pin is missing; no revision or digest to compare"
+    }
+  }
+}
+```
+
+Recompute each `record_sha256` from the UTF-8 bytes represented by its
+`bytes` string, then compare it with the intended digest as well as checking
+the revision label and quantization. In the tokenizer mismatch case, the
+observed bytes agree with that artifact's own record, but the artifact still
+does not match the intended tokenizer pin. The quantization case stops on the
+label comparison; the missing-template case holds because there is no pin to
+establish a match. Even when all four comparisons match, this only establishes
+consistency with the recorded bytes and labels, not authorship. It does not
+prove that the components are compatible, that Strata supports them, or that the
+template has the intended behavior.
+
 ### Worked offline build record
 
 Carry the selected build path through to the exact binary under review. Use

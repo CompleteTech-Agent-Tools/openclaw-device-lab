@@ -459,6 +459,76 @@ class MetricTests(unittest.TestCase):
         with self.assertRaises(Invalid):
             canonical(report | {field: [-(2**80), 1]})
 
+    def test_encoder_rejects_impossible_failure_counter_relationships(self):
+        from copy import deepcopy
+        from measurement import canonical
+        from .metrics import encode_report
+        from .oracles import LANES
+
+        # This lane has one incorrect, expired case with two false actions and
+        # a state mismatch. Those causes may overlap on the same case.
+        failed = Row('mock', 'base', True,
+                     Check(False, False, 2, 'mismatch'),
+                     clock(ns=DEADLINE_NS, visible=10), 2)
+        lane = summarize([failed])
+        report = comparison('development', lane, lane)
+        self.assertEqual(encode_report(report), canonical(report))
+        self.assertEqual(lane['false_actions'], 2)
+        self.assertEqual(lane['false_action_cases'], 1)
+
+        # Each malformed report changes one lane counter relationship while
+        # leaving the report's ratios and remaining metadata intact.
+        invalid = (
+            ('expired_before_call', 2),  # greater than expired (one)
+            ('missing_readbacks', 1),    # overlaps the existing mismatch
+            ('expired', 2),              # exceeds the one incorrect case
+            ('false_action_cases', 2),   # exceeds the one incorrect case
+            ('state_mismatches', 2),     # exceeds the one incorrect case
+        )
+        for lane_name in LANES:
+            for field, value in invalid:
+                with self.subTest(lane=lane_name, field=field):
+                    altered = deepcopy(report)
+                    altered[lane_name][field] = value
+                    if field == 'false_action_cases':
+                        altered[lane_name]['false_action_rate'] = [value, 1]
+                    with self.assertRaises(ValueError):
+                        encode_report(altered)
+
+        # One failure can have multiple causes, and false_actions counts
+        # attempts, so the action count may exceed the false-action cases.
+        for lane_name in LANES:
+            with self.subTest(lane=lane_name, valid_overlap=True):
+                allowed = deepcopy(report)
+                allowed[lane_name]['false_actions'] = 3
+                self.assertEqual(encode_report(allowed), canonical(allowed))
+
+        clean = summarize([sample()])
+        clean_report = comparison('development', clean, clean)
+        for lane_name in LANES:
+            for field, value in (('expired', 1), ('false_action_cases', 1),
+                                 ('missing_readbacks', 1), ('state_mismatches', 1)):
+                with self.subTest(lane=lane_name, field=field, no_incorrect=True):
+                    altered = deepcopy(clean_report)
+                    altered[lane_name][field] = value
+                    if field == 'false_action_cases':
+                        altered[lane_name]['false_action_rate'] = [value, 1]
+                    with self.assertRaises(ValueError):
+                        encode_report(altered)
+            for action_count in (1, 2):
+                with self.subTest(lane=lane_name, false_actions=action_count):
+                    altered = deepcopy(clean_report)
+                    altered[lane_name]['false_actions'] = action_count
+                    with self.assertRaises(ValueError):
+                        encode_report(altered)
+
+            with self.subTest(lane=lane_name, action_case_without_action=True):
+                altered = deepcopy(clean_report)
+                altered[lane_name]['false_action_cases'] = 1
+                altered[lane_name]['false_action_rate'] = [1, 1]
+                with self.assertRaises(ValueError):
+                    encode_report(altered)
+
     def test_retry_wait_alone_does_not_identify_retried_calls(self):
         for calls in (0, 1, 2):
             span = clock(calls=calls, visible=None)
