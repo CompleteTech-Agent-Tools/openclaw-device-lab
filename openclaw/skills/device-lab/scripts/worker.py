@@ -81,7 +81,17 @@ def main():
         result = {'error': 'worker_memory_limit'}
     except Exception:
         result = {'error': 'measurement_failed'}
-    sys.stdout.buffer.write(canonical(result) + b'\n')
+    reply = canonical(result) + b'\n'
+    try:
+        offset = 0
+        while offset < len(reply):
+            written = sys.stdout.buffer.write(reply[offset:])
+            if type(written) is not int or written <= 0 or written > len(reply) - offset:
+                return 2
+            offset += written
+        sys.stdout.buffer.flush()
+    except Exception:
+        return 2
     return 0
 
 
