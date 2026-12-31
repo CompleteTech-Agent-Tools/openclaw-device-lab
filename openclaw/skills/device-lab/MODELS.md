@@ -678,16 +678,22 @@ do not put paths or live commands in this worksheet.
 ### Worked service closeout
 
 Closeout applies only to the instance admitted by the pre-prompt check. Keep
-its identity and start-time pair together in the private record. First
-establish that this exact instance is idle; a report that it is no longer
-busy is idle evidence only. Then have the authorized operator use the locally
-verified shutdown procedure and independently establish that the same
-instance has stopped. A stopped observation is separate evidence and does
-not follow from an idle observation.
+its identity and start-time pair together in the private record. The
+authorized operator first verifies that this exact instance is idle, then
+requests shutdown using the locally verified procedure. The idle check must
+match both identity and start time. Idle evidence is not stop evidence. After
+the request, independently observe whether that same pair is stopped. A
+missing observation, a still-running observation, or a stopped observation
+for another start time leaves closeout unresolved. A later confirmation for
+the intended pair can resolve a delay; it cannot make an observation about a
+different generation relevant.
 
 The examples use synthetic placeholders only. A null evidence value means
 that observation has not been established. Keep unresolved evidence private
-for operator reconciliation.
+for operator reconciliation. Until the intended instance is confirmed stopped,
+disposable prompts, outputs, logs, and scratch files must wait; preserve them
+as private evidence under local handling rules. Do not act on a replacement
+instance.
 
 ```json
 {
@@ -696,46 +702,32 @@ for operator reconciliation.
     "started_at": "<synthetic-time-a>"
   },
   "cases": {
-    "normal_completion": {
-      "workload_complete": true,
-      "idle_evidence": {
-        "identity": "<synthetic-service-a>",
-        "started_at": "<synthetic-time-a>",
-        "busy": false
-      },
-      "stopped_evidence": {
-        "identity": "<synthetic-service-a>",
-        "started_at": "<synthetic-time-a>",
-        "stopped": true
-      }
+    "missing_stop_evidence": {
+      "idle_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "busy": false},
+      "stopped_evidence": null,
+      "decision": {"idle_matches_intended": true, "stopped_matches_intended": false, "closed_out": false}
     },
-    "busy_interruption": {
-      "workload_complete": false,
-      "idle_evidence": {
-        "identity": "<synthetic-service-a>",
-        "started_at": "<synthetic-time-a>",
-        "busy": true
-      },
-      "stopped_evidence": null
+    "still_running": {
+      "idle_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "busy": false},
+      "stopped_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "stopped": false},
+      "decision": {"idle_matches_intended": true, "stopped_matches_intended": false, "closed_out": false}
     },
-    "apparent_replacement": {
-      "idle_evidence": {
-        "identity": "<synthetic-service-a>",
-        "started_at": "<synthetic-time-a>",
-        "busy": false
-      },
-      "observed_instance": {
-        "identity": "<synthetic-service-a>",
-        "started_at": "<synthetic-time-b>",
-        "busy": false
-      },
-      "stopped_evidence": null
+    "different_generation": {
+      "idle_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "busy": false},
+      "stopped_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-b>", "stopped": true},
+      "decision": {"idle_matches_intended": true, "stopped_matches_intended": false, "closed_out": false}
+    },
+    "delayed_confirmation": {
+      "idle_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "busy": false},
+      "stopped_evidence": {"identity": "<synthetic-service-a>", "started_at": "<synthetic-time-a>", "stopped": true},
+      "decision": {"idle_matches_intended": true, "stopped_matches_intended": true, "closed_out": true}
     }
   },
   "outcomes": {
-    "normal_completion": "record idle, then shutdown and verify stopped; close out only when both observations match the intended pair",
-    "busy_interruption": "hold; operator reconciles interrupted work and obtains fresh evidence; do not claim shutdown",
-    "apparent_replacement": "hold for operator reconciliation; do not act on the apparent replacement or use its idle state as evidence about the intended instance"
+    "missing_stop_evidence": "hold: stop is unconfirmed; preserve private evidence and wait before removing disposable run files",
+    "still_running": "hold: the intended instance is still running; preserve private evidence and wait before removing disposable run files",
+    "different_generation": "hold: a different generation was observed stopped; preserve private evidence and do not act on the replacement",
+    "delayed_confirmation": "close out after delayed confirmation: both observations match the intended identity and start time"
   },
   "cleanup_categories": {
     "disposable_run_files": ["<temporary-prompts>", "<run-outputs>", "<run-logs>", "<scratch-files>"],
@@ -745,19 +737,21 @@ for operator reconciliation.
 }
 ```
 
-For normal completion, finish the workload, verify the intended instance is
-idle, then shut it down and verify it is stopped. If an interrupted service
-is busy, hold for the operator to reconcile the workload; do not infer that
-shutdown succeeded or remove evidence needed to understand the interruption.
-If a later observation has a different start time, treat it as a different
-instance even when its identity label matches. Do not send work to it, shut
-it down, or count its state toward the intended instance's closeout. The
-operator must reconcile the instance change from private evidence before
-proceeding.
+After the authorized operator finishes the workload, verifies the intended
+instance is idle, and requests shutdown, verify it is stopped using both
+identity fields.
+If stop evidence is missing or says the intended instance is still running,
+hold closeout. If the stopped observation has another start time, it belongs
+to another generation even if the identity label matches; do not act on that
+instance or count its state toward closeout. A delayed stopped confirmation
+for the original identity and start time is valid evidence for that intended
+instance. An interrupted busy service still requires operator reconciliation
+and fresh evidence.
 
 After verified closeout, remove only disposable run files confirmed as
-created for this run, under local handling rules. Keep pinned source, model,
-tokenizer, and build artifacts intact; they are inputs or evidence, not run
-scratch. Preserve pre-existing operator data. When ownership or disposition
-is unclear, leave the item untouched and preserve the unresolved evidence
-privately for operator reconciliation.
+created for this run, under local handling rules. Until then, keep those
+files private and intact so unresolved closeout evidence remains available.
+Keep pinned source, model, tokenizer, and build artifacts intact; they are
+inputs or evidence, not run scratch. Preserve pre-existing operator data.
+When ownership or disposition is unclear, leave the item untouched and
+preserve the unresolved evidence privately for operator reconciliation.

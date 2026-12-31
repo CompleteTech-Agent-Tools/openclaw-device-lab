@@ -99,29 +99,64 @@ class DocumentationLinkTests(unittest.TestCase):
 
         cases = example["cases"]
         expected_cases = {
-            "normal_completion", "busy_interruption", "apparent_replacement"
+            "missing_stop_evidence", "still_running", "different_generation",
+            "delayed_confirmation",
         }
         self.assertEqual(set(cases), expected_cases)
-        for field in ("identity", "started_at"):
-            self.assertEqual(cases["normal_completion"]["idle_evidence"][field], intended[field])
-            self.assertEqual(cases["normal_completion"]["stopped_evidence"][field], intended[field])
-            self.assertEqual(cases["busy_interruption"]["idle_evidence"][field], intended[field])
+        derived_decisions = {}
+        for case_name, case in cases.items():
+            idle = case["idle_evidence"]
+            self.assertEqual(idle["identity"], intended["identity"])
+            self.assertEqual(idle["started_at"], intended["started_at"])
+            self.assertIs(type(idle["busy"]), bool)
+            stop = case["stopped_evidence"]
+            idle_matches = (
+                idle["identity"] == intended["identity"]
+                and idle["started_at"] == intended["started_at"]
+                and idle["busy"] is False
+            )
+            stop_matches = (
+                isinstance(stop, dict)
+                and stop.get("identity") == intended["identity"]
+                and stop.get("started_at") == intended["started_at"]
+                and stop.get("stopped") is True
+            )
+            decision = case["decision"]
+            self.assertEqual(set(decision), {
+                "idle_matches_intended", "stopped_matches_intended", "closed_out"
+            })
+            self.assertIs(type(decision["idle_matches_intended"]), bool)
+            self.assertIs(type(decision["stopped_matches_intended"]), bool)
+            self.assertIs(type(decision["closed_out"]), bool)
+            self.assertEqual(decision["idle_matches_intended"], idle_matches, case_name)
+            self.assertEqual(decision["stopped_matches_intended"], stop_matches, case_name)
+            self.assertEqual(decision["closed_out"], idle_matches and stop_matches, case_name)
+            derived_decisions[case_name] = idle_matches and stop_matches
 
-        replacement = cases["apparent_replacement"]
-        self.assertEqual(replacement["idle_evidence"]["identity"], intended["identity"])
-        self.assertEqual(replacement["idle_evidence"]["started_at"], intended["started_at"])
-        observed_instance = replacement["observed_instance"]
-        self.assertEqual(observed_instance["identity"], intended["identity"])
-        self.assertNotEqual(observed_instance["started_at"], intended["started_at"])
-        self.assertTrue(observed_instance["started_at"].startswith("<synthetic-"))
+        self.assertIsNone(cases["missing_stop_evidence"]["stopped_evidence"])
+        self.assertFalse(derived_decisions["missing_stop_evidence"])
+        running = cases["still_running"]["stopped_evidence"]
+        self.assertEqual(running["identity"], intended["identity"])
+        self.assertEqual(running["started_at"], intended["started_at"])
+        self.assertIs(running["stopped"], False)
+        self.assertFalse(derived_decisions["still_running"])
+        replacement = cases["different_generation"]["stopped_evidence"]
+        self.assertEqual(replacement["identity"], intended["identity"])
+        self.assertNotEqual(replacement["started_at"], intended["started_at"])
+        self.assertTrue(replacement["started_at"].startswith("<synthetic-"))
+        self.assertFalse(derived_decisions["different_generation"])
+        delayed = cases["delayed_confirmation"]["stopped_evidence"]
+        self.assertEqual(delayed["identity"], intended["identity"])
+        self.assertEqual(delayed["started_at"], intended["started_at"])
+        self.assertIs(delayed["stopped"], True)
+        self.assertTrue(derived_decisions["delayed_confirmation"])
 
         outcomes = example["outcomes"]
         self.assertEqual(set(outcomes), expected_cases)
-        self.assertIn("idle", outcomes["normal_completion"])
-        self.assertIn("stopped", outcomes["normal_completion"])
-        self.assertIn("hold", outcomes["busy_interruption"])
-        self.assertIn("reconciles", outcomes["busy_interruption"])
-        self.assertIn("do not act", outcomes["apparent_replacement"])
+        self.assertIn("hold", outcomes["missing_stop_evidence"].lower())
+        self.assertIn("hold", outcomes["still_running"].lower())
+        self.assertIn("do not act", outcomes["different_generation"].lower())
+        self.assertIn("close", outcomes["delayed_confirmation"].lower())
 
         categories = example["cleanup_categories"]
         self.assertEqual(set(categories), {
@@ -132,6 +167,7 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertTrue(categories["pre_existing_operator_data"])
         normalized_section = " ".join(section.split())
         self.assertIn("remove only disposable run files", normalized_section)
+        self.assertIn("wait", normalized_section.lower())
         self.assertIn("Keep pinned", normalized_section)
         self.assertIn("Preserve pre-existing operator data", normalized_section)
         self.assertIn("preserve the unresolved evidence privately", normalized_section)
