@@ -5,6 +5,7 @@ import re
 import sqlite3
 import stat
 from contextlib import contextmanager
+from copy import deepcopy
 
 from common import (cli, decode, digest, encode, fields, load, now, private, require,
                     save, sha, text, utc)
@@ -148,6 +149,10 @@ class Journal:
 
     def apply(self, op, ref, value, *, write=True):
         require(not self.failed, 'journal transaction invalidated')
+        if write:
+            # Use one private snapshot for state, hashing and storage. Replay
+            # already owns the value decoded from the event body.
+            value = deepcopy(value)
         if op == 'source':
             require(self.seq == ref == 0)
             fields(value, 'pin source prerequisites current')
