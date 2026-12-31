@@ -346,15 +346,22 @@ class GGUFTests(unittest.TestCase):
         FakeLlama.mutation = staticmethod(mutate_constructor)
         FakeLlama.phase_mutations = {
             'tokenize': mutate_tokenizer, 'eval': mutate_evaluation}
+
+        def tokenize_with_hook(model, raw, **kw):
+            hook = type(model).phase_mutations.get('tokenize')
+            if hook:
+                hook(model, raw)
+            return {
+                b'a first': [0, 1],
+                b'a later': [0, 3],
+                b'dev replaced': [0, 2],
+                b'a appended': [0, 2],
+                b'dev prompt': [0, 2],
+                b'confirm prompt': [1, 3],
+            }[raw]
+
         with mock.patch.object(FakeLlama, 'tokenize', autospec=True,
-                               side_effect=lambda model, raw, **kw: {
-                                   b'a first': [0, 1],
-                                   b'a later': [0, 3],
-                                   b'dev replaced': [0, 2],
-                                   b'a appended': [0, 2],
-                                   b'dev prompt': [0, 2],
-                                   b'confirm prompt': [1, 3],
-                               }[raw]):
+                               side_effect=tokenize_with_hook):
             result = gguf.measure(self.manifest, input_config, 'baseline', 42)
 
         self.assertEqual(result['correct'], 1)
