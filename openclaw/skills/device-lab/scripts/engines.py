@@ -125,6 +125,12 @@ def _artifact(spec):
 
 
 def _profile_interval(event):
+    # ORT emits Chrome trace events. Only complete duration events establish
+    # interval evidence; older synthetic fixtures omitted `ph`, so keep that
+    # representation compatible while refusing every explicit non-duration or
+    # malformed phase for events considered here.
+    if 'ph' in event:
+        _need(type(event['ph']) is str and event['ph'] == 'X', 'dispatch_unverified')
     start, duration = event.get('ts'), event.get('dur')
     start = _profile_number(start)
     duration = _profile_number(duration)
