@@ -104,6 +104,102 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             Fixture(self.journal, run=1)
 
+    def test_semantic_answers_survive_private_historical_replay(self):
+        """Grade equivalent bytes semantically and retain only private captures."""
+        from itertools import permutations
+        from .demo import _solve
+        def complete(host):
+            tick = 0
+            ordinal = 0
+            while (packet := host.prompt()) is not None:
+                observed = scripted(packet, tick, faults=False)
+                envelope = json.loads(packet)
+                direct = 'tool' in envelope
+                data = envelope['arguments']['data'] if direct else envelope['data']
+                skill = envelope['tool'].removeprefix('synthetic.') if direct else next(
+                    name for name, field in {
+                        'coding': 'a', 'reasoning': 'edges', 'retrieval': 'notes',
+                        'recall': 'stream', 'mock': 'bins', 'raster': 'gray8',
+                        'audio': 'pcm16le'}.items() if field in data)
+                variant = (ordinal % 16) // 8
+                if skill == 'coding':
+                    if variant == 0:
+                        # A different postfix tree, algebraically identical on -8..8.
+                        answer = ['x', 'x', '*', data['a'], '*', 'x', data['b'], '*',
+                                  '+', data['c'], '+']
+                    else:
+                        # Valid postfix program with a one-x error: it agrees only at x=0.
+                        answer = [data['a'], 'x', '*', data['b'] + 1, '+', 'x', '*',
+                                  data['c'], '+']
+                elif skill == 'reasoning':
+                    # Enumerate simple paths from the generated graph itself. Base
+                    # has a genuine tie at 5; perturbed has a unique minimum at 6.
+                    edges = {(src, dst): cost for src, dst, cost in data['edges']}
+                    middle = sorted({node for edge in edges for node in edge}
+                                    - {data['start'], data['goal']})
+                    paths = []
+                    for size in range(len(middle) + 1):
+                        for order in permutations(middle, size):
+                            path = [data['start'], *order, data['goal']]
+                            steps = list(zip(path, path[1:]))
+                            if all(step in edges for step in steps):
+                                paths.append((sum(edges[step] for step in steps), path))
+                    minimum = min(cost for cost, _ in paths)
+                    minima = [path for cost, path in paths if cost == minimum]
+                    if variant == 0:
+                        self.assertGreaterEqual(len(minima), 2)
+                        scripted_path = _solve('synthetic.reasoning', data)
+                        answer = next(path for path in minima if path != scripted_path)
+                    else:
+                        self.assertEqual(len(minima), 1)
+                        answer = next(path for cost, path in paths if cost > minimum)
+                else:
+                    answer = _solve('synthetic.' + skill, data)
+                if skill == 'mock' and not data['enabled']:
+                    answer = None  # Preserve the scripted explicit refusal.
+                # Keep protocol JSON valid while changing whitespace/key order.
+                if answer is not None:
+                    observed['reply'] = json.dumps({'answer': answer}, separators=(', ', ': '),
+                                                   ensure_ascii=True).encode()
+                tick = observed['span'].end_ns
+                host.record(**observed)
+                ordinal += 1
+            return json.loads(host.report())
+
+        report = complete(Fixture(self.journal))
+        direct, fresh = (report[name] for name in LANES)
+        for lane in (direct, fresh):
+            self.assertEqual(lane['verified_positive'], 12)
+            self.assertEqual(lane['correct'], 14)
+            self.assertEqual({name: (row['cases'], row['correct'])
+                              for name, row in lane['family_accuracy'].items()}, {
+                                  'audio': (2, 2), 'coding': (2, 1), 'mock': (4, 4),
+                                  'raster': (2, 2), 'reasoning': (2, 1),
+                                  'recall': (2, 2), 'retrieval': (2, 2)})
+            self.assertEqual({name: (row['cases'], row['correct'])
+                              for name, row in lane['variant_accuracy'].items()}, {
+                                  'base': (8, 8), 'perturbed': (8, 6)})
+        self.assertEqual(direct['vu_per_min_ratio'], [45, 1])
+        self.assertEqual(fresh['vu_per_min_ratio'], [45, 2])
+        self.assertEqual(report['fresh_minus_direct_vu_per_min_ratio'], [-45, 2])
+
+        # The durable proof contains exact private answer bytes. Public output
+        # exposes neither the answer field nor the supplied JSON spelling.
+        self.assertNotIn(b'"answer"', canonical(report))
+        self.assertNotIn(b'"answer": ', canonical(report))
+        observations = self.evidence(self.events('grade')[0]['event']['data']['proof'])
+        captures = self.evidence(observations['observations'])['captures']
+        first = captures[0]['reply']
+        self.assertEqual(json.loads(bytes.fromhex(first)), {'answer': ['x', 'x', '*', 1,
+                                                                        '*', 'x', 1, '*', '+',
+                                                                        -1, '+']})
+        self._reopen()
+        historical = complete(Fixture(self.journal, run=2))
+        projection = json.loads(self.journal.project())
+        self.assertEqual(len(projection['history']), 4)
+        self.assertEqual((historical[LANES[0]]['verified_positive'],
+                          historical[LANES[1]]['verified_positive']), (12, 12))
+
     def test_unchanged_completed_fixture_exports_repeatedly(self):
         host = self._complete(1)
         report = host.report()
@@ -239,6 +335,70 @@ class FixtureTests(unittest.TestCase):
         self._run_with_resource_fault({'_grade_uncertainty': {
             'samples': 1, 'method': 'synthetic', 'relative_ppm': 0}})
 
+    def _run_with_decision_fault(self, field, *, historical=False, lane=None):
+        """Change a valid decision receipt while preserving the journal chain."""
+        from unittest.mock import patch
+
+        append = self.journal.append
+        changed = False
+
+        def append_fault(event):
+            nonlocal changed
+            if (event['kind'] == 'decision' and not changed
+                    and (lane is None or event['measurement_id'].endswith('.' + lane))):
+                event = dict(event)
+                data = dict(event['data'])
+                if field == 'reason':
+                    data['reason'] = 'synthetic-alternate'
+                elif field == 'omitted':
+                    data['inputs'] = [data['inputs'][0]]
+                elif field == 'swapped':
+                    data['inputs'] = list(reversed(data['inputs']))
+                else:
+                    data['inputs'] = [data['inputs'][0], digest('unrelated-valid-input')]
+                event['data'] = data
+                changed = True
+            return append(event)
+
+        run = 12 if historical else 1
+        with patch.object(self.journal, 'append', side_effect=append_fault):
+            first = self._complete(run)
+        self.assertTrue(changed)
+        if historical:
+            self._reopen()
+            host = self._complete(3)
+        else:
+            host = first
+        tip = self.journal.verify()
+        records = self.journal.records()
+        with self.assertRaises(IntegrityError):
+            host.report()
+        self.assertEqual(self.journal.verify(), tip)
+        self.assertEqual(self.journal.records(), records)
+
+    def test_export_rejects_altered_initial_decision_inputs_and_reason(self):
+        for lane in LANES:
+            for field in ('swapped', 'omitted', 'unrelated', 'reason'):
+                with self.subTest(lane=lane, field=field):
+                    self.setUp()
+                    self._run_with_decision_fault(field, lane=lane)
+
+    def test_export_rejects_altered_initial_decision_in_reopened_history(self):
+        for lane in LANES:
+            for field in ('swapped', 'omitted', 'unrelated', 'reason'):
+                with self.subTest(lane=lane, field=field):
+                    self.setUp()
+                    self._run_with_decision_fault(field, historical=True, lane=lane)
+
+    def test_intact_initial_decision_exports_current_and_reopened_history(self):
+        first = self._complete(12)
+        self.assertEqual(first.report(), first.report())
+        self._reopen()
+        current = self._complete(3)
+        report = json.loads(current.report())
+        self.assertEqual(report['family'], 'development')
+        self.assertEqual(current.report(), current.report())
+
     def _run_with_clock_fault(self, kind, mode, *, historical=False, occurrence=1,
                               budget_failure=False):
         from unittest.mock import patch
@@ -257,6 +417,11 @@ class FixtureTests(unittest.TestCase):
                     else:
                         event['clock_id'] = 'alternate.simulated'
                     return append(event)
+            if kind == 'snapshot' and mode == 'tick' and event['kind'] == 'action':
+                # Keep the later setup receipt monotonic after shifting the
+                # snapshot, so the journal remains internally valid.
+                event = dict(event)
+                event['monotonic_ns'] += 1
             return append(event)
 
         with patch.object(self.journal, 'append', side_effect=append_fault):
@@ -284,6 +449,9 @@ class FixtureTests(unittest.TestCase):
         for kind, mode, occurrence in (
                 ('action', 'tick', 1), ('next_decision', 'tick', 1),
                 ('authority', 'domain', 1),
+                # Setup receipts, including the last setup receipt, belong at
+                # the lane entry tick even when P15 accepts a shifted tick.
+                ('snapshot', 'tick', 1),
                 # The second decision is in fresh, whose proper start is the
                 # nonzero end tick of the completed direct lane.
                 ('action', 'tick', 2)):
@@ -293,6 +461,11 @@ class FixtureTests(unittest.TestCase):
                     self.setUp()
                     self._run_with_clock_fault(kind, mode, historical=historical,
                                                occurrence=occurrence)
+
+    def test_report_rejects_late_closing_receipt_after_full_valid_lane(self):
+        # P15 accepts this internally valid receipt, but every close receipt
+        # must use lane start + occupied time, not merely share the run clock.
+        self._run_with_clock_fault('next_decision', 'tick', occurrence=2)
 
     def test_report_checks_clock_on_historical_failed_lane_without_grade(self):
         self._run_with_clock_fault('action', 'domain', historical=True, budget_failure=True)
@@ -475,6 +648,113 @@ class FixtureTests(unittest.TestCase):
         (self.base / 'fixture' / 'raw' / proof).unlink()  # fault in the disposable fixture only
         with self.assertRaises(IntegrityError):
             host.report()
+
+    def _raw_path(self, key):
+        return self.base / 'fixture' / 'raw' / key
+
+    def test_prompt_rechecks_pinned_journal_when_setup_or_prior_observation_is_lost(self):
+        """A stable event tip does not make missing private evidence durable."""
+        host = Fixture(self.journal)
+        first = scripted(host.prompt(), 0)
+        host.record(**first)
+        next_tick = first['span'].end_ns
+        next_packet = host._cases[1].prompt(host._lane)
+
+        # Lose a setup proof after the first prompt.  A failed prompt must not
+        # reserve a slot; restoring the exact bytes permits that same ordinal.
+        setup_key = self.events('snapshot')[0]['event']['data']['entry']
+        setup_path = self._raw_path(setup_key)
+        setup_bytes = setup_path.read_bytes()
+        tip = self.journal.verify()
+        records = self.journal.records()
+        setup_path.unlink()
+        with self.assertRaises(IntegrityError):
+            host.prompt()
+        self.assertIsNone(host._pending)
+        self.assertEqual(len(host._rows), 1)
+        self.assertEqual(self.journal.records(), records)
+        self.assertFalse(self.events('grade'))
+        self.assertEqual(host._tip, tip)
+        with self.assertRaises(RuntimeError):
+            host.report()
+        self.assertEqual(self.journal.put_raw(setup_bytes), setup_key)
+        self.journal.verify(expected_tip=tip)
+        packet = host.prompt()
+        self.assertEqual(packet, next_packet)
+        second = scripted(packet, next_tick)
+        host.record(**second)
+
+        # Complete direct.  While fresh is open, remove the durable direct
+        # observation object and verify the pin blocks the next fresh packet.
+        tick = second['span'].end_ns
+        while not self.events('after'):
+            packet = host.prompt()
+            data = scripted(packet, tick)
+            tick = data['span'].end_ns
+            host.record(**data)
+        self.assertEqual(len(self.events('after')), 1)
+        observation_key = self.events('after')[0]['event']['data']['basis']
+        observation_path = self._raw_path(observation_key)
+        observation_bytes = observation_path.read_bytes()
+        fresh_first = scripted(host.prompt(), tick)
+        host.record(**fresh_first)
+        fresh_tick = fresh_first['span'].end_ns
+        fresh_packet = host._cases[1].prompt(host._lane)
+        stable_records = self.journal.records()
+        observation_path.unlink()
+        stable_tip = host._tip
+        with self.assertRaises(IntegrityError):
+            host.prompt()
+        self.assertIsNone(host._pending)
+        self.assertEqual(host._tip, stable_tip)
+        self.assertEqual(self.journal.records(), stable_records)
+        self.assertEqual(len(self.events('after')), 1)
+        with self.assertRaises(RuntimeError):
+            host.report()
+        self.assertEqual(self.journal.put_raw(observation_bytes), observation_key)
+        self.journal.verify(expected_tip=stable_tip)
+        packet = host.prompt()
+        self.assertEqual(packet, fresh_packet)
+        data = scripted(packet, fresh_tick)
+        host.record(**data)
+        tick = data['span'].end_ns
+        while (packet := host.prompt()) is not None:
+            data = scripted(packet, tick)
+            tick = data['span'].end_ns
+            host.record(**data)
+        result = json.loads(host.report())
+        self.assertEqual([result[lane]['cases'] for lane in LANES], [16, 16])
+        for after in self.events('after'):
+            captures = self.evidence(after['event']['data']['basis'])['captures']
+            self.assertEqual([c['ordinal'] for c in captures], list(range(1, 17)))
+            self.assertTrue(all(left['clock']['end_ns'] == right['clock']['start_ns']
+                                for left, right in zip(captures, captures[1:])))
+
+    def test_missing_evidence_at_lane_close_keeps_record_blocked_without_duplicate_work(self):
+        host = Fixture(self.journal)
+        tick = 0
+        for _ in range(15):
+            data = scripted(host.prompt(), tick)
+            tick = data['span'].end_ns
+            host.record(**data)
+        data = scripted(host.prompt(), tick)
+        setup_key = self.events('snapshot')[0]['event']['data']['entry']
+        setup_path = self._raw_path(setup_key)
+        setup_bytes = setup_path.read_bytes()
+        before = self.journal.records()
+        setup_path.unlink()
+        with self.assertRaises(IntegrityError):
+            host.record(**data)
+        self.assertTrue(host._blocked)
+        self.assertEqual(len(host._rows), 16)
+        self.assertEqual(len(self.events('after')), 0)
+        self.assertEqual(self.journal.put_raw(setup_bytes), setup_key)
+        self.journal.verify(expected_tip=host._tip)
+        with self.assertRaises(RuntimeError):
+            host.record(**data)
+        self.assertEqual(len(host._rows), 16)
+        self.assertEqual(self.journal.records(), before)
+        self.assertFalse(self.events('grade'))
 
     def _run_with_action_fault(self, field, *, reopen=False, budget_failure=False):
         """Append a well-formed but unrelated action during fixture setup."""
@@ -893,6 +1173,85 @@ class FixtureTests(unittest.TestCase):
             self.assertEqual(sum(r['occupied_ns'] for r in rows), sum(rollup[k]['occupied_ns'] for k in LANES))
             self.assertEqual([r['verified_positive'] for r in rows if r['outcome'] == 'failed'], [None, None])
 
+    def _complete_with_durations(self, run, direct_ns, fresh_ns):
+        """Complete a pair with synthetic per-lane costs and a wrong positive."""
+        host = Fixture(self.journal, run=run)
+        tick = 0
+        for duration in (direct_ns, fresh_ns):
+            for ordinal in range(16):
+                data = scripted(host.prompt(), tick)
+                if ordinal == 0:
+                    data['reply'] = canonical({'answer': []})
+                span = data['span']
+                data['span'] = replace(span, end_ns=tick + duration,
+                                       recovery_ns=span.recovery_ns + duration - span.occupied_ns)
+                tick += duration
+                host.record(**data)
+        return host
+
+    def _budget_stop_for_lane(self, run, lane, completed_direct_ns=1_000_000_000):
+        host = Fixture(self.journal, run=run)
+        if lane == LANES[1]:
+            tick = 0
+            for _ in range(16):
+                tick = self._record_duration(host, tick, completed_direct_ns)
+        else:
+            tick = 0
+        with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+            self._record_duration(host, tick, 80_000_000_000)
+        self._assert_budget_stop(host, 80_000_000_000, 1)
+
+    def _assert_opposed_history_and_pair(self, stop_lane, completed_durations, final_durations,
+                                         history_winner, pair_winner):
+        self._complete_with_durations(10, *completed_durations)
+        for run in (11, 12):
+            self._budget_stop_for_lane(run, stop_lane, completed_durations[0])
+        self._reopen()
+        current = self._complete_with_durations(13, *final_durations)
+        tip = self.journal.verify()
+        encoded = current.report()
+        self.assertEqual(current.report(), encoded)
+        self.journal.verify(expected_tip=tip)
+        report = json.loads(encoded)
+        history = report['comparison_history']
+        pair_rates = [Fraction(*report[lane]['vu_per_min_ratio']) for lane in LANES]
+        history_rates = [Fraction(*history[lane]['vu_per_min_ratio']) for lane in LANES]
+        expected_pair_rates = [Fraction(60_000_000_000 * 13, duration * 16)
+                               for duration in final_durations]
+        self.assertEqual(pair_rates, expected_pair_rates)
+        self.assertEqual(LANES[0] if pair_rates[0] > pair_rates[1] else LANES[1], pair_winner)
+        self.assertEqual(LANES[0] if history_rates[0] > history_rates[1] else LANES[1], history_winner)
+        self.assertEqual([report[lane]['verified_positive'] for lane in LANES], [13, 13])
+        self.assertEqual([report[lane]['negative_failures'] for lane in LANES], [0, 0])
+        self.assertEqual([history[lane]['budget_failures'] for lane in LANES],
+                         [2, 0] if stop_lane == LANES[0] else [0, 2])
+        self.assertEqual([history[lane]['failed_occupied_ns'] for lane in LANES],
+                         [160_000_000_000, 0] if stop_lane == LANES[0] else [0, 160_000_000_000])
+        if stop_lane == LANES[0]:
+            expected_work, expected_time, expected_attempts = (26, 26), (192_000_000_000, 64_000_000_000), (4, 2)
+        else:
+            expected_work, expected_time, expected_attempts = (54, 26), (192_000_000_000, 224_000_000_000), (4, 4)
+        expected_history_rates = [Fraction(60_000_000_000 * work, occupied)
+                                  for work, occupied in zip(expected_work, expected_time, strict=True)]
+        self.assertEqual(history_rates, expected_history_rates)
+        self.assertEqual([history[lane]['verified_positive'] for lane in LANES], list(expected_work))
+        self.assertEqual([history[lane]['occupied_ns'] for lane in LANES], list(expected_time))
+        self.assertEqual([history[lane]['attempts'] for lane in LANES], list(expected_attempts))
+        self.assertEqual(Fraction(*report['fresh_minus_direct_vu_per_min_ratio']),
+                         pair_rates[1] - pair_rates[0])
+        self.assertEqual(Fraction(*history['fresh_minus_direct_vu_per_min_ratio']),
+                         history_rates[1] - history_rates[0])
+
+    def test_latest_direct_wins_while_history_favors_fresh_after_direct_stops(self):
+        self._assert_opposed_history_and_pair(
+            LANES[0], (1_000_000_000, 2_000_000_000), (1_000_000_000, 2_000_000_000),
+            LANES[1], LANES[0])
+
+    def test_latest_fresh_wins_while_history_favors_direct_after_fresh_stops(self):
+        self._assert_opposed_history_and_pair(
+            LANES[1], (3_000_000_000, 2_000_000_000), (3_000_000_000, 2_000_000_000),
+            LANES[0], LANES[1])
+
     def _historical_aggregate_fault(self, fault):
         """Write a hash-valid bad historical aggregate, then export a later pair."""
         from contextlib import redirect_stdout
@@ -983,7 +1342,8 @@ class FixtureTests(unittest.TestCase):
         first, *pair = view['history']
         for k, value in (('outcome', 'completed'), ('verified_positive', 0), ('grade', 'fail'),
                          ('occupied_ns', 80_000_000_000), ('attempt_ns', 1), ('ordinal', True),
-                         ('missing_raw', True), ('revoked', True), ('next_decision', 'stop')):
+                         ('missing_raw', True), ('revoked', True), ('next_decision', 'stop'),
+                         ('samples', 1), ('relative_ppm', 0)):
             changed = view | {'history': [first | {k: value}, *pair]}
             with self.subTest(field=k), patch.object(self.journal, 'project', return_value=canonical(changed)):
                 with self.assertRaises(IntegrityError):
@@ -1134,6 +1494,73 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(history[LANES[0]]['failed_occupied_ns'], 80_000_000_000)
         self.assertEqual(json.loads(exercise(self.journal, split='confirmation'))['family'], 'confirmation')
 
+    def _unrelated_closed_history(self, collision, value):
+        """Create a valid, closed P99 attempt with one selected colliding identifier."""
+        from measurement.tests.support import Flow, context, grade
+
+        root = self.base / ('history-' + collision.replace('.', '-'))
+        root.mkdir()
+        flow = Flow(root, 'fixture')
+        before = {'device_group': 'unrelated-device-group'}
+        lease, action = {}, {}
+        if collision == 'event_id':
+            flow.arm += 1
+            flow.last = None
+            flow.hashes = {}
+            flow.send('before', {**context(), **before}, event_id=value)
+        else:
+            flow.begin(**before)
+            if collision == 'target_id':
+                lease['target_id'] = value
+            elif collision == 'lease_id':
+                lease['lease_id'] = value
+            elif collision == 'job_id':
+                action['job_id'] = value
+        flow.request()
+        flow.lease(**lease)
+        flow.arm_snapshot()
+        flow.action(**action)
+        flow.send('after', flow.result())
+        flow.restore()
+        flow.send('grade', grade())
+        flow.close()
+        flow.j.verify()
+        self.base = root
+        self.journal = flow.j
+
+    def test_closed_unrelated_history_identifier_collisions_are_atomic(self):
+        """Every durable identifier is checked before either fixture lane starts."""
+        from measurement import Invalid
+
+        # The fresh-lane-only cases prove that preflight examines both lanes
+        # before the direct lane can spend records or raw proof objects.
+        candidates = tuple(
+            (field, f'p18.dev.2.{lane}' + ('.before' if field == 'event_id' else ''))
+            for field in ('target_id', 'lease_id', 'job_id', 'event_id')
+            for lane in LANES)
+        for field, value in candidates:
+            with self.subTest(field=field, value=value):
+                self.setUp()
+                self._unrelated_closed_history(field, value)
+                self._reopen()
+                tip = self.journal.verify()
+                records = self.journal.records()
+                raw = self.base / 'fixture' / 'raw'
+                objects = set(raw.iterdir())
+                with self.assertRaises((Invalid, IntegrityError, PermissionError)):
+                    Fixture(self.journal, run=2)
+                self.assertEqual(self.journal.verify(), tip)
+                self.assertEqual(self.journal.records(), records)
+                self.assertEqual(set(raw.iterdir()), objects)
+
+    def test_closed_unrelated_disjoint_history_allows_pair(self):
+        self._unrelated_closed_history('job_id', 'unrelated-job-id')
+        host = Fixture(self.journal, run=2)
+        while (packet := host.prompt()) is not None:
+            data = scripted(packet, host._now)
+            host.record(**data)
+        self.assertEqual(json.loads(host.report())['direct_tool']['cases'], 16)
+
     def test_corrected_disposition_preflight_spends_nothing_until_closed(self):
         exercise(self.journal)
         records = self.journal.records()
@@ -1240,7 +1667,7 @@ class FixtureTests(unittest.TestCase):
         from . import fixture
 
         host = self._complete(1)
-        expected = host.report()
+        host.report()
         sources = {p.as_posix(): sha256(data).hexdigest() for p, data in self._runtime_sources().items()}
         rubric = digest({'p15_schema': SCHEMA_DIGEST, 'sources': sources})
         for before, grade in zip(self.events('before'), self.events('grade'), strict=True):
@@ -1254,7 +1681,9 @@ class FixtureTests(unittest.TestCase):
             with self.assertRaises(IntegrityError):
                 host.report()
         self.journal.verify(expected_tip=tip)
-        self.assertEqual(host.report(), expected)
+        with self.assertRaises(RuntimeError):
+            host.report()
+        self.assertEqual(self.journal.verify(), tip)
 
     def test_individual_source_changes_reject_mixed_build_history(self):
         import subprocess
@@ -1290,3 +1719,96 @@ class FixtureTests(unittest.TestCase):
                         exercise(journal, run=2)
                 journal.verify()
                 self.assertEqual(journal.records()[:len(original)], original)
+
+    def _finish_lane(self, host, tick=0):
+        for _ in range(16):
+            data = scripted(host.prompt(), tick)
+            tick = data['span'].end_ns
+            host.record(**data)
+        return tick
+
+    def _assert_source_stop(self, host, prior_grades, lane):
+        with self.assertRaisesRegex(RuntimeError, 'source|blocked|fixture'):
+            host.prompt()
+        with self.assertRaises(RuntimeError):
+            host.report()
+        self.journal.verify()
+        self.assertEqual(len(self.events('grade')), prior_grades)
+        targets = [r['event']['measurement_id'] for r in self.events('before')
+                   if r['event']['measurement_id'].endswith('.' + lane)]
+        self.assertEqual(len(targets), 1)
+        grades = [r['event']['measurement_id'] for r in self.events('grade')]
+        self.assertNotIn(targets[0], grades)
+
+    def test_source_drift_then_restore_stops_both_lanes_before_next_packet(self):
+        from unittest.mock import patch
+        from . import fixture
+
+        for affected_lane in LANES:
+            with self.subTest(lane=affected_lane):
+                self.setUp()
+                host = Fixture(self.journal)
+                if affected_lane == LANES[1]:
+                    self._finish_lane(host)
+                    self.assertEqual(len(self.events('grade')), 1)
+                original = fixture._rubric()
+                changed = digest('temporary source drift')
+                # The source is changed only for the next source check. It is
+                # restored before any later report-time check can observe it.
+                with patch.object(fixture, '_rubric', side_effect=(changed, original, original)):
+                    self._assert_source_stop(host, 0 if affected_lane == LANES[0] else 1,
+                                             affected_lane)
+
+    def test_unreadable_source_stops_lane_without_grade(self):
+        from unittest.mock import patch
+        from . import fixture
+
+        host = Fixture(self.journal)
+        with patch.object(fixture, '_rubric', side_effect=OSError('synthetic read failure')):
+            with self.assertRaises((RuntimeError, OSError)):
+                host.prompt()
+        with self.assertRaises(RuntimeError):
+            host.report()
+        self.journal.verify()
+        self.assertFalse(self.events('grade'))
+
+    def test_source_drift_on_final_slot_does_not_grade_lane(self):
+        from unittest.mock import patch
+        from . import fixture
+
+        host = Fixture(self.journal)
+        tick = 0
+        for _ in range(15):
+            data = scripted(host.prompt(), tick)
+            tick = data['span'].end_ns
+            host.record(**data)
+        packet = host.prompt()
+        data = scripted(packet, tick)
+        original = fixture._rubric()
+        with patch.object(fixture, '_rubric', side_effect=(digest('final slot drift'), original)):
+            with self.assertRaises((RuntimeError, IntegrityError)):
+                host.record(**data)
+        self.assertFalse(self.events('grade'))
+        with self.assertRaises(RuntimeError):
+            host.report()
+        self.journal.verify()
+
+    def test_source_drift_on_budget_stop_does_not_close_lane(self):
+        from unittest.mock import patch
+        from . import fixture
+
+        host = Fixture(self.journal)
+        packet = host.prompt()
+        data = scripted(packet, 0)
+        original = fixture._rubric()
+        span = data['span']
+        data['span'] = replace(span, end_ns=80_000_000_000,
+                               recovery_ns=span.recovery_ns + 80_000_000_000 - span.occupied_ns)
+        with patch.object(fixture, '_rubric', side_effect=(digest('budget stop drift'), original)):
+            with self.assertRaises(IntegrityError):
+                host.record(**data)
+        self.assertFalse(self.events('after'))
+        self.assertFalse(self.events('grade'))
+        with self.assertRaises(RuntimeError):
+            host.report()
+        self.journal.verify()
