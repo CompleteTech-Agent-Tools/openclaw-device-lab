@@ -189,6 +189,16 @@ def _validate_effective_options(model, config):
           and _readback_mmap(mp.use_mmap, config['use_mmap']), 'unsupported_options')
 
 
+def _check_runtime_version(module, expected):
+    """Keep reported runtime identity bound to the loaded module throughout use."""
+    try:
+        version = getattr(module, '__version__', None)
+    except Exception:
+        version = None
+    _need(type(version) is str and re.fullmatch(r'[A-Za-z0-9.+_-]{1,64}', version) is not None
+          and version == expected, 'unsupported_runtime')
+
+
 def measure(manifest, config, split, seed):
     variants = _validate(manifest)
     base, space = manifest['base'], manifest['space']
@@ -220,6 +230,7 @@ def measure(manifest, config, split, seed):
                       n_ctx=config['n_ctx'], n_batch=config['n_batch'],
                       n_threads=config['n_threads'], n_threads_batch=config['n_threads'],
                       use_mmap=config['use_mmap'], seed=seed, verbose=False)
+        _check_runtime_version(llama_cpp, version)
         _check_file_identity(variant['path'], identity)
         md = model.metadata
         expected = {'general.architecture': manifest['model']['family'],
@@ -230,6 +241,7 @@ def measure(manifest, config, split, seed):
         _need(md.get('split.count', '1') == '1', 'unsupported_artifact')
         _validate_effective_options(model, config)
         data, vocab = _effective_cases(model, manifest['cases'], split, config['n_ctx'])
+        _check_runtime_version(llama_cpp, version)
         # Tokenizers can mutate or replace the path after the constructor check.
         _check_file_identity(variant['path'], identity)
         _validate_effective_options(model, config)
@@ -237,9 +249,12 @@ def measure(manifest, config, split, seed):
         correct = 0
         for tokens, expected_token in data:
             model.reset()
+            _check_runtime_version(llama_cpp, version)
             _validate_effective_options(model, config)
             _need(_readback_integer(model.n_tokens, 0), 'unsupported_options')
+            _check_runtime_version(llama_cpp, version)
             model.eval(list(tokens))
+            _check_runtime_version(llama_cpp, version)
             _validate_effective_options(model, config)
             _need(_readback_integer(model.n_tokens, len(tokens)), 'unsupported_options')
             scores = model.scores[len(tokens) - 1]
@@ -282,4 +297,5 @@ def measure(manifest, config, split, seed):
     # Run after close so mutations made during teardown cannot escape in a
     # successful measurement. This branch runs only when inference succeeded.
     _check_file_identity(variant['path'], identity)
+    _check_runtime_version(llama_cpp, version)
     return result

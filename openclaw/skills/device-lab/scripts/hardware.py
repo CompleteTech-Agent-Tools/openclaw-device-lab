@@ -412,6 +412,8 @@ def validate_inventory(inventory):
                     'address_limit_bytes', 'cgroup_status'))
     total, available = memory['total_bytes'], memory['available_bytes']
     require(optional_int(total, 1) and optional_int(available))
+    if os_name == 'linux':
+        require((total is None) == (available is None))
     require(available is None or total is not None)
     if available is not None:
         require(available <= total)

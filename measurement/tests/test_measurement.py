@@ -243,6 +243,80 @@ class RecoveryTests(Synthetic):
         self.assertEqual(row['stage'], 'closed')
         self.assertEqual(json.loads(reopened.project())['confirmed_frontier'], [])
 
+    def test_failed_dispatch_rejections_leave_head_unchanged(self):
+        cases = ('missing_reason', 'missing_basis', 'pre_dispatch', 'cross_clock')
+        for case in cases:
+            f = self.new()
+            f.begin()
+            if case == 'pre_dispatch':
+                f.send('decision', decision('measure_once'))
+                invalid = {**f.result(), 'outcome': 'failed', 'reason': 'synthetic-error'}
+            else:
+                f.request()
+                f.lease()
+                f.arm_snapshot()
+                f.action()
+                invalid = {**f.result(), 'outcome': 'failed', 'reason': 'synthetic-error'}
+                if case == 'missing_reason':
+                    invalid['reason'] = None
+                elif case == 'missing_basis':
+                    invalid['basis'] = None
+            tip = f.j.verify()
+            with self.subTest(case=case), self.assertRaises(Invalid):
+                if case == 'cross_clock':
+                    f.send('after', invalid, clock_id='synthetic-rebooted-clock',
+                           monotonic_ns=0)
+                else:
+                    f.send('after', invalid)
+            self.assertEqual(f.j.verify(), tip)
+
+    def test_failed_results_preserve_costs_require_restoration_and_never_enter_frontier(self):
+        f = self.new('live')
+        f.dispatch()
+        failed = f.result(occupied_ns=1_000_000_000, peak_bytes=300)
+        f.send('after', {**failed, 'outcome': 'failed', 'reason': 'synthetic-error'})
+        tip = f.j.verify()
+        with self.assertRaises(Invalid):
+            f.close('stop')
+        self.assertEqual(f.j.verify(), tip)
+        f.restore()
+        f.send('grade', grade())
+        f.confirm()
+        f.close('retain')
+
+        # Unknown origin records a failure without inventing a result or costs.
+        f.begin()
+        f.request()
+        f.lease()
+        f.arm_snapshot()
+        f.action()
+        f.send('after', {**empty('failed'), 'reason': 'synthetic-unknown-failure'})
+        f.restore()
+        f.close('stop')
+
+        # A completed point with the same cohort is the only eligible frontier point.
+        f.complete()
+        tip = f.j.verify()
+        review = f.review()
+        reopened = Journal(f.base, 'live')
+        self.assertEqual(reopened.verify(), tip)
+        projection = json.loads(reopened.project(review))
+        failed_row, unknown_row, completed_row = projection['history']
+        self.assertEqual((failed_row['outcome'], failed_row['grade'], failed_row['eligible']),
+                         ('failed', 'pass', False))
+        self.assertEqual((failed_row['occupied_ns'], failed_row['peak_bytes'],
+                          failed_row['vu_per_min_ratio']),
+                         (1_000_000_000, 300, [420, 1]))
+        self.assertEqual((unknown_row['outcome'], unknown_row['occupied_ns'],
+                          unknown_row['peak_bytes'], unknown_row['vu_per_min_ratio']),
+                         ('failed', None, None, None))
+        self.assertEqual((completed_row['outcome'], completed_row['eligible']),
+                         ('completed', True))
+        self.assertEqual((completed_row['occupied_ns'], completed_row['peak_bytes'],
+                          completed_row['vu_per_min_ratio']),
+                         (2_000_000_000, 500, [210, 1]))
+        self.assertEqual(projection['confirmed_frontier'], [3])
+
     def test_missing_restoration_quarantines_and_blocks_reuse(self):
         f = self.new()
         f.dispatch()
@@ -278,6 +352,81 @@ class RecoveryTests(Synthetic):
         f.close('reject')
         self.assertTrue(f.row()['recovered_abort'])
         self.assertEqual(f.view(f.review())['confirmed_frontier'], [])
+
+    def test_unknown_pre_snapshot_recovery_requires_independent_abort(self):
+        f = self.new()
+
+        def conflicting_lease(suffix):
+            mid = 'm-conflict-' + suffix
+            previous = None
+            for number, (kind, data) in enumerate((
+                    ('before', context()),
+                    ('decision', decision('measure_once')),
+                    ('authority', {'status': 'granted', 'proof': h('grant')})), 1):
+                event = f.event(kind, data, event_id=f'e-conflict-{suffix}-{number}',
+                                measurement_id=mid, cause=previous,
+                                clock_id='synthetic-conflict-clock',
+                                monotonic_ns=number * 1_000_000_000)
+                previous = f.j.append(event)
+            lease = f.event('lease', {'lease_id': 'l-conflict-' + suffix,
+                                      'target_id': 'synthetic-target',
+                                      'boot_id': 'synthetic-boot', 'fence': 90,
+                                      'proof': h('lease')},
+                            event_id='e-conflict-' + suffix + '-lease',
+                            measurement_id=mid, cause=previous,
+                            clock_id='synthetic-conflict-clock',
+                            monotonic_ns=4_000_000_000)
+            tip = f.j.verify()
+            with self.assertRaisesRegex(Invalid, 'unreconciled lease'):
+                f.j.append(lease)
+            self.assertEqual(f.j.verify(), tip)
+
+        f.begin()
+        f.request()
+        f.lease()
+        f.send('after', empty())
+        f.restore('unknown')
+        self.assertEqual(f.row()['stage'], 'quarantined')
+
+        f.j = Journal(f.base, f.realm)
+        conflicting_lease('quarantined')
+        tip = f.j.verify()
+        recovery = {'clearance': h('clearance'), 'readback': None, 'proof': h('restore')}
+        invalid_recoveries = (
+            {**recovery, 'readback': h('fabricated-entry')},
+            {**recovery, 'clearance': None},
+        )
+        for data in invalid_recoveries:
+            with self.subTest(recovery=data), self.assertRaises(Invalid):
+                f.send('recovery', data)
+            self.assertEqual(f.j.verify(), tip)
+        with self.assertRaises(Invalid):
+            f.send('recovery', recovery, producer='synthetic-controller')
+        self.assertEqual(f.j.verify(), tip)
+        with self.assertRaises(Invalid):
+            f.close('stop')
+        self.assertEqual(f.j.verify(), tip)
+
+        f.send('recovery', recovery)
+        recovered_tip = f.j.verify()
+        conflicting_lease('recovered')
+        recovered_tip = f.j.verify()
+        with self.assertRaises(Invalid):
+            f.close('next_candidate')
+        self.assertEqual(f.j.verify(), recovered_tip)
+        f.close('reject')
+
+        f.begin()
+        f.request()
+        f.lease()
+        row = f.row()
+        self.assertEqual(row['stage'], 'leased')
+        first = json.loads(Journal(f.base, f.realm).project())['history'][0]
+        self.assertTrue(first['recovered_abort'])
+        self.assertIsNone(first['occupied_ns'])
+        self.assertIsNone(first['peak_bytes'])
+        self.assertIsNone(first['grade'])
+        self.assertEqual(json.loads(Journal(f.base, f.realm).project())['confirmed_frontier'], [])
 
     def test_next_candidate_new_arm_fence_and_job(self):
         f = self.new()
@@ -543,6 +692,67 @@ class ProjectionTests(Synthetic):
             f.j.verify()
         self.assertTrue(f.row(r)['missing_raw'])
         self.assertEqual(f.view(r)['confirmed_frontier'], [])
+
+    def test_shared_missing_raw_across_attempt_roles_reprojects_and_recovers(self):
+        f = self.new('live')
+        shared_bytes = b'synthetic:shared-proof-used-in-two-roles'
+        shared = f.j.put_raw(shared_bytes)
+
+        def complete(*, binding=h('binding'), restoration_proof=h('restore')):
+            f.begin()
+            f.request()
+            f.lease()
+            f.arm_snapshot()
+            f.action(binding=binding)
+            f.send('after', f.result())
+            f.send('restoration', {'status': 'match', 'readback': h('entry'),
+                                   'proof': restoration_proof})
+            f.send('grade', grade())
+            f.confirm()
+            f.close('retain')
+
+        # The same digest is used as an action binding and a restoration proof.
+        complete(binding=shared)
+        complete(restoration_proof=shared)
+        complete()
+        review = f.review()
+        baseline = f.j.project(review)
+        baseline_view = json.loads(baseline)
+        self.assertEqual(baseline_view['confirmed_frontier'], [1, 2, 3])
+        self.assertTrue(all(row['eligible'] for row in baseline_view['history']))
+        event_bytes = (f.path / 'events.jsonl').read_bytes()
+        tip_bytes = (f.path / 'tip.json').read_bytes()
+        tip = f.j.verify()
+
+        (f.path / 'raw' / shared).unlink()
+        reopened = Journal(f.base, 'live')
+        projected = reopened.project(review)
+        view = json.loads(projected)
+        first, second, independent = view['history']
+        for row in (first, second):
+            self.assertTrue(row['missing_raw'])
+            self.assertFalse(row['eligible'])
+            self.assertFalse(row['revoked'])
+            self.assertEqual(row['verified_positive'], 7)
+            self.assertEqual(row['occupied_ns'], 2_000_000_000)
+            self.assertEqual(row['vu_per_min_ratio'], [210, 1])
+        self.assertFalse(independent['missing_raw'])
+        self.assertTrue(independent['eligible'])
+        self.assertFalse(independent['revoked'])
+        self.assertEqual(view['confirmed_frontier'], [3])
+        self.assertEqual(Journal(f.base, 'live').project(review), projected)
+
+        self.assertEqual(reopened.put_raw(shared_bytes), shared)
+        self.assertEqual(reopened.verify(expected_tip=tip), tip)
+        self.assertEqual(reopened.project(review), baseline)
+        self.assertEqual((f.path / 'events.jsonl').read_bytes(), event_bytes)
+        self.assertEqual((f.path / 'tip.json').read_bytes(), tip_bytes)
+
+        # A present object with the expected name but wrong bytes is corruption,
+        # so it stops projection rather than being treated as missing evidence.
+        (f.path / 'raw' / shared).write_bytes(b'synthetic:corrupt-proof')
+        with self.assertRaises(IntegrityError):
+            reopened.project(review)
 
     def test_unconfirmed_unfinished_and_revoked_points(self):
         f = self.new('live')

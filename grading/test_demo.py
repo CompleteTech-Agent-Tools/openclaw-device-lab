@@ -15,6 +15,7 @@ from unittest.mock import patch
 from measurement import canonical
 
 from . import demo
+from .oracles import LANES, VARIANTS, cases
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -116,6 +117,69 @@ class DemoTests(unittest.TestCase):
                               journal=demo.Journal(Path(owned, '.fixture-damaged'), 'fixture'))
             self.assertEqual(replay['fresh_openclaw']['verified_positive'], 11)
             self.assertEqual(replay['fresh_openclaw']['negative_failures'], 1)
+
+    def test_scripted_fault_attribution_and_clean_control(self):
+        # Expected denominators come from the published development cases;
+        # expected losses come from demo.scripted's documented fault scenarios.
+        published = cases('development')
+        family_sizes = {name: sum(c.skill == name for c in published)
+                        for name in sorted({c.skill for c in published})}
+        variant_sizes = {name: sum(c.variant == name for c in published)
+                         for name in VARIANTS}
+        expected_faults = {
+            'coding': {'base': 1, 'perturbed': 0},
+            'reasoning': {'base': 1, 'perturbed': 0},
+            'recall': {'base': 0, 'perturbed': 1},
+            'mock': {'base': 1, 'perturbed': 2},
+        }
+        with TemporaryDirectory() as scratch:
+            summaries = {}
+            for label, faults in (('faults', True), ('clean', False)):
+                root = Path(scratch, label)
+                root.mkdir()
+                journal = demo.Journal.create(root, 'fixture')
+                summaries[label] = json.loads(demo.exercise(journal, faults=faults))
+
+        fault = summaries['faults']
+        direct, fresh = (fault[name] for name in LANES)
+        # Each family/variant count and loss is checked separately, so correct
+        # headline totals cannot conceal a failure moving to another case.
+        self.assertEqual(set(fresh['family_accuracy']), set(family_sizes))
+        for family, total in family_sizes.items():
+            expected_loss = sum(expected_faults.get(family, {}).values())
+            self.assertEqual(fresh['family_accuracy'][family]['cases'], total)
+            self.assertEqual(fresh['family_accuracy'][family]['correct'], total - expected_loss,
+                             family)
+            fraction = Fraction(total - expected_loss, total)
+            self.assertEqual(fresh['family_accuracy'][family]['accuracy'],
+                             [fraction.numerator, fraction.denominator], family)
+        for variant, total in variant_sizes.items():
+            expected_loss = sum(values.get(variant, 0) for values in expected_faults.values())
+            self.assertEqual(fresh['variant_accuracy'][variant]['cases'], total)
+            self.assertEqual(fresh['variant_accuracy'][variant]['correct'], total - expected_loss,
+                             variant)
+            fraction = Fraction(total - expected_loss, total)
+            self.assertEqual(fresh['variant_accuracy'][variant]['accuracy'],
+                             [fraction.numerator, fraction.denominator], variant)
+        self.assertEqual(direct, summaries['clean']['direct_tool'])
+        self.assertEqual((summaries['clean']['direct_tool']['accuracy'],
+                          summaries['clean']['fresh_openclaw']['accuracy']), ([1, 1], [1, 1]))
+        for family, total in family_sizes.items():
+            self.assertEqual(summaries['clean']['fresh_openclaw']['family_accuracy'][family],
+                             {'cases': total, 'correct': total, 'accuracy': [1, 1]})
+        for variant, total in variant_sizes.items():
+            self.assertEqual(summaries['clean']['fresh_openclaw']['variant_accuracy'][variant],
+                             {'cases': total, 'correct': total, 'accuracy': [1, 1]})
+        self.assertEqual((direct['verdict'], fresh['verdict']), ('pass', 'fail'))
+        self.assertEqual((summaries['clean']['direct_tool']['verdict'],
+                          summaries['clean']['fresh_openclaw']['verdict']), ('pass', 'pass'))
+        self.assertEqual((direct['calls'], direct['occupied_ns'], direct['visible_ttft']['samples']),
+                         (16, 16_000_000_000, 16))
+        self.assertEqual((fresh['calls'], fresh['occupied_ns'], fresh['visible_ttft']['samples']),
+                         (17, 37_000_000_000, 14))
+        self.assertEqual((direct['tool_calls'], fresh['tool_calls']), (2, 4))
+        self.assertEqual((fresh['expired'], fresh['expired_before_call']), (2, 1))
+        self.assertEqual((direct['refusal_accuracy'], fresh['refusal_accuracy']), ([1, 1], [1, 2]))
 
     def test_module_process_is_compact_clean_and_byte_deterministic(self):
         outputs = []

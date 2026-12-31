@@ -261,6 +261,14 @@ def encode_report(report):
         exact_keys(lane['phases'], PHASES, 'phases')
         for name in PHASES:
             integer(lane['phases'][name], name)
+        # Keep canonical's range/type failures ahead of reconciliation. Phase
+        # totals and the claimed duration are wire counters, but their exact
+        # sum is intentionally not limited to a machine-sized integer.
+        canonical(lane['occupied_ns'])
+        canonical(lane['phases'])
+        if (lane['occupied_ns'] <= 0
+                or lane['occupied_ns'] != sum(lane['phases'][name] for name in PHASES)):
+            raise ValueError('invalid occupied duration')
         exact_keys(lane['variant_accuracy'], VARIANTS, 'variant accuracy')
         for name, value in lane['variant_accuracy'].items():
             accuracy(value, f'{name} accuracy')
