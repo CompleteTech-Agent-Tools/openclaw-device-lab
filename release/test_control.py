@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 import control
 import evidence
-from common import Hold, decode, encode, load, now, save, sha
+from common import MAX_FILE_BYTES, Hold, decode, encode, load, now, save, sha
 from control import BRANCH, HOOKS, Repo, checked_paths, message, scan
 
 
@@ -736,6 +736,83 @@ class Staging(unittest.TestCase):
         with self.assertRaises(Hold):
             self.repo.check(self.intent, self.pin, self.manifest, stage=True)
 
+    def test_source_limit_is_measured_in_utf8_bytes_and_manifest_binds_bytes(self):
+        limit = 512 << 10
+        exact = b'x' * limit
+        self.doc.write_bytes(exact)
+        manifest = self.repo.snapshot(self.intent, self.pin)
+        row = manifest['files'][0]
+        self.assertEqual(row['bytes'], limit)
+        self.assertEqual(row['sha256'], sha(exact))
+
+        over = exact + b'x'
+        self.doc.write_bytes(over)
+        with self.assertRaises(Hold):
+            self.repo.snapshot(self.intent, self.pin)
+
+        # The character count fits the limit, but the encoded source does not.
+        unicode_source = 'é' * (limit // 2 + 1)
+        self.assertLessEqual(len(unicode_source), limit)
+        self.assertGreater(len(unicode_source.encode('utf-8')), limit)
+        self.doc.write_text(unicode_source, encoding='utf-8')
+        with self.assertRaises(Hold):
+            self.repo.snapshot(self.intent, self.pin)
+
+    def test_oversized_worktree_refusal_does_not_stage(self):
+        self.doc.write_bytes(b'x' * ((512 << 10) + 1))
+        with self.assertRaises(Hold):
+            self.repo.check(self.intent, self.pin, self.manifest, stage=True)
+        self.assertEqual(self.repo.git('ls-files', '-z'), b'')
+
+    def test_oversized_index_blob_is_rejected_after_size_check(self):
+        # Keep the checked-out file small and install the large object only in
+        # the disposable index, so clean snapshot comparison reaches Repo.blobs.
+        large = self.root / 'oversized-source'
+        large.write_bytes(b'x' * ((512 << 10) + 1))
+        oid = self.repo.git('hash-object', '-w', str(large)).decode().strip()
+        large.unlink()
+        self.repo.git('update-index', '--add', '--cacheinfo', '100644', oid, 'README.md')
+        calls = []
+        original = self.repo.git
+
+        def recording_git(*args):
+            calls.append(args)
+            return original(*args)
+
+        self.repo.git = recording_git
+        try:
+            with self.assertRaises(Hold):
+                self.repo.blobs()
+        finally:
+            self.repo.git = original
+        self.assertIn(('cat-file', '-s', oid), calls)
+        self.assertNotIn(('cat-file', 'blob', oid), calls)
+
+    def test_oversized_parent_blob_is_rejected_independently_of_index(self):
+        large = self.root / 'oversized-source'
+        large.write_bytes(b'x' * ((512 << 10) + 1))
+        oid = self.repo.git('hash-object', '-w', str(large)).decode().strip()
+        large.unlink()
+        self.repo.git('update-index', '--add', '--cacheinfo', '100644', oid, 'README.md')
+        tree = self.repo.git('write-tree').decode().strip()
+        self.repo.git('read-tree', '--empty')
+        self.assertEqual(self.repo.git('ls-files', '-z'), b'')
+        calls = []
+        original = self.repo.git
+
+        def recording_git(*args):
+            calls.append(args)
+            return original(*args)
+
+        self.repo.git = recording_git
+        try:
+            with self.assertRaises(Hold):
+                self.repo.blobs(tree)
+        finally:
+            self.repo.git = original
+        self.assertIn(('cat-file', '-s', oid), calls)
+        self.assertNotIn(('cat-file', 'blob', oid), calls)
+
     def test_tainted_blob_hidden_behind_clean_worktree(self):
         clean = self.doc.read_bytes()
         self.doc.write_bytes(b'gh' + b'p_' + b'X' * 36)
@@ -851,6 +928,14 @@ class PrivateFiles(unittest.TestCase):
         self.assertEqual(fingerprint, sha(expected))
         self.assertEqual(decode(path.read_bytes()), value)
         self.assertEqual(load(path, fingerprint), value)
+
+    def test_private_file_limit_is_separate_from_source_blob_limit(self):
+        source_limit = 512 << 10
+        self.assertGreater(MAX_FILE_BYTES, source_limit)
+        raw = b'{"value":"' + b'x' * source_limit + b'"}\n'
+        path = self.root / 'large-private.json'
+        path.write_bytes(raw)
+        self.assertEqual(load(path, sha(raw)), {'value': 'x' * source_limit})
 
     def test_second_export_keeps_original_bytes(self):
         path = self.root / 'record.json'

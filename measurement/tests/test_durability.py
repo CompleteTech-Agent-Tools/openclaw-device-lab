@@ -1413,6 +1413,92 @@ class DurabilityTests(Synthetic):
         self.assertEqual(cold, j.project())
         self.assertEqual([r['revoked'] for r in json.loads(cold)['history']], [True, True])
 
+    def test_interrupted_prepared_revoke_after_used_grant_stays_sticky(self):
+        for stage in ('prepared', 'partial', 'synced'):
+            with self.subTest(stage=stage):
+                f = self.new()
+                # First close a use of the shared grant, then complete an
+                # independent grant control before leaving the shared grant's
+                # second use armed.
+                f.complete()
+                independent_proof = f.j.put_raw(b'synthetic:independent-grant')
+                f.begin()
+                f.send('decision', decision('measure_once'))
+                f.send('authority', {'status': 'granted', 'proof': independent_proof})
+                f.lease()
+                f.arm_snapshot()
+                f.action()
+                f.send('after', f.result())
+                f.restore()
+                f.send('grade', grade())
+                f.confirm()
+                f.close('retain')
+
+                # The last row shares the already used grant and remains armed
+                # while its withdrawal is interrupted.
+                f.begin()
+                f.send('decision', decision('measure_once'))
+                f.send('authority', {'status': 'granted', 'proof': h('grant')})
+                f.lease()
+                f.arm_snapshot()
+
+                # The revoke is on this armed shared-grant attempt. Its record
+                # must recover exactly once across every log write boundary.
+                revoke = f.event('revoke', {'reason': 'withdrawn', 'proof': h('revoked')})
+                prefix = (f.path / 'events.jsonl').read_bytes()
+                self.child(_CRASH, f.base, stage, stdin=canonical(revoke), expected=73)
+                cold = Journal(f.base, f.realm)
+                pending_files = files(f.path)
+                for operation in (cold.verify, cold.records, cold.project,
+                                  lambda: cold.append(revoke),
+                                  lambda: cold.put_raw(b'synthetic:blocked-by-pending-revoke')):
+                    with self.assertRaises(Interrupted):
+                        operation()
+                    self.assertEqual(files(f.path), pending_files)
+
+                tip = cold.recover()
+                records = cold.records()
+                self.assertEqual(sum(r['event'] == revoke for r in records), 1)
+                self.assertEqual(records[-1]['event'], revoke)
+                self.assertEqual(cold.recover(), tip)
+                self.assertEqual(cold.verify(expected_tip=tip), tip)
+                committed_files = files(f.path)
+                self.assertEqual(cold.append(revoke), tip)
+                self.assertEqual(files(f.path), committed_files)
+                self.assertEqual((f.path / 'events.jsonl').read_bytes(),
+                                 prefix + canonical(records[-1]) + b'\n')
+
+                view = json.loads(cold.project())
+                self.assertEqual([row['revoked'] for row in view['history']],
+                                 [True, False, True])
+                # Reopening preserves sticky invalidation and the distinct grant.
+                reopened = Journal(f.base, f.realm)
+                self.assertEqual(reopened.verify(expected_tip=tip), tip)
+                self.assertEqual([row['revoked'] for row in json.loads(reopened.project())['history']],
+                                 [True, False, True])
+
+                # A revoked armed attempt cannot dispatch. It can record the
+                # truthful no-run and match restoration, then close safely.
+                f.j = reopened
+                f.last = tip
+                f.n += 1
+                with self.assertRaises(Invalid):
+                    f.action()
+                f.send('after', empty('no_run'))
+                f.restore()
+                f.close('stop')
+                final = Journal(f.base, f.realm)
+                self.assertEqual(final.verify(), f.last)
+                rows = json.loads(final.project())['history']
+                self.assertEqual([row['revoked'] for row in rows], [True, False, True])
+                self.assertEqual(rows[1]['stage'], 'closed')
+                self.assertEqual(rows[2]['stage'], 'closed')
+                tail = [record['event'] for record in final.records()[-3:]]
+                self.assertEqual([event['kind'] for event in tail],
+                                 ['after', 'restoration', 'next_decision'])
+                self.assertEqual(tail[0]['data']['outcome'], 'no_run')
+                self.assertEqual(tail[1]['data']['status'], 'match')
+
     def test_another_interruption_during_recovery(self):
         f, action = self.crash('partial')
         original = storage._append_bytes
