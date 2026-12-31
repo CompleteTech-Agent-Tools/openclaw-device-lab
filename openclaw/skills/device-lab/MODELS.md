@@ -333,6 +333,98 @@ For an authorized run, require a dedicated loopback-only service, one text slot,
 
 Agree on an interruption path before starting. On interruption, stop the workload. Verify that the original service instance is idle, then have the authorized operator use the locally verified shutdown procedure and independently verify that this same instance is stopped. Idle evidence and stopped evidence are separate observations. Only after verified closeout, privately remove disposable run files under the operator's local handling rules. Preserve unresolved evidence privately for operator reconciliation. Do not publish private paths, endpoints, model data, or outputs in this worksheet.
 
+### Worked context ceiling reconciliation
+
+Before selecting a service context, reconcile three independent limits: the
+context ceiling advertised by the pinned model's documentation, the ceiling
+documented for the exact selected build or backend, and the affordable
+per-slot capacity verified for the intended service configuration. The
+hardware inventory alone establishes none of these ceilings. Keep advertised,
+selected, and service-observed context values distinct. A service accepting a
+requested setting does not establish that the model or build supports it.
+
+The examples below reuse the synthetic x86 and ARM inventories above, while
+the context and memory evidence is separate synthetic placeholder evidence.
+`capacity_components_gib` records the arithmetic for one slot; the explicit
+`affordable_per_slot_tokens` comes from an independently verified capacity
+record and is not derived from GiB by this worksheet. Select no more than the
+minimum of the model, build/backend, and affordable per-slot token ceilings.
+Missing or conflicting source evidence means hold before any prompt.
+
+```json
+{
+  "cases": {
+    "exact_8192_fit": {
+      "inventory": "<synthetic-x86-inventory>",
+      "advertised_model_tokens": 12288,
+      "advertised_build_tokens": 16384,
+      "affordable_per_slot_tokens": 8192,
+      "selected_context_tokens": 8192,
+      "observed_context_tokens": 8192,
+      "capacity_components_gib": {
+        "weights": 3.0,
+        "runtime": 0.5,
+        "context_cache": 1.0,
+        "other_allocations": 0.5,
+        "safety_reserve": 1.0
+      },
+      "affordable_per_slot_gib": 6.0,
+      "service_accepts_selected": true,
+      "ceiling_evidence_status": "verified",
+      "expected_decision": "allow"
+    },
+    "model_ceiling_below_request": {
+      "inventory": "<synthetic-arm-inventory>",
+      "advertised_model_tokens": 4096,
+      "advertised_build_tokens": 12288,
+      "affordable_per_slot_tokens": 12288,
+      "selected_context_tokens": 8192,
+      "observed_context_tokens": 8192,
+      "capacity_components_gib": {
+        "weights": 3.0,
+        "runtime": 0.5,
+        "context_cache": 1.0,
+        "other_allocations": 0.5,
+        "safety_reserve": 1.0
+      },
+      "affordable_per_slot_gib": 6.0,
+      "service_accepts_selected": true,
+      "ceiling_evidence_status": "verified",
+      "expected_decision": "hold"
+    },
+    "missing_or_conflicting_ceiling": {
+      "inventory": "<synthetic-x86-or-arm-inventory>",
+      "advertised_model_tokens": null,
+      "advertised_build_tokens": 8192,
+      "affordable_per_slot_tokens": 8192,
+      "selected_context_tokens": 8192,
+      "observed_context_tokens": 8192,
+      "capacity_components_gib": {
+        "weights": 3.0,
+        "runtime": 0.5,
+        "context_cache": 1.0,
+        "other_allocations": 0.5,
+        "safety_reserve": 1.0
+      },
+      "affordable_per_slot_gib": 6.0,
+      "service_accepts_selected": true,
+      "ceiling_evidence_status": "missing-or-conflicting",
+      "expected_decision": "hold"
+    }
+  }
+}
+```
+
+The first case is an exact 8192-token fit: the verified affordable per-slot
+capacity is the binding ceiling, and the five memory components total 6.0
+GiB. In the second case, memory capacity and build/backend ceiling exceed
+8192, but the model advertises only 4096, so hold even though the service
+accepts and reports 8192. In the last case the service also accepts 8192, but
+the missing or conflicting model ceiling prevents selection. For each
+inventory, independently verify the source records and per-slot budget before
+using a case; the synthetic probe output itself contains no model or backend
+context limit and does not establish affordability.
+
 ### Pin comparison walkthrough
 
 For example, if an independently recorded model digest and the digest of the local model bytes are identical, mark the model `match`, retain both values in the private record, and continue checking the other pins. If the tokenizer digest differs, mark it `mismatch`; stop, preserve the discrepancy for the operator, and do not send prompts or call the model matched. If either digest cannot be obtained, mark it `unknown` and leave the preparation incomplete. Apply the same comparison to source, toolchain, dependency locks, optional Nix inputs, template, and built artifacts.
