@@ -142,6 +142,87 @@ class ContractTests(unittest.TestCase):
             result = engines.measure(m, m['baseline'], 'baseline', 1)
         self.assertEqual((result['correct'], result['total']), (1, 1))
 
+    def test_onnx_classifier_requires_one_class_space_for_the_split(self):
+        m = manifest()
+        m['cases']['baseline'] = [
+            {'input_ids': [1], 'expected': 0},
+            {'input_ids': [2, 3, 4], 'expected': 1},
+        ]
+        # Different bucket padding lengths are allowed when the classifier
+        # keeps the same output class count.
+        outputs = iter([Logits([[2.0, 1.0]]), Logits([[0.0, 3.0]])])
+        observed = []
+        def stable_predict(ids, mask):
+            observed.append(len(ids))
+            return next(outputs)
+
+        with patch.object(engines, '_artifact', return_value=b'model'), \
+                patch.object(engines, '_open', return_value=stable_predict):
+            result = engines.measure(m, {**m['baseline'], 'padding': 'bucket'}, 'baseline', 1)
+        self.assertEqual((result['correct'], result['total']), (2, 2))
+        self.assertEqual(observed, [1, 4])
+
+        for first_width, later_width in ((2, 3), (3, 2)):
+            with self.subTest(first_width=first_width, later_width=later_width):
+                first_scores = [3.0, 1.0] + ([0.0] if first_width == 3 else [])
+                later_scores = [3.0, 2.0] + ([1.0] if later_width == 3 else [])
+                outputs = iter([Logits([first_scores]), Logits([later_scores])])
+                def changing_predict(_ids, _mask):
+                    return next(outputs)
+                with patch.object(engines, '_artifact', return_value=b'model'), \
+                        patch.object(engines, '_open', return_value=changing_predict), \
+                        self.assertRaisesRegex(engines.EngineError, '^invalid_output$'):
+                    engines.measure(m, m['baseline'], 'baseline', 1)
+
+    def test_onnx_classifier_checks_late_expected_index_and_width_endpoints(self):
+        m = manifest()
+        m['cases']['baseline'].append({'input_ids': [9], 'expected': 2})
+        calls = []
+        def late_bad_label(ids, mask):
+            calls.append(ids)
+            return Logits([[1.0, 2.0]])
+        with patch.object(engines, '_artifact', return_value=b'model'), \
+                patch.object(engines, '_open', return_value=late_bad_label), \
+                self.assertRaisesRegex(engines.EngineError, '^invalid_output$'):
+            engines.measure(m, m['baseline'], 'baseline', 1)
+        self.assertEqual(len(calls), 2)
+
+        m = manifest()
+        for width in (2, 65536):
+            with self.subTest(width=width):
+                scores = [0.0] * width
+                scores[1] = 1.0
+                with patch.object(engines, '_artifact', return_value=b'model'), \
+                        patch.object(engines, '_open', return_value=lambda *_: Logits([scores])):
+                    result = engines.measure(m, m['baseline'], 'baseline', 1)
+                self.assertEqual((result['correct'], result['total']), (1, 1))
+
+    def test_late_class_space_failure_discards_cuda_arm_and_finishes_profile(self):
+        m = manifest()
+        m['space']['engine'].append('onnxruntime-cuda')
+        cfg = {**m['baseline'], 'engine': 'onnxruntime-cuda'}
+        m['cases']['baseline'].append({'input_ids': [9], 'expected': 1})
+
+        class ProfiledPredictor:
+            def __init__(self):
+                self.calls = 0
+                self.finish_calls = []
+            def __call__(self, *_):
+                self.calls += 1
+                width = 2 if self.calls == 1 else 3
+                return Logits([[1.0, 2.0] + ([0.0] if width == 3 else [])])
+            def finish(self, verify=True):
+                self.finish_calls.append(verify)
+                return {'verified': verify}
+
+        predictor = ProfiledPredictor()
+        with patch.object(engines, '_artifact', return_value=b'model'), \
+                patch.object(engines, '_open', return_value=predictor), \
+                self.assertRaisesRegex(engines.EngineError, '^invalid_output$'):
+            engines.measure(m, cfg, 'baseline', 1)
+        self.assertEqual(predictor.calls, 2)
+        self.assertEqual(predictor.finish_calls, [False])
+
     def test_cpu_logits_snapshots_one_array_like_row_before_scoring(self):
         m = manifest()
         m['cases']['baseline'][0]['expected'] = 0

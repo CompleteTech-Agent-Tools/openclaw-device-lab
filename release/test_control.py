@@ -730,6 +730,9 @@ class Staging(unittest.TestCase):
         self.assertEqual(staged, b'synthetic fixture\n')
         self.assertEqual(self.manifest['files'][0]['sha256'], sha(staged))
         scan(self.doc.name, staged)
+        # Both the initial staging and a later verification pass succeed when
+        # destination configuration remains unchanged.
+        self.repo.check(self.intent, self.pin, self.manifest, stage=False)
         with self.assertRaises(Hold):
             self.repo.check(self.intent, self.pin, self.manifest, stage=True)
 
@@ -758,6 +761,34 @@ class Staging(unittest.TestCase):
         with self.assertRaises(Hold):
             self.repo.check(self.intent, self.pin, self.manifest, stage=True)
         self.assertFalse(self.repo.git('ls-files'))
+
+    def test_unborn_destination_drift_after_index_comparison_holds(self):
+        calls = []
+        original = self.repo.git
+        injected = False
+
+        def git(*args):
+            nonlocal injected
+            calls.append(args)
+            result = original(*args)
+            if not injected and args[:2] == ('diff', '--cached'):
+                injected = True
+                self.repo.git = original
+                original('config', 'remote.origin.url', 'https://example.invalid/drift.git')
+                self.repo.git = git
+            return result
+
+        self.repo.git = git
+        try:
+            with self.assertRaises(Hold):
+                self.repo.check(self.intent, self.pin, self.manifest, stage=True)
+        finally:
+            self.repo.git = original
+        self.assertTrue(injected)
+        self.assertEqual(self.repo.git('config', '--get', 'remote.origin.url').decode().strip(),
+                         'https://example.invalid/drift.git')
+        self.assertEqual(self.repo.git('show', ':README.md'), b'synthetic fixture\n')
+        self.assertFalse(any(args and args[0] in ('fetch', 'push', 'ls-remote') for args in calls))
 
     def test_byte_drift_and_signing_setting(self):
         self.doc.write_bytes(b'changed\n')
@@ -1105,6 +1136,68 @@ class OfflineGate(unittest.TestCase):
         self.gate('verify', b'will not mix')
         self.ref.write_bytes(self.git('write-tree'))
         self.hook('pre-commit', b'expected sole')
+
+    def test_successor_destination_drift_after_index_comparison_holds(self):
+        """A final local-isolation check catches config changed during index review."""
+        self.prepare()
+        manifest = self.snapshot()
+        expected = encode(manifest['files'])
+        drift = (
+            ('changed fetch URL', ('config', 'remote.origin.url',
+                                   'https://example.invalid/fetch.git')),
+            ('separate push URL', ('config', '--add', 'remote.origin.pushurl',
+                                   'https://example.invalid/push.git')),
+            ('another origin URL', ('config', '--add', 'remote.origin.url',
+                                    'https://example.invalid/extra.git')),
+            ('extra remote', ('remote', 'add', 'backup',
+                              'https://example.invalid/backup.git')),
+        )
+        for label, mutation in drift:
+            with self.subTest(drift=label):
+                self.git('reset', '--hard', self.parent)
+                self.write({p: self.source[p] for p in self.intent['changes']})
+                config_names = self.git('config', '--name-only', '--list').decode().lower().splitlines()
+                if 'remote.origin.pushurl' in config_names:
+                    self.git('config', '--unset-all', 'remote.origin.pushurl')
+                self.git('config', '--replace-all', 'remote.origin.url',
+                         self.intent['recheck']['destination']['clone_url'])
+                self.git('remote', 'remove', 'backup') if self.git('remote').splitlines() == [b'origin', b'backup'] else None
+                seen = []
+                original = self.repo.git
+                injected = False
+
+                def git(*args):
+                    nonlocal injected
+                    seen.append(args)
+                    result = original(*args)
+                    if not injected and args[:2] == ('diff', '--cached'):
+                        injected = True
+                        self.repo.git = original
+                        original(*mutation)
+                        self.repo.git = git
+                    return result
+
+                self.repo.git = git
+                try:
+                    with self.assertRaises(Hold):
+                        self.repo.check(self.intent, self.pin, manifest, stage=True)
+                finally:
+                    self.repo.git = original
+                self.assertTrue(injected)
+                self.assertEqual(encode(self.repo.blobs()), expected)
+                if label == 'changed fetch URL':
+                    self.assertEqual(self.repo.git('config', '--get', 'remote.origin.url').decode().strip(),
+                                     'https://example.invalid/fetch.git')
+                if label == 'separate push URL':
+                    self.assertEqual(self.repo.git('config', '--get', 'remote.origin.pushurl').decode().strip(),
+                                     'https://example.invalid/push.git')
+                if label == 'another origin URL':
+                    self.assertEqual(self.repo.git('config', '--get-all', 'remote.origin.url').decode().splitlines(),
+                                     [self.intent['recheck']['destination']['clone_url'],
+                                      'https://example.invalid/extra.git'])
+                if label == 'extra remote':
+                    self.assertIn(b'backup', self.repo.git('remote'))
+                self.assertFalse(any(args and args[0] in ('fetch', 'push', 'ls-remote') for args in seen))
 
     def test_external_transition_at_same_path(self):
         self.prepare(external=True)
