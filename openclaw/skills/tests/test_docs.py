@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from fractions import Fraction
 
 
 SKILL_DIR = pathlib.Path(__file__).resolve().parents[1] / "device-lab"
@@ -830,14 +831,75 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertEqual(lower_model["expected_decision"], "hold")
         self.assertIn("even though the service", section.lower())
 
-    def test_published_strata_inventories_match_synthetic_probe(self):
+    def _strata_dry_run(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
         dry_run = models.split("### Offline synthetic hardware dry run", 1)[1]
         dry_run = dry_run.split("\n### ", 1)[0]
         blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", dry_run)
         self.assertEqual(len(blocks), 2)
-        published = [json.loads(block, object_pairs_hook=_unique_object) for block in blocks]
+        return dry_run, [json.loads(block, object_pairs_hook=_unique_object) for block in blocks]
 
+    def test_strata_cpu_capacity_review_uses_only_published_readings(self):
+        dry_run, published = self._strata_dry_run()
+        inventories = {item["platform"]["architecture"]: item for item in published}
+        x86 = inventories["x86_64"]["cpu"]
+        self.assertEqual(Fraction(*x86["visible_quota_cores"]), Fraction(3, 2))
+        self.assertEqual(x86["cgroup_status"], "visible_only")
+        self.assertIsNone(x86["quota_cores"])
+        # The full ARM Fake inherits CPU readings that the excerpt omits.
+        arm = inventories["aarch64"]["cpu"]
+        self.assertNotIn("visible_quota_cores", arm)
+        self.assertNotIn("quota_cores", arm)
+
+        heading = "#### Worked CPU capacity review"
+        self.assertIn(heading, dry_run)
+        section = dry_run.split(heading, 1)[1].split("\n#### ", 1)[0]
+        table = [
+            [cell.strip() for cell in line.strip("|").split("|")]
+            for line in section.splitlines() if line.startswith("|")
+        ]
+        self.assertEqual(table[0], [
+            "Inventory", "Placement", "Requested cores", "Visible quota (cores)",
+            "Comparison", "CPU decision", "8K decision",
+        ])
+        cases = []
+        for arch, placement, request, visible, comparison, decision, context in table[2:]:
+            with self.subTest(architecture=arch, request=request):
+                inventory = inventories[arch]
+                cpu = inventory["cpu"]
+                allowed = cpu["affinity_count"]
+                if "logical_count" in cpu:
+                    self.assertEqual(placement, f"{allowed} of {cpu['logical_count']}")
+                else:
+                    self.assertEqual(placement, f"{allowed} allowed")
+                requested = Fraction(request)
+                cases.append((arch, requested))
+                reading = cpu.get("visible_quota_cores")
+                if reading is None:
+                    self.assertEqual(visible, "unknown")
+                    expected = "unknown"
+                else:
+                    quota = Fraction(*reading)
+                    self.assertEqual(Fraction(visible), quota)
+                    if requested > quota:
+                        expected = "above"
+                    elif requested == quota:
+                        expected = "equal"
+                    else:
+                        expected = "below"
+                self.assertEqual(comparison, expected)
+                expected_decision = "reject request" if expected == "above" else "hold for evidence"
+                self.assertEqual(decision, expected_decision)
+                self.assertIsNone(inventory["memory"]["effective_available_bytes"])
+                self.assertEqual(context, "hold")
+
+        self.assertCountEqual(cases, [
+            (arch, request) for arch in ("x86_64", "aarch64")
+            for request in (2, Fraction(3, 2), 1)
+        ])
+
+    def test_published_strata_inventories_match_synthetic_probe(self):
+        _, published = self._strata_dry_run()
         intel = Fake()
         intel.files["/proc/cpuinfo"] = "\n\n".join(
             f"processor: {number}\nflags: sse4_2 avx2"

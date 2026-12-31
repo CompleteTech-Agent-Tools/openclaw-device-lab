@@ -209,6 +209,45 @@ support.
 
 This is an **offline worksheet for an external operator** preparing a bounded local inference experiment with Strata. It does not establish that Strata or any listed feature is installed or supported by this skill. Fill it from the exact artifacts and documentation available to the operator. Keep paths and service details private; use placeholders in shared notes.
 
+#### Worked CPU capacity review
+
+For the dedicated loopback-only control with drafting disabled, one text
+slot limits the service to one request at a time. A request can use multiple
+worker threads. Neither the slot count nor these observations determine a
+thread count.
+
+On `x86_64`, `logical_count` reports eight logical CPUs. The affinity mask
+restricts placement to four of them (`affinity_count`). It reserves no CPU
+time. The visible cgroup quota limits **aggregate sustained CPU time** across
+those CPUs. In the synthetic source the tighter parent allows 150,000
+microseconds of CPU time per 100,000 microseconds of wall time. This reduces
+to `visible_quota_cores: [3, 2]`, or 3/2 cores across the group. With
+`cgroup_status: visible_only`, hidden ancestors may impose tighter limits.
+The effective quota (`quota_cores`) therefore remains unknown.
+
+On `aarch64`, the excerpt again shows four allowed CPUs. It omits the
+logical total and both quota fields. The sustained allowance is unknown.
+Do not borrow the first inventory's quota or assume unlimited CPU time.
+
+Compare each placeholder operator request for sustained CPU time with
+the visible quota in each excerpt. The requests are in core equivalents.
+
+| Inventory | Placement | Requested cores | Visible quota (cores) | Comparison | CPU decision | 8K decision |
+| --- | --- | --- | --- | --- | --- | --- |
+| x86_64 | 4 of 8 | 2 | 3/2 | above | reject request | hold |
+| x86_64 | 4 of 8 | 3/2 | 3/2 | equal | hold for evidence | hold |
+| x86_64 | 4 of 8 | 1 | 3/2 | below | hold for evidence | hold |
+| aarch64 | 4 allowed | 2 | unknown | unknown | hold for evidence | hold |
+| aarch64 | 4 allowed | 3/2 | unknown | unknown | hold for evidence | hold |
+| aarch64 | 4 allowed | 1 | unknown | unknown | hold for evidence | hold |
+
+Two cores would exceed the visible limit on `x86_64` even though affinity
+allows placement on four CPUs. At or below that limit, or with no reading,
+hold until the operator independently verifies the intended service's
+affinity, effective limits through the full cgroup hierarchy and share of
+the CPU budget. Both 8K decisions remain on hold because effective available
+memory is unknown. The second case also lacks accelerator placement evidence.
+
 ### Record the intended build and artifacts
 
 Use one row per source, build input, model, and tokenizer. Replace every example value with a value obtained from local files and independent records. A digest is a byte comparison aid, not proof of authorship.
