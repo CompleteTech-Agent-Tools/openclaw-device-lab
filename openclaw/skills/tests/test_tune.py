@@ -741,7 +741,7 @@ except Exception as exc:
                                    plateau=2, min_gain_pct=5, max_peak_bytes=1_000_000,
                                    strategy='coverage', clock=clock, on_event=on_event)
             header = {
-                'schema': 'device-lab/tuning/3', 'build': 'a' * 64,
+                'schema': tune.SCHEMA, 'build': 'a' * 64,
                 'workload': 'device-lab/linear/1', 'host': 'test-host',
                 'manifest_sha256': 'b' * 64, 'binding': 'c' * 64,
                 'missing_confirmations': [], 'runtimes': {}, 'hardware': {},
