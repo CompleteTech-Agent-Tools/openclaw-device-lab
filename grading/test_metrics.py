@@ -144,6 +144,81 @@ class MetricTests(unittest.TestCase):
         shifted = replace(clock(), start_ns=500, end_ns=1500, visible_ns=510)
         self.assertEqual(summarize([replace(sample(), span=shifted)])['visible_ttft']['p50_ns'], 10)
 
+    def test_translated_spans_at_uint64_edge_preserve_aggregation(self):
+        maximum = 2**64 - 1
+
+        def span(start, duration, visible):
+            # Queue exit, then completion, then no visible event.
+            queue, loading, retrieval, retry = 10, 1, 4, 5
+            verification, ssh, grading, recovery = 6, 7, 8, 9
+            deliberation = duration - sum((queue, loading, retrieval, retry,
+                                           verification, ssh, grading, recovery))
+            return Span(start, start + duration, queue, loading, deliberation,
+                        retrieval, retry, verification, ssh, grading, recovery,
+                        1, visible)
+
+        near_zero = [span(0, 100, 10), span(0, 200, 200), span(0, 150, None)]
+        near_max = [span(maximum - 200, 100, maximum - 190),
+                    span(maximum - 200, 200, maximum),
+                    span(maximum - 150, 150, None)]
+        self.assertEqual(near_max[1].end_ns, maximum)
+        rows = lambda spans: [
+            Row('mock', 'base', positive, Check(True, False, 0, 'match'), item, 0)
+            for positive, item in zip((True, True, False), spans)
+        ]
+        low, high = summarize(rows(near_zero)), summarize(rows(near_max))
+        for key in ('occupied_ns', 'phases', 'visible_ttft', 'occupied_latency',
+                    'vu_per_min_ratio', 'expired', 'verified_positive',
+                    'negative_failures'):
+            with self.subTest(field=key):
+                self.assertEqual(high[key], low[key])
+        self.assertEqual(low['occupied_ns'], 450)
+        self.assertEqual(low['visible_ttft'], {'samples': 2, 'p50_ns': 10, 'p95_ns': 200})
+        self.assertEqual(low['vu_per_min_ratio'], [800_000_000, 3])
+        self.assertEqual(low['expired'], 0)
+
+    def test_translated_deadline_expiration_at_uint64_edge(self):
+        maximum = 2**64 - 1
+        deadline = DEADLINE_NS
+
+        def span(duration):
+            # End at the maximum tick for both the exact deadline and its predecessor.
+            start = maximum - duration
+            queue, loading, retrieval, retry = 10, 1, 4, 5
+            verification, ssh, grading, recovery = 6, 7, 8, 9
+            deliberation = duration - sum((queue, loading, retrieval, retry,
+                                           verification, ssh, grading, recovery))
+            return Span(start, maximum, queue, loading, deliberation, retrieval,
+                        retry, verification, ssh, grading, recovery, 1, start + queue)
+
+        translated = [span(deadline - 1), span(deadline)]
+        baseline = [replace(item, start_ns=0, end_ns=item.occupied_ns,
+                            visible_ns=item.queue_ns) for item in translated]
+        low = summarize([sample(ns=deadline - 1), sample(ns=deadline)])
+        high = summarize([
+            Row('mock', 'base', True, Check(True, False, 0, 'match'), item, 0)
+            for item in translated
+        ])
+        self.assertEqual([item.expired for item in translated], [False, True])
+        self.assertEqual([item.expired for item in baseline], [False, True])
+        self.assertEqual(high['occupied_ns'], low['occupied_ns'])
+        self.assertEqual(high['occupied_latency'], low['occupied_latency'])
+        self.assertEqual(high['visible_ttft'], low['visible_ttft'])
+        self.assertEqual(high['vu_per_min_ratio'], low['vu_per_min_ratio'])
+        self.assertEqual(high['expired'], low['expired'])
+        self.assertEqual(high['verified_positive'], low['verified_positive'])
+        self.assertEqual(high['verified_positive'], 1)
+
+    def test_reject_uint64_overflow_and_wrapping_phase_reconciliation(self):
+        maximum = 2**64 - 1
+        for changes in ({'start_ns': maximum + 1}, {'end_ns': maximum + 1},
+                        {'queue_ns': maximum + 1}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError,
+                                                                         'unsigned counters'):
+                replace(clock(), **changes)
+        with self.assertRaisesRegex(ValueError, '^unreconciled span$'):
+            Span(0, 1, maximum, 0, 0, 0, 0, 1, 0, 1, 0, 1, None)
+
     def test_no_success_no_visibility_no_invented_ratios(self):
         stats = summarize([sample(correct=False, visible=None, calls=0)])
         self.assertEqual(stats['vu_per_min_ratio'], [0, 1])
@@ -241,6 +316,43 @@ class MetricTests(unittest.TestCase):
             with self.subTest(rows_type=type(rows).__name__), \
                     self.assertRaisesRegex(ValueError, '^no evidence$'):
                 summarize(rows)
+
+    def test_budget_history_accepts_one_pass_sequences_and_keeps_exact_totals(self):
+        from .metrics import budget_history
+        from .oracles import LANES
+
+        direct, fresh = LANES
+        scenarios = (
+            # Interleaved lanes with failed attempts at both ends and multiple
+            # failures in the direct lane.
+            [(direct, 11, None), (fresh, 13, 2), (direct, 17, 3),
+             (fresh, 19, None), (direct, 23, None)],
+            [(fresh, 29, 1), (direct, 31, 4), (fresh, 37, 2),
+             (direct, 41, 2), (fresh, 43, None)],
+            [(direct, 47, 1), (fresh, 53, 2)],
+        )
+
+        for items in scenarios:
+            expected = budget_history(items)
+            for supplied in (items, tuple(items), (item for item in items)):
+                with self.subTest(items=items, kind=type(supplied).__name__):
+                    self.assertEqual(budget_history(supplied), expected)
+
+        history = budget_history(scenarios[0])
+        self.assertEqual(history[direct], {
+            'attempts': 3, 'budget_failures': 2,
+            'failed_occupied_ns': 34, 'occupied_ns': 51,
+            'verified_positive': 3, 'vu_per_min_ratio': [60_000_000_000, 17],
+        })
+        self.assertEqual(history[fresh], {
+            'attempts': 2, 'budget_failures': 1,
+            'failed_occupied_ns': 19, 'occupied_ns': 32,
+            'verified_positive': 2, 'vu_per_min_ratio': [3_750_000_000, 1],
+        })
+        difference = (Fraction(60_000_000_000 * 2, 32)
+                      - Fraction(60_000_000_000 * 3, 51))
+        self.assertEqual(history['fresh_minus_direct_vu_per_min_ratio'],
+                         [difference.numerator, difference.denominator])
 
     def test_reject_bad_observer_clocks(self):
         for changes in ({'start_ns': True}, {'end_ns': 999}, {'start_ns': -1},
@@ -380,6 +492,59 @@ class MetricTests(unittest.TestCase):
         history = budget_history([(direct, 80_000_000_000, None),
                                   (direct, 1000, 1), (fresh, 1000, 1)])
         return comparison('development', lane, lane) | {'comparison_history': history}
+
+    def test_encoder_recomputes_vu_rates_for_current_and_history_scopes(self):
+        from copy import deepcopy
+        from measurement import canonical
+        from .metrics import budget_history, encode_report
+        from .oracles import LANES
+
+        direct, fresh = LANES
+        large_ns = 2**60 + 3  # Above the exact integer range of IEEE-754 doubles.
+        successful = summarize([sample(ns=large_ns)])
+        unsuccessful = summarize([sample(ns=large_ns, correct=False)])
+        development = comparison('development', successful, successful)
+        confirmation = comparison('confirmation', successful, unsuccessful)
+        development['comparison_history'] = budget_history([
+            # Failed occupied time is already in the total denominator once.
+            (direct, 80_000_000_000, None), (direct, large_ns, 1),
+            (fresh, 80_000_000_000, None), (fresh, large_ns, 0),
+        ])
+
+        reports = (development, confirmation)
+        for base in reports:
+            self.assertEqual(encode_report(base), canonical(base))
+            # Change exactly one lane rate at a time, keeping every other field
+            # and the paired signed difference intact.
+            for lane_name in LANES:
+                altered = deepcopy(base)
+                rate = altered[lane_name]['vu_per_min_ratio']
+                wrong = [1, 1] if rate == [0, 1] else [0, 1]
+                altered[lane_name]['vu_per_min_ratio'] = wrong
+                with self.subTest(family=base['family'], lane=lane_name), \
+                        self.assertRaises(ValueError):
+                    encode_report(altered)
+
+        history_report = deepcopy(development)
+        for lane_name in LANES:
+            altered = deepcopy(history_report)
+            row = altered['comparison_history'][lane_name]
+            rate = row['vu_per_min_ratio']
+            wrong = [1, 1] if rate == [0, 1] else [0, 1]
+            row['vu_per_min_ratio'] = wrong
+            with self.subTest(scope='history', lane=lane_name), \
+                    self.assertRaises(ValueError):
+                encode_report(altered)
+
+        # A denominator error can be very small relative to the large total,
+        # but the integer ratio must still be exact.
+        altered = deepcopy(history_report)
+        row = altered['comparison_history'][direct]
+        wrong = Fraction(60_000_000_000 * row['verified_positive'],
+                         row['occupied_ns'] + 1)
+        row['vu_per_min_ratio'] = [wrong.numerator, wrong.denominator]
+        with self.assertRaises(ValueError):
+            encode_report(altered)
 
     def test_history_requires_a_completed_attempt_and_consistent_failures(self):
         from copy import deepcopy

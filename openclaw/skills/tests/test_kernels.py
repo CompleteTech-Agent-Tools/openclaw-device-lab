@@ -49,6 +49,141 @@ class KernelTests(unittest.TestCase):
                                           ([[1], [-1], [0]], [[3], [-4]], [[3, -3, 0], [-4, 4, 0]])]:
             self.assertEqual(kernels.score(weights, inputs, 'cuda-64', backend=Fake())[0], expected)
 
+    def test_dimension_and_matrix_element_limits_before_backend_lookup(self):
+        class CountingFake(Fake):
+            def __init__(self):
+                super().__init__()
+                self.memory_queries = 0
+
+            def memory_info(self):
+                self.memory_queries += 1
+                return super().memory_info()
+
+        # Small patched ceilings exercise the production comparisons without
+        # allocating the full 4096 by 4096 permitted dimensions.
+        with patch.object(kernels, 'MAX_DIM', 4), \
+                patch.object(kernels, 'MAX_ELEMENTS', 32), \
+                patch.object(kernels, 'MAX_MULTIPLIES', 128), \
+                patch.object(kernels, '_CuPyBackend', side_effect=AssertionError('backend lookup')):
+            accepted = [
+                # Exact row, class and feature dimension limits, all rectangular.
+                ([[1, 1, 1, 1]] * 4, [[1, 1, 1, 1]] * 4),
+                ([[1, 1, 1]] * 4, [[1, 1, 1]] * 4),
+            ]
+            for weights, inputs in accepted:
+                backend = CountingFake()
+                result, details = kernels.score(weights, inputs, 'cuda-64', backend=backend)
+                self.assertEqual((len(result), len(result[0])), (len(inputs), len(weights)))
+                self.assertEqual((len(backend.calls), details['dispatches']), (1, 1))
+
+            rejected = [
+                # One beyond input rows, weight classes and either feature width.
+                ([[1]], [[1]] * 5),
+                ([[1]] * 5, [[1]]),
+                ([[1] * 5], [[1] * 5]),
+                ([[1] * 5], [[1] * 5]),
+            ]
+            for weights, inputs in rejected:
+                backend = CountingFake()
+                with self.subTest(weight_shape=(len(weights), len(weights[0])),
+                                  input_shape=(len(inputs), len(inputs[0]))):
+                    with self.assertRaises(kernels.KernelError):
+                        kernels.score(weights, inputs, 'cuda-64', backend=backend)
+                    self.assertEqual((backend.memory_queries, backend.calls), (0, []))
+
+        # Exact input and weight matrix footprints are admitted at MAX_ELEMENTS;
+        # adding one row or class makes just that matrix footprint too large.
+        with patch.object(kernels, 'MAX_DIM', 4), \
+                patch.object(kernels, 'MAX_ELEMENTS', 12), \
+                patch.object(kernels, 'MAX_MULTIPLIES', 64), \
+                patch.object(kernels, '_CuPyBackend', side_effect=AssertionError('backend lookup')):
+            for weights, inputs in [([[1] * 4], [[1] * 4] * 3),
+                                    ([[1] * 4] * 3, [[1] * 4])]:
+                backend = CountingFake()
+                result, details = kernels.score(weights, inputs, 'cuda-64', backend=backend)
+                self.assertEqual((len(result), len(result[0])), (len(inputs), len(weights)))
+                self.assertEqual(details['workspace_bytes'], 4 * (3 * 4 + 1 * 4 + 3 * 1))
+                self.assertEqual((len(backend.calls), details['dispatches']), (1, 1))
+
+            for weights, inputs in [([[1] * 4], [[1] * 4] * 4),
+                                    ([[1] * 4] * 4, [[1] * 4])]:
+                backend = CountingFake()
+                with self.assertRaisesRegex(kernels.KernelError, '^shape_limit$'):
+                    kernels.score(weights, inputs, 'cuda-64', backend=backend)
+                self.assertEqual((backend.memory_queries, backend.calls), (0, []))
+
+    def test_output_element_limit_exact_fit_and_next_shape(self):
+        class CountingFake(Fake):
+            def __init__(self):
+                super().__init__()
+                self.memory_queries = 0
+
+            def memory_info(self):
+                self.memory_queries += 1
+                return super().memory_info()
+
+        # Rows x classes is the output footprint; dimensions and both matrix
+        # footprints stay below the patched cap in these cases.
+        with patch.object(kernels, 'MAX_DIM', 8), \
+                patch.object(kernels, 'MAX_ELEMENTS', 8), \
+                patch.object(kernels, 'MAX_MULTIPLIES', 64), \
+                patch.object(kernels, '_CuPyBackend', side_effect=AssertionError('backend lookup')):
+            weights = [[1], [2]]
+            exact_inputs = [[1], [2], [3], [4]]
+            backend = CountingFake()
+            result, details = kernels.score(weights, exact_inputs, 'cuda-128', backend=backend)
+            self.assertEqual(result, [[1, 2], [2, 4], [3, 6], [4, 8]])
+            self.assertEqual(details['workspace_bytes'], 4 * (4 + 2 + 8))
+            self.assertEqual((len(backend.calls), details['block_size'], details['dispatches']), (1, 128, 1))
+
+            backend = CountingFake()
+            with self.assertRaisesRegex(kernels.KernelError, '^shape_limit$'):
+                kernels.score(weights, exact_inputs + [[5]], 'cuda-64', backend=backend)
+            self.assertEqual((backend.memory_queries, backend.calls), (0, []))
+
+    def test_multiply_limit_exact_fit_next_shape_and_transpose_footprint(self):
+        class CountingFake(Fake):
+            def __init__(self):
+                super().__init__()
+                self.memory_queries = 0
+
+            def memory_info(self):
+                self.memory_queries += 1
+                return super().memory_info()
+
+        with patch.object(kernels, 'MAX_DIM', 8), \
+                patch.object(kernels, 'MAX_ELEMENTS', 32), \
+                patch.object(kernels, 'MAX_MULTIPLIES', 12), \
+                patch.object(kernels, '_CuPyBackend', side_effect=AssertionError('backend lookup')):
+            # 2 rows x 2 classes x 3 features is an exact multiply fit.
+            weights = [[1, 2, 3], [2, 1, 0]]
+            inputs = [[1, 1, 1], [2, 0, 1]]
+            expected_workspace = 4 * (2 * 3 + 2 * 3 + 2 * 2)
+            for variant, block in [('cuda-64', 64), ('cuda-128', 128)]:
+                backend = CountingFake()
+                result, details = kernels.score(weights, inputs, variant, backend=backend)
+                self.assertEqual(result, [[6, 3], [5, 4]])
+                self.assertEqual(details['workspace_bytes'], expected_workspace)
+                self.assertEqual((len(backend.calls), backend.calls[0][2:],
+                                  details['block_size'], details['dispatches']),
+                                 (1, (block, expected_workspace), block, 1))
+
+            # Increasing rows by one exceeds only the multiply ceiling.
+            backend = CountingFake()
+            with self.assertRaisesRegex(kernels.KernelError, '^shape_limit$'):
+                kernels.score(weights, inputs + [[1, 1, 1]], 'cuda-64', backend=backend)
+            self.assertEqual((backend.memory_queries, backend.calls), (0, []))
+
+            # Swapping to a 3-row rectangular input shape changes the output
+            # footprint and workspace; retain the same feature width.
+            with patch.object(kernels, 'MAX_MULTIPLIES', 18):
+                backend = CountingFake()
+                result, details = kernels.score(weights, inputs + [[0, 1, 0]], 'cuda-64', backend=backend)
+                self.assertEqual((len(result), len(result[0])), (3, 2))
+                self.assertEqual(result, [[6, 3], [5, 4], [2, 1]])
+                self.assertEqual(details['workspace_bytes'], 4 * (3 * 3 + 2 * 3 + 3 * 2))
+                self.assertEqual((len(backend.calls), details['dispatches']), (1, 1))
+
     def test_intermediate_int64_bound_allows_near_limit_and_rejects_cancellation(self):
         # Exact products: 2**62, -(2**62 - 2**31), -(2**31 - 1).
         # Their absolute sum is 2**63 - 1 and their signed sum is 1.
@@ -157,6 +292,55 @@ class KernelTests(unittest.TestCase):
             with self.assertRaisesRegex(kernels.KernelError, '^unverified_device$'):
                 kernels.score([[1]], [[1]], 'cuda-64', backend=b)
             self.assertEqual(b.calls, [])
+
+    def test_memory_readback_requires_ordered_two_counter_pairs(self):
+        malformed = [
+            {kernels.RESERVE_BYTES * 2: kernels.RESERVE_BYTES * 2,
+             kernels.RESERVE_BYTES * 3: kernels.RESERVE_BYTES * 3},
+            {kernels.RESERVE_BYTES * 2, kernels.RESERVE_BYTES * 3},
+            (kernels.RESERVE_BYTES * 2,),
+            (kernels.RESERVE_BYTES * 2, kernels.RESERVE_BYTES * 3, 7),
+        ]
+
+        class ReadingFake(Fake):
+            def __init__(self, reading, name):
+                super().__init__()
+                self.reading = reading
+                self.name = name
+
+            def memory_info(self):
+                return self.reading
+
+        for name in ('cuda', 'rocm'):
+            for reading in malformed:
+                with self.subTest(backend=name, reading_type=type(reading).__name__):
+                    adapter = ReadingFake(reading, name)
+                    with self.assertRaisesRegex(kernels.KernelError, '^invalid_memory_info$'):
+                        kernels.score([[1]], [[1]], name + '-64', backend=adapter)
+                    self.assertEqual(adapter.calls, [])
+
+                    probe_adapter = ReadingFake(reading, name)
+                    with patch.object(kernels, '_CuPyBackend', return_value=probe_adapter):
+                        with self.assertRaisesRegex(kernels.KernelError, '^invalid_memory_info$'):
+                            kernels.probe(name)
+
+        # Tuple and list pairs remain supported at the exact reserve boundary.
+        for name in ('cuda', 'rocm'):
+            for reading in ([kernels.RESERVE_BYTES + 12, kernels.RESERVE_BYTES + 12],
+                            (kernels.RESERVE_BYTES + 12, kernels.RESERVE_BYTES + 12)):
+                adapter = ReadingFake(reading, name)
+                result, details = kernels.score([[1]], [[1]], name + '-64', backend=adapter)
+                self.assertEqual(result, [[1]])
+                self.assertEqual(details['backend'], name)
+                self.assertEqual(details['free_bytes_before'], kernels.RESERVE_BYTES + 12)
+
+                probe_adapter = ReadingFake(reading, name)
+                probe_adapter.device_key = 'a' * 64
+                with patch.object(kernels, '_CuPyBackend', return_value=probe_adapter):
+                    info = kernels.probe(name, 12)
+                self.assertEqual(info['backend'], name)
+                self.assertEqual(info['free_bytes'], kernels.RESERVE_BYTES + 12)
+
         for memory in [(True, 10), (-1, 10), (11, 10), (1, 0)]:
             b = Fake(); b.memory_info = lambda: memory
             with self.assertRaisesRegex(kernels.KernelError, '^invalid_memory_info$'):
@@ -308,6 +492,28 @@ class FakeCuPy:
 
 
 class CuPyAdapterTests(unittest.TestCase):
+    def test_default_adapter_rejects_malformed_runtime_memory_shapes(self):
+        malformed = [
+            {2 * kernels.RESERVE_BYTES: 3 * kernels.RESERVE_BYTES,
+             3 * kernels.RESERVE_BYTES: 2 * kernels.RESERVE_BYTES},
+            {2 * kernels.RESERVE_BYTES, 3 * kernels.RESERVE_BYTES},
+            (2 * kernels.RESERVE_BYTES,),
+            (2 * kernels.RESERVE_BYTES, 3 * kernels.RESERVE_BYTES, 9),
+        ]
+        for name, hip in [('cuda', False), ('rocm', True)]:
+            for reading in malformed:
+                for operation in ('probe', 'score'):
+                    fake = FakeCuPy(hip=hip, memory_values=[reading])
+                    with self.subTest(backend=name, operation=operation,
+                                      shape=type(reading).__name__), \
+                            patch.dict(sys.modules, {'cupy': fake}), \
+                            self.assertRaisesRegex(kernels.KernelError, '^invalid_memory_info$'):
+                        if operation == 'probe':
+                            kernels.probe(name)
+                        else:
+                            kernels.score([[1]], [[1]], name + '-64')
+                    self.assertEqual(fake.events, ['memory'])
+
     def test_default_adapter_launches_with_int32_scalars_and_synchronizes(self):
         for variant, block in [('cuda-64', 64), ('cuda-128', 128)]:
             fake = FakeCuPy()
@@ -333,6 +539,27 @@ class CuPyAdapterTests(unittest.TestCase):
         self.assertNotIn('get', fake.events)
         self.assertIsNotNone(fake.launch)
 
+    def test_malformed_memory_read_stops_work_and_releases_pool(self):
+        good = (2 * kernels.RESERVE_BYTES, 3 * kernels.RESERVE_BYTES)
+        # Integer keys can look like counters, but a mapping is not a pair.
+        bad = {2 * kernels.RESERVE_BYTES: 3 * kernels.RESERVE_BYTES,
+               3 * kernels.RESERVE_BYTES: 2 * kernels.RESERVE_BYTES}
+        for name, hip in [('cuda', False), ('rocm', True)]:
+            for bad_index, expected in [
+                    (2, ['memory', 'pool', 'enter_allocator', 'memory', 'asarray',
+                         'memory', 'exit_allocator', 'free_pool']),
+                    (5, ['memory', 'pool', 'enter_allocator', 'memory', 'asarray',
+                         'memory', 'asarray', 'memory', 'empty', 'compile', 'memory',
+                         'launch', 'sync', 'memory', 'exit_allocator', 'free_pool'])]:
+                readings = [good] * bad_index + [bad]
+                fake = FakeCuPy(hip=hip, memory_values=readings)
+                with self.subTest(backend=name, bad_index=bad_index), \
+                        patch.dict(sys.modules, {'cupy': fake}), \
+                        self.assertRaisesRegex(kernels.KernelError, '^invalid_memory_info$'):
+                    kernels.score([[1]], [[1]], name + '-64')
+                self.assertEqual(fake.events, expected)
+                self.assertNotIn('get', fake.events)
+                self.assertEqual(fake.events[-2:], ['exit_allocator', 'free_pool'])
     def test_bad_finish_clock_releases_fake_runtime_without_returning_scores(self):
         for backend, hip in [('cuda', False), ('rocm', True)]:
             for width in (64, 128):

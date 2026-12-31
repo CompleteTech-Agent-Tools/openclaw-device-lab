@@ -42,8 +42,15 @@ def build_digest():
 
 
 def emit(data):
-    sys.stdout.buffer.write(canonical(data) + b'\n')
-    sys.stdout.buffer.flush()
+    line = canonical(data) + b'\n'
+    stream = sys.stdout.buffer
+    offset = 0
+    while offset < len(line):
+        written = stream.write(line[offset:])
+        if type(written) is not int or not 0 < written <= len(line) - offset:
+            raise OSError('stdout write made invalid progress')
+        offset += written
+    stream.flush()
 
 
 class Evidence:
@@ -219,6 +226,9 @@ def validate_linear_evidence(events, workload):
         return
     packed_sizes = {'i16': 4096 * 2, 'int8': 4096, 'int4': 4096 // 2}
     expected = {'features': 1024, 'classes': 4, 'quantization_verified': True}
+    baseline = None
+    development = None
+    confirmations = {}
     for event in events:
         if event.get('kind') != 'after' or event.get('status') != 'ok':
             continue
@@ -252,11 +262,40 @@ def validate_linear_evidence(events, workload):
         require(type(total) is int and total > 0 and
                 (workload != 'generated-classifier/1' or total == 256),
                 'invalid_linear_evidence')
+        if workload == profiles.LINEAR:
+            split = event.get('split')
+            identity = (result.get('case_digest'), total)
+            require(type(identity[0]) is str and
+                    re.fullmatch(r'[0-9a-f]{64}', identity[0]) is not None,
+                    'invalid_linear_evidence')
+            if split == 'baseline':
+                require(baseline is None or baseline == identity,
+                        'linear_baseline_mismatch')
+                baseline = identity
+            elif split == 'dev':
+                require(development is None or development == identity,
+                        'linear_development_drift')
+                development = identity
+            elif type(split) is str and re.fullmatch(r'confirm-[1-9][0-9]{0,5}', split):
+                require(split not in confirmations or confirmations[split] == identity,
+                        'linear_confirmation_mismatch')
+                confirmations[split] = identity
+            else:
+                require(False, 'invalid_linear_evidence')
         entries, hits = details.get('cache_entries'), details.get('cache_hits')
         require(type(entries) is int and entries >= 0 and
                 type(hits) is int and hits >= 0 and
                 ((entries == 0 and hits == 0) if config['memory'] == 'stream'
                  else entries + hits == total), 'invalid_linear_evidence')
+    if workload == profiles.LINEAR and baseline is not None and development is not None:
+        require(baseline[0] != development[0], 'linear_baseline_reused')
+    if workload == profiles.LINEAR and development is not None:
+        require(all(identity[0] != development[0] for identity in confirmations.values()),
+                'linear_confirmation_reused')
+    if workload == profiles.LINEAR:
+        groups = list(confirmations.values())
+        require(len({identity[0] for identity in groups}) == len(groups),
+                'linear_confirmation_reused')
 
 
 def validate_campaign_header(header):

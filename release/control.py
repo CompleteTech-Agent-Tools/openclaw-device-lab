@@ -297,6 +297,11 @@ class Repo:
                     'ignored staged path')
             if not stage:
                 self.hooks(intent['hooks'], manifest['files'])
+        # Staging and index comparison can take time. Recheck the local
+        # isolation boundary before accepting either tree, including the
+        # effective fetch and push destinations.
+        self.isolated(intent['recheck']['destination']['clone_url'], parent)
+        if parent:
             current(self.proof)
         self.refs(parent)
 
