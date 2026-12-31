@@ -548,6 +548,127 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(clean['restoration']['status'], 'match')
         self.assertFalse(tracemalloc.is_tracing())
 
+    def test_control_entry_budget_recheck_blocks_action_and_engine(self):
+        """Successful entry probes are followed by a final resource check."""
+        time_cap = bench.LIMITS['max_occupied_ns']
+        memory_cap = bench.LIMITS['max_peak_bytes']
+        baseline = self.raw
+
+        for plan, engine_type in (('scan', nn.Scan), ('cached', nn.Cached)):
+            for resource, amount in (('time', time_cap), ('time', time_cap + 1),
+                                     ('memory', memory_cap + 1)):
+                with self.subTest(plan=plan, resource=resource, amount=amount):
+                    state = bench.initial_state()
+                    source = BytesIO() if plan == 'scan' else BytesIO(baseline)
+                    now, peak, probes = {'value': 0}, {'value': 0}, []
+                    incumbent = []
+                    clock_state = {'entry_reads': 0}
+                    original_readback = bench.Control.readback
+
+                    def readback(control, task):
+                        if not probes:
+                            incumbent.append(control.active)
+                        result = original_readback(control, task)
+                        probes.append(control.active)
+                        if len(probes) == 1:
+                            if resource == 'time':
+                                now['value'] = amount
+                            else:
+                                peak['value'] = amount
+                        return result
+
+                    constructions, predictions, grades = [], [], []
+                    original_init, original_predict = engine_type.__init__, engine_type.predict
+
+                    def construct(engine, docs):
+                        constructions.append(engine)
+                        return original_init(engine, docs)
+
+                    def predict(engine, query):
+                        if engine is not incumbent[0]:
+                            predictions.append(query)
+                        return original_predict(engine, query)
+
+                    def grade(*args, **kwargs):
+                        grades.append(args)
+                        return wire.grade(*args, **kwargs)
+
+                    def scripted_clock():
+                        if resource == 'time' and len(probes) == 1:
+                            if clock_state['entry_reads'] < 2:
+                                clock_state['entry_reads'] += 1
+                                return amount
+                            return time_cap
+                        return now['value']
+
+                    with patch.object(bench, 'clock', side_effect=scripted_clock), \
+                         patch.object(bench.Control, 'readback', readback), \
+                         patch.object(engine_type, '__init__', construct), \
+                         patch.object(engine_type, 'predict', predict), \
+                         patch.object(bench, 'grade', grade), \
+                         patch.object(bench.tracemalloc, 'get_traced_memory',
+                                      side_effect=lambda: (0, peak['value'])):
+                        with self.assertRaises((TimeoutError, MemoryError)):
+                            bench.experiment(plan, source, state)
+
+                    self.assertEqual(state['action'], 'none')
+                    self.assertEqual(state['restoration']['status'], 'match')
+                    self.assertEqual(state['cleanup'], 'released_no_persistence')
+                    self.assertEqual(len(probes), 2)
+                    self.assertEqual(len(constructions), 1 if plan == 'scan' else 0)
+                    self.assertEqual(predictions, [])
+                    self.assertEqual(grades, [])
+                    self.assertFalse(tracemalloc.is_tracing())
+
+        # One tick below the time cutoff passes the entry guard and authorizes
+        # construction; later work can still exhaust the total occupied budget.
+        for plan, engine_type in (('scan', nn.Scan), ('cached', nn.Cached)):
+            state, now, probes, constructions = bench.initial_state(), {'value': 0}, [], []
+            entry_clock_reads = {'count': 0}
+            original_readback, original_init = bench.Control.readback, engine_type.__init__
+
+            def readback(control, task):
+                result = original_readback(control, task)
+                probes.append(control.active)
+                if len(probes) == 1:
+                    now['value'] = time_cap - 1
+                return result
+
+            def scripted_clock():
+                if len(probes) == 1:
+                    entry_clock_reads['count'] += 1
+                    return time_cap - 1 if entry_clock_reads['count'] <= 2 else time_cap
+                return now['value']
+
+            def construct(engine, docs):
+                constructions.append(engine)
+                return original_init(engine, docs)
+
+            with patch.object(bench, 'clock', side_effect=scripted_clock), \
+                 patch.object(bench.Control, 'readback', readback), \
+                 patch.object(engine_type, '__init__', construct):
+                with self.assertRaises(TimeoutError):
+                    bench.experiment(plan, BytesIO() if plan == 'scan' else BytesIO(baseline), state)
+            self.assertEqual(state['action'], 'local_' + plan)
+            self.assertEqual(len(constructions), 2 if plan == 'scan' else 1)
+            self.assertEqual(len(probes), 2)
+            self.assertEqual(state['restoration']['status'], 'match')
+            self.assertEqual(state['cleanup'], 'released_no_persistence')
+            self.assertFalse(tracemalloc.is_tracing())
+
+        # A low elapsed clock and peak exactly on the inclusive cap complete
+        # a normal comparison with valid synthetic baseline evidence.
+        for peak in (memory_cap - 1, memory_cap):
+            with self.subTest(successful_peak=peak):
+                state, clock_ticks = bench.initial_state(), iter(range(1000))
+                with patch.object(bench, 'clock', side_effect=lambda: next(clock_ticks)), \
+                     patch.object(bench.tracemalloc, 'get_traced_memory',
+                                  side_effect=lambda: (0, peak)):
+                    result = bench.experiment('cached', BytesIO(baseline), state)
+                self.assertEqual(state['restoration']['status'], 'match')
+                self.assertEqual(state['cleanup'], 'released_no_persistence')
+                self.assertEqual(result['kind'], 'comparison')
+
     def test_raised_restoration_readback_keeps_entry_but_claims_no_match(self):
         entry = wire.expected_control(self.record['context'])
         state = bench.initial_state(); probes = []; builds = []
