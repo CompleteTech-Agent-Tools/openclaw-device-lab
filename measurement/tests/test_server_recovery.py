@@ -290,6 +290,11 @@ def choose_baseline_only(control, candidate, budget, *, shared_accelerator_budge
         return {'history': history, 'decision': 'hold',
                 'reason': 'candidate_role_binding_changed_after_control',
                 'paired_result': None}
+    completed_control_ram = control.completion_record['steady_state']['server_ram_bytes']
+    if type(completed_control_ram) is not int:
+        return {'history': history, 'decision': 'hold',
+                'reason': 'missing_control_steady_state_server_ram_after_control',
+                'paired_result': None}
     if candidate.record['fixture_id'] != 'synthetic-candidate':
         return {'history': history, 'decision': 'hold',
                 'reason': 'candidate_fixture_id_changed_after_control',
@@ -299,17 +304,24 @@ def choose_baseline_only(control, candidate, budget, *, shared_accelerator_budge
         return {'history': history, 'decision': 'hold',
                 'reason': 'missing_candidate_steady_state_server_ram_after_control',
                 'paired_result': None}
-    if control_ram + current_candidate_ram > budget:
+    if completed_control_ram + current_candidate_ram > budget:
         return {'history': history, 'decision': 'hold',
                 'reason': 'combined_shared_ram_exceeds_budget_after_control',
                 'paired_result': None}
     if shared_accelerator_budget is not None:
+        completed_control_accelerator = (
+            control.completion_record['steady_state']['accelerator_memory_bytes'])
+        if type(completed_control_accelerator) is not int:
+            return {'history': history, 'decision': 'hold',
+                    'reason': 'missing_control_steady_state_accelerator_memory_after_control',
+                    'paired_result': None}
         current_candidate_accelerator = candidate.record['steady_state']['accelerator_memory_bytes']
         if type(current_candidate_accelerator) is not int:
             return {'history': history, 'decision': 'hold',
                     'reason': 'missing_candidate_steady_state_accelerator_memory_after_control',
                     'paired_result': None}
-        if control_accelerator + current_candidate_accelerator > shared_accelerator_budget:
+        if (completed_control_accelerator + current_candidate_accelerator >
+                shared_accelerator_budget):
             return {'history': history, 'decision': 'hold',
                     'reason': 'combined_shared_accelerator_exceeds_budget_after_control',
                     'paired_result': None}
@@ -1917,6 +1929,32 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertEqual(choice['paired_result'], ('complete', 'complete'))
         self.assertEqual((control.requests, candidate.requests), (1, 1))
         self.assertEqual((control.history, candidate.history), (['dispatch'], ['dispatch']))
+
+    def test_baseline_only_post_control_budget_uses_completed_control_readings(self):
+        cases = (
+            ('ram', 'server_ram_bytes', 2_000_000_000,
+             'combined_shared_ram_exceeds_budget_after_control'),
+            ('accelerator', 'accelerator_memory_bytes', 2_000_000_000,
+             'combined_shared_accelerator_exceeds_budget_after_control'),
+        )
+        for resource, field, budget, reason in cases:
+            with self.subTest(resource=resource):
+                control, candidate = self.capacity_pair()
+                completed_control = server_record(
+                    memory=1_000_000_000, fixture_id='synthetic-control')
+                completed_control['steady_state'][field] = 1_500_000_000
+                control.completion_record = completed_control
+
+                choice = choose_baseline_only(
+                    control, candidate, budget,
+                    shared_accelerator_budget=(budget if resource == 'accelerator' else None))
+
+                self.assertEqual(choice['decision'], 'hold')
+                self.assertEqual(choice['reason'], reason)
+                self.assertEqual(choice['history'], [('control', {'status': 'complete'})])
+                self.assertIsNone(choice['paired_result'])
+                self.assertEqual((control.requests, candidate.requests), (1, 0))
+                self.assertEqual((control.history, candidate.history), (['dispatch'], []))
 
     def test_baseline_only_post_control_role_binding_recheck_keeps_control(self):
         control, candidate = self.capacity_pair()
