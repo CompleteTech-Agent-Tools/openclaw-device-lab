@@ -1073,6 +1073,103 @@ class MainWatchdogTests(unittest.TestCase):
                          ('none', 'stop', 'released_no_persistence', 'not_activated'))
         self.assert_watchdog_restored(calls, old)
 
+
+class ScriptedEvidenceStreamTests(MainWatchdogTests):
+    """Exercise byte-stream fragmentation and failure at the CLI boundary."""
+    class Input:
+        def __init__(self, chunks):
+            self.chunks = list(chunks)
+            self.reads = 0
+        def read(self, size=-1):
+            self.reads += 1
+            if not self.chunks:
+                return b''
+            item = self.chunks.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+    class Output:
+        def __init__(self, mode='short'):
+            self.data = bytearray()
+            self.mode = mode
+            self.calls = 0
+        def write(self, data):
+            self.calls += 1
+            if self.mode == 'stall': return 0
+            if self.mode == 'impossible': return len(data) + 1
+            if self.mode == 'raise': raise OSError('write failed')
+            n = max(1, len(data) // 3) if self.mode == 'short' else len(data)
+            self.data.extend(data[:n])
+            return n
+        def flush(self):
+            if self.mode == 'flush': raise OSError('flush failed')
+        def getvalue(self):
+            return bytes(self.data)
+
+    def test_fragmented_valid_input_runs_once_and_writes_exact_sealed_line(self):
+        raw = CLITests.raw
+        source = self.Input([raw[:1], raw[1:7], raw[7:31], raw[31:]])
+        output = self.Output()
+        code, sent, err, calls, old = self.run_main(
+            ['compare', '--candidate', 'cached'], source, output)
+        self.assertEqual((code, err), (0, b''))
+        self.assertEqual(sent, output.getvalue())
+        record = wire.open_wire(sent)
+        self.assertEqual(sent, wire.seal(record))
+        self.assertEqual(record['before']['binding']['treatment'], 'cached')
+        self.assertGreater(source.reads, 1)
+        self.assertGreater(output.calls, 1)
+        self.assert_watchdog_restored(calls, old)
+
+    def test_late_extra_input_and_read_failure_never_start_candidate(self):
+        raw = CLITests.raw
+        for chunks in ([raw, b'x'], [raw[:9], OSError('read failed')]):
+            with self.subTest(chunks=len(chunks)):
+                source = self.Input(chunks); output = self.Output()
+                with patch.object(bench, 'prepare') as prepare:
+                    code, sent, err, calls, old = self.run_main(
+                        ['compare', '--candidate', 'index'], source, output)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(sent, b'')
+                self.assertEqual(output.getvalue(), b'')
+                self.assertEqual(prepare.call_count, 0)
+                self.assert_watchdog_restored(calls, old)
+
+    def test_output_stall_impossible_write_and_flush_failure_fail_once(self):
+        record = bench.experiment('scan', BytesIO(), bench.initial_state())
+        for mode in ('stall', 'impossible', 'raise', 'flush'):
+            with self.subTest(mode=mode):
+                output = self.Output(mode)
+                with patch.object(bench, 'experiment', return_value=record) as experiment:
+                    code, _, err, calls, old = self.run_main(['baseline'], BytesIO(), output)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(experiment.call_count, 1)
+                self.assert_watchdog_restored(calls, old)
+
+    def test_diagnostic_stream_failure_is_bounded_and_alarm_is_restored(self):
+        class BrokenError:
+            def write(self, data): raise OSError('stderr failed')
+            def flush(self): raise OSError('stderr failed')
+        flags = type('Flags', (), {'isolated': 1, 'dont_write_bytecode': 1, 'optimize': 0})()
+        calls = []; old_handler = object()
+        def signal_call(which, handler):
+            calls.append(('signal', which, handler)); return old_handler
+        def timer_call(which, seconds):
+            calls.append(('timer', which, seconds)); return (0, 0)
+        with patch.object(bench.sys, 'platform', 'linux'), patch.object(bench.sys, 'flags', flags), \
+             patch.object(bench.signal, 'signal', side_effect=signal_call), \
+             patch.object(bench.signal, 'setitimer', side_effect=timer_call), \
+             patch.object(bench.sys, 'stdin', type('Input', (), {'buffer': self.Input([b'bad'])})()), \
+             patch.object(bench.sys, 'stdout', type('Output', (), {'buffer': self.Output()})()), \
+             patch.object(bench.sys, 'stderr', type('Error', (), {'buffer': BrokenError()})()):
+            code = bench.main(['compare', '--candidate', 'index'])
+        self.assertNotEqual(code, 0)
+        self.assertEqual(calls, [('signal', bench.signal.SIGALRM, bench.deadline),
+                                 ('timer', bench.signal.ITIMER_REAL, bench.LIMITS['wall_seconds']),
+                                 ('timer', bench.signal.ITIMER_REAL, 0),
+                                 ('signal', bench.signal.SIGALRM, old_handler)])
+
     def test_deadline_during_candidate_cleans_up_without_grade(self):
         source = BytesIO(CLITests.raw)
         out = BytesIO()

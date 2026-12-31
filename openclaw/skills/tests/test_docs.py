@@ -85,6 +85,165 @@ def _assert_published_inventory(expected, actual, required_paths):
 
 
 class DocumentationLinkTests(unittest.TestCase):
+    def test_sanitized_preparation_summary_preserves_only_safe_decisions(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Sanitized preparation summary"
+        self.assertIn(heading, models)
+        closeout = (
+            "After verified closeout, remove only disposable run files confirmed as\n"
+            "created for this run, under local handling rules. Until then, keep those\n"
+            "files private and intact so unresolved closeout evidence remains available.\n"
+            "Keep pinned source, model, tokenizer, and build artifacts intact; they are\n"
+            "inputs or evidence, not run scratch. Preserve pre-existing operator data.\n"
+            "When ownership or disposition is unclear, leave the item untouched and\n"
+            "preserve the unresolved evidence privately for operator reconciliation."
+        )
+        self.assertEqual(models.count(closeout), 1)
+        self.assertLess(models.index(closeout), models.index(heading))
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0], object_pairs_hook=_unique_object)
+        self.assertEqual(set(example), {"safe_fields", "private_record", "summary"})
+
+        safe_fields = example["safe_fields"]
+        self.assertEqual(type(safe_fields), list)
+        expected_safe_fields = {
+            "summary.capability_categories.inventory_cases[].name",
+            "summary.capability_categories.inventory_cases[].provisional_target",
+            "summary.capability_categories.inventory_cases[].provisional_status",
+            "summary.capability_categories.inventory_cases[].capabilities[]",
+            "summary.pin_comparisons[].item", "summary.pin_comparisons[].outcome",
+            "summary.unresolved_prerequisites[].case",
+            "summary.unresolved_prerequisites[].category",
+            "summary.unresolved_prerequisites[].status", "summary.decision[]",
+        }
+        self.assertEqual(set(safe_fields), expected_safe_fields)
+
+        private_record = example["private_record"]
+        summary = example["summary"]
+        self.assertEqual(set(summary), {
+            "capability_categories", "pin_comparisons", "unresolved_prerequisites", "decision",
+        })
+        self.assertEqual(set(summary["capability_categories"]), {"inventory_cases"})
+        cases = summary["capability_categories"]["inventory_cases"]
+        self.assertEqual({case["name"] for case in cases}, {"x86_64", "aarch64"})
+        for case in cases:
+            self.assertEqual(set(case), {
+                "name", "provisional_target", "provisional_status", "capabilities",
+            })
+            self.assertTrue(case["capabilities"])
+
+        inventories = models.split("### Offline synthetic hardware dry run", 1)[1]
+        inventories = inventories.split("\n### ", 1)[0]
+        inventory_blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", inventories)
+        self.assertEqual(len(inventory_blocks), 2)
+        published = [json.loads(block, object_pairs_hook=_unique_object)
+                     for block in inventory_blocks]
+        by_architecture = {item["platform"]["architecture"]: item for item in published}
+        self.assertEqual(set(by_architecture), {"x86_64", "aarch64"})
+        for case in cases:
+            inventory = by_architecture[case["name"]]
+            self.assertEqual(case["provisional_target"], case["name"])
+            self.assertTrue(inventory["platform"]["supported"])
+            self.assertTrue(case["capabilities"])
+        self.assertEqual({c["name"]: c["provisional_status"] for c in cases}, {
+            "x86_64": "investigate", "aarch64": "research",
+        })
+        x86, arm = (next(c for c in cases if c["name"] == name)
+                    for name in ("x86_64", "aarch64"))
+        self.assertIn("avx2", " ".join(x86["capabilities"]))
+        self.assertIn("unknown", " ".join(x86["capabilities"]))
+        self.assertIn("asimd", " ".join(arm["capabilities"]))
+        self.assertIn("overlapping", " ".join(arm["capabilities"]))
+
+        pins = summary["pin_comparisons"]
+        self.assertEqual({pin["outcome"] for pin in pins}, {"match", "mismatch", "unknown"})
+        self.assertTrue(all(set(pin) == {"item", "outcome"} for pin in pins))
+        self.assertEqual({pin["item"]: pin["outcome"] for pin in pins}, {
+            "source": "match", "tokenizer": "mismatch", "model": "unknown",
+        })
+        prerequisites = summary["unresolved_prerequisites"]
+        self.assertTrue(prerequisites)
+        self.assertTrue(all(set(item) == {"case", "category", "status"}
+                            for item in prerequisites))
+        self.assertTrue(all(item["status"] in {"missing", "mismatch", "unknown", "hold"}
+                            for item in prerequisites))
+        decisions = summary["decision"]
+        self.assertEqual(len(decisions), 3)
+        self.assertTrue(all("hold" in decision.lower() for decision in decisions[:2]))
+        self.assertTrue(any("x86_64" in decision and "effective" in decision.lower()
+                            for decision in decisions))
+        self.assertTrue(any("aarch64" in decision and "memory" in decision.lower()
+                            and "accelerator" in decision.lower() for decision in decisions))
+        self.assertTrue(any("mismatch" in decision.lower() and "missing" in decision.lower()
+                            for decision in decisions))
+        prereq_pairs = {(item["case"], item["category"], item["status"])
+                        for item in prerequisites}
+        for required in (
+            ("x86_64", "memory budget", "unknown"),
+            ("aarch64", "memory budget", "unknown"),
+            ("aarch64", "accelerator placement", "unknown"),
+            ("both", "tokenizer pin discrepancy", "mismatch"),
+            ("both", "model pin evidence", "unknown"),
+        ):
+            self.assertIn(required, prereq_pairs)
+
+        private_text = json.dumps(private_record, sort_keys=True)
+        self.assertIn("<synthetic-", private_text)
+        service_heading = "### Worked offline service comparison"
+        service_section = models.split(service_heading, 1)[1].split("\n### ", 1)[0]
+        service_blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", service_section)
+        self.assertEqual(len(service_blocks), 1)
+        service_record = json.loads(service_blocks[0], object_pairs_hook=_unique_object)
+        self.assertEqual(private_record["service_identity"],
+                         service_record["intended"]["identity"])
+        self.assertEqual(private_record["service_started_at"],
+                         service_record["intended"]["started_at"])
+
+        # Interpret the documented allowlist as a projection over the summary.
+        # Wildcard paths select all records at that array level; no private path
+        # or instance marker can enter this projected output.
+        def allowed_projection(document):
+            output = {}
+            for path in safe_fields:
+                parts = path.split(".")[1:]
+                values = [document["summary"]]
+                for part in parts:
+                    if part.endswith("[]"):
+                        key = part[:-2]
+                        values = [entry for value in values for entry in value[key]]
+                    else:
+                        values = [value[part] for value in values]
+                output[path] = values
+            return output
+
+        allowed = allowed_projection(example)
+        summary_text = json.dumps(allowed, sort_keys=True)
+        self.assertNotIn("<synthetic-", summary_text)
+        for private_location in private_record["local_artifact_locations"]:
+            self.assertNotIn(private_location, summary_text)
+        # Private locations and service-instance markers must not affect shared output.
+        changed_private = copy.deepcopy(private_record)
+
+        def replace_private(value):
+            if isinstance(value, dict):
+                return {key: replace_private(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [replace_private(item) for item in value]
+            if isinstance(value, str):
+                return "<synthetic-changed>"
+            return value
+
+        changed_private = replace_private(changed_private)
+        self.assertNotEqual(changed_private, private_record)
+        changed_example = {"private_record": changed_private, "summary": copy.deepcopy(summary)}
+        self.assertEqual(allowed_projection(changed_example), allowed)
+        self.assertIn("local_artifact_locations", private_record)
+        self.assertIn("service_identity", private_record)
+        self.assertIn("service_started_at", private_record)
+
+
     def test_worked_context_fit_decision_recomputes_byte_budgets(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
         heading = "### Worked context fit decision"
