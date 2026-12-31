@@ -73,6 +73,80 @@ class LedgerTests(unittest.TestCase):
             self.head = log.head
         return result
 
+    def test_migration_detaches_prerequisites_and_imported_records(self):
+        data, _, acceptance = self.legacy_history()
+        data['records'][3]['verdict'] = acceptance
+        data['prerequisites']['Z92'] = acceptance.copy()
+        projection = self.root / 'original'
+        pin = save(projection, data)
+        original = load(projection, pin)
+        db = self.root / 'migration'
+        with journal(db, create=True) as log:
+            log.migrate(data, pin)
+            head, index = log.head, log.index()
+            data['prerequisites']['Z92']['verdict'] = 'HOLD'
+            data['records'][0]['paths'].append('edited')
+            data['records'][2]['native']['response_sha256'] = h('edited')
+            acceptance['operatorChecks'] = 'edited'
+            self.assertEqual(log.meta['prerequisites'], original['prerequisites'])
+            self.assertEqual(log.projection(), original)
+            log.compare(original, pin)
+
+        with journal(db, head=head) as log:
+            self.assertEqual(log.index(), index)
+            log.compare(original, pin)
+
+    def test_reservation_and_interruption_detach_supplied_values(self):
+        body = request('detached') | {'paths': ['original']}
+        interruption = dict(utc=WHEN, evidence_sha256=h('original'))
+        with journal(self.db, head=self.head, write=True) as log:
+            ref = log.append('reserve', body)
+            body['paths'][0] = 'edited'
+            log.append('interrupt', dict(id=ref, value=interruption))
+            interruption['evidence_sha256'] = h('edited')
+            self.assertEqual(log.records[ref]['paths'], ['original'])
+            self.assertEqual(log.records[ref]['interruption']['evidence_sha256'], h('original'))
+            head, index = log.head, log.index()
+
+        with journal(self.db, head=head) as log:
+            self.assertEqual(log.records[ref]['paths'], ['original'])
+            self.assertEqual(log.records[ref]['interruption']['evidence_sha256'], h('original'))
+            self.assertEqual(log.index(), index)
+            log.compare(self.data, self.pin)
+
+    def test_decision_binds_committed_responses_after_caller_edits(self):
+        target = number(3)
+        answer = outcome('answer')
+        assessment = outcome('assessment', reviewer=True)
+        with journal(self.db, head=self.head, write=True) as log:
+            log.append('outcome', dict(id=target, value=answer))
+            review = log.append('reserve', request('assessment', 'review', target))
+            log.append('outcome', dict(id=review, value=assessment))
+            verdict = dict(target=target, digest=h('answer:response'), review=review,
+                           reviewDigest=h('assessment:response'), verdict='ACCEPT',
+                           appliesTo='Z90', operatorChecks='synthetic', time=WHEN)
+            head, seq = log.head, log.seq
+            for key, body in (('digest', answer), ('reviewDigest', assessment)):
+                edited = h('edited-' + key)
+                body['native']['response_sha256'] = edited
+                with self.assertRaisesRegex(Hold, 'review not bound to exact response', msg=key):
+                    log.append('decision', dict(id=review, value=verdict | {key: edited}))
+                self.assertEqual((log.head, log.seq), (head, seq))
+                self.assertNotIn('verdict', log.records[review])
+                self.assertEqual(log.db.execute('SELECT COUNT(*) FROM events').fetchone(), (seq,))
+
+            log.append('decision', dict(id=review, value=verdict))
+            verdict['verdict'] = 'CHANGES REQUIRED'
+            self.assertEqual(log.records[review]['verdict']['verdict'], 'ACCEPT')
+            head, index = log.head, log.index()
+            log.compare(self.data, self.pin)
+
+        with journal(self.db, head=head) as log:
+            self.assertEqual(log.seq, seq + 1)
+            self.assertEqual(log.records[review]['verdict']['verdict'], 'ACCEPT')
+            self.assertEqual(log.index(), index)
+            log.compare(self.data, self.pin)
+
     def test_failed_insert_poisoning_discards_reservation_and_native_state(self):
         def fail_next_insert(log):
             armed = [False]
@@ -749,6 +823,74 @@ os._exit(73)'''
                                operatorChecks='synthetic descendant review',
                                time='2001-01-01T00:00:09Z')
         return data, review_decision, writer_decision
+
+    def test_import_seal_requires_exact_accepted_prerequisite(self):
+        def reviewed_register(verdict='ACCEPT'):
+            data, first, sibling = self.legacy_history()
+            _, review, other_writer, other_review = data['records']
+            # Keep the second writer independent even if the first review requests changes.
+            other_writer['parentOC'] = None
+            review['verdict'] = first | {'verdict': verdict}
+            other_review['verdict'] = sibling
+            data['prerequisites'] = {'Z90': review['verdict'].copy()}
+            return data
+
+        def import_and_reopen(label):
+            data = reviewed_register()
+            source = self.root / (label + '-source')
+            pin = save(source, data)
+            db = self.root / (label + '-events')
+            with journal(db, create=True) as log:
+                log.migrate(load(source, pin), pin)
+                head = log.head
+            with journal(db, head=head) as log:
+                log.compare(data, pin)
+                self.assertEqual(encode(log.imported) + b'\n', source.read_bytes())
+                self.assertEqual(log.imported['prerequisites'],
+                                 {'Z90': log.records[number(2)]['verdict']})
+            return db, head
+
+        import_and_reopen('accepted')
+        valid = reviewed_register()
+        first = valid['prerequisites']['Z90']
+        sibling = valid['records'][3]['verdict']
+        copies = {
+            'sibling-review': {'Z90': first | {'review': sibling['review']}},
+            'sibling-verdict': {'Z90': sibling.copy()},
+            'wrong-plan': {'Z92': first.copy()},
+            'stale-target': {'Z90': first | {'digest': h('stale-target')}},
+            'stale-review': {'Z90': first | {'reviewDigest': h('stale-review')}},
+            'changed-checks': {'Z90': first | {'operatorChecks': 'different synthetic checks'}},
+        }
+        cases = {label: valid | {'prerequisites': mapping} for label, mapping in copies.items()}
+        # These copies match the recorded decision exactly, including its negative verdict.
+        for verdict in ('CHANGES REQUIRED', 'REJECT', 'HOLD'):
+            cases[verdict] = reviewed_register(verdict)
+
+        for label, data in cases.items():
+            with self.subTest(label=label):
+                source = self.root / (label + '-source')
+                pin = save(source, data)
+                db = self.root / (label + '-events')
+                with self.assertRaisesRegex(Hold, 'unbound prerequisite'):
+                    with journal(db, create=True) as log:
+                        log.migrate(load(source, pin), pin)
+
+                # Both decisions replayed before the seal failed. No event survived rollback.
+                for review in data['records'][1::2]:
+                    self.assertEqual(log.records[review['id']]['verdict'], review['verdict'])
+                self.assertIsNone(log.imported)
+                with closing(sqlite3.connect(db)) as connection:
+                    self.assertEqual(connection.execute(
+                        "SELECT name FROM sqlite_master WHERE name='events'").fetchall(), [])
+                with self.assertRaises((Hold, sqlite3.DatabaseError)):
+                    with journal(db, head=log.head, write=True):
+                        self.fail('failed import opened for allocation')
+
+        db, head = import_and_reopen('clean')
+        next_request = request('after-import') | {'utc': '2001-01-01T00:00:10Z'}
+        with journal(db, head=head, write=True) as log:
+            self.assertEqual(log.append('reserve', next_request), number(5))
 
     def test_replay_holds_unwrapped_decision_that_reclassified_a_turn(self):
         data, rejection, acceptance = self.legacy_history()
