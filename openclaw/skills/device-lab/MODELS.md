@@ -263,6 +263,97 @@ and lock revisions, every dependency input pin, selected target and options,
 and the output digest. Nix availability alone does not prove that the build
 is supported or reproducible.
 
+### Synthetic native and Nix output selection
+
+This offline example compares two already recorded synthetic outputs for one
+source revision. It demonstrates record consistency only; it does not build,
+run, or establish any Strata option or support claim. Version strings alone
+cannot identify an executable: options, bytes, and help output are all part
+of the selected evidence set. The help text and option names below are
+synthetic labels, not proposed upstream flags.
+
+Treat a selection as complete only when its source, output reference, output
+digest, options, captured help, and capability evidence all belong to the
+same build record. Repeat the local identity, version, help, byte digest,
+strict-model, and overlong-request checks against the selected output before
+any authorized service preparation. A previous check of the other output
+does not carry over.
+
+```json
+{
+  "builds": [
+    {
+      "id": "native-a",
+      "source_revision": "<synthetic-source-r1>",
+      "version": "<synthetic-version-1>",
+      "options": ["<synthetic-option-native>", "<synthetic-option-common>"],
+      "output_ref": "<synthetic-output-native>",
+      "output_sha256": "fd87c9c9f792e698c8aa83cbc14a7872645fc227956275306e82a219dc5c51f4",
+      "output_bytes_hex": "4e4154495645",
+      "help": "<synthetic-help-native: common-help-only>",
+      "strict_model": {"result": "unknown", "evidence_build": "native-a"}
+    },
+    {
+      "id": "nix-a",
+      "source_revision": "<synthetic-source-r1>",
+      "version": "<synthetic-version-1>",
+      "options": ["<synthetic-option-nix>", "<synthetic-option-common>"],
+      "output_ref": "<synthetic-output-nix>",
+      "output_sha256": "4905d3ec7b17cc8d4b26fbf9494179f3a9655522a61bd34e9d63e2ef77759198",
+      "output_bytes_hex": "4e49582d4255494c44",
+      "help": "<synthetic-help-nix: common-help-and-strict-model-evidence>",
+      "strict_model": {"result": "pass", "evidence_build": "nix-a"}
+    }
+  ],
+  "cases": {
+    "selected": {
+      "build_id": "nix-a",
+      "output_ref": "<synthetic-output-nix>",
+      "help": "<synthetic-help-nix: common-help-and-strict-model-evidence>",
+      "model_evidence_build": "nix-a",
+      "fresh_checks": "required-on-selected-output",
+      "conclusion": "complete"
+    },
+    "mixed": {
+      "build_id": "nix-a",
+      "output_ref": "<synthetic-output-nix>",
+      "help": "<synthetic-help-nix: common-help-and-strict-model-evidence>",
+      "model_evidence_build": "native-a",
+      "conclusion": "inconsistent"
+    },
+    "native_fallback": {
+      "availability": "Nix unavailable",
+      "build_id": "native-a",
+      "output_ref": "<synthetic-output-native>",
+      "help": "<synthetic-help-native: common-help-only>",
+      "model_evidence_build": "native-a",
+      "fresh_checks": "required-and-pending-on-native-output",
+      "conclusion": "incomplete-until-fresh-checks"
+    },
+    "missing_locked_inputs": {
+      "availability": "offline input missing",
+      "build_id": "nix-a",
+      "output_ref": "<synthetic-output-nix>",
+      "help": "<synthetic-help-nix: common-help-and-strict-model-evidence>",
+      "model_evidence_build": "nix-a",
+      "conclusion": "stop-nix-path"
+    }
+  }
+}
+```
+
+In the selected case, all selected evidence points to `nix-a`. The mixed
+record is inconsistent because it pairs the Nix output and help with
+strict-model evidence from `native-a`; matching versions do not repair that
+break. When Nix is unavailable, select the native record as its own build
+identity, but leave its strict-model result unknown until fresh checks on
+that exact output establish it. If Nix exists but a pinned input is absent
+from the offline store, record `offline input missing` and stop the Nix path;
+that does not mean Nix is unavailable and does not permit quietly switching
+or substituting inputs. Hardware-derived unknowns remain unknown for either
+output, including effective memory availability, GPU placement, and backend
+readiness; this record comparison supplies none of those observations.
+
 ### Synthetic artifact byte comparison
 
 This example checks comparison mechanics only. It is not a Strata binary or
