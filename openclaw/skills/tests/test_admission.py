@@ -266,6 +266,137 @@ class AdmissionTests(unittest.TestCase):
                 self.assertEqual(str(caught.exception), 'probe_mismatch')
                 self.assertNotIn(injected, str(caught.exception))
 
+    def test_validate_route_binds_order_identity_and_requested_index(self):
+        probes = {
+            'cuda': self.good_probe('cuda'),
+            'rocm': {'restored': True, 'elapsed_ns': 9, 'probe': {
+                'backend': 'rocm', 'device_key': 'b' * 64,
+                'free_bytes': 2**30, 'total_bytes': 2**31,
+                'reserve_bytes': 768 * 1024**2}},
+        }
+        header, records = self.prepared_route(
+            'auto', ['dense', 'cuda-64', 'rocm-64'], probes)
+        baseline = copy.deepcopy(header['plan'])
+
+        mutations = {}
+        changed = copy.deepcopy(records)
+        changed[0:2], changed[2:4] = changed[2:4], changed[0:2]
+        mutations['swapped pairs'] = changed
+        changed = copy.deepcopy(records)
+        changed[1], changed[2] = changed[2], changed[1]
+        mutations['interleaved pairs'] = changed
+        changed = copy.deepcopy(records)
+        changed[2] = copy.deepcopy(changed[0])
+        mutations['repeated backend'] = changed
+        changed = copy.deepcopy(records)
+        changed[1][1]['observation'], changed[3][1]['observation'] = (
+            changed[3][1]['observation'], changed[1][1]['observation'])
+        mutations['exchanged observations'] = changed
+        changed = copy.deepcopy(records)
+        changed[2][1]['device_index'] = 2
+        mutations['different requested index'] = changed
+        changed = copy.deepcopy(records)
+        changed[0][1]['device_index'] = True  # bool compares equal to integer 1
+        mutations['boolean requested index'] = changed
+
+        for label, changed in mutations.items():
+            with self.subTest(mutation=label):
+                self.assertEqual(header['plan'], baseline)
+                with self.assertRaisesRegex(ValueError, '^probe_mismatch$'):
+                    admission.validate_route(header, changed, [])
+                self.assertEqual(header['plan'], baseline)
+
+    def test_validate_route_binds_started_status_and_visibility_refusal(self):
+        # A failed probe which started is recorded with started=True.
+        failed, failed_records = self.prepared_route(
+            'auto', ['dense', 'cuda-64', 'rocm-64'], {
+                'cuda': {'restored': True, 'error': 'probe_failed', 'elapsed_ns': 6},
+                'rocm': self.good_probe('rocm')})
+        baseline = copy.deepcopy(failed['plan'])
+        self.assertEqual(failed_records[1][1]['started'], True)
+        failed_records[1][1]['started'] = False
+        with self.assertRaisesRegex(ValueError, '^probe_mismatch$'):
+            admission.validate_route(failed, failed_records, [])
+        self.assertEqual(failed['plan'], baseline)
+
+        refused, refused_records = self.prepared_route(
+            'auto', ['dense', 'cuda-64', 'rocm-64'], {
+                'cuda': {'started': False, 'error': 'unsupported_visibility',
+                         'elapsed_ns': 7},
+                'rocm': self.good_probe('rocm')})
+        baseline = copy.deepcopy(refused['plan'])
+        self.assertEqual(refused_records[1][1]['started'], False)
+        refused_records[1][1]['started'] = True
+        with self.assertRaisesRegex(ValueError, '^probe_mismatch$'):
+            admission.validate_route(refused, refused_records, [])
+        self.assertEqual(refused['plan'], baseline)
+
+        # A successful finish from the second backend cannot complete a refusal.
+        refused, records = self.prepared_route(
+            'auto', ['dense', 'cuda-64', 'rocm-64'], {
+                'cuda': {'started': False, 'error': 'unsupported_visibility',
+                         'elapsed_ns': 7},
+                'rocm': self.good_probe('rocm')})
+        records[1] = copy.deepcopy(records[3])
+        with self.assertRaisesRegex(ValueError, '^probe_mismatch$'):
+            admission.validate_route(refused, records, [])
+
+    def test_validate_route_accepts_probe_identity_and_binds_arm_device_key(self):
+        probes = {
+            'cuda': self.good_probe('cuda'),
+            'rocm': {'restored': True, 'elapsed_ns': 9, 'probe': {
+                'backend': 'rocm', 'device_key': 'b' * 64,
+                'free_bytes': 2**30, 'total_bytes': 2**31,
+                'reserve_bytes': 768 * 1024**2}},
+        }
+        header, records = self.prepared_route(
+            'auto', ['dense', 'cuda-64', 'rocm-64'], probes)
+        admission.validate_route(header, records, [])
+
+        def arm(backend, key):
+            variant = backend + '-64'
+            return {'kind': 'after', 'status': 'ok',
+                    'config': {'engine': variant, 'batch': 1},
+                    'result': {'total': 1, 'details': {
+                        'executed_backend': backend, 'device_key': key,
+                        'batch': 1, 'kernel_backend': backend,
+                        'kernel_variant': variant, 'kernel_dispatches': 1,
+                        'kernel_block_size': 64, 'kernel_synchronized': True,
+                        'kernel_parity_verified': True, 'kernel_elapsed_ns': 1,
+                        'kernel_free_bytes_before': 2**30,
+                        'kernel_total_bytes': 2**31,
+                        'kernel_workspace_bytes': 4096,
+                        'kernel_reserve_bytes': 768 * 1024**2}}}
+
+        for backend, key, other_key in (('cuda', 'a' * 64, 'b' * 64),
+                                        ('rocm', 'b' * 64, 'a' * 64)):
+            with self.subTest(backend=backend):
+                admission.validate_route(header, records, [arm(backend, key)])
+                with self.assertRaisesRegex(ValueError, '^device_mismatch$'):
+                    admission.validate_route(header, records, [arm(backend, other_key)])
+
+    def test_prepare_fake_callbacks_leave_inputs_unchanged(self):
+        base = {'engine': 'dense', 'batch': 1}
+        space = {'engine': ['dense', 'cuda-64', 'rocm-64'], 'batch': [1, 8]}
+        state = {'control': {'mode': 'safe'}}
+        original = copy.deepcopy((base, space, state))
+        calls = []
+        results = {'cuda': self.good_probe('cuda'), 'rocm': {
+            'restored': True, 'elapsed_ns': 9, 'probe': {
+                'backend': 'rocm', 'device_key': 'b' * 64,
+                'free_bytes': 2**30, 'total_bytes': 2**31,
+                'reserve_bytes': 768 * 1024**2}}}
+
+        def run(request, timeout):
+            calls.append((copy.deepcopy(request), timeout))
+            return copy.deepcopy(results[request['backend']])
+
+        admission.prepare(base, space, 'auto', 1, run=run,
+                          emit=lambda kind, data: None, deadline=10**30,
+                          build='test-build', state=state)
+        self.assertEqual((base, space, state), original)
+        self.assertEqual([call[0]['backend'] for call in calls], ['cuda', 'rocm'])
+
     def test_validate_route_rejects_each_extra_or_missing_route_field(self):
         header, records = self.prepared_route('cpu', ['dense', 'sparse'], index=None)
         route_fields = ('selection', 'probes', 'device_index', 'initial_engine',

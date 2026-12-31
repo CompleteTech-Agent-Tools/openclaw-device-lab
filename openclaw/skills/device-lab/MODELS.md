@@ -389,6 +389,7 @@ options, client protocol, revision, or live command.
       "model": "<synthetic-model-a>",
       "identity": "<synthetic-service-a>",
       "started_at": "<synthetic-time-b>",
+      "available_service_memory_gib": 6.0,
       "busy": false
     },
     "unknown_capability": {
@@ -403,6 +404,7 @@ options, client protocol, revision, or live command.
       "model": "<synthetic-model-a>",
       "identity": "<synthetic-service-a>",
       "started_at": "<synthetic-time-a>",
+      "available_service_memory_gib": 6.0,
       "busy": false
     },
     "busy": {
@@ -417,14 +419,47 @@ options, client protocol, revision, or live command.
       "model": "<synthetic-model-a>",
       "identity": "<synthetic-service-a>",
       "started_at": "<synthetic-time-a>",
+      "available_service_memory_gib": 6.0,
       "busy": true
+    },
+    "below_budget": {
+      "offline": true,
+      "strict_model": true,
+      "reject_overlong_input": true,
+      "bind_scope": "loopback",
+      "text_slots": 1,
+      "drafting": false,
+      "context_tokens": 8192,
+      "version": "<synthetic-version-a>",
+      "model": "<synthetic-model-a>",
+      "identity": "<synthetic-service-a>",
+      "started_at": "<synthetic-time-a>",
+      "available_service_memory_gib": 5.9,
+      "busy": false
+    },
+    "unknown_memory": {
+      "offline": true,
+      "strict_model": true,
+      "reject_overlong_input": true,
+      "bind_scope": "loopback",
+      "text_slots": 1,
+      "drafting": false,
+      "context_tokens": 8192,
+      "version": "<synthetic-version-a>",
+      "model": "<synthetic-model-a>",
+      "identity": "<synthetic-service-a>",
+      "started_at": "<synthetic-time-a>",
+      "available_service_memory_gib": null,
+      "busy": false
     }
   },
   "outcomes": {
     "matching": "allow only after all fields match, idle is verified, and available_service_memory_gib is at least 6.0; otherwise stop or lower the context",
     "restarted": "stop: started_at differs; recheck the new instance",
     "unknown_capability": "stop: reject_overlong_input is unknown",
-    "busy": "stop: service is busy; wait and recheck"
+    "busy": "stop: service is busy; wait and recheck",
+    "below_budget": "stop: 5.9 GiB is below the 6.0 GiB requirement; lower context only after a new fit check",
+    "unknown_memory": "stop: available service memory is unknown; establish capacity before proceeding"
   }
 }
 ```
@@ -434,12 +469,22 @@ identity, start time, controls, and affordable context, and records 6.0 GiB
 available to the service. It passes this worksheet's pre-prompt gate only
 when idle is independently confirmed and the recorded available memory is
 at least 6.0 GiB. If less memory is available, stop or lower the context and
-recheck affordability before proceeding. The
-restarted observation has otherwise identical fields but a new start time;
-stop because it is a different service instance and compare its evidence
-again. Unknown is not verified true, so stop at the missing overlong-input
-check. A busy service also stops at the gate; wait until it is idle and
-repeat the comparison. Do not send prompts for any stopped case.
+recheck affordability before proceeding. The restarted observation has
+otherwise identical fields but a new start time; stop because it is a
+different service instance and compare its evidence again. Unknown is not
+verified true, so stop at the missing overlong-input check. A busy service
+also stops at the gate; wait until it is idle and repeat the comparison. The
+below-budget observation changes only available memory and is below the 6.0
+GiB requirement; the unknown-memory observation changes only that reading to
+unknown. Both stop before prompts. Do not send prompts for any stopped case.
+
+Lowering context changes the memory requirement, so the prior 6.0 GiB fit
+calculation cannot establish affordability for the new setting. Recalculate
+the required budget using the new context, verify available service memory
+against that requirement, then record a fresh matching observation for the
+lowered context with all other intended fields and the verified memory
+reading. Proceed only if that new observation passes the same identity,
+capability, idle, and affordability checks.
 
 After an authorized exercise, shut down using the operator's locally
 verified procedure. Independently confirm the recorded service identity is
