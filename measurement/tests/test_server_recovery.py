@@ -380,9 +380,6 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertEqual(service.history, ['dispatch'])
         self.assertEqual(service.state['start_generation'], 2)
         self.assertFalse(service.operator_recheck())
-        self.assertEqual(result['status'], 'held_completion_state')
-        self.assertEqual(service.requests, 1)
-        self.assertEqual(service.history, ['dispatch'])
         self.assertNotIn('promote', service.history)
 
     def test_restart_during_request_holds_with_stale_clean_completion(self):
@@ -393,6 +390,8 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertEqual(result['status'], 'held_completion_state')
         self.assertEqual(service.requests, 1)
         self.assertEqual(service.history, ['dispatch'])
+        self.assertEqual(service.state['start_generation'], 2)
+        self.assertFalse(service.operator_recheck())
 
     def test_version_and_context_changes_hold_all_completion_observations(self):
         for field, changed in (('version', 'v2'), ('context', 'ctx-b')):
