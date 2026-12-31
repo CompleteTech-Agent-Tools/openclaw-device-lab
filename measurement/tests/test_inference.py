@@ -1010,6 +1010,84 @@ class PairTests(unittest.TestCase):
         with self.assertRaisesRegex(Invalid, 'fabricated_measurement'):
             verify(p)
 
+    def test_every_inference_object_requires_its_closed_member_set(self):
+        # Walk each object schema, including both run arms and the CUDA profile
+        # selected by the request plus CPU batch 2, which selection would skip.
+        paths = {
+            'packet': [()],
+            'contract': [('contract',)],
+            'case': [('contract', 'cases', 0)],
+            'capability': [('capability',)],
+            'profile': [('capability', 'profiles', 0), ('capability', 'profiles', 1),
+                        ('capability', 'profiles', 2)],
+            'request': [('candidate',)],
+            'run': [('baseline',), ('candidate', 'run')],
+            'result': [('baseline', 'result'), ('candidate', 'run', 'result')],
+            'sample': [('baseline', 'result', 'samples', 0),
+                       ('candidate', 'run', 'result', 'samples', 0)],
+        }
+        members = {
+            'packet': 'schema realm contract capability baseline candidate',
+            'contract': ('context_sha256 workload_sha256 model_sha256 rubric_sha256 seed units cases '
+                         'max_latency_ns max_occupied_ns max_peak_bytes max_batch'),
+            'case': 'input_sha256 expected_sha256 positive',
+            'capability': 'machine_sha256 environment_sha256 contract_sha256 origin profiles',
+            'profile': ('backend batch target_sha256 runtime_sha256 probe_capture_sha256 '
+                        'probe_answer_sha256'),
+            'request': 'backend batch baseline_sha256 run',
+            'run': 'origin outcome contract_sha256 capability_sha256 result',
+            'result': 'profile_sha256 capture_sha256 occupied_ns time_error_ns peak_bytes samples',
+            'sample': 'input_sha256 answer_sha256 latency_ns',
+        }
+
+        def at(packet, path):
+            value = packet
+            for key in path:
+                value = value[key]
+            return value
+
+        for kind, objects in paths.items():
+            for path in objects:
+                for member in members[kind].split():
+                    with self.subTest(kind=kind, path=path, missing=member):
+                        packet = fixture()
+                        del at(packet, path)[member]
+                        with self.assertRaisesRegex(Invalid, 'invalid_fields'):
+                            verify(packet)
+
+        # A private marker is rejected independently of missing-member checks.
+        marker_paths = {kind: paths[kind] for kind in paths}
+        for kind, objects in marker_paths.items():
+            for path in objects:
+                with self.subTest(kind=kind, path=path, unexpected='private_marker'):
+                    packet = fixture()
+                    at(packet, path)['private_marker'] = 'must never be accepted'
+                    with self.assertRaisesRegex(Invalid, 'invalid_fields'):
+                        verify(packet)
+
+    def test_denied_run_requires_explicit_null_result_and_shape_validation_precedes_holds(self):
+        packet = fixture()
+        packet['baseline'].update(origin='unknown', outcome='denied', result=None)
+        packet['candidate']['baseline_sha256'] = digest(packet['baseline'])
+        self.assertEqual(verify(packet)['reasons'], ['baseline_denied'])
+
+        omitted = deepcopy(packet)
+        del omitted['baseline']['result']
+        with self.assertRaisesRegex(Invalid, 'invalid_fields'):
+            verify(omitted)
+
+        # The baseline denial would return a hold, but malformed candidate
+        # content is still rejected during the complete shape pass first.
+        malformed_other_arm = deepcopy(packet)
+        del malformed_other_arm['candidate']['run']['result']['samples'][0]['latency_ns']
+        with self.assertRaisesRegex(Invalid, 'invalid_fields'):
+            verify(malformed_other_arm)
+
+        malformed_denied_arm = deepcopy(packet)
+        del malformed_denied_arm['baseline']['outcome']
+        with self.assertRaisesRegex(Invalid, 'invalid_fields'):
+            verify(malformed_denied_arm)
+
     def test_complete_fixture_control_keeps_simulation_semantics(self):
         p = fixture()
         result = verify(p)
@@ -1403,6 +1481,27 @@ class CliTests(Synthetic):
         expected = canonical({'schema': VERDICT, 'error': 'usage_read_json_from_stdin'}) + b'\n'
         self.assertEqual((child.returncode, child.stdout, child.stderr), (2, expected, b''))
         self.assertEqual(list(self.area.iterdir()), [])
+
+    def test_stdin_nested_closed_shape_failures_have_exact_sanitized_envelope(self):
+        root = Path(__file__).resolve().parents[2]
+        argv = [sys.executable, '-IB', '-c', 'import sys,runpy; sys.path.insert(0,sys.argv[1]); del sys.argv[1]; '
+                'runpy.run_module("measurement.inference",run_name="__main__",alter_sys=True)', str(root)]
+        malformed = []
+        sample = fixture()
+        del sample['candidate']['run']['result']['samples'][0]['latency_ns']
+        malformed.append(sample)
+        skipped_profile = fixture()
+        skipped_profile['capability']['profiles'][1]['private_marker'] = 'synthetic only'
+        malformed.append(skipped_profile)
+        expected = canonical({'schema': VERDICT, 'error': 'invalid_fields'}) + b'\n'
+        for packet in malformed:
+            with self.subTest(shape='nested'):
+                child = subprocess.run(argv, input=canonical(packet), cwd=self.area,
+                                       capture_output=True, timeout=15)
+                self.assertEqual((child.returncode, child.stdout, child.stderr), (2, expected, b''))
+                self.assertNotIn(b'private_marker', child.stdout)
+                self.assertNotIn(b'synthetic only', child.stdout)
+                self.assertEqual(list(self.area.iterdir()), [])
 
     def test_stock_module_stdin_holds_live_claims_and_reports_bad_json(self):
         argv = [sys.executable, '-BEs', '-m', 'measurement.inference']

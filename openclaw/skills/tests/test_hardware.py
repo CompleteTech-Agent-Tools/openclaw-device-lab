@@ -971,6 +971,107 @@ class HardwareTests(unittest.TestCase):
         self.assertIsNone(inventory['memory']['visible_cgroup_headroom_bytes'])
         self.assertIsNone(inventory['memory']['effective_available_bytes'])
 
+    def test_v2_nested_missing_memory_limits_require_each_parent_delegation_evidence(self):
+        def nested_source(parent_control):
+            source = Fake()
+            source.files['/proc/self/cgroup'] = '0::/tenant/a/b/c\n'
+            source.files['/cg/tenant/a/b/c/memory.max'] = FileNotFoundError()
+            source.files['/cg/tenant/a/b/memory.max'] = FileNotFoundError()
+            source.files.update({
+                '/cg/cgroup.controllers': 'cpu memory',
+                '/cg/tenant/a/b/cgroup.subtree_control': parent_control['b'],
+                '/cg/tenant/a/cgroup.subtree_control': parent_control['a'],
+                '/cg/tenant/a/memory.max': '900',
+                '/cg/tenant/a/memory.current': '400',
+                '/cg/tenant/memory.max': '700',
+                '/cg/tenant/memory.current': '100',
+                '/cg/memory.max': 'max',
+                '/cg/memory.current': '200',
+                '/cg/tenant/a/b/c/cpu.max': '300000 100000',
+                '/cg/tenant/a/b/cpu.max': '500000 100000',
+                '/cg/tenant/a/cpu.max': '500000 100000',
+                '/cg/tenant/cpu.max': '200000 100000',
+                '/cg/cpu.max': 'max 100000',
+            })
+            return source
+
+        # Each absent limit is unconstrained only when its own parent does
+        # not delegate memory. The observations above those gaps remain visible.
+        source = nested_source({'b': 'cpu', 'a': 'cpu io'})
+        inventory = hardware.probe(source)
+        self.assertEqual(inventory['memory']['visible_cgroup_limit_bytes'], 700)
+        self.assertEqual(inventory['memory']['visible_cgroup_headroom_bytes'], 500)
+        self.assertEqual(inventory['memory']['cgroup_status'], 'visible_only')
+        self.assertIsNone(inventory['memory']['effective_available_bytes'])
+        self.assertEqual(inventory['cpu']['visible_quota_cores'], [2, 1])
+        self.assertEqual(inventory['cpu']['cgroup_status'], 'visible_only')
+        self.assertIsNone(hardware.validate_inventory(inventory))
+        self.assertEqual([path for path in source.reads if path.endswith('/memory.current')], [
+            '/cg/tenant/a/memory.current', '/cg/tenant/memory.current', '/cg/memory.current'])
+
+        # A delegated controller, unreadable evidence, or malformed duplicate
+        # tokens cannot prove that either missing file means no constraint.
+        for label, b_control, a_control in (
+                ('enabled at leaf parent', 'memory', 'cpu'),
+                ('unreadable at leaf parent', PermissionError(), 'cpu'),
+                ('duplicate token at leaf parent', 'cpu memory memory', 'cpu'),
+                ('enabled at ancestor parent', 'cpu', 'memory'),
+                ('unreadable at ancestor parent', 'cpu', PermissionError()),
+                ('duplicate token at ancestor parent', 'cpu', 'memory memory')):
+            with self.subTest(case=label):
+                source = nested_source({'b': b_control, 'a': a_control})
+                inventory = hardware.probe(source)
+                self.assertEqual(inventory['memory']['cgroup_status'], 'unknown')
+                self.assertIsNone(inventory['memory']['visible_cgroup_limit_bytes'])
+                self.assertIsNone(inventory['memory']['visible_cgroup_headroom_bytes'])
+                self.assertIsNone(inventory['memory']['effective_available_bytes'])
+                self.assertEqual(inventory['cpu']['visible_quota_cores'], [2, 1])
+                self.assertIsNone(hardware.validate_inventory(inventory))
+
+    def test_v2_missing_limit_differs_from_missing_current_and_minima_are_independent(self):
+        source = Fake()
+        source.files['/proc/self/cgroup'] = '0::/tenant/a/b/c\n'
+        # /b and /c lack limit files and are demonstrably undelegated.
+        source.files.update({
+            '/cg/cgroup.controllers': 'cpu memory',
+            '/cg/tenant/a/b/c/memory.max': FileNotFoundError(),
+            '/cg/tenant/a/b/cgroup.subtree_control': 'cpu',
+            '/cg/tenant/a/b/memory.max': FileNotFoundError(),
+            '/cg/tenant/a/cgroup.subtree_control': 'cpu',
+            # Limit minimum comes from /a; headroom minimum comes from /tenant.
+            '/cg/tenant/a/memory.max': '600',
+            '/cg/tenant/a/memory.current': '100',
+            '/cg/tenant/memory.max': '1000',
+            '/cg/tenant/memory.current': '900',
+            '/cg/memory.max': 'max',
+            '/cg/memory.current': '7',
+            '/cg/tenant/a/b/c/cpu.max': '300000 100000',
+            '/cg/tenant/a/b/cpu.max': '500000 100000',
+            '/cg/tenant/a/cpu.max': '500000 100000',
+            '/cg/tenant/cpu.max': '200000 100000',
+            '/cg/cpu.max': 'max 100000',
+        })
+        inventory = hardware.probe(source)
+        self.assertEqual(inventory['memory']['visible_cgroup_limit_bytes'], 600)
+        self.assertEqual(inventory['memory']['visible_cgroup_headroom_bytes'], 100)
+        self.assertEqual(inventory['memory']['cgroup_status'], 'visible_only')
+        self.assertIsNone(inventory['memory']['effective_available_bytes'])
+        self.assertEqual(inventory['cpu']['visible_quota_cores'], [2, 1])
+        self.assertIsNone(hardware.validate_inventory(inventory))
+        self.assertEqual([path for path in source.reads if path.endswith('/memory.current')], [
+            '/cg/tenant/a/memory.current', '/cg/tenant/memory.current', '/cg/memory.current'])
+
+        # A present finite limit requires its matching usage file; unlike an
+        # absent, proven undelegated limit, missing usage makes the result unknown.
+        source.files['/cg/tenant/a/memory.current'] = FileNotFoundError()
+        inventory = hardware.probe(source)
+        self.assertEqual(inventory['memory']['cgroup_status'], 'unknown')
+        self.assertIsNone(inventory['memory']['visible_cgroup_limit_bytes'])
+        self.assertIsNone(inventory['memory']['visible_cgroup_headroom_bytes'])
+        self.assertIsNone(inventory['memory']['effective_available_bytes'])
+        self.assertEqual(inventory['cpu']['visible_quota_cores'], [2, 1])
+        self.assertIsNone(hardware.validate_inventory(inventory))
+
     def test_validator_rejects_mutated_impossible_inventories(self):
         base = hardware.probe(Fake())
         mutations = [
