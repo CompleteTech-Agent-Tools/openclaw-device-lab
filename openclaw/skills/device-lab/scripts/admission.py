@@ -102,12 +102,17 @@ def validate_route(header, records, events, *, legacy=False):
             continue
         target = engine(event['config'])
         require(target in check['permitted_backends'], 'unauthorized_backend')
-        proof = event['result']['details']
+        result = event['result']
+        proof = result['details']
         require(proof['executed_backend'] == target, 'backend_mismatch')
         if target != 'cpu':
             expected = route['probes'][target]['device_key']
             require(expected == proof['device_key'], 'device_mismatch')
-            validate_dispatch(event['config'], proof, event['result']['total'])
+            validate_dispatch(event['config'], proof, result['total'])
+            if event['config']['engine'] != 'onnxruntime-cuda':
+                # Linear batches run sequentially inside this arm's parent interval.
+                require(proof['kernel_elapsed_ns'] <= result['elapsed_ns'],
+                        'kernel_elapsed_mismatch')
 
 
 def validate_dispatch(config, details, total):
