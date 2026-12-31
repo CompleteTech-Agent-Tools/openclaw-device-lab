@@ -158,7 +158,15 @@ def _check_file_identity(path, expected):
     _need(identity == expected, 'artifact_changed')
 
 
-def _effective_cases(model, groups, split, context):
+def _check_metadata(model, expected):
+    """Read live metadata against the pins from the validated manifest."""
+    md = model.metadata
+    _need(type(md) is dict and all(md.get(k) == v for k, v in expected.items()),
+          'metadata_mismatch')
+    _need(md.get('split.count', '1') == '1', 'unsupported_artifact')
+
+
+def _effective_cases(model, groups, split, context, expected_metadata):
     """Check actual model inputs before scoring any one group."""
     seen, selected = set(), []
     vocab = _check_vocabulary(model)
@@ -166,6 +174,7 @@ def _effective_cases(model, groups, split, context):
         for case in rows:
             ids = model.tokenize(case['prompt'].encode('utf-8'), add_bos=True, special=False)
             _check_vocabulary(model, vocab)
+            _check_metadata(model, expected_metadata)
             _need(type(ids) is list and 0 < len(ids) < context, 'context_exceeded')
             _need(all(_integer(token, 0, vocab - 1) for token in ids)
                   and case['expected_token'] < vocab, 'invalid_case')
@@ -250,15 +259,16 @@ def measure(manifest, config, split, seed):
                       use_mmap=config['use_mmap'], seed=seed, verbose=False)
         _check_runtime_version(llama_cpp, version)
         _check_file_identity(variant['path'], identity)
-        md = model.metadata
-        expected = {'general.architecture': manifest['model']['family'],
-                    'general.version': manifest['model']['revision'],
-                    'tokenizer.ggml.model': manifest['model']['tokenizer'],
-                    'general.file_type': str(variant['file_type'])}
-        _need(type(md) is dict and all(md.get(k) == v for k, v in expected.items()), 'metadata_mismatch')
-        _need(md.get('split.count', '1') == '1', 'unsupported_artifact')
+        expected_metadata = {
+            'general.architecture': manifest['model']['family'],
+            'general.version': manifest['model']['revision'],
+            'tokenizer.ggml.model': manifest['model']['tokenizer'],
+            'general.file_type': str(variant['file_type']),
+        }
+        _check_metadata(model, expected_metadata)
         _validate_effective_options(model, config)
-        data, vocab = _effective_cases(model, manifest['cases'], split, config['n_ctx'])
+        data, vocab = _effective_cases(model, manifest['cases'], split, config['n_ctx'],
+                                       expected_metadata)
         _check_runtime_version(llama_cpp, version)
         # Tokenizers can mutate or replace the path after the constructor check.
         _check_file_identity(variant['path'], identity)
@@ -273,12 +283,14 @@ def measure(manifest, config, split, seed):
             _need(_readback_integer(model.n_tokens, 0), 'unsupported_options')
             _check_runtime_version(llama_cpp, version)
             _check_vocabulary(model, vocab)
+            _check_metadata(model, expected_metadata)
             model.eval(list(tokens))
             _check_runtime_version(llama_cpp, version)
             _check_vocabulary(model, vocab)
             _validate_effective_options(model, config)
             _need(_readback_integer(model.n_tokens, len(tokens)), 'unsupported_options')
             _check_vocabulary(model, vocab)
+            _check_metadata(model, expected_metadata)
             try:
                 score_rows = model.scores
                 row_index = len(tokens) - 1
@@ -311,6 +323,7 @@ def measure(manifest, config, split, seed):
                 # Row lookup and scalar conversion can both change the vocabulary,
                 # including when the new row width fails validation.
                 _check_vocabulary(model, vocab)
+            _check_metadata(model, expected_metadata)
             _need(len(numeric_scores) == vocab, 'unsupported_options')
             best = max(numeric_scores)
             winners = [i for i, score in enumerate(numeric_scores) if score == best]
