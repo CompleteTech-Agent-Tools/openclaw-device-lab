@@ -18,6 +18,18 @@ _SCHEMA = 'fd4c04e0fca6ba8440d6de6e731fa4ea6894d59a27281b6033078c93075509d0'
 _CONTROLLER = 'synthetic-coordinator'
 _DEVICE_GROUP = 'no-device'
 _TREATMENT = {'profile': 'memory-only', 'parameters': {'workers': 1}}
+_PRODUCERS = {
+    'before': _CONTROLLER,
+    'decision': _CONTROLLER,
+    'authority': 'fixture-policy',
+    'lease': 'fixture-lock',
+    'snapshot': 'fixture-setup',
+    'action': 'fixture-transport',
+    'after': 'fixture-observer',
+    'restoration': 'fixture-reset',
+    'grade': 'fixture-grader',
+    'next_decision': _CONTROLLER,
+}
 
 
 def _hash(blob):
@@ -193,19 +205,19 @@ class Fixture:
         self._captures = []
         context = self._context(self._mid, self._lane)
         prompts = context['inputs']['prompts']
-        self._intent = self._emit('before', _CONTROLLER, context)
-        self._emit('decision', _CONTROLLER, {'choice': 'measure_once', 'reason': 'fixture',
+        self._intent = self._emit('before', _PRODUCERS['before'], context)
+        self._emit('decision', _PRODUCERS['decision'], {'choice': 'measure_once', 'reason': 'fixture',
                                              'inputs': [prompts, self._rubric]})
         # Synthetic P15 lifecycle only. No consumer interprets a receipt as a grant.
-        self._emit('authority', 'fixture-policy', {'status': 'granted',
+        self._emit('authority', _PRODUCERS['authority'], {'status': 'granted',
                                                   'proof': self._proof('mock-only')})
-        self._emit('lease', 'fixture-lock', {'target_id': self._mid, 'boot_id': 'fixture',
+        self._emit('lease', _PRODUCERS['lease'], {'target_id': self._mid, 'boot_id': 'fixture',
                                             'lease_id': self._mid, 'fence': 1,
                                             'proof': self._proof('isolated-bins')})
         self._entry = self._proof('empty-workspace')
-        self._emit('snapshot', 'fixture-setup', {'entry': self._entry,
+        self._emit('snapshot', _PRODUCERS['snapshot'], {'entry': self._entry,
                                                  'armed': self._proof('discard-on-exit')})
-        self._emit('action', 'fixture-transport', {'job_id': self._mid,
+        self._emit('action', _PRODUCERS['action'], {'job_id': self._mid,
                                                   'binding': self._proof('scripted', inputs=prompts),
                                                   'resolved': _TREATMENT})
 
@@ -279,25 +291,25 @@ class Fixture:
         resources = {'occupied_ns': occupied, 'engine_ns': None, 'operator_ns': None,
                      'peak_bytes': None, 'energy_uj': None, 'energy_domain': None,
                      'temperature_mc': None, 'tokens': None}
-        after = self._emit('after', 'fixture-observer', {
+        after = self._emit('after', _PRODUCERS['after'], {
             'outcome': 'failed' if exhausted else 'completed', 'origin': 'dry_run',
             'reason': 'lane_budget' if exhausted else None, 'basis': evidence,
             'result': {'observed': _TREATMENT, 'readback': evidence, 'resources': resources}})
-        restored = self._emit('restoration', 'fixture-reset', {
+        restored = self._emit('restoration', _PRODUCERS['restoration'], {
             'status': 'match', 'readback': self._entry, 'proof': self._proof('discarded-bins')})
         if exhausted:
-            self._emit('next_decision', _CONTROLLER, {'choice': 'hold', 'reason': 'lane_budget',
+            self._emit('next_decision', _PRODUCERS['next_decision'], {'choice': 'hold', 'reason': 'lane_budget',
                                                       'inputs': [restored]})
             self._journal.verify(expected_tip=self._tip)
             raise RuntimeError('lane budget exhausted')  # record() stays blocked
         result = summarize(self._rows)
         proof = self._proof('aggregate', intent=self._intent, observations=evidence, after=after,
                             restoration=restored, rubric=self._rubric, result=result)
-        grade = self._emit('grade', 'fixture-grader', {
+        grade = self._emit('grade', _PRODUCERS['grade'], {
             'verdict': result['verdict'], 'verified_positive': result['verified_positive'],
             'negative_failures': result['negative_failures'], 'uncertainty': None,
             'rubric': self._rubric, 'proof': proof})
-        self._emit('next_decision', _CONTROLLER, {'choice': 'hold', 'reason': 'synthetic',
+        self._emit('next_decision', _PRODUCERS['next_decision'], {'choice': 'hold', 'reason': 'synthetic',
                                                   'inputs': [grade]})
         self._journal.verify(expected_tip=self._tip)
         self._summaries.append(result)
@@ -320,8 +332,13 @@ class Fixture:
         failed = data['outcome'] == 'failed'
         stages = ('before', 'decision', 'authority', 'lease', 'snapshot', 'action',
                   'after', 'restoration') + (() if failed else ('grade',)) + ('next_decision',)
+        if tuple(events) != stages:
+            raise IntegrityError('incompatible fixture history')
+        if any(events[kind]['event']['producer'] != _PRODUCERS[kind]
+               or events[kind]['event']['event_id'] != f'{mid}.{kind}' for kind in stages):
+            raise IntegrityError('incompatible fixture origin')
         context = self._context(mid, lane)
-        if tuple(events) != stages or canonical(before['data']) != canonical(context):
+        if canonical(before['data']) != canonical(context):
             raise IntegrityError('incompatible fixture history')
 
         # The projection retains only the initial choice. Reconcile the full

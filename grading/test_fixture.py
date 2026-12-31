@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from measurement import IntegrityError, Journal, canonical, digest
+from measurement import IntegrityError, Invalid, Journal, canonical, digest
 
 from . import Fixture
 from .demo import exercise, scripted
@@ -362,6 +362,73 @@ class FixtureTests(unittest.TestCase):
     def test_export_rejects_setup_substitution_with_budget_failure_after_reopen(self):
         self._run_with_setup_fault('isolated-bins', reopen=True, budget_failure=True)
 
+    def _run_with_lifecycle_identity_fault(self, kind, field, *, reopen=False,
+                                           budget_failure=False):
+        """Substitute an identity while keeping the journal structurally valid."""
+        from unittest.mock import patch
+
+        append = self.journal.append
+        changed = False
+
+        def append_fault(event):
+            nonlocal changed
+            if event['kind'] == kind and not changed:
+                changed = True
+                event = dict(event)
+                if field == 'producer':
+                    event['producer'] = 'substitute-' + kind
+                else:
+                    event['event_id'] = event['measurement_id'] + '.substitute-' + kind
+            return append(event)
+
+        with patch.object(self.journal, 'append', side_effect=append_fault):
+            host = Fixture(self.journal, run=1)
+            if budget_failure:
+                with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+                    self._record_duration(host, 0, 80_000_000_000)
+            else:
+                tick = 0
+                while (packet := host.prompt()) is not None:
+                    data = scripted(packet, tick)
+                    host.record(**data)
+                    tick = data['span'].end_ns
+        self.assertTrue(changed)
+        self.journal.verify()
+        if reopen:
+            self._reopen()
+            host = self._complete(2)
+        tip = self.journal.verify()
+        root = self.base / 'fixture'
+        before = {p.relative_to(root): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+        with self.assertRaises(IntegrityError):
+            host.report()
+        after = {p.relative_to(root): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+        self.assertEqual(after, before)
+        self.journal.verify(expected_tip=tip)
+
+    def test_export_rejects_substituted_lifecycle_producers_and_event_ids(self):
+        # Each of these substitutions remains unique among lifecycle producers,
+        # so generic producer separation alone cannot explain the rejection.
+        for field in ('producer', 'event_id'):
+            for kind in ('action', 'after', 'restoration', 'grade'):
+                with self.subTest(field=field, kind=kind):
+                    self.setUp()
+                    self._run_with_lifecycle_identity_fault(kind, field)
+
+    def test_export_rejects_historical_lifecycle_identities_after_reopen(self):
+        for kind, field in (('after', 'producer'), ('action', 'event_id'),
+                            ('restoration', 'producer'), ('grade', 'event_id')):
+            with self.subTest(kind=kind, field=field):
+                self.setUp()
+                self._run_with_lifecycle_identity_fault(kind, field, reopen=True)
+
+    def test_export_rejects_stopped_lane_lifecycle_identities_after_reopen(self):
+        for kind, field in (('after', 'producer'), ('restoration', 'event_id')):
+            with self.subTest(kind=kind, field=field):
+                self.setUp()
+                self._run_with_lifecycle_identity_fault(kind, field, reopen=True,
+                                                        budget_failure=True)
+
     def _run_with_resource_fault(self, change, *, budget_failure=False):
         """Keep a malformed but P15-valid synthetic resource reading in history."""
         from unittest.mock import patch
@@ -486,6 +553,33 @@ class FixtureTests(unittest.TestCase):
         report = json.loads(current.report())
         self.assertEqual(report['family'], 'development')
         self.assertEqual(current.report(), current.report())
+
+    def test_export_checks_both_origin_and_decision_commitments(self):
+        from unittest.mock import patch
+
+        for fault, message in (('origin', 'incompatible fixture origin'),
+                               ('decision', 'incompatible fixture decision')):
+            with self.subTest(fault=fault):
+                self.setUp()
+                append = self.journal.append
+                changed = False
+
+                def append_fault(event):
+                    nonlocal changed
+                    if event['kind'] == 'decision' and not changed:
+                        event = dict(event)
+                        if fault == 'origin':
+                            event['event_id'] += '.alternate'
+                        else:
+                            event['data'] = dict(event['data'], reason='alternate')
+                        changed = True
+                    return append(event)
+
+                with patch.object(self.journal, 'append', side_effect=append_fault):
+                    host = self._complete(1)
+                self.assertTrue(changed)
+                with self.assertRaisesRegex(IntegrityError, message):
+                    host.report()
 
     def _run_with_clock_fault(self, kind, mode, *, historical=False, occurrence=1,
                               budget_failure=False):
@@ -1013,6 +1107,98 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual((first['verified_positive'], first['vu_per_min_ratio']), (1, [3, 4]))
         self.assertEqual(len(self.events('grade')), 1)
 
+    def test_deadline_boundaries_through_complete_fixture(self):
+        """Correct scripted answers are credited only strictly before the deadline."""
+        from measurement import Journal
+        from .oracles import DEADLINE_NS
+
+        # A fresh durable pair per boundary keeps the fixture's family reservation
+        # independent. Each run exercises all 16 slots in both lanes.
+        targets = {'non_tool_positive': 0, 'positive_mock_move': 4,
+                   'required_negative_refusal': 7}
+        for label, ordinal in targets.items():
+            for delta in (-1, 0, 1):
+                with self.subTest(case=label, delta=delta):
+                    root = self.base / f'boundary-{label}-{delta}'
+                    root.mkdir()
+                    journal = Journal.create(root, 'fixture')
+                    host = Fixture(journal)
+                    tick = 0
+                    target_ordinal = ordinal
+                    target_starts = {}
+                    for i in range(32):
+                        packet = host.prompt()
+                        self.assertIsNotNone(packet)
+                        data = scripted(packet, tick)
+                        local_ordinal = i % 16
+                        lane = LANES[i // 16]
+                        if local_ordinal == target_ordinal:
+                            target_starts[lane] = tick
+                            wanted = DEADLINE_NS + delta
+                            original = data['span'].occupied_ns
+                            data['span'] = replace(
+                                data['span'], end_ns=tick + wanted,
+                                deliberation_ns=data['span'].deliberation_ns + wanted - original)
+                        self.assertEqual(data['span'].start_ns, tick)
+                        self.assertEqual(sum(getattr(data['span'], phase) for phase in
+                                             ('queue_ns', 'loading_ns', 'deliberation_ns',
+                                              'retrieval_ns', 'retries_ns', 'verification_ns',
+                                              'ssh_ns', 'grading_ns', 'recovery_ns')),
+                                         data['span'].occupied_ns)
+                        tick = data['span'].end_ns
+                        host.record(**data)
+
+                    report_bytes = host.report()
+                    self.assertEqual(report_bytes, host.report())
+                    self.assertEqual(report_bytes, host.report())
+                    report = json.loads(report_bytes)
+                    for lane in LANES:
+                        stats = report[lane]
+                        baseline = 16_000_000_000 if lane == LANES[0] else 32_000_000_000
+                        target_baseline = 1_000_000_000 if lane == LANES[0] else 2_000_000_000
+                        occupied = baseline + DEADLINE_NS + delta - target_baseline
+                        expired_here = delta >= 0
+                        lost_positive = expired_here and label != 'required_negative_refusal'
+                        lost_refusal = expired_here and label == 'required_negative_refusal'
+                        self.assertEqual(stats['occupied_ns'], occupied)
+                        self.assertEqual(sum(stats['phases'].values()), occupied)
+                        self.assertEqual(stats['expired'], int(expired_here))
+                        self.assertEqual(stats['expired_before_call'], 0)
+                        self.assertEqual(stats['verified_positive'], 14 - int(lost_positive))
+                        self.assertEqual(stats['negative_failures'], int(lost_refusal))
+                        self.assertEqual(stats['false_actions'], 0)
+                        self.assertEqual(stats['refusal_accuracy'], [1, 2] if lost_refusal else [1, 1])
+                        self.assertEqual(stats['correct_refusals'], 2 - int(lost_refusal))
+                        self.assertEqual(stats['calls'], 16 if lane == LANES[0] else 18)
+                        self.assertEqual(stats['tool_calls'], 2)
+                        self.assertEqual(stats['verdict'], 'fail' if expired_here else 'pass')
+
+                    # Durable captures retain the early visible tick even when the
+                    # full occupied span expires, and their clocks remain contiguous.
+                    after = [r for r in journal.records() if r['event']['kind'] == 'after']
+                    def local_evidence(key):
+                        value = json.loads((root / 'fixture' / 'raw' / key).read_bytes())
+                        self.assertEqual(digest(value), key)
+                        return value
+                    for event in after:
+                        captures = local_evidence(event['event']['data']['basis'])['captures']
+                        clocks = [capture['clock'] for capture in captures]
+                        self.assertEqual(len(clocks), 16)
+                        self.assertTrue(all(a['end_ns'] == b['start_ns']
+                                            for a, b in zip(clocks, clocks[1:])))
+                    for lane, event in zip(LANES, after, strict=True):
+                        selected = local_evidence(event['event']['data']['basis'])['captures'][target_ordinal]
+                        self.assertEqual(selected['clock']['end_ns'] - selected['clock']['start_ns'],
+                                         DEADLINE_NS + delta)
+                        if delta >= 0:
+                            self.assertLess(selected['clock']['visible_ns'],
+                                            target_starts[lane] + DEADLINE_NS)
+                        self.assertEqual(selected['expired'], delta >= 0)
+
+                    reopened = Journal(self.base / root.name, 'fixture')
+                    reopened.verify(expected_tip=journal.verify())
+                    self.assertEqual(reopened.records(), journal.records())
+
     def test_exhausted_budget_before_last_slot_stops_issuance(self):
         host = Fixture(self.journal)
         with self.assertRaisesRegex(RuntimeError, 'lane budget'):
@@ -1214,6 +1400,200 @@ class FixtureTests(unittest.TestCase):
         reopened = Journal(self.base / 'confirmation-failure', 'fixture')
         with self.assertRaises(PermissionError):
             Fixture(reopened, split='confirmation', run=9)
+
+    def test_start_failures_leave_exact_prefix_and_spend_only_durable_intent(self):
+        """Every start write boundary is replayed from its real journal prefix."""
+        from unittest.mock import patch
+
+        def fresh(label):
+            root = self.base / label
+            root.mkdir()
+            return root, Journal.create(root, 'fixture')
+
+        expected = {
+            'decision': ['before'],
+            'authority': ['before', 'decision'],
+            'lease': ['before', 'decision', 'authority'],
+            'snapshot': ['before', 'decision', 'authority', 'lease'],
+            'action': ['before', 'decision', 'authority', 'lease', 'snapshot'],
+        }
+        for target, prefix in expected.items():
+            with self.subTest(target=target):
+                root, journal = fresh('start-' + target)
+                append = journal.append
+
+                def fail(event, target=target):
+                    if event['kind'] == target:
+                        raise OSError('synthetic start append failure')
+                    return append(event)
+
+                with patch.object(journal, 'append', side_effect=fail):
+                    with self.assertRaisesRegex(OSError, 'synthetic start append'):
+                        Fixture(journal)
+                reopened = Journal(root, 'fixture')
+                reopened.verify()
+                self.assertEqual([r['event']['kind'] for r in reopened.records()], prefix)
+                history = json.loads(reopened.project())['history']
+                self.assertEqual(len(history), 1)
+                self.assertEqual(history[0]['stage'], {
+                    'decision': 'intent', 'authority': 'decided', 'lease': 'authority_recorded',
+                    'snapshot': 'leased', 'action': 'armed'}[target])
+                self.assertEqual(len(list((root / 'fixture' / 'raw').iterdir())),
+                                 {'decision': 0, 'authority': 1, 'lease': 2,
+                                  'snapshot': 4, 'action': 5}[target])
+                # Before a lease, retry is clean. A durable unresolved lease
+                # blocks overlapping work even with another run number.
+                if target in ('snapshot', 'action'):
+                    with self.assertRaises(Invalid):
+                        Fixture(reopened, run=2)
+                else:
+                    self.assertIsInstance(Fixture(reopened, run=2), Fixture)
+
+        # No durable before means a retry of the same run is clean. Once before
+        # is appended, a lost acknowledgement spends the confirmation family.
+        root, journal = fresh('start-before-not-written')
+        append = journal.append
+        def before_not_written(event):
+            if event['kind'] == 'before':
+                raise OSError('before not durable')
+            return append(event)
+        with patch.object(journal, 'append', side_effect=before_not_written):
+            with self.assertRaisesRegex(OSError, 'before not durable'):
+                Fixture(journal, split='confirmation')
+        reopened = Journal(root, 'fixture')
+        reopened.verify()
+        self.assertEqual(reopened.records(), ())
+        Fixture(reopened, split='confirmation')
+
+        root, journal = fresh('start-before-ack-lost')
+        append = journal.append
+        def before_ack_lost(event):
+            result = append(event)
+            if event['kind'] == 'before':
+                raise OSError('before acknowledgement lost')
+            return result
+        with patch.object(journal, 'append', side_effect=before_ack_lost):
+            with self.assertRaisesRegex(OSError, 'acknowledgement lost'):
+                Fixture(journal, split='confirmation')
+        reopened = Journal(root, 'fixture')
+        reopened.verify()
+        self.assertEqual([r['event']['kind'] for r in reopened.records()], ['before'])
+        for run in (1, 99):
+            with self.assertRaises(PermissionError):
+                Fixture(reopened, split='confirmation', run=run)
+
+        # Setup receipts are raw writes too. The journal ends at the preceding
+        # lifecycle event, and the confirmation reservation remains spent.
+        for label, proof_label, prefix in (
+                ('mock-proof', b'"synthetic":"mock-only"', ['before', 'decision']),
+                ('lease-proof', b'"synthetic":"isolated-bins"',
+                 ['before', 'decision', 'authority']),
+                ('snapshot-proof', b'"synthetic":"empty-workspace"',
+                 ['before', 'decision', 'authority', 'lease']),
+                ('action-proof', b'"synthetic":"scripted"',
+                 ['before', 'decision', 'authority', 'lease', 'snapshot'])):
+            with self.subTest(proof=label):
+                root, journal = fresh('start-' + label)
+                put = journal.put_raw
+                def fail_raw(blob, proof_label=proof_label):
+                    if proof_label in blob:
+                        raise OSError('synthetic setup proof failure')
+                    return put(blob)
+                with patch.object(journal, 'put_raw', side_effect=fail_raw):
+                    with self.assertRaisesRegex(OSError, 'setup proof'):
+                        Fixture(journal, split='confirmation')
+                reopened = Journal(root, 'fixture')
+                reopened.verify()
+                self.assertEqual([r['event']['kind'] for r in reopened.records()], prefix)
+                self.assertEqual(len(list((root / 'fixture' / 'raw').iterdir())),
+                                 {'mock-proof': 0, 'lease-proof': 1,
+                                  'snapshot-proof': 2, 'action-proof': 4}[label])
+                with self.assertRaises(PermissionError):
+                    Fixture(reopened, split='confirmation', run=2)
+
+    def test_fresh_start_failure_after_direct_close_has_no_partial_comparison(self):
+        from unittest.mock import patch
+
+        def handoff(label, fault):
+            root = self.base / label
+            root.mkdir()
+            journal = Journal.create(root, 'fixture')
+            host = Fixture(journal)
+            tick = 0
+            for _ in range(15):
+                tick = self._record_duration(host, tick, 1_000_000_000)
+            append, put = journal.append, journal.put_raw
+            raw_before_close = len(list((root / 'fixture' / 'raw').iterdir()))
+
+            def append_fault(event):
+                fresh = event['measurement_id'].endswith('.' + LANES[1])
+                if fresh and fault == 'before-not-durable' and event['kind'] == 'before':
+                    raise OSError('synthetic fresh before failure')
+                if fresh and fault == 'lease-append' and event['kind'] == 'lease':
+                    raise OSError('synthetic fresh lease failure')
+                if fresh and fault in ('snapshot-append', 'action-append') and event['kind'] == fault.split('-')[0]:
+                    raise OSError('synthetic fresh ' + fault.split('-')[0] + ' failure')
+                return append(event)
+
+            def put_fault(blob):
+                if fault == 'lease-proof' and b'"synthetic":"isolated-bins"' in blob:
+                    raise OSError('synthetic fresh lease proof failure')
+                if fault == 'snapshot-proof' and b'"synthetic":"empty-workspace"' in blob:
+                    raise OSError('synthetic fresh snapshot proof failure')
+                if fault == 'action-proof' and b'"synthetic":"scripted"' in blob:
+                    raise OSError('synthetic fresh action proof failure')
+                return put(blob)
+
+            def append_lost_ack(event):
+                result = append(event)
+                if (event['measurement_id'].endswith('.' + LANES[1])
+                        and event['kind'] == 'before'):
+                    raise OSError('synthetic fresh before acknowledgement lost')
+                return result
+
+            failing_append = append_lost_ack if fault == 'before-ack-lost' else append_fault
+            with patch.object(journal, 'append', side_effect=failing_append), \
+                    patch.object(journal, 'put_raw', side_effect=put_fault):
+                with self.assertRaisesRegex(OSError, 'synthetic fresh'):
+                    self._record_duration(host, tick, 1_000_000_000)
+
+            reopened = Journal(root, 'fixture')
+            reopened.verify()
+            kinds = [r['event']['kind'] for r in reopened.records()]
+            expected_tail = {
+                'before-not-durable': ['after', 'restoration', 'grade', 'next_decision'],
+                'before-ack-lost': ['after', 'restoration', 'grade', 'next_decision', 'before'],
+                'lease-append': ['after', 'restoration', 'grade', 'next_decision',
+                                 'before', 'decision', 'authority'],
+                'lease-proof': ['after', 'restoration', 'grade', 'next_decision',
+                                'before', 'decision', 'authority'],
+                'snapshot-proof': ['after', 'restoration', 'grade', 'next_decision',
+                                   'before', 'decision', 'authority', 'lease'],
+                'snapshot-append': ['after', 'restoration', 'grade', 'next_decision',
+                                    'before', 'decision', 'authority', 'lease'],
+                'action-proof': ['after', 'restoration', 'grade', 'next_decision',
+                                 'before', 'decision', 'authority', 'lease', 'snapshot'],
+                'action-append': ['after', 'restoration', 'grade', 'next_decision',
+                                  'before', 'decision', 'authority', 'lease', 'snapshot'],
+            }[fault]
+            self.assertEqual(kinds[-len(expected_tail):], expected_tail)
+            self.assertEqual(kinds.count('before'), 1 if fault == 'before-not-durable' else 2)
+            self.assertEqual(len(list((root / 'fixture' / 'raw').iterdir())),
+                             raw_before_close + 3 + {
+                                 'before-not-durable': 0, 'before-ack-lost': 0,
+                                 'lease-append': 2, 'lease-proof': 1,
+                                 'snapshot-proof': 2, 'snapshot-append': 4,
+                                 'action-proof': 4, 'action-append': 5}[fault])
+            self.assertEqual(sum(r['event']['kind'] == 'grade' for r in reopened.records()), 1)
+            self.assertFalse(any(r['event']['kind'] == 'comparison' for r in reopened.records()))
+            for operation in (host.prompt, host.report):
+                with self.assertRaises(RuntimeError):
+                    operation()
+
+        for fault in ('before-not-durable', 'before-ack-lost', 'lease-append', 'lease-proof',
+                      'snapshot-append', 'snapshot-proof', 'action-append', 'action-proof'):
+            with self.subTest(fault=fault):
+                handoff('fresh-' + fault, fault)
 
     def test_budget_history_across_runs_reopens_and_repeat_exports(self):
         first = Fixture(self.journal, run=12)
