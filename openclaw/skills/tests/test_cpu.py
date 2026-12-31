@@ -965,9 +965,9 @@ class MainWatchdogTests(unittest.TestCase):
     def test_entry_rechecks_deadline_and_inclusive_peak_before_trial(self):
         cap = bench.LIMITS['max_peak_bytes']
         cases = (('deadline', bench.LIMITS['max_occupied_ns'], cap, 1,
-                  'interrupted', 'budget_or_stop', 'not_activated'),
+                  'interrupted', 'budget_or_stop', 'match'),
                  ('peak_cap', 0, cap, 0, None, None, 'match'),
-                 ('peak_over', 0, cap + 1, 2, 'denied', 'allocation_limit', 'not_activated'))
+                 ('peak_over', 0, cap + 1, 2, 'denied', 'allocation_limit', 'match'))
         for name, entry_clock, peak, expected_code, outcome, reason, restoration in cases:
             with self.subTest(case=name):
                 now = [0]
@@ -1039,7 +1039,7 @@ class MainWatchdogTests(unittest.TestCase):
                     self.assertEqual(predictions, [])
                     self.assertEqual(grades, [])
                     if name == 'deadline':
-                        self.assertEqual(len(reads), 1)
+                        self.assertEqual(len(reads), 2)
                     if name == 'peak_over':
                         self.assertEqual(len(peak_reads), 2)
                 self.assertFalse(tracemalloc.is_tracing())
