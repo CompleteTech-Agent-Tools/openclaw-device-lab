@@ -56,12 +56,13 @@ class Attempt:
                     'root or origin mismatch')
             require(result is not None, 'missing local result')
         if event['clock_id'] == self.start['clock_id']:
-            self.elapsed_ns = event['monotonic_ns'] - self.start['monotonic_ns']
+            elapsed_ns = event['monotonic_ns'] - self.start['monotonic_ns']
+            if dispatched and result is not None:
+                require(result['resources']['occupied_ns'] <= elapsed_ns,
+                        'occupied exceeds attempt interval')
+            self.elapsed_ns = elapsed_ns
         elif dispatched and result is not None:
             raise Invalid('cannot time across clock domains')
-        if dispatched and result is not None:
-            require(result['resources']['occupied_ns'] <= self.elapsed_ns,
-                    'occupied exceeds attempt interval')
         self.stage = 'restore_due' if 'lease' in self.data else 'assess'
 
     def _restore(self, kind, d):
@@ -211,9 +212,10 @@ class History:
         require(event['event_id'] not in self.by_id, 'duplicate event')
         if kind == 'before':
             require(mid not in self.attempts, 'duplicate intent')
-            self.attempts[mid] = Attempt(event)
-        require(mid in self.attempts, 'missing intent')
-        attempt = self.attempts[mid]
+            attempt = Attempt(event)
+        else:
+            require(mid in self.attempts, 'missing intent')
+            attempt = self.attempts[mid]
         if kind == 'lease':
             target = data['target_id']
             require(data['lease_id'] not in self.leases and
@@ -223,12 +225,18 @@ class History:
                     require(other.data['lease']['target_id'] != target and
                             other.context['device_group'] != attempt.context['device_group'],
                             'unreconciled lease')
-            self.leases.add(data['lease_id'])
-            self.fences[target] = data['fence']
-        if kind == 'action':
+        elif kind == 'action':
             require(data['job_id'] not in self.jobs, 'duplicate job')
-            self.jobs.add(data['job_id'])
+
+        # Publish identifiers only after the attempt accepts the transition.
         attempt.apply(event, record['digest'], self.realm, self.revoked(attempt))
+        if kind == 'before':
+            self.attempts[mid] = attempt
+        elif kind == 'lease':
+            self.leases.add(data['lease_id'])
+            self.fences[data['target_id']] = data['fence']
+        elif kind == 'action':
+            self.jobs.add(data['job_id'])
         # Either record may arrive first. Never propagate an absent proof.
         if kind in ('authority', 'revoke') and 'revoke' in attempt.data:
             proof = attempt.data.get('authority', {}).get('proof')
