@@ -15,6 +15,10 @@ _MAX_READ = 65536
 # limit without increasing the limits for cgroup, memory, or device files.
 _MAX_CPUINFO_READ = 8 * 1024 * 1024
 _MAX_ENTRIES = 4096
+_MAX_INT = 2**63 - 1
+# Keep decimal parsing finite even when a source provides a pathological token.
+# Quota operands may exceed the wire bound before their exact fraction reduces.
+_MAX_DECIMAL_DIGITS = 4096
 _VENDORS = {'0x10de': 'nvidia', '0x1002': 'amd', '0x8086': 'intel'}
 
 
@@ -59,7 +63,8 @@ class Source:
 
 def _number(text):
     text = text.strip()
-    if not text or not text.isascii() or not text.isdecimal():
+    if (not text or len(text) > _MAX_DECIMAL_DIGITS or not text.isascii() or
+            not text.isdecimal()):
         raise ValueError('invalid number')
     return int(text)
 
@@ -72,7 +77,10 @@ def _meminfo(src):
             parts = value.split()
             if not sep or key in values or len(parts) != 2 or parts[1] != 'kB':
                 raise ValueError('invalid meminfo')
-            values[key] = _number(parts[0]) * 1024
+            kib = _number(parts[0])
+            if kib > _MAX_INT // 1024:
+                raise ValueError('meminfo out of range')
+            values[key] = kib * 1024
     total, available = values['MemTotal'], values['MemAvailable']
     if total <= 0 or available > total:
         raise ValueError('invalid meminfo')
@@ -166,8 +174,12 @@ def _memory_cgroup(src):
             limit = None
         current = _number(src.read(path + ('/memory.current' if unified else '/memory.usage_in_bytes')))
         if limit is not None:
+            if limit > _MAX_INT or current > _MAX_INT:
+                raise ValueError('memory cgroup out of range')
             limits.append(limit)
             headrooms.append(max(0, limit - current))
+        elif current > _MAX_INT:
+            raise ValueError('memory cgroup out of range')
     return min(limits, default=None), min(headrooms, default=None)
 
 
@@ -199,6 +211,8 @@ def _cpu_cgroup(src):
         elif (unified and quota != 'max') or (not unified and quota != '-1'):
             raise ValueError('invalid unlimited quota')
     value = min(quotas, default=None)
+    if value is not None and (value.numerator > _MAX_INT or value.denominator > _MAX_INT):
+        raise ValueError('cpu quota out of range')
     return [value.numerator, value.denominator] if value is not None else None
 
 
@@ -286,14 +300,14 @@ def probe(source=None):
         pass
     try:
         count = src.logical_count()
-        if type(count) is int and count > 0:
+        if type(count) is int and 0 < count <= _MAX_INT:
             result['cpu']['logical_count'] = count
     except (OSError, ValueError, AttributeError):
         pass
     if result['platform']['os'] != 'linux':
         try:
             total = src.physical_memory()
-            if type(total) is int and total > 0:
+            if type(total) is int and 0 < total <= _MAX_INT:
                 result['memory']['total_bytes'] = total
         except (OSError, ValueError, AttributeError):
             pass
@@ -301,7 +315,10 @@ def probe(source=None):
     result['platform']['supported'] = True
     try:
         affinity = src.affinity()
-        if not isinstance(affinity, (list, tuple, set)) or not affinity or any(type(n) is not int or n < 0 for n in affinity) or len(set(affinity)) != len(affinity):
+        if (not isinstance(affinity, (list, tuple, set)) or not affinity or
+                len(affinity) > _MAX_INT or
+                any(type(n) is not int or n < 0 or n > _MAX_INT for n in affinity) or
+                len(set(affinity)) != len(affinity)):
             raise ValueError('invalid affinity')
         result['cpu']['affinity_count'] = len(affinity)
         try:
@@ -312,7 +329,7 @@ def probe(source=None):
         pass
     try:
         limit = src.address_limit()
-        if limit is None or (type(limit) is int and limit >= 0):
+        if limit is None or (type(limit) is int and 0 <= limit <= _MAX_INT):
             result['memory']['address_limit_bytes'] = limit
     except (OSError, ValueError, AttributeError):
         pass
@@ -371,7 +388,7 @@ def validate_inventory(inventory):
         require(type(value) is dict and set(value) == set(expected))
 
     def optional_int(value, minimum=0):
-        return value is None or (type(value) is int and value >= minimum)
+        return value is None or (type(value) is int and minimum <= value <= _MAX_INT)
 
     fields(inventory, ('schema', 'platform', 'cpu', 'memory', 'gpu'))
     require(inventory['schema'] == SCHEMA)
@@ -399,7 +416,7 @@ def validate_inventory(inventory):
     require(features is None or cpu['affinity_count'] is not None)
     ratio = cpu['visible_quota_cores']
     require(ratio is None or (type(ratio) is list and len(ratio) == 2 and
-                              all(type(value) is int and value > 0 for value in ratio) and
+                              all(type(value) is int and 0 < value <= _MAX_INT for value in ratio) and
                               math.gcd(*ratio) == 1))
     require(cpu['quota_cores'] is None)
     require(cpu['cgroup_status'] in ('unknown', 'visible_only'))
@@ -439,7 +456,7 @@ def validate_inventory(inventory):
             require(counts is None)
         else:
             fields(counts, ('nvidia', 'amd', 'intel', 'other'))
-            require(all(type(counts[name]) is int and counts[name] >= 0
+            require(all(type(counts[name]) is int and 0 <= counts[name] <= _MAX_INT
                         for name in ('nvidia', 'amd', 'intel', 'other')))
             require(0 < sum(counts.values()) <= _MAX_ENTRIES)
 
