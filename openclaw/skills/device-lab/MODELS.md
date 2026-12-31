@@ -321,6 +321,96 @@ The expected output is `match match`, `changed_copy mismatch`, and
 the expected value only; the separately obtained pin still needs its own
 provenance.
 
+### Worked offline relocation
+
+Use logical names for portable inputs and keep each machine's path and
+observations in its private record. The two roots below are unrelated
+placeholders; their names and contents are synthetic.
+
+| Logical item | Portable pin or build input | First private tree | Second private tree |
+| --- | --- | --- | --- |
+| `source-tree` | `<source-revision>` and `<source-pin>` | `/private/alpha workspace/source` | `/private/beta workspace/source` |
+| `toolchain` | `<toolchain-revision>` | `/private/alpha workspace/toolchain` | `/private/beta workspace/toolchain` |
+| `dependency-locks` | `<lock-names-revisions-digests>` | `/private/alpha workspace/locks` | `/private/beta workspace/locks` |
+| `model-main` | `<model-revision-and-sha256>` | `/private/alpha workspace/artifacts/model.bin` | `/private/beta workspace/artifacts/model.bin` |
+| `tokenizer-main` | `<tokenizer-revision-and-sha256>` | `/private/alpha workspace/artifacts/tokenizer.bin` | `/private/beta workspace/artifacts/tokenizer.bin` |
+| `build-output` | `<build-record-and-output-sha256>` | `/private/alpha workspace/build/runner` | `/private/beta workspace/build/runner` |
+
+Revisions, lock digests, model and tokenizer pins, quantization, template,
+target-independent build instructions, and declared build inputs form the
+portable record. Absolute paths, observed bytes and digests, hardware
+inventory, effective capacity evidence, selected device target, and the
+service identity/start-time pair describe a local tree or instance. Collect
+and verify those observations again after relocation. A path is not a pin,
+and matching portable pins do not establish that local files exist or that
+a service instance is ready.
+
+This synthetic exercise uses tiny files to make three states visible. The
+stale reference resolves under the first root even though the second root
+does not contain that model. A missing dependency keeps the second build
+record incomplete. A clean relocation provides its own dependencies and
+artifacts and remains identifiable after the original tree is removed.
+It creates no model, starts no service, and invokes no binary.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+with TemporaryDirectory() as temporary_directory:
+    base = Path(temporary_directory)
+    first = base / "alpha workspace"
+    second = base / "beta workspace"
+    (first / "artifacts").mkdir(parents=True)
+    (first / "artifacts" / "model.bin").write_bytes(b"synthetic model")
+    (first / "locks").mkdir()
+    (first / "locks" / "runtime.lock").write_bytes(b"lock pin")
+
+    stale_reference = first / "artifacts" / "model.bin"
+    second_artifacts = second / "artifacts"
+    second_artifacts.mkdir(parents=True)
+    print("stale_reference", "resolves in first tree" if stale_reference.is_file() else "missing")
+    print("missing_dependency", "missing in second tree" if not (second / "locks" / "runtime.lock").is_file() else "present")
+
+    (second / "locks").mkdir()
+    (second / "locks" / "runtime.lock").write_bytes(b"lock pin")
+    (second_artifacts / "model.bin").write_bytes(b"synthetic model")
+    clean_paths = (second / "locks" / "runtime.lock", second_artifacts / "model.bin")
+    expected = (b"lock pin", b"synthetic model")
+
+    stale_reference.unlink()
+    (first / "locks" / "runtime.lock").unlink()
+    (first / "locks").rmdir()
+    (first / "artifacts").rmdir()
+    first.rmdir()
+    complete = all(path.is_file() and path.read_bytes() == pin for path, pin in zip(clean_paths, expected))
+    print("clean_relocation", "survives original removal and matches pins" if complete else "incomplete")
+```
+
+The printed labels and outcomes omit both roots. The stale absolute
+reference can still read the first tree's model, so a successful read or
+digest check through it says nothing about the second tree's `model-main`.
+If the second tree lacks `dependency-locks`, mark it missing and hold; do
+not fetch or substitute a revision. A clean relocation updates local
+references to the second root, resolves every logical item there, and
+rechecks each present file against its portable pin and build record. It
+also repeats inventory, capacity, and intended-instance observations.
+Checking only the old copy cannot establish readiness of the new one
+because it verifies neither the new tree's bytes and dependencies nor the
+new device and instance.
+
+Reuse the earlier synthetic hardware cases to see which questions reopen.
+The first case reports Linux `x86_64`, shared `sse4_2 avx2`, four allowed
+CPUs, and `effective_available_bytes: null`; its `x86_64` target is only
+provisional and its 8K capacity example requires separately verified 6.0
+GiB. The second reports Linux `aarch64`, shared `neon asimd`, overlapping
+Intel PCI/DRM observations, and unknown memory and effective limits. On a
+move to a device like the second case, investigate the target again from
+that device and pinned build instructions, do not carry the first target
+forward as support, and hold capacity until fresh effective-memory and
+service-budget evidence exists. Vendor counts do not establish usable
+accelerator placement. These are worksheet prompts, not provisioning or
+platform support claims.
+
 Before selecting a target, compare the bytes actually present on the local machine against each independently obtained pin. Record the observed digest beside the pin and mark each item `match`, `mismatch`, or `unknown`. A matching digest permits further review; it does not authenticate the source of the pin. A mismatch means stop and resolve the discrepancy. Do not silently substitute a nearby revision or rebuild input. If a pin or local artifact is missing, leave it unknown and do not claim a verified match.
 
 Select a native target only from capabilities verified for the exact local build and machine. Record the evidence source for each capability. Leave support, build flags, and tested revisions explicitly `unknown` unless local evidence establishes them. Do not infer support from a target name, a successful download, or another machine's result.
@@ -332,6 +422,98 @@ Use the help available from the pinned local build to determine whether its docu
 For an authorized run, require a dedicated loopback-only service, one text slot, and drafting disabled. Set context to 8192 tokens only when the pinned build supports that setting and the operator has verified it is affordable; otherwise record the supported affordable limit or leave it unknown and do not proceed. Before the first prompt, verify and record the exact service identity, start time, version, loaded model, context size, and idle status. If any value differs from the worksheet or cannot be confirmed, do not send prompts.
 
 Agree on an interruption path before starting. On interruption, stop the workload. Verify that the original service instance is idle, then have the authorized operator use the locally verified shutdown procedure and independently verify that this same instance is stopped. Idle evidence and stopped evidence are separate observations. Only after verified closeout, privately remove disposable run files under the operator's local handling rules. Preserve unresolved evidence privately for operator reconciliation. Do not publish private paths, endpoints, model data, or outputs in this worksheet.
+
+### Worked context ceiling reconciliation
+
+Before selecting a service context, reconcile three independent limits: the
+context ceiling advertised by the pinned model's documentation, the ceiling
+documented for the exact selected build or backend, and the affordable
+per-slot capacity verified for the intended service configuration. The
+hardware inventory alone establishes none of these ceilings. Keep advertised,
+selected, and service-observed context values distinct. A service accepting a
+requested setting does not establish that the model or build supports it.
+
+The examples below reuse the synthetic x86 and ARM inventories above, while
+the context and memory evidence is separate synthetic placeholder evidence.
+`capacity_components_gib` records the arithmetic for one slot; the explicit
+`affordable_per_slot_tokens` comes from an independently verified capacity
+record and is not derived from GiB by this worksheet. Select no more than the
+minimum of the model, build/backend, and affordable per-slot token ceilings.
+Missing or conflicting source evidence means hold before any prompt.
+
+```json
+{
+  "cases": {
+    "exact_8192_fit": {
+      "inventory": "<synthetic-x86-inventory>",
+      "advertised_model_tokens": 12288,
+      "advertised_build_tokens": 16384,
+      "affordable_per_slot_tokens": 8192,
+      "selected_context_tokens": 8192,
+      "observed_context_tokens": 8192,
+      "capacity_components_gib": {
+        "weights": 3.0,
+        "runtime": 0.5,
+        "context_cache": 1.0,
+        "other_allocations": 0.5,
+        "safety_reserve": 1.0
+      },
+      "affordable_per_slot_gib": 6.0,
+      "service_accepts_selected": true,
+      "ceiling_evidence_status": "verified",
+      "expected_decision": "allow"
+    },
+    "model_ceiling_below_request": {
+      "inventory": "<synthetic-arm-inventory>",
+      "advertised_model_tokens": 4096,
+      "advertised_build_tokens": 12288,
+      "affordable_per_slot_tokens": 12288,
+      "selected_context_tokens": 8192,
+      "observed_context_tokens": 8192,
+      "capacity_components_gib": {
+        "weights": 3.0,
+        "runtime": 0.5,
+        "context_cache": 1.0,
+        "other_allocations": 0.5,
+        "safety_reserve": 1.0
+      },
+      "affordable_per_slot_gib": 6.0,
+      "service_accepts_selected": true,
+      "ceiling_evidence_status": "verified",
+      "expected_decision": "hold"
+    },
+    "missing_or_conflicting_ceiling": {
+      "inventory": "<synthetic-x86-or-arm-inventory>",
+      "advertised_model_tokens": null,
+      "advertised_build_tokens": 8192,
+      "affordable_per_slot_tokens": 8192,
+      "selected_context_tokens": 8192,
+      "observed_context_tokens": 8192,
+      "capacity_components_gib": {
+        "weights": 3.0,
+        "runtime": 0.5,
+        "context_cache": 1.0,
+        "other_allocations": 0.5,
+        "safety_reserve": 1.0
+      },
+      "affordable_per_slot_gib": 6.0,
+      "service_accepts_selected": true,
+      "ceiling_evidence_status": "missing-or-conflicting",
+      "expected_decision": "hold"
+    }
+  }
+}
+```
+
+The first case is an exact 8192-token fit: the verified affordable per-slot
+capacity is the binding ceiling, and the five memory components total 6.0
+GiB. In the second case, memory capacity and build/backend ceiling exceed
+8192, but the model advertises only 4096, so hold even though the service
+accepts and reports 8192. In the last case the service also accepts 8192, but
+the missing or conflicting model ceiling prevents selection. For each
+inventory, independently verify the source records and per-slot budget before
+using a case; the synthetic probe output itself contains no model or backend
+context limit and does not establish affordability.
 
 ### Pin comparison walkthrough
 

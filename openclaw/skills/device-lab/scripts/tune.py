@@ -42,8 +42,15 @@ def build_digest():
 
 
 def emit(data):
-    sys.stdout.buffer.write(canonical(data) + b'\n')
-    sys.stdout.buffer.flush()
+    line = canonical(data) + b'\n'
+    stream = sys.stdout.buffer
+    offset = 0
+    while offset < len(line):
+        written = stream.write(line[offset:])
+        if type(written) is not int or not 0 < written <= len(line) - offset:
+            raise OSError('stdout write made invalid progress')
+        offset += written
+    stream.flush()
 
 
 class Evidence:

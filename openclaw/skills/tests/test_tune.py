@@ -1,6 +1,7 @@
 """Run the installed OpenClaw skill from a clean, unrelated directory."""
 import json
 import importlib.util
+import io
 from hashlib import sha256
 from pathlib import Path
 import shutil
@@ -152,6 +153,138 @@ class InstalledTuning(unittest.TestCase):
         self.assertEqual(replay['status'], 'deadline_hold')
         self.assertIsNone(replay['selected_backend'])
         self.assertIsNone(replay['recommendation'])
+    def test_evidence_write_completes_canonical_line_before_success(self):
+        spec = importlib.util.spec_from_file_location('installed_tune_write_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+
+        class SplitStream:
+            def __init__(self, counts):
+                self.counts = iter(counts)
+                self.data = bytearray()
+                self.flushes = 0
+
+            def write(self, data):
+                count = min(next(self.counts), len(data))
+                self.data.extend(data[:count])
+                return count
+
+            def flush(self):
+                self.flushes += 1
+
+        evidence = tune.Evidence()
+        stream = SplitStream([3, 2, 1000])
+        with patch.object(tune.sys, 'stdout', type('Stdout', (), {'buffer': stream})()):
+            evidence.send('plan', {'schema': tune.SCHEMA, 'padding': 'x' * 40})
+        expected = tune.canonical({
+            'seq': 0, 'prior': '0' * 64, 'kind': 'plan',
+            'data': {'schema': tune.SCHEMA, 'padding': 'x' * 40},
+            'sha256': evidence.tip,
+        }) + b'\n'
+        self.assertEqual(bytes(stream.data), expected)
+        self.assertEqual(stream.flushes, 1)
+        replayed = []
+        with patch.object(tune, 'emit', replayed.append):
+            self.assertEqual(tune.replay(io.BytesIO(expected), evidence.tip), 3)
+        self.assertEqual(replayed[0]['tip'], evidence.tip)
+
+    def test_evidence_write_failures_are_sanitized_and_stop_output(self):
+        spec = importlib.util.spec_from_file_location('installed_tune_write_failure_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+
+        class BoundedStream:
+            def __init__(self, mode):
+                self.mode = mode
+                self.data = bytearray()
+                self.calls = 0
+
+            def write(self, data):
+                self.calls += 1
+                if self.mode == 'raise':
+                    raise OSError('private stream detail')
+                if self.mode == 'stall':
+                    if self.calls == 1:
+                        self.data.extend(data[:2])
+                        return 2
+                    return 0
+                if self.mode == 'invalid':
+                    return len(data) + 1
+                self.data.extend(data)
+                return len(data)
+
+            def flush(self):
+                if self.mode == 'flush':
+                    raise OSError('private flush detail')
+
+        for mode in ('stall', 'invalid', 'raise', 'flush'):
+            with self.subTest(mode=mode):
+                stream = BoundedStream(mode)
+                visible = []
+                with patch.object(tune.sys, 'stdout', type('Stdout', (), {'buffer': stream})()), \
+                        patch('builtins.print', side_effect=lambda *a, **k: visible.append((a, k))):
+                    with self.assertRaises((OSError, ValueError, TypeError)):
+                        tune.emit({'ok': True})
+                self.assertFalse(visible)
+                if mode == 'stall':
+                    self.assertEqual(bytes(stream.data), tune.canonical({'ok': True})[:2])
+
+    def test_interrupted_evidence_stops_campaign_before_dispatch_or_outcome(self):
+        spec = importlib.util.spec_from_file_location('installed_tune_campaign_write_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+
+        class FailingStream:
+            def __init__(self):
+                self.data = bytearray()
+                self.calls = 0
+
+            def write(self, data):
+                self.calls += 1
+                if self.calls == 1:
+                    self.data.extend(data[:4])
+                    return 4
+                raise OSError('private stream detail')
+
+            def flush(self):
+                raise AssertionError('incomplete line must not flush')
+
+        stream = FailingStream()
+        dispatches = []
+
+        def interrupted_execute(*args):
+            evidence = args[10]
+            evidence.send('plan', {'synthetic': True})
+            dispatches.append('worker')
+            return {'stop': 'trial_limit', 'events': []}
+
+        class Stdout:
+            buffer = stream
+
+        with patch.object(tune.sys, 'argv', ['tune.py', 'run']), \
+                patch.object(tune.sys, 'stdout', Stdout()), \
+                patch.object(tune.sys, 'stdin', type('Stdin', (), {'buffer': io.BytesIO()})()), \
+                patch.object(tune.os, 'geteuid', return_value=1000), \
+                patch.object(tune.profiles, 'read', return_value=None), \
+                patch.object(tune.profiles, 'plan', return_value=({'engine': 'dense'}, {'engine': ['dense']})), \
+                patch.object(tune.system, 'control_space', return_value=({}, {})), \
+                patch.object(tune.system, 'parent_state', return_value={}), \
+                patch.object(tune.system, 'visibility_digest', return_value='masks'), \
+                patch.object(tune.hardware, 'probe', return_value={}), \
+                patch.object(tune.hardware, 'identity', return_value='capability'), \
+                patch.object(tune.host_trials, 'requested', return_value=[]), \
+                patch.object(tune.search, 'validate_plan'), \
+                patch.object(tune.admission, 'prepare', return_value=None), \
+                patch.object(tune, 'build_digest', return_value='build'), \
+                patch.object(tune, 'execute', side_effect=interrupted_execute), \
+                patch('builtins.print') as printed:
+            result = tune.main()
+
+        self.assertEqual(result, 2)
+        self.assertEqual(dispatches, [])
+        self.assertEqual(bytes(stream.data), b'{"da')
+        self.assertEqual(printed.call_count, 1)
+        self.assertEqual(printed.call_args.kwargs.get('file'), __import__('sys').stderr)
 
     def test_replay_rejects_rechained_contradictions(self):
         raw = self.invoke('baseline')
