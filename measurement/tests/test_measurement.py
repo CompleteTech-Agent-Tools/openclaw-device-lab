@@ -1577,6 +1577,111 @@ class ProjectionTests(Synthetic):
         scale = gcd(n * 60_000_000_000, 123457)
         self.assertEqual(f.row()['vu_per_min_ratio'], [n * 60_000_000_000 // scale, 123457 // scale])
 
+    def test_wire_integer_domains_and_rejected_append_retry(self):
+        f = self.new()
+        lo, hi = -(2**63), 2**63 - 1
+        umax = 2**64 - 1
+
+        # Canonical JSON has room for derived wide integers; event fields keep
+        # their individually declared signed, unsigned, and positive domains.
+        self.assertEqual(canonical({'derived': 2**64}), b'{"derived":18446744073709551616}')
+        accepted_before = context()
+        accepted_before['requested'] = treatment()
+        accepted_before['requested']['parameters'] = {'low': lo, 'high': hi}
+        accepted_before['seeds'] = {'edge': umax}
+        accepted_before['budget'] = {'occupied_ns': umax, 'peak_bytes': umax}
+        validate(f.event('before', accepted_before))
+        for value in (lo - 1, hi + 1, True, None):
+            bad = {**accepted_before, 'requested': {'profile': 'synthetic-private',
+                                                     'parameters': {'x': value}}}
+            with self.subTest(setting=value), self.assertRaises(Invalid):
+                validate(f.event('before', bad))
+        for value in (umax + 1, -1, True, None):
+            bad = {**accepted_before, 'seeds': {'edge': value}}
+            with self.subTest(seed=value), self.assertRaises(Invalid):
+                validate(f.event('before', bad))
+        for value in (0, umax + 1, True, None):
+            bad = {**accepted_before, 'budget': {'occupied_ns': value, 'peak_bytes': 1}}
+            with self.subTest(budget=value), self.assertRaises(Invalid):
+                validate(f.event('before', bad))
+
+        accepted_result = f.result(occupied_ns=umax, peak_bytes=umax, engine_ns=umax,
+                                   operator_ns=umax, energy_uj=umax,
+                                   energy_domain='synthetic', temperature_mc=lo, tokens=umax)
+        validate(f.event('after', accepted_result))
+        accepted_grade = grade(verified_positive=umax, negative_failures=umax,
+                               uncertainty={'samples': umax, 'method': 'synthetic-method',
+                                            'relative_ppm': umax})
+        validate(f.event('grade', accepted_grade))
+        for value in (lo - 1, hi + 1, True):
+            data = f.result(energy_uj=0, energy_domain='synthetic', temperature_mc=value)
+            with self.subTest(temperature=value), self.assertRaises(Invalid):
+                validate(f.event('after', data))
+        for field in ('energy_uj', 'tokens', 'peak_bytes', 'engine_ns', 'operator_ns'):
+            for value in (umax + 1, -1, True):
+                resources = {'energy_uj': 0, 'energy_domain': 'synthetic', field: value}
+                data = f.result(**resources)
+                with self.subTest(field=field, value=value), self.assertRaises(Invalid):
+                    validate(f.event('after', data))
+        for field in ('verified_positive', 'negative_failures'):
+            for value in (umax + 1, -1, True):
+                with self.subTest(field=field, value=value), self.assertRaises(Invalid):
+                    validate(f.event('grade', grade(**{field: value})))
+        for field, value in (('samples', 0), ('samples', umax + 1),
+                             ('samples', True), ('relative_ppm', umax + 1),
+                             ('relative_ppm', -1), ('relative_ppm', True)):
+            uncertainty = {'samples': 1, 'method': 'synthetic-method', 'relative_ppm': 1}
+            uncertainty[field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(Invalid):
+                validate(f.event('grade', grade(uncertainty=uncertainty)))
+
+        # Optional observations accept explicit null, while energy's domain is
+        # null only when the energy reading itself is null.
+        validate(f.event('after', f.result(energy_uj=None, energy_domain=None,
+                                           temperature_mc=None, tokens=None, peak_bytes=None,
+                                           engine_ns=None, operator_ns=None)))
+        for data in (f.result(energy_uj=0, energy_domain=None),
+                     f.result(energy_uj=None, energy_domain='synthetic')):
+            with self.assertRaises(Invalid):
+                validate(f.event('after', data))
+
+        # A rejected append leaves the tip and event ID available for a corrected
+        # retry. Reopen to verify the stored integer edges survive exactly.
+        f.dispatch()
+        event_id = 'range-after-retry'
+        retry_result = f.result(energy_uj=umax, energy_domain='synthetic',
+                                temperature_mc=lo, tokens=umax)
+        good_after = f.event('after', retry_result, event_id=event_id)
+        bad_after = {**good_after, 'data': f.result(energy_uj=0, energy_domain='synthetic',
+                                                    temperature_mc=hi + 1)}
+        tip = f.j.verify()
+        records = f.j.records()
+        with self.assertRaises(Invalid):
+            f.j.append(bad_after)
+        self.assertEqual(f.j.verify(), tip)
+        self.assertEqual(f.j.records(), records)
+        f.j.append(good_after)
+        reopened = Journal(f.base, f.realm)
+        self.assertEqual(reopened.verify(), f.j.verify())
+        stored = next(record['event'] for record in reopened.records()
+                      if record['event']['event_id'] == event_id)
+        resources = stored['data']['result']['resources']
+        self.assertEqual(resources['temperature_mc'], lo)
+        self.assertEqual(resources['energy_uj'], umax)
+        self.assertEqual(resources['tokens'], umax)
+
+        # The derived rate exceeds 64 bits even though its source count is a legal
+        # unsigned event field; independently reduce using integer arithmetic.
+        count, elapsed = umax, 123457
+        scale = gcd(count * 60_000_000_000, elapsed)
+        f2 = self.new()
+        f2.complete(grading=grade(verified_positive=count),
+                    result=f2.result(occupied_ns=elapsed))
+        row = f2.row()
+        self.assertEqual(row['vu_per_min_ratio'],
+                         [count * 60_000_000_000 // scale, elapsed // scale])
+        self.assertGreater(row['vu_per_min_ratio'][0], umax)
+
     def test_exact_frontier_ties_and_float_near_rates(self):
         f = self.new('live')
         # Equal rate and memory is a tie; an exactly faster point with more memory
