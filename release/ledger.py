@@ -122,6 +122,7 @@ class Journal:
         self.refs = set()
         self.meta = None
         self.imported = None
+        self.failed = False
         for row in db.execute('SELECT seq,op,ref,body,previous,hash FROM events ORDER BY seq'):
             seq, op, ref, raw, previous, checksum = row
             value = decode(raw.encode())
@@ -130,6 +131,7 @@ class Journal:
             require(self.head == checksum, 'broken event chain')
 
     def apply(self, op, ref, value, *, write=True):
+        require(not self.failed, 'journal transaction invalidated')
         if op == 'source':
             require(self.seq == ref == 0)
             fields(value, 'pin source prerequisites current')
@@ -159,8 +161,12 @@ class Journal:
         self.seq += 1
         checksum = sha(encode([self.seq, op, ref, value, self.head]))
         if write:
-            self.db.execute('INSERT INTO events VALUES (?,?,?,?,?,?)',
-                            (self.seq, op, ref, encode(value).decode(), self.head, checksum))
+            try:
+                self.db.execute('INSERT INTO events VALUES (?,?,?,?,?,?)',
+                                (self.seq, op, ref, encode(value).decode(), self.head, checksum))
+            except BaseException:
+                self.failed = True
+                raise
         self.head = checksum
 
     def projection(self):
@@ -240,6 +246,7 @@ def journal(path, *, head=None, create=False, write=False):
         log = Journal(db)
         require(create or (log.imported and log.head == head), 'stale or missing checkpoint')
         yield log
+        require(not log.failed, 'journal transaction invalidated')
         require(log.imported, 'unsealed migration')
         db.commit()
     finally:

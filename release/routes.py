@@ -1,5 +1,6 @@
 """Offline evidence checks, never a dispatcher, signer or source of authority."""
 import argparse
+from copy import deepcopy
 from datetime import UTC, datetime
 
 from common import (cli, decode, digest, encode, fields, load, now, private, raw_file,
@@ -42,6 +43,9 @@ def labels(items):
 
 class Routes:
     def __init__(self, raw, bindings):
+        # Validate and retain the same private snapshot so caller mutations
+        # cannot change the route after its checks have passed.
+        raw, bindings = deepcopy(raw), deepcopy(bindings)
         fields(raw, 'version conditions actionGates scopedGates classAssignments equivalentRequests dispatch milestones')
         fields(bindings, 'roles pluginTasks pluginAction production bootClass')
         require(type(raw['version']) is int and raw['version'] == 2)
@@ -145,6 +149,8 @@ class Proofs:
     The caller cannot add an approval by putting it in the evidence bundle.
     """
     def __init__(self, selection, catalog, presented, at):
+        selection, catalog, presented = (deepcopy(selection), deepcopy(catalog),
+                                         deepcopy(presented))
         fields(catalog, 'selection routes bindings receipts')
         self.binding = sha(encode(selection))
         require(catalog['selection'] == self.binding and type(catalog['receipts']) is dict
@@ -154,6 +160,17 @@ class Proofs:
         self.at = at
         self.used = {}
         self.authority = {}
+
+    def fresh(self):
+        """Give one check private receipt-use and authority traversal state."""
+        result = object.__new__(Proofs)
+        result.binding = self.binding
+        result.pins = self.pins
+        result.data = self.data
+        result.at = self.at
+        result.used = {}
+        result.authority = {}
+        return result
 
     def need(self, key, verdict='PASS', after=EARLIEST, *, authority=False):
         p = self.data.get(key)
@@ -174,6 +191,7 @@ class Proofs:
 
 class Gate:
     def __init__(self, routes, selection, proofs):
+        selection = deepcopy(selection)
         fields(selection, 'kind name candidate release artifact attempt previous variant classes devices source')
         self.r, self.s, self.p = routes, selection, proofs
         require(proofs.binding == sha(encode(selection)))
@@ -302,6 +320,23 @@ class Gate:
         self.p.need('decision/' + role, 'PASS', self.done[task])
 
     def check(self, stage):
+        # A Gate can be reused or checked concurrently. Each evaluation gets
+        # its own proof-use and graph traversal state.
+        evaluation = Gate(self.r, self.s, self.p.fresh())
+        try:
+            evaluation._check(stage)
+            return deepcopy(evaluation.p.used)
+        finally:
+            # Keep completed work visible on this Gate even when a later
+            # dependency holds, while each check still uses its own snapshots.
+            self.done = evaluation.done
+            self.active = evaluation.active
+            self.scopes_done = evaluation.scopes_done
+            self.scopes_active = evaluation.scopes_active
+            self.p.used = evaluation.p.used
+            self.p.authority = evaluation.p.authority
+
+    def _check(self, stage):
         r, name, kind = self.r, self.name, self.s['kind']
         require(not self.p.used and stage in STAGES and text(name))
         if kind == 'task':
@@ -348,18 +383,29 @@ class Gate:
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    class ExactParser(argparse.ArgumentParser):
+        def error(self, message):
+            # argparse's default diagnostic may include an untrusted option value.
+            self.exit(2, 'HOLD: invalid command line\n')
+
+    parser = ExactParser(description=__doc__, allow_abbrev=False)
     for name in ('routes', 'bindings', 'catalog', 'pin', 'bundle'):
-        parser.add_argument('--' + name, required=True)
-    parser.add_argument('--stage', choices=STAGES, required=True)
+        parser.add_argument('--' + name, action='append', required=True)
+    parser.add_argument('--stage', action='append', choices=STAGES, required=True)
     args = parser.parse_args()
+    values = vars(args)
+    if any(len(values[name]) != 1 for name in
+           ('routes', 'bindings', 'catalog', 'pin', 'bundle', 'stage')):
+        parser.exit(2, 'HOLD: invalid command line\n')
+    for name in ('routes', 'bindings', 'catalog', 'pin', 'bundle', 'stage'):
+        setattr(args, name, values[name][0])
     catalog = load(args.catalog, args.pin)
     routes = Routes(load(args.routes, catalog['routes']), load(args.bindings, catalog['bindings']))
     bundle = decode(raw_file(private(args.bundle)))
     fields(bundle, 'selection receipts')
     proofs = Proofs(bundle['selection'], catalog, bundle['receipts'], now())
-    Gate(routes, bundle['selection'], proofs).check(args.stage)
-    return dict(stage=args.stage, matched=len(proofs.used), authority='NONE')
+    used = Gate(routes, bundle['selection'], proofs).check(args.stage)
+    return dict(stage=args.stage, matched=len(used), authority='NONE')
 
 
 if __name__ == '__main__':
