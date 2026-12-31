@@ -161,8 +161,7 @@ def _check_file_identity(path, expected):
 def _effective_cases(model, groups, split, context):
     """Check actual model inputs before scoring any one group."""
     seen, selected = set(), []
-    vocab = model.n_vocab()
-    _need(_integer(vocab, 1, 2**31 - 1), 'invalid_vocabulary')
+    vocab = _check_vocabulary(model)
     for group, rows in groups.items():
         for case in rows:
             ids = model.tokenize(case['prompt'].encode('utf-8'), add_bos=True, special=False)
@@ -178,13 +177,15 @@ def _effective_cases(model, groups, split, context):
     return selected, vocab
 
 
-def _check_vocabulary(model, expected):
+def _check_vocabulary(model, expected=None):
     """Keep all token IDs and score rows bound to the initial runtime vocabulary."""
     try:
         vocab = model.n_vocab()
     except Exception:
         raise GGUFError('invalid_vocabulary') from None
-    _need(_integer(vocab, 1, 2**31 - 1) and vocab == expected, 'invalid_vocabulary')
+    _need(_integer(vocab, 1, 2**31 - 1) and (expected is None or vocab == expected),
+          'invalid_vocabulary')
+    return vocab
 
 
 def _validate_effective_options(model, config):
@@ -271,6 +272,7 @@ def measure(manifest, config, split, seed):
             _validate_effective_options(model, config)
             _need(_readback_integer(model.n_tokens, 0), 'unsupported_options')
             _check_runtime_version(llama_cpp, version)
+            _check_vocabulary(model, vocab)
             model.eval(list(tokens))
             _check_runtime_version(llama_cpp, version)
             _check_vocabulary(model, vocab)
@@ -305,6 +307,10 @@ def measure(manifest, config, split, seed):
                 raise
             except Exception:
                 raise GGUFError('unsupported_options') from None
+            finally:
+                # Row lookup and scalar conversion can both change the vocabulary,
+                # including when the new row width fails validation.
+                _check_vocabulary(model, vocab)
             _need(len(numeric_scores) == vocab, 'unsupported_options')
             best = max(numeric_scores)
             winners = [i for i, score in enumerate(numeric_scores) if score == best]
