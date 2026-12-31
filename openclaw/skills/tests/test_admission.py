@@ -430,7 +430,7 @@ class AdmissionTests(unittest.TestCase):
     def test_validate_route_rejects_each_extra_or_missing_route_field(self):
         header, records = self.prepared_route('cpu', ['dense', 'sparse'], index=None)
         route_fields = ('selection', 'probes', 'device_index', 'initial_engine',
-                        'engine_options')
+                        'engine_options', 'runtime_engine_options')
         for field in route_fields:
             changed = copy.deepcopy(header)
             del changed['route'][field]
