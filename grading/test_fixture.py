@@ -1291,6 +1291,73 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(history[LANES[0]]['failed_occupied_ns'], 80_000_000_000)
         self.assertEqual(json.loads(exercise(self.journal, split='confirmation'))['family'], 'confirmation')
 
+    def _unrelated_closed_history(self, collision, value):
+        """Create a valid, closed P99 attempt with one selected colliding identifier."""
+        from measurement.tests.support import Flow, context, grade
+
+        root = self.base / ('history-' + collision.replace('.', '-'))
+        root.mkdir()
+        flow = Flow(root, 'fixture')
+        before = {'device_group': 'unrelated-device-group'}
+        lease, action = {}, {}
+        if collision == 'event_id':
+            flow.arm += 1
+            flow.last = None
+            flow.hashes = {}
+            flow.send('before', {**context(), **before}, event_id=value)
+        else:
+            flow.begin(**before)
+            if collision == 'target_id':
+                lease['target_id'] = value
+            elif collision == 'lease_id':
+                lease['lease_id'] = value
+            elif collision == 'job_id':
+                action['job_id'] = value
+        flow.request()
+        flow.lease(**lease)
+        flow.arm_snapshot()
+        flow.action(**action)
+        flow.send('after', flow.result())
+        flow.restore()
+        flow.send('grade', grade())
+        flow.close()
+        flow.j.verify()
+        self.base = root
+        self.journal = flow.j
+
+    def test_closed_unrelated_history_identifier_collisions_are_atomic(self):
+        """Every durable identifier is checked before either fixture lane starts."""
+        from measurement import Invalid
+
+        # The fresh-lane-only cases prove that preflight examines both lanes
+        # before the direct lane can spend records or raw proof objects.
+        candidates = tuple(
+            (field, f'p18.dev.2.{lane}' + ('.before' if field == 'event_id' else ''))
+            for field in ('target_id', 'lease_id', 'job_id', 'event_id')
+            for lane in LANES)
+        for field, value in candidates:
+            with self.subTest(field=field, value=value):
+                self.setUp()
+                self._unrelated_closed_history(field, value)
+                self._reopen()
+                tip = self.journal.verify()
+                records = self.journal.records()
+                raw = self.base / 'fixture' / 'raw'
+                objects = set(raw.iterdir())
+                with self.assertRaises((Invalid, IntegrityError, PermissionError)):
+                    Fixture(self.journal, run=2)
+                self.assertEqual(self.journal.verify(), tip)
+                self.assertEqual(self.journal.records(), records)
+                self.assertEqual(set(raw.iterdir()), objects)
+
+    def test_closed_unrelated_disjoint_history_allows_pair(self):
+        self._unrelated_closed_history('job_id', 'unrelated-job-id')
+        host = Fixture(self.journal, run=2)
+        while (packet := host.prompt()) is not None:
+            data = scripted(packet, host._now)
+            host.record(**data)
+        self.assertEqual(json.loads(host.report())['direct_tool']['cases'], 16)
+
     def test_corrected_disposition_preflight_spends_nothing_until_closed(self):
         exercise(self.journal)
         records = self.journal.records()
