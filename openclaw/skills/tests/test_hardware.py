@@ -24,12 +24,17 @@ class Fake:
         }
         self.dirs = {'/sys/bus/pci/devices': [], '/sys/class/drm': []}
         self.os = 'linux'
+        self.page_size_bytes = 4096
         self.reads = []
     def os_name(self): return self.os
     def architecture(self): return 'x86_64'
     def affinity(self): return [0, 1, 2, 3]
     def logical_count(self): return 8
     def physical_memory(self): return 999999
+    def page_size(self):
+        if isinstance(self.page_size_bytes, Exception):
+            raise self.page_size_bytes
+        return self.page_size_bytes
     def address_limit(self): return 6000000
     def read(self, path):
         self.reads.append(path)
@@ -67,6 +72,72 @@ class HardwareTests(unittest.TestCase):
         self.assertEqual(result['memory']['cgroup_status'], 'visible_only')
         self.assertIsNone(result['memory']['effective_available_bytes'])
         self.assertIsNone(result['cpu']['quota_cores'])
+
+    def test_v1_memory_sentinel_uses_source_page_size_and_preserves_finite_ancestors(self):
+        def source_for(page_size, leaf_limit, parent_limit, *, unavailable=False):
+            source = Fake()
+            source.page_size_bytes = OSError('page size unavailable') if unavailable else page_size
+            source.files['/proc/self/cgroup'] = '5:memory:/tenant/job\n'
+            source.files['/proc/self/mountinfo'] = (
+                '1 0 0:1 / /cg rw - cgroup cgroup rw,memory\n')
+            leaf_current = leaf_limit if leaf_limit != ((1 << 63) - 1) // page_size * page_size else 100
+            parent_current = parent_limit if parent_limit != ((1 << 63) - 1) // page_size * page_size else 200
+            source.files.update({
+                '/cg/tenant/job/memory.limit_in_bytes': str(leaf_limit),
+                '/cg/tenant/job/memory.usage_in_bytes': str(leaf_current),
+                '/cg/tenant/memory.limit_in_bytes': str(parent_limit),
+                '/cg/tenant/memory.usage_in_bytes': str(parent_current),
+                '/cg/memory.limit_in_bytes': str(parent_limit),
+                '/cg/memory.usage_in_bytes': '300',
+            })
+            return source
+
+        for page_size in (4096, 16384, 65536):
+            sentinel = ((1 << 63) - 1) // page_size * page_size
+            finite = sentinel - 2 * page_size
+            for leaf, parent in ((sentinel, finite), (finite, sentinel)):
+                with self.subTest(page_size=page_size, leaf_first=leaf == sentinel):
+                    inventory = hardware.probe(source_for(page_size, leaf, parent))
+                    memory = inventory['memory']
+                    self.assertEqual(memory['visible_cgroup_limit_bytes'], finite)
+                    # An exhausted finite ancestor remains visible even when
+                    # another level is unlimited.
+                    self.assertEqual(memory['visible_cgroup_headroom_bytes'], 0)
+                    self.assertIsNone(memory['effective_available_bytes'])
+                    self.assertEqual(memory['cgroup_status'], 'visible_only')
+                    self.assertIsNone(hardware.validate_inventory(inventory))
+
+            # A nearby page-aligned finite value must not be treated as the
+            # unlimited sentinel, and a value just above it is finite too.
+            for near in (sentinel - page_size, sentinel + 1):
+                with self.subTest(page_size=page_size, nearby=near):
+                    inventory = hardware.probe(source_for(page_size, near, near))
+                    self.assertEqual(inventory['memory']['visible_cgroup_limit_bytes'], near)
+                    self.assertEqual(inventory['memory']['visible_cgroup_headroom_bytes'], 0)
+                    self.assertIsNone(inventory['memory']['effective_available_bytes'])
+                    self.assertIsNone(hardware.validate_inventory(inventory))
+
+        # Without page geometry, a LONG_MAX-like value is ambiguous and must
+        # not escape as a huge finite budget.
+        sentinel_64k = ((1 << 63) - 1) // 65536 * 65536
+        unknown = hardware.probe(source_for(65536, sentinel_64k, sentinel_64k,
+                                            unavailable=True))
+        self.assertEqual(unknown['memory']['cgroup_status'], 'unknown')
+        self.assertIsNone(unknown['memory']['visible_cgroup_limit_bytes'])
+        self.assertIsNone(unknown['memory']['visible_cgroup_headroom_bytes'])
+        self.assertIsNone(unknown['memory']['effective_available_bytes'])
+        self.assertIsNone(hardware.validate_inventory(unknown))
+
+    def test_v2_memory_limits_do_not_depend_on_page_size(self):
+        source = Fake()
+        source.page_size_bytes = OSError('v2 has no v1 sentinel')
+        source.files['/cg/tenant/job/memory.max'] = '1234567'
+        source.files['/cg/tenant/memory.max'] = '2345678'
+        inventory = hardware.probe(source)
+        self.assertEqual(inventory['memory']['visible_cgroup_limit_bytes'], 1234567)
+        self.assertEqual(inventory['memory']['visible_cgroup_headroom_bytes'], 234567)
+        self.assertIsNone(inventory['memory']['effective_available_bytes'])
+        self.assertIsNone(hardware.validate_inventory(inventory))
 
     def test_cpu_fraction_minimum_is_exact_across_v1_and_v2_ancestors(self):
         def source_for(version, leaf, parent):
@@ -281,6 +352,68 @@ class HardwareTests(unittest.TestCase):
         self.assertTrue({'/mem/job/memory.limit_in_bytes', '/mem/job/memory.usage_in_bytes',
                          '/mem/memory.limit_in_bytes', '/mem/memory.usage_in_bytes'}.issubset(f.reads))
         self.assertFalse(any(path.startswith('/tenant') for path in f.reads))
+
+    def test_v1_membership_requires_positive_decimal_id_and_unambiguous_controllers(self):
+        invalid_memberships = {
+            'nonnumeric hierarchy id': 'bad:memory:/tenant/job\n',
+            'signed hierarchy id': '+5:memory:/tenant/job\n',
+            'zero hierarchy with controllers': '0:memory:/tenant/job\n',
+            'empty controller token': '5:memory,:/tenant/job\n',
+            'repeated controller token': '5:memory,memory:/tenant/job\n',
+        }
+        for label, membership in invalid_memberships.items():
+            with self.subTest(case=label):
+                f = Fake()
+                f.files['/proc/self/cgroup'] = membership + '4:cpu,cpuacct:/tenant/job\n'
+                f.files['/proc/self/mountinfo'] = (
+                    '1 0 0:1 /tenant /legacy rw - cgroup cgroup rw,memory\n'
+                    '2 0 0:2 /tenant /cpu rw - cgroup cgroup rw,cpu,cpuacct\n')
+                f.files.update({
+                    '/legacy/job/memory.limit_in_bytes': '3000000',
+                    '/legacy/job/memory.usage_in_bytes': '1000000',
+                    '/legacy/memory.limit_in_bytes': '2500000',
+                    '/legacy/memory.usage_in_bytes': '1500000',
+                    '/cpu/job/cpu.cfs_quota_us': '200000',
+                    '/cpu/job/cpu.cfs_period_us': '100000',
+                    '/cpu/cpu.cfs_quota_us': '-1',
+                    '/cpu/cpu.cfs_period_us': '100000',
+                })
+                inventory = hardware.probe(f)
+                self.assertEqual(inventory['memory']['cgroup_status'], 'unknown')
+                self.assertIsNone(inventory['memory']['visible_cgroup_limit_bytes'])
+                self.assertIsNone(inventory['memory']['visible_cgroup_headroom_bytes'])
+                self.assertEqual(inventory['memory']['total_bytes'], 8388608)
+                self.assertEqual(inventory['cpu']['logical_count'], 8)
+                self.assertEqual(inventory['cpu']['visible_quota_cores'], [2, 1])
+                self.assertFalse(any(path.startswith('/legacy/') and
+                                     ('memory.limit_in_bytes' in path or
+                                      'memory.usage_in_bytes' in path)
+                                     for path in f.reads))
+                self.assertIsNone(hardware.validate_inventory(inventory))
+
+    def test_v1_positive_named_hierarchy_and_combined_controller_list(self):
+        f = Fake()
+        f.files['/proc/self/cgroup'] = (
+            '12:memory:/tenant/job\n7:cpu,cpuacct:/tenant/job\n')
+        f.files['/proc/self/mountinfo'] = (
+            '1 0 0:1 /tenant /mem rw - cgroup cgroup rw,memory\n'
+            '2 0 0:2 /tenant /cpu rw - cgroup cgroup rw,cpu,cpuacct\n')
+        f.files.update({
+            '/mem/job/memory.limit_in_bytes': '4000000',
+            '/mem/job/memory.usage_in_bytes': '1000000',
+            '/mem/memory.limit_in_bytes': '2500000',
+            '/mem/memory.usage_in_bytes': '1500000',
+            '/cpu/job/cpu.cfs_quota_us': '200000',
+            '/cpu/job/cpu.cfs_period_us': '100000',
+            '/cpu/cpu.cfs_quota_us': '-1',
+            '/cpu/cpu.cfs_period_us': '100000',
+        })
+        inventory = hardware.probe(f)
+        self.assertEqual(inventory['memory']['visible_cgroup_limit_bytes'], 2500000)
+        self.assertEqual(inventory['cpu']['visible_quota_cores'], [2, 1])
+        self.assertEqual(inventory['memory']['cgroup_status'], 'visible_only')
+        self.assertEqual(inventory['cpu']['cgroup_status'], 'visible_only')
+        self.assertIsNone(hardware.validate_inventory(inventory))
 
     def test_namespace_root_cannot_attest_effective_limits(self):
         f = Fake()
@@ -752,6 +885,24 @@ class HardwareTests(unittest.TestCase):
         self.assertEqual(inventory['memory']['available_bytes'], 0)
         self.assertEqual(inventory['memory']['address_limit_bytes'], 6000000)
         self.assertIsNone(hardware.validate_inventory(inventory))
+
+    def test_linux_validator_requires_total_and_available_as_a_pair(self):
+        inventory = hardware.probe(Fake())
+        self.assertEqual(inventory['platform']['os'], 'linux')
+        self.assertTrue(inventory['platform']['supported'])
+        self.assertEqual(inventory['memory']['total_bytes'], 8388608)
+        self.assertEqual(inventory['memory']['available_bytes'], 4194304)
+        self.assertIsNone(hardware.validate_inventory(inventory))
+
+        # Each one-sided state must be rejected even though the rest of the
+        # inventory still carries a valid Linux identity and other readings.
+        for field in ('total_bytes', 'available_bytes'):
+            changed = copy.deepcopy(inventory)
+            changed['memory'][field] = None
+            with self.subTest(field=field):
+                self.assertEqual(len(hardware.identity(changed)), 64)
+                with self.assertRaises(ValueError):
+                    hardware.validate_inventory(changed)
 
     def test_validator_accepts_legitimate_unknowns_and_visible_only_observations(self):
         inventory = hardware.probe(Fake())
