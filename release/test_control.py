@@ -1,5 +1,6 @@
 """Index operations run only against disposable new repositories."""
 import copy
+import contextlib
 import io
 import os
 import shlex
@@ -17,8 +18,144 @@ from unittest.mock import patch
 
 import control
 import evidence
-from common import Hold, decode, encode, load, now, save, sha
+from common import MAX_FILE_BYTES, Hold, decode, encode, load, now, save, sha
 from control import BRANCH, HOOKS, Repo, checked_paths, message, scan
+
+
+class ExactControlArguments(unittest.TestCase):
+    def parse_rejected(self, argv, value):
+        stderr = io.StringIO()
+        with (patch.object(sys, 'argv', ['control.py', *argv]),
+              patch.object(control, 'load', side_effect=AssertionError('loaded private input')),
+              patch.object(control, 'Repo', side_effect=AssertionError('inspected Git')),
+              patch.object(control, 'save', side_effect=AssertionError('created manifest')),
+              patch.object(control, 'raw_file', side_effect=AssertionError('opened message')),
+              patch.object(sys, 'stderr', stderr), self.assertRaises(SystemExit)):
+            control.main('synthetic-root')
+        self.assertNotIn(value, stderr.getvalue())
+
+    def test_options_are_exact_and_scalar_values_are_single_use(self):
+        sentinel = '/synthetic/private/path-value'
+        pairs = (
+            ('manifest', '--intent'),
+            ('manifest', '--intent-pin'),
+            ('manifest', '--manifest'),
+            ('manifest', '--parent-proof'),
+            ('manifest', '--parent-proof-pin'),
+            ('index', '--message-file'),
+        )
+        for operation, option in pairs:
+            with self.subTest(operation=operation, option=option):
+                self.parse_rejected([operation, option, sentinel, option + '=' + sentinel], sentinel)
+        self.parse_rejected(['manifest', '--inten=' + sentinel], sentinel)
+        self.parse_rejected(['message', sentinel, sentinel], sentinel)
+        self.parse_rejected(['stage', 'stage'], 'stage')
+
+    def test_help_is_available_without_loading_private_inputs(self):
+        for argv in (['--help'], ['message', '--help'], ['manifest', '--help'], ['index', '--help']):
+            with self.subTest(argv=argv):
+                output = io.StringIO()
+                with (patch.object(sys, 'argv', ['control.py', *argv]),
+                      patch.object(control, 'load', side_effect=AssertionError('loaded private input')),
+                      patch.object(control, 'Repo', side_effect=AssertionError('inspected Git')),
+                      contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as caught):
+                    control.main('synthetic-root')
+                self.assertEqual(caught.exception.code, 0)
+
+    def test_environment_defaults_and_one_explicit_override(self):
+        env = {
+            'LAB_INTENT': '/synthetic/env/intent',
+            'LAB_INTENT_PIN': 'a' * 64,
+            'LAB_MANIFEST': '/synthetic/env/manifest',
+            'LAB_PARENT_PROOF': '',
+            'LAB_PARENT_PROOF_PIN': '',
+        }
+        calls = []
+
+        class FakeRepo:
+            def __init__(self, root, proof):
+                self.root, self.proof = root, proof
+
+            def snapshot(self, intent, pin, clean=False):
+                calls.append(('snapshot', intent, pin, clean))
+                return {'files': []}
+
+        def fake_load(path, pin):
+            calls.append(('load', path, pin))
+            return {'parent': None}
+
+        with (patch.dict(os.environ, env, clear=False),
+              patch.object(sys, 'argv', ['control.py', 'manifest', '--intent', '/synthetic/explicit/intent']),
+              patch.object(control, 'load', side_effect=fake_load),
+              patch.object(control, 'Repo', FakeRepo),
+              patch.object(control, 'save', return_value='b' * 64)):
+            result = control.main('synthetic-root')
+        self.assertEqual(result, {'paths': 0, 'sha256': 'b' * 64})
+        self.assertEqual(calls, [
+            ('load', '/synthetic/explicit/intent', 'a' * 64),
+            ('snapshot', {'parent': None}, 'a' * 64, True),
+        ])
+
+    def test_evidence_options_are_exact_single_use_and_fail_before_io(self):
+        sentinel = '/synthetic/private/evidence-value'
+        values = {
+            '--db': sentinel,
+            '--head': 'c' * 64,
+            '--handoff': sentinel,
+            '--intent': sentinel,
+            '--pin': 'd' * 64,
+            '--bindings': sentinel,
+            '--bindings-pin': 'e' * 64,
+        }
+        for option, value in values.items():
+            with self.subTest(option=option):
+                stderr = io.StringIO()
+                argv = []
+                for key, item in values.items():
+                    if key == option:
+                        argv.extend((key, item, key + '=' + item))
+                    else:
+                        argv.extend((key, item))
+                with (patch.object(sys, 'argv', ['evidence.py', *argv]),
+                      patch.object(evidence, 'load', side_effect=AssertionError('loaded private input')),
+                      patch.object(evidence, 'journal', side_effect=AssertionError('opened SQLite')),
+                      patch.object(evidence, 'Routes', side_effect=AssertionError('built routes')),
+                      patch.object(sys, 'stderr', stderr), self.assertRaises(ValueError) as caught):
+                    evidence.main()
+                self.assertNotIn(value, str(caught.exception))
+                self.assertNotIn(value, stderr.getvalue())
+
+        argv = ['evidence.py']
+        for key, value in values.items():
+            argv.extend((key, value))
+        with (patch.object(sys, 'argv', ['evidence.py', '--han=' + sentinel]),
+              patch.object(evidence, 'load', side_effect=AssertionError('loaded private input')),
+              self.assertRaises(ValueError) as caught):
+            evidence.main()
+        self.assertNotIn(sentinel, str(caught.exception))
+
+    def test_evidence_help_and_complete_options_parse_without_side_effects(self):
+        with (patch.object(sys, 'argv', ['evidence.py', '--help']),
+              patch.object(evidence, 'load', side_effect=AssertionError('loaded private input')),
+              contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as caught):
+            evidence.main()
+        self.assertEqual(caught.exception.code, 0)
+
+        stop = RuntimeError('parser accepted all options')
+        with (patch.object(sys, 'argv', [
+                'evidence.py', '--db', '/synthetic/db', '--head', 'c' * 64,
+                '--handoff', '/synthetic/handoff', '--intent', '/synthetic/intent', '--pin', 'd' * 64,
+                '--bindings', '/synthetic/bindings', '--bindings-pin', 'e' * 64]),
+              patch.object(evidence, 'load', side_effect=stop), self.assertRaises(RuntimeError) as caught):
+            evidence.main()
+        self.assertIs(caught.exception, stop)
+
+
+def oc(number):
+    return 'OC-' + f'{number:03d}'
+
+
+RUN_ID = 'run' + 'Id'
 
 
 class HistoricalIdentity(unittest.TestCase):
@@ -48,7 +185,7 @@ class HistoricalIdentity(unittest.TestCase):
             local=dict(ownerMatches=True, existingEntries=0,
                        gitdir='/synthetic/absent/gitdir', remoteResolution='No local origin'))
         dest['orgID'] = 303
-        turn = {'id': 7}
+        turn = {'id': 7, 'scope': 'bootstrap'}
         dest['organization'] = 'synthetic-example'
         return dest, ready, intent, turn
 
@@ -56,8 +193,148 @@ class HistoricalIdentity(unittest.TestCase):
         with patch.object(evidence, 'now', return_value=datetime(2000, 1, 1, 0, 3, tzinfo=UTC)):
             evidence.identity(*fixture, accepted=datetime(2000, 1, 1, 0, 0, tzinfo=UTC))
 
+    def set_destination_name(self, fixture, full_name, organization=None):
+        dest, ready, intent, _turn = fixture
+        current = dest['current']
+        current['full_name'] = full_name
+        url = 'https://github.com/' + full_name + '.git' if type(full_name) is str else full_name
+        current['clone_url'] = current['intendedFetch'] = current['intendedPush'] = url
+        dest['preserved']['full_name'] = full_name + '-2' if type(full_name) is str else full_name
+        if organization is not None:
+            dest['organization'] = organization
+        ready['destination'] = copy.deepcopy(current)
+        intent['recheck']['destination'] = copy.deepcopy(current)
+
     def test_accepts_exact_120_seconds(self):
         self.audit(self.fixture())
+
+    def test_destination_identity_names_must_have_safe_two_component_shape(self):
+        malformed = (
+            None, 7, [], {}, '', '   ',
+            'empty', 'synthetic-example/', '/empty', 'synthetic-example//empty',
+            'synthetic-example/empty/extra', '../empty', './empty',
+            'synthetic-example/..', 'synthetic-example/.',
+            'synthetic\\example/empty', 'synthetic-example\\empty',
+            'synthetic-example/empty?query', 'synthetic-example/empty#fragment',
+            ' synthetic-example/empty', 'synthetic-example/empty ',
+            'synthetic-example /empty', 'synthetic-example/ empty',
+        )
+        for full_name in malformed:
+            fixture = self.fixture()
+            self.set_destination_name(fixture, full_name)
+            with self.subTest(full_name=type(full_name).__name__), \
+                    self.assertRaises(Hold) as caught:
+                self.audit(fixture)
+            self.assertEqual(str(caught.exception), 'invalid evidence')
+
+    def test_organization_must_be_printable_nonblank_text_and_match_owner(self):
+        for organization in (None, 7, [], {}, '', '   ', 'synthetic\nexample',
+                             'synthetic-example/other', 'other-org'):
+            fixture = self.fixture()
+            fixture[0]['organization'] = organization
+            with self.subTest(organization=type(organization).__name__), \
+                    self.assertRaises(Hold) as caught:
+                self.audit(fixture)
+            self.assertEqual(str(caught.exception), 'invalid evidence')
+
+    def test_destination_identity_accepts_valid_punctuation(self):
+        fixture = self.fixture()
+        self.set_destination_name(fixture, 'synthetic_org.example/repo-name.git',
+                                  'synthetic_org.example')
+        self.audit(fixture)
+
+    def test_malformed_destination_identity_hold_is_sanitized(self):
+        bad_name = 'hidden-name?query#fragment'
+        fixture = self.fixture()
+        self.set_destination_name(fixture, 'synthetic-example/' + bad_name)
+        with self.assertRaises(Hold) as caught:
+            self.audit(fixture)
+        self.assertEqual(str(caught.exception), 'invalid evidence')
+        self.assertNotIn(bad_name, str(caught.exception))
+
+    def test_blank_destination_claims_are_checked_independently(self):
+        # Keep the ready and intent recheck byte-identical to the current
+        # inspection for every mutation.  Each Hold therefore comes from the
+        # destination claim itself, rather than the separate recheck equality.
+        counter_cases = (
+            ('branches', 1), ('tags', 1), ('remoteRefCount', 1),
+            ('actions/workflows', 1), ('actions/runs?status=queued', 1),
+            ('actions/runs?status=in_progress', 1), ('size', 1), ('keys', 1),
+            ('hooks', 1), ('rulesets', 1), ('forks', 1),
+        )
+        cases = [(name, lambda f, key=name, value=value:
+                  f[0]['current'].__setitem__(key, value))
+                 for name, value in counter_cases]
+        cases.extend((
+            ('lost admin permission', lambda f: f[0]['current']['permissions'].__setitem__('admin', False)),
+            ('changed visibility', lambda f: f[0]['current'].__setitem__('visibility', 'public')),
+            ('changed default branch', lambda f: f[0]['current'].__setitem__('default_branch', 'trunk')),
+            ('archived', lambda f: f[0]['current'].__setitem__('archived', True)),
+            ('disabled', lambda f: f[0]['current'].__setitem__('disabled', True)),
+            ('forked', lambda f: f[0]['current'].__setitem__('fork', True)),
+            ('clone destination disagreement', lambda f: f[0]['current'].__setitem__(
+                'clone_url', 'https://github.com/synthetic-example/elsewhere.git')),
+            ('fetch destination disagreement', lambda f: f[0]['current'].__setitem__(
+                'intendedFetch', 'https://github.com/synthetic-example/elsewhere.git')),
+            ('push destination disagreement', lambda f: f[0]['current'].__setitem__(
+                'intendedPush', 'https://github.com/synthetic-example/elsewhere.git')),
+            ('preserved repository name', lambda f: f[0]['preserved'].__setitem__(
+                'full_name', 'synthetic-example/other-2')),
+            ('preserved privacy', lambda f: f[0]['preserved'].__setitem__('private', False)),
+            ('preserved identity', lambda f: f[0]['preserved'].__setitem__('id', 101)),
+            ('preserved identity verification', lambda f: f[0]['preserved'].__setitem__(
+                'verifiedByNameAndId', False)),
+        ))
+
+        self.audit(self.fixture())
+        for label, change in cases:
+            fixture = self.fixture()
+            change(fixture)
+            if label in {name for name, _ in counter_cases} or label in {
+                    'lost admin permission', 'changed visibility', 'changed default branch',
+                    'archived', 'disabled', 'forked', 'clone destination disagreement',
+                    'fetch destination disagreement', 'push destination disagreement'}:
+                destination = copy.deepcopy(fixture[0]['current'])
+                fixture[1]['destination'] = copy.deepcopy(destination)
+                fixture[2]['recheck']['destination'] = copy.deepcopy(destination)
+            with self.subTest(claim=label), self.assertRaises(Hold) as caught:
+                self.audit(fixture)
+            self.assertEqual(str(caught.exception), 'invalid evidence')
+
+    def test_local_origin_evidence_must_be_printable_text(self):
+        bad_values = (
+            ['absent'], {'absent': True},
+            ['No local origin'], {'No local origin': True},
+            None, False, True, '\x00private-gitdir-sentinel',
+            '\x1fprivate-resolution-sentinel',
+            'private-gitdir-sentinel', 'private-resolution-sentinel',
+        )
+        for field in ('gitdir', 'remoteResolution'):
+            for value in bad_values:
+                fixture = self.fixture()
+                fixture[0]['local'][field] = copy.deepcopy(value)
+                with self.subTest(field=field, value=repr(value)), \
+                        self.assertRaises(Hold) as caught:
+                    self.audit(fixture)
+                self.assertNotIn('private-gitdir-sentinel', str(caught.exception))
+                self.assertNotIn('private-resolution-sentinel', str(caught.exception))
+
+            fixture = self.fixture()
+            del fixture[0]['local'][field]
+            with self.subTest(field=field, value='missing'), \
+                    self.assertRaises(Hold) as caught:
+                self.audit(fixture)
+            self.assertNotIn(field, str(caught.exception))
+
+    def test_local_origin_text_must_contain_its_existing_marker(self):
+        for field, value in (('gitdir', '/synthetic/private-gitdir-sentinel'),
+                             ('remoteResolution', 'private-resolution-sentinel')):
+            fixture = self.fixture()
+            fixture[0]['local'][field] = value
+            with self.subTest(field=field), self.assertRaises(Hold) as caught:
+                self.audit(fixture)
+            self.assertNotIn('private-gitdir-sentinel', str(caught.exception))
+            self.assertNotIn('private-resolution-sentinel', str(caught.exception))
 
     def test_rejects_equal_nonempty_or_nonlist_remote_refs_without_echoing(self):
         cases = (
@@ -103,6 +380,36 @@ class HistoricalIdentity(unittest.TestCase):
                 with self.assertRaises(Hold):
                     self.audit(fixture)
 
+    def test_scope_must_match_reserved_turn_on_both_sides(self):
+        # Keep each ready/intent pair internally consistent to exercise the
+        # ledger binding rather than only the recheck equality condition.
+        fixture = self.fixture()
+        fixture[1]['scope'] = fixture[2]['scope'] = 'different'
+        fixture[2]['recheck']['scope'] = 'different'
+        with self.assertRaises(Hold):
+            self.audit(fixture)
+
+        for side in ('ready', 'intent'):
+            fixture = self.fixture()
+            if side == 'ready':
+                fixture[1]['scope'] = 'different'
+                fixture[2]['recheck']['scope'] = 'different'
+            else:
+                fixture[2]['scope'] = 'different'
+                fixture[2]['recheck']['scope'] = 'different'
+            with self.subTest(side=side), self.assertRaises(Hold):
+                self.audit(fixture)
+
+    def test_scope_evidence_must_be_nonempty_text(self):
+        for side in ('ready', 'intent'):
+            for value in (None, '', 7, [], {}):
+                fixture = self.fixture()
+                fixture[1]['scope'] = value
+                fixture[2]['scope'] = value
+                fixture[2]['recheck']['scope'] = value
+                with self.subTest(side=side, value=type(value).__name__), self.assertRaises(Hold):
+                    self.audit(fixture)
+
     def test_rejects_equal_valued_non_integer_ids_and_count(self):
         edits = (
             lambda f: f[0].__setitem__('orgID', 303.0),
@@ -121,6 +428,46 @@ class HistoricalIdentity(unittest.TestCase):
                 with self.assertRaises(Hold):
                     self.audit(fixture)
 
+    def test_repository_and_owner_ids_must_be_positive(self):
+        # Keep all copies of each identifier equal so the rejection reaches
+        # the identifier range check rather than the surrounding bindings.
+        def set_id(fixture, name, value):
+            dest, ready, intent, _turn = fixture
+            recheck = intent['recheck']
+            if name == 'preserved':
+                dest['preserved']['id'] = value
+                ready['original'] = recheck['original'] = value
+            elif name == 'current':
+                dest['current']['id'] = value
+                ready['destination']['id'] = recheck['destination']['id'] = value
+            elif name == 'owner':
+                dest['orgID'] = intent['owner'] = value
+            else:
+                raise AssertionError(name)
+
+        for name in ('preserved', 'current', 'owner'):
+            for value in (0, -1):
+                fixture = self.fixture()
+                set_id(fixture, name, value)
+                with self.subTest(identifier=name, value=value), self.assertRaises(Hold):
+                    self.audit(fixture)
+
+    def test_repository_and_owner_id_copies_must_remain_bound(self):
+        edits = (
+            ('preserved repository', lambda f: f[0]['preserved'].__setitem__('id', 203)),
+            ('original repository', lambda f: f[1].__setitem__('original', 203)),
+            ('current repository', lambda f: f[0]['current'].__setitem__('id', 102)),
+            ('rechecked current repository',
+             lambda f: f[2]['recheck']['destination'].__setitem__('id', 102)),
+            ('destination owner', lambda f: f[0].__setitem__('orgID', 304)),
+            ('intent owner', lambda f: f[2].__setitem__('owner', 304)),
+        )
+        for label, edit in edits:
+            fixture = self.fixture()
+            edit(fixture)
+            with self.subTest(copy=label), self.assertRaises(Hold):
+                self.audit(fixture)
+
     def test_rejects_stale_or_reversed_observation_times(self):
         for ready_time, intent_time in (
                 ('2000-01-01T00:00:00Z', '2000-01-01T00:02:01Z'),
@@ -131,6 +478,495 @@ class HistoricalIdentity(unittest.TestCase):
             with self.subTest(ready=ready_time, intent=intent_time):
                 with self.assertRaises(Hold):
                     self.audit(fixture)
+
+
+class HistoricalOpenReservation(unittest.TestCase):
+    def test_first_write_requires_current_ledger_slot_to_remain_open(self):
+        from ledger import journal, number
+
+        temp = tempfile.TemporaryDirectory(dir=os.environ['LAB_SCRATCH'], prefix='evidence-')
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        db = root / 'ledger.sqlite3'
+        def row(i, plan, actor, model, at, parent=None):
+            return dict(id=number(i), plan=plan, parentOC=parent, actor=actor, utc=at,
+                        model=model, effort='fixture', prompt_sha256=sha((str(i) + ':prompt').encode()),
+                        source_sha256=sha((str(i) + ':source').encode()), scope='bootstrap', lease='none',
+                        base_revision=None, paths=[], seconds=10, concurrency=1, remainingUSD=1,
+                        privateReference='private-fixture-' + str(i))
+
+        native = dict(sessionId='synthetic', session_key='synthetic', runId='identity-run',
+                      model='synthetic', effort='fixture', start='1999-01-01T00:00:00Z',
+                      end='1999-01-01T00:01:00Z', requestCount=1, history_sha256=sha(b'history'),
+                      response_sha256=sha(b'response'), terminalStop='stop', client_sha256=sha(b'client'),
+                      finalLFomitted=True, costType='unknown')
+        identity = row(1, 'Z90', 'writer', 'synthetic', '1999-01-01T00:00:00Z') | {
+            'native': native, 'reportedUSD': None, 'tools': 0}
+        review_native = native | {RUN_ID: 'review-run', 'start': '1999-01-01T00:01:00Z',
+                                  'end': '1999-01-01T00:02:00Z',
+                                  'model': 'reviewer-model',
+                                  'response_sha256': sha(b'review-response')}
+        review = row(2, 'Z90', 'reviewer', 'reviewer-model', '1999-01-01T00:01:00Z',
+                     identity['id']) | {'native': review_native, 'reportedUSD': None, 'tools': 0}
+        review['verdict'] = dict(review=review['id'], target=identity['id'],
+                                 digest=native['response_sha256'],
+                                 reviewDigest=review_native['response_sha256'], verdict='ACCEPT',
+                                 appliesTo='Z90', operatorChecks='synthetic',
+                                 time='1999-01-01T00:03:00Z')
+        turn = row(3, 'Z91', 'writer', 'synthetic', '2000-01-01T00:01:30Z') | {
+            'status': 'reserved'}
+        data = dict(source='synthetic-register', prerequisites={'Z90': review['verdict']},
+                    current=number(3), records=[identity, review, turn])
+        pin = save(root / 'register.json', data)
+        with journal(db, create=True) as log:
+            log.migrate(data, pin)
+            open_head = log.head
+
+        hashes = {'register.json': pin, 'routes.json': sha(b'routes'),
+                  'destination.json': sha(b'destination')}
+        dest, ready, identity_intent, _turn = HistoricalIdentity().fixture()
+        ready['oc'] = number(3)
+        identity_intent['oc'] = number(3)
+        identity_intent['recheck']['oc'] = number(3)
+        intent = identity_intent | {'metadata': sha(b'metadata'), 'ready': sha(b'ready'),
+                                    'inputs': hashes, 'plan': 'Z91', 'parent': None,
+                                    'model': 'synthetic'}
+        files = {str(root / 'intent.json'): intent,
+                 str(root / 'metadata-hashes.json'): hashes,
+                 str(root / 'register.json'): data,
+                 str(root / 'routes.json'): {},
+                 str(root / 'destination.json'): dest,
+                 str(root / 'ready.json'): ready,
+                 'checks.json': {}}
+
+        def loaded(path, _pin):
+            return files[str(path)]
+
+        argv = ['evidence.py', '--db', str(db), '--head', open_head,
+                '--handoff', str(root), '--intent', str(root / 'intent.json'), '--pin', sha(b'intent'),
+                '--bindings', 'checks.json', '--bindings-pin', sha(b'checks')]
+
+        def run(head, database=db):
+            argv[argv.index('--head') + 1] = head
+            argv[argv.index('--db') + 1] = str(database)
+            with patch.object(sys, 'argv', argv), \
+                    patch.object(evidence, 'load', side_effect=loaded), \
+                    patch.object(evidence, 'Routes', return_value=type('RoutesFixture', (), {
+                        'roles': {'identity': 'Z90'}, 'graph': {'Z90': [], 'Z91': ['Z90']},
+                        'conditions': {'Z90': 'identity'}})()), \
+                    patch.object(evidence, 'now', return_value=datetime(2001, 1, 1, 0, 3, tzinfo=UTC)):
+                return evidence.main()
+
+        self.assertEqual(run(open_head)['current'], 'reserved')
+        ready['scope'] = intent['scope'] = intent['recheck']['scope'] = 'other-scope'
+        with self.assertRaises(Hold):
+            run(open_head)
+        with journal(db, head=open_head) as log:
+            self.assertEqual(log.head, open_head)
+            log.compare(data, pin)
+        ready['scope'] = intent['scope'] = intent['recheck']['scope'] = 'bootstrap'
+        with journal(db, head=open_head, write=True) as log:
+            log.append('interrupt', dict(id=number(3), value=dict(
+                utc='2001-01-01T00:01:00Z', evidence_sha256=sha(b'private-interruption'))))
+            interrupted_head = log.head
+        with self.assertRaises(Hold) as caught:
+            run(interrupted_head)
+        self.assertEqual(str(caught.exception), 'bootstrap is historical only')
+        self.assertNotIn('private-fixture', str(caught.exception))
+        self.assertNotIn('private-interruption', str(caught.exception))
+        with journal(db, head=interrupted_head) as log:
+            self.assertEqual(log.head, interrupted_head)
+            log.compare(data, pin)
+
+        native = dict(sessionId='synthetic', session_key='synthetic', runId='synthetic-run',
+                      model='synthetic', effort='fixture', start='2001-01-01T00:01:00Z',
+                      end='2001-01-01T00:02:00Z', requestCount=1,
+                      history_sha256=sha(b'history'), response_sha256=sha(b'response'),
+                      terminalStop='stop', client_sha256=sha(b'client'), finalLFomitted=True,
+                      costType='unknown')
+        with journal(db, head=interrupted_head, write=True) as log:
+            log.append('outcome', dict(id=number(3), value=dict(native=native, reportedUSD=None, tools=0)))
+            reconciled_head = log.head
+        with self.assertRaises(Hold) as caught:
+            run(reconciled_head)
+        self.assertEqual(str(caught.exception), 'bootstrap is historical only')
+        self.assertNotIn('synthetic-run', str(caught.exception))
+        with journal(db, head=reconciled_head) as log:
+            self.assertEqual(log.head, reconciled_head)
+            log.compare(data, pin)
+
+        # Build a second, internally consistent register and independent
+        # checkpoint for each legal earlier parent. The pinned handoff bytes,
+        # journal projection, and checkpoint all agree; only the intent's
+        # parentless claim disagrees with the current reservation.
+        original_hashes = copy.deepcopy(hashes)
+        original_intent_inputs = copy.deepcopy(intent['inputs'])
+        for index in (0, 1):
+            parented = copy.deepcopy(data)
+            parented['records'][-1]['parentOC'] = parented['records'][index]['id']
+            (root / 'register.json').unlink()
+            parented_pin = save(root / 'register.json', parented)
+            parented_db = root / f'ledger-parent-{index}.sqlite3'
+            with journal(parented_db, create=True) as log:
+                log.migrate(parented, parented_pin)
+                parented_head = log.head
+
+            parented_hashes = original_hashes | {'register.json': parented_pin}
+            files[str(root / 'register.json')] = parented
+            files[str(root / 'metadata-hashes.json')] = parented_hashes
+            intent['inputs'] = parented_hashes
+            with self.subTest(parent=parented['records'][index]['id']), self.assertRaises(Hold):
+                run(parented_head, parented_db)
+            with journal(parented_db, head=parented_head) as log:
+                self.assertEqual(log.head, parented_head)
+                log.compare(parented, parented_pin)
+
+        files[str(root / 'register.json')] = data
+        files[str(root / 'metadata-hashes.json')] = original_hashes
+        intent['inputs'] = original_intent_inputs
+
+    def test_pinned_handoff_uses_real_files_and_fails_closed(self):
+        """The evidence CLI must preserve the complete pinned file chain."""
+        from ledger import journal, number
+
+        def fixture():
+            temp = tempfile.TemporaryDirectory(dir=os.environ['LAB_SCRATCH'], prefix='handoff-')
+            root = Path(temp.name)
+            db = root / 'ledger.sqlite3'
+            def row(i, plan, actor, model, at, parent=None):
+                return dict(id=number(i), plan=plan, parentOC=parent, actor=actor, utc=at,
+                            model=model, effort='fixture', prompt_sha256=sha((str(i) + ':p').encode()),
+                            source_sha256=sha((str(i) + ':s').encode()), scope='bootstrap', lease='none',
+                            base_revision=None, paths=[], seconds=10, concurrency=1, remainingUSD=1,
+                            privateReference='private-fixture-' + str(i))
+            native = dict(sessionId='synthetic', session_key='synthetic', runId='identity-run',
+                          model='synthetic', effort='fixture', start='1999-01-01T00:00:00Z',
+                          end='1999-01-01T00:01:00Z', requestCount=1, history_sha256=sha(b'history'),
+                          response_sha256=sha(b'response'), terminalStop='stop', client_sha256=sha(b'client'),
+                          finalLFomitted=True, costType='unknown')
+            identity = row(1, 'Z90', 'writer', 'synthetic', '1999-01-01T00:00:00Z') | {
+                'native': native, 'reportedUSD': None, 'tools': 0}
+            review_native = native | {RUN_ID: 'review-run', 'start': '1999-01-01T00:01:00Z',
+                                      'end': '1999-01-01T00:02:00Z', 'model': 'reviewer-model',
+                                      'response_sha256': sha(b'review-response')}
+            review = row(2, 'Z90', 'reviewer', 'reviewer-model', '1999-01-01T00:01:00Z',
+                         identity['id']) | {'native': review_native, 'reportedUSD': None, 'tools': 0}
+            review['verdict'] = dict(review=review['id'], target=identity['id'],
+                                     digest=native['response_sha256'],
+                                     reviewDigest=review_native['response_sha256'], verdict='ACCEPT',
+                                     appliesTo='Z90', operatorChecks='synthetic',
+                                     time='1999-01-01T00:03:00Z')
+            turn = row(3, 'Z91', 'writer', 'synthetic', '2000-01-01T00:01:30Z') | {'status': 'reserved'}
+            data = dict(source='synthetic-register', prerequisites={'Z90': review['verdict']},
+                        current=number(3), records=[identity, review, turn])
+            register_pin = save(root / 'register.json', data)
+            with journal(db, create=True) as log:
+                log.migrate(data, register_pin)
+                head = log.head
+            dest, ready, intent, _turn = HistoricalIdentity().fixture()
+            ready['oc'] = intent['oc'] = intent['recheck']['oc'] = number(3)
+            hashes = {'register.json': register_pin}
+            for name, value in (('routes.json', {}), ('destination.json', dest)):
+                hashes[name] = save(root / name, value)
+            ready_pin = save(root / 'ready.json', ready)
+            bindings_pin = save(root / 'checks.json', {})
+            metadata = save(root / 'metadata-hashes.json', hashes)
+            intent.update(metadata=metadata, ready=ready_pin, inputs=hashes,
+                plan='Z91', parent=None, model='synthetic')
+            intent_pin = save(root / 'intent.json', intent)
+            argv = ['evidence.py', '--db', str(db), '--head', head, '--handoff', str(root),
+                    '--intent', str(root / 'intent.json'), '--pin', intent_pin,
+                    '--bindings', str(root / 'checks.json'), '--bindings-pin', bindings_pin]
+            return temp, root, db, data, register_pin, head, hashes, intent, argv
+
+        def invoke(case):
+            _temp, _root, _db, _data, _regpin, head, _hashes, _intent, argv = case
+            output = io.StringIO()
+            with patch.object(sys, 'argv', argv), \
+                    patch.object(evidence, 'Routes', return_value=type('RoutesFixture', (), {
+                        'roles': {'identity': 'Z90'}, 'graph': {'Z90': [], 'Z91': ['Z90']},
+                        'conditions': {'Z90': 'identity'}})()), \
+                    patch.object(evidence, 'now', return_value=datetime(2001, 1, 1, 0, 3, tzinfo=UTC)), \
+                    contextlib.redirect_stdout(output):
+                evidence.cli(evidence.main)
+            return decode(output.getvalue().encode()), head
+
+        base = fixture()
+        self.addCleanup(base[0].cleanup)
+        result, head = invoke(base)
+        self.assertEqual(result['authority'], 'NONE')
+        self.assertEqual(result['current'], 'reserved')
+        self.assertEqual(result['candidate'], 'unborn')
+        from ledger import journal
+        with journal(base[2], head=head) as log:
+            self.assertEqual(log.head, head)
+        original = {p.name: p.read_bytes() for p in base[1].iterdir()
+                    if p.is_file() and p.name != 'ledger.sqlite3'}
+        for name in ('intent.json', 'metadata-hashes.json', 'register.json', 'routes.json',
+                     'destination.json', 'ready.json', 'checks.json'):
+            with self.subTest(changed=name):
+                path = base[1] / name
+                path.write_bytes(original[name] + b' ')
+                output = io.StringIO()
+                with self.assertRaises(SystemExit) as caught, contextlib.redirect_stdout(output):
+                    invoke(base)
+                self.assertIn('HOLD:', str(caught.exception))
+                self.assertEqual(output.getvalue(), '')
+                path.write_bytes(original[name])
+                with journal(base[2], head=head) as log:
+                    self.assertEqual(log.head, head)
+
+        # Re-pin swapped file contents with each other's pins; chain mismatch fails.
+        for name in ('routes.json', 'destination.json'):
+            (base[1] / name).write_bytes(original['destination.json' if name == 'routes.json'
+                                                     else 'routes.json'])
+        output = io.StringIO()
+        with self.assertRaises(SystemExit) as caught, contextlib.redirect_stdout(output):
+            invoke(base)
+        self.assertIn('HOLD:', str(caught.exception))
+        self.assertEqual(output.getvalue(), '')
+        with journal(base[2], head=head) as log:
+            self.assertEqual(log.head, head)
+        for name in ('routes.json', 'destination.json'):
+            (base[1] / name).write_bytes(original[name])
+
+        # Missing a required file is independently refused before success output.
+        (base[1] / 'ready.json').unlink()
+        output = io.StringIO()
+        with self.assertRaises(SystemExit) as caught, contextlib.redirect_stdout(output):
+            invoke(base)
+        self.assertIn('HOLD:', str(caught.exception))
+        self.assertEqual(output.getvalue(), '')
+        with journal(base[2], head=head) as log:
+            self.assertEqual(log.head, head)
+        (base[1] / 'ready.json').write_bytes(original['ready.json'])
+
+        # A fresh metadata pin cannot authorize inputs that differ from intent.inputs.
+        hashes = dict(base[6])
+        hashes['routes.json'], hashes['destination.json'] = hashes['destination.json'], hashes['routes.json']
+        (base[1] / 'metadata-hashes.json').write_bytes(encode(hashes) + b'\n')
+        changed_metadata_pin = sha((base[1] / 'metadata-hashes.json').read_bytes())
+        intent = dict(base[7], metadata=changed_metadata_pin)
+        (base[1] / 'intent.json').write_bytes(encode(intent) + b'\n')
+        argv = base[8]
+        argv[argv.index('--pin') + 1] = sha((base[1] / 'intent.json').read_bytes())
+        output = io.StringIO()
+        with self.assertRaises(SystemExit) as caught, contextlib.redirect_stdout(output):
+            invoke(base)
+        self.assertIn('HOLD:', str(caught.exception))
+        self.assertEqual(output.getvalue(), '')
+        with journal(base[2], head=head) as log:
+            self.assertEqual(log.head, head)
+
+
+class HistoricalBootstrap(unittest.TestCase):
+    """Exercise the real bootstrap closure audit with a small ledger-shaped graph."""
+
+    def test_bootstrap_fixtures_are_allowed_source(self):
+        control.scan('release/test_control.py', Path(__file__).read_bytes())
+
+    def fixture(self):
+        def native(start, end, run):
+            return dict(sessionId='synthetic', session_key='synthetic', runId=run,
+                        model='writer-model', effort='fixture', start=start, end=end,
+                        requestCount=1, history_sha256=sha(run.encode()),
+                        response_sha256=sha((run + '-response').encode()), terminalStop='stop',
+                        client_sha256=sha((run + '-client').encode()), finalLFomitted=True,
+                        costType='unknown')
+
+        def row(i, plan, actor, model, at, parent=None):
+            return dict(id=f'OC-{i:03d}', plan=plan, parentOC=parent, actor=actor, utc=at,
+                        model=model, effort='fixture', paths=[], scope='bootstrap',
+                        base_revision=None)
+
+        records = [row(1, 'work', 'writer', 'writer-model', '2001-01-01T00:00:00Z')]
+        records[0]['native'] = native('2001-01-01T00:00:00Z', '2001-01-01T00:01:00Z', 'work')
+        review_work = row(2, 'work', 'reviewer', 'review-model', '2001-01-01T00:01:00Z', records[0]['id'])
+        review_work['native'] = native('2001-01-01T00:01:00Z', '2001-01-01T00:02:00Z', 'review-work')
+        review_work['verdict'] = dict(review=review_work['id'], target=records[0]['id'],
+            digest=records[0]['native']['response_sha256'], reviewDigest=review_work['native']['response_sha256'],
+            verdict='ACCEPT', appliesTo='work', operatorChecks='synthetic', time='2001-01-01T00:03:00Z')
+        records.append(review_work)
+        identity = row(3, 'identity', 'writer', 'writer-model', '2001-01-01T00:03:00Z')
+        identity['native'] = native('2001-01-01T00:03:00Z', '2001-01-01T00:04:00Z', 'identity')
+        records.append(identity)
+        review_identity = row(4, 'identity', 'reviewer', 'review-model', '2001-01-01T00:04:00Z', identity['id'])
+        review_identity['native'] = native('2001-01-01T00:04:00Z', '2001-01-01T00:05:00Z', 'review-identity')
+        review_identity['verdict'] = dict(review=review_identity['id'], target=identity['id'],
+            digest=identity['native']['response_sha256'], reviewDigest=review_identity['native']['response_sha256'],
+            verdict='ACCEPT', appliesTo='identity', operatorChecks='synthetic', time='2001-01-01T00:06:00Z')
+        records.append(review_identity)
+        turn = row(5, 'Z90', 'writer', 'writer-model', '2001-01-01T00:07:00Z')
+        turn.update(status='reserved', remainingUSD=1, concurrency=1)
+        records.append(turn)
+        graph = {'work': [], 'identity': ['work'], 'Z90': ['identity']}
+        routes = type('RoutesFixture', (), {
+            'roles': {'identity': 'identity'}, 'graph': graph, 'conditions': {'identity': 'identity'}})()
+        data = {'records': records, 'current': turn['id'], 'prerequisites': {
+            'work': review_work['verdict'], 'identity': review_identity['verdict']}}
+        intent = {'oc': turn['id'], 'plan': 'Z90', 'parent': None, 'model': 'writer-model',
+                  'recorded': '2001-01-01T00:08:00Z'}
+        return routes, data, intent
+
+    def test_actual_bootstrap_counts_exact_closure_and_accepts_ordering_equality(self):
+        routes, data, intent = self.fixture()
+        self.assertEqual(evidence.bootstrap(routes, data, intent), 2)
+
+    def test_parentless_intent_must_match_current_reservation_parent(self):
+        # Both parents are completed ledger records. The historical intent
+        # still declares a first write with no parent, so neither link may be
+        # silently accepted for the current writer.
+        for parent_index in (2, 3):
+            routes, data, intent = self.fixture()
+            turn = data['records'][-1]
+            turn['parentOC'] = data['records'][parent_index]['id']
+            with self.subTest(parent=turn['parentOC']), self.assertRaises(Hold):
+                evidence.bootstrap(routes, data, intent)
+
+    def test_rejects_non_null_intent_and_matching_reservation_parent(self):
+        routes, data, intent = self.fixture()
+        parent = data['records'][2]['id']
+        data['records'][-1]['parentOC'] = parent
+        intent['parent'] = parent
+        with self.assertRaises(Hold):
+            evidence.bootstrap(routes, data, intent)
+
+    def test_rejects_absent_current_reservation_parent(self):
+        routes, data, intent = self.fixture()
+        del data['records'][-1]['parentOC']
+        with self.assertRaises(Hold):
+            evidence.bootstrap(routes, data, intent)
+
+    def test_rejects_missing_or_additional_prerequisite(self):
+        for edit in ('missing', 'additional'):
+            routes, data, intent = self.fixture()
+            if edit == 'missing':
+                del data['prerequisites']['work']
+            else:
+                data['prerequisites']['extra'] = data['prerequisites']['work']
+            with self.subTest(edit=edit), self.assertRaises(Hold):
+                evidence.bootstrap(routes, data, intent)
+
+    def test_rejects_parent_acceptance_after_dependent_work(self):
+        routes, data, intent = self.fixture()
+        data['prerequisites']['work']['time'] = '2001-01-01T00:04:00Z'
+        with self.assertRaises(Hold):
+            evidence.bootstrap(routes, data, intent)
+
+    def test_accepts_corrected_prerequisite_after_changes_required(self):
+        routes, data, intent = self.fixture()
+        records = data['records']
+        original, first_review, old_identity, old_identity_review, old_turn = records
+        first_review['verdict']['verdict'] = 'CHANGES REQUIRED'
+        correction = original | {'id': oc(5), 'parentOC': first_review['id'],
+                                 'utc': '2001-01-01T00:07:00Z'}
+        correction['native'] = correction['native'] | {
+            'start': '2001-01-01T00:07:00Z', 'end': '2001-01-01T00:08:00Z', RUN_ID: 'corrected-work'}
+        correction_review = first_review | {'id': oc(6), 'parentOC': correction['id'],
+                                            'utc': '2001-01-01T00:08:00Z'}
+        correction_review['native'] = first_review['native'] | {
+            'start': '2001-01-01T00:08:00Z', 'end': '2001-01-01T00:09:00Z', RUN_ID: 'review-correction'}
+        correction_review['verdict'] = first_review['verdict'] | {
+            'review': correction_review['id'], 'target': correction['id'],
+            'digest': correction['native']['response_sha256'],
+            'reviewDigest': correction_review['native']['response_sha256'], 'verdict': 'ACCEPT',
+            'time': '2001-01-01T00:09:00Z'}
+        identity = old_identity | {'id': oc(7), 'utc': '2001-01-01T00:09:00Z'}
+        identity['native'] = identity['native'] | {
+            'start': '2001-01-01T00:09:00Z', 'end': '2001-01-01T00:10:00Z', RUN_ID: 'identity-corrected'}
+        identity_review = old_identity_review | {'id': oc(8), 'parentOC': identity['id'],
+                                                 'utc': '2001-01-01T00:10:00Z'}
+        identity_review['native'] = identity_review['native'] | {
+            'start': '2001-01-01T00:10:00Z', 'end': '2001-01-01T00:11:00Z', RUN_ID: 'review-identity-corrected'}
+        identity_review['verdict'] = old_identity_review['verdict'] | {
+            'review': identity_review['id'], 'target': identity['id'],
+            'digest': identity['native']['response_sha256'],
+            'reviewDigest': identity_review['native']['response_sha256'],
+            'time': '2001-01-01T00:11:00Z'}
+        turn = old_turn | {'id': oc(9), 'utc': '2001-01-01T00:12:00Z'}
+        data['records'] = [original, first_review, correction, correction_review,
+                           identity, identity_review, turn]
+        data['current'] = turn['id']
+        data['prerequisites']['work'] = correction_review['verdict']
+        data['prerequisites']['identity'] = identity_review['verdict']
+        intent['oc'] = turn['id']
+        intent['recorded'] = '2001-01-01T00:13:00Z'
+        self.assertEqual(evidence.bootstrap(routes, data, intent), 2)
+
+    def test_rejects_superseded_acceptance(self):
+        routes, data, intent = self.fixture()
+        old_turn = data['records'][-1]
+        review = dict(id=oc(5), plan='work', parentOC=oc(1), actor='reviewer',
+                      utc='2001-01-01T00:07:00Z', model='review-model', effort='fixture',
+                      paths=[], scope='bootstrap', base_revision=None)
+        review['native'] = dict(sessionId='synthetic', session_key='synthetic', **{RUN_ID: 'later-review'},
+            model='review-model', effort='fixture', start='2001-01-01T00:07:00Z',
+            end='2001-01-01T00:08:00Z', requestCount=1, history_sha256=sha(b'later'),
+            response_sha256=sha(b'later-response'), terminalStop='stop', client_sha256=sha(b'later-client'),
+            finalLFomitted=True, costType='unknown')
+        review['verdict'] = dict(review=review['id'], target=oc(1), digest=data['records'][0]['native']['response_sha256'],
+            reviewDigest=review['native']['response_sha256'], verdict='CHANGES REQUIRED', appliesTo='work',
+            operatorChecks='synthetic', time='2001-01-01T00:08:00Z')
+        turn = old_turn | {'id': oc(6), 'utc': '2001-01-01T00:09:00Z'}
+        data['records'][-1:] = [review, turn]
+        data['current'] = turn['id']
+        intent['oc'] = turn['id']
+        intent['recorded'] = '2001-01-01T00:10:00Z'
+        with self.assertRaises(Hold):
+            evidence.bootstrap(routes, data, intent)
+
+    def test_rejects_delayed_earlier_review_decision_after_later_acceptance(self):
+        for verdict in ('HOLD', 'REJECT', 'CHANGES REQUIRED'):
+            routes, data, intent = self.fixture()
+            records = data['records']
+            original, first_review, identity, identity_review, old_turn = records
+            first_review['verdict']['verdict'] = verdict
+            # The first review slot's decision arrives last. The later slot
+            # has an earlier decision, despite its later reservation position.
+            first_review['verdict']['time'] = '2001-01-01T00:06:00+00:00'
+            later = dict(id=oc(5), plan='work', parentOC=original['id'], actor='reviewer',
+                         utc='2001-01-01T00:02:00Z', model='review-model', effort='fixture',
+                         paths=[], scope='bootstrap', base_revision=None)
+            later['native'] = dict(sessionId='synthetic', session_key='synthetic', **{RUN_ID: 'later-work-review'},
+                model='review-model', effort='fixture', start='2001-01-01T00:02:00Z',
+                end='2001-01-01T00:03:00Z', requestCount=1, history_sha256=sha(b'later-work-review'),
+                response_sha256=sha(b'later-work-review-response'), terminalStop='stop',
+                client_sha256=sha(b'later-work-review-client'), finalLFomitted=True, costType='unknown')
+            later['verdict'] = first_review['verdict'] | {
+                'review': later['id'], 'target': original['id'],
+                'digest': original['native']['response_sha256'],
+                'reviewDigest': later['native']['response_sha256'], 'verdict': 'ACCEPT',
+                'time': '2001-01-01T00:05:00Z'}
+            identity['utc'] = '2001-01-01T00:06:30Z'
+            identity['native'] = identity['native'] | {
+                'start': '2001-01-01T00:06:30Z', 'end': '2001-01-01T00:07:30Z'}
+            identity_review['utc'] = '2001-01-01T00:07:30Z'
+            identity_review['native'] = identity_review['native'] | {
+                'start': '2001-01-01T00:07:30Z', 'end': '2001-01-01T00:08:30Z'}
+            identity_review['verdict']['time'] = '2001-01-01T00:08:45Z'
+            turn = old_turn | {'id': oc(6), 'utc': '2001-01-01T00:09:00Z'}
+            data['records'] = [original, first_review, later, identity, identity_review, turn]
+            data['current'] = turn['id']
+            data['prerequisites']['work'] = later['verdict']
+            intent['oc'] = turn['id']
+            intent['recorded'] = '2001-01-01T00:10:00Z'
+            with self.subTest(verdict=verdict), self.assertRaises(Hold):
+                evidence.bootstrap(routes, data, intent)
+
+    def test_rejects_shared_reviewer_model(self):
+        routes, data, intent = self.fixture()
+        data['records'][1]['model'] = 'writer-model'
+        data['records'][3]['model'] = 'writer-model'
+        with self.assertRaises(Hold):
+            evidence.bootstrap(routes, data, intent)
+
+    def test_rejects_overlapping_native_work(self):
+        routes, data, intent = self.fixture()
+        data['records'][1]['native']['end'] = '2001-01-01T00:04:00Z'
+        data['records'][2]['utc'] = '2001-01-01T00:03:30Z'
+        with self.assertRaises(Hold):
+            evidence.bootstrap(routes, data, intent)
+
 
 
 class Staging(unittest.TestCase):
@@ -157,8 +993,88 @@ class Staging(unittest.TestCase):
         self.assertEqual(staged, b'synthetic fixture\n')
         self.assertEqual(self.manifest['files'][0]['sha256'], sha(staged))
         scan(self.doc.name, staged)
+        # Both the initial staging and a later verification pass succeed when
+        # destination configuration remains unchanged.
+        self.repo.check(self.intent, self.pin, self.manifest, stage=False)
         with self.assertRaises(Hold):
             self.repo.check(self.intent, self.pin, self.manifest, stage=True)
+
+    def test_source_limit_is_measured_in_utf8_bytes_and_manifest_binds_bytes(self):
+        limit = 512 << 10
+        exact = b'x' * limit
+        self.doc.write_bytes(exact)
+        manifest = self.repo.snapshot(self.intent, self.pin)
+        row = manifest['files'][0]
+        self.assertEqual(row['bytes'], limit)
+        self.assertEqual(row['sha256'], sha(exact))
+
+        over = exact + b'x'
+        self.doc.write_bytes(over)
+        with self.assertRaises(Hold):
+            self.repo.snapshot(self.intent, self.pin)
+
+        # The character count fits the limit, but the encoded source does not.
+        unicode_source = 'é' * (limit // 2 + 1)
+        self.assertLessEqual(len(unicode_source), limit)
+        self.assertGreater(len(unicode_source.encode('utf-8')), limit)
+        self.doc.write_text(unicode_source, encoding='utf-8')
+        with self.assertRaises(Hold):
+            self.repo.snapshot(self.intent, self.pin)
+
+    def test_oversized_worktree_refusal_does_not_stage(self):
+        self.doc.write_bytes(b'x' * ((512 << 10) + 1))
+        with self.assertRaises(Hold):
+            self.repo.check(self.intent, self.pin, self.manifest, stage=True)
+        self.assertEqual(self.repo.git('ls-files', '-z'), b'')
+
+    def test_oversized_index_blob_is_rejected_after_size_check(self):
+        # Keep the checked-out file small and install the large object only in
+        # the disposable index, so clean snapshot comparison reaches Repo.blobs.
+        large = self.root / 'oversized-source'
+        large.write_bytes(b'x' * ((512 << 10) + 1))
+        oid = self.repo.git('hash-object', '-w', str(large)).decode().strip()
+        large.unlink()
+        self.repo.git('update-index', '--add', '--cacheinfo', '100644', oid, 'README.md')
+        calls = []
+        original = self.repo.git
+
+        def recording_git(*args):
+            calls.append(args)
+            return original(*args)
+
+        self.repo.git = recording_git
+        try:
+            with self.assertRaises(Hold):
+                self.repo.blobs()
+        finally:
+            self.repo.git = original
+        self.assertIn(('cat-file', '-s', oid), calls)
+        self.assertNotIn(('cat-file', 'blob', oid), calls)
+
+    def test_oversized_parent_blob_is_rejected_independently_of_index(self):
+        large = self.root / 'oversized-source'
+        large.write_bytes(b'x' * ((512 << 10) + 1))
+        oid = self.repo.git('hash-object', '-w', str(large)).decode().strip()
+        large.unlink()
+        self.repo.git('update-index', '--add', '--cacheinfo', '100644', oid, 'README.md')
+        tree = self.repo.git('write-tree').decode().strip()
+        self.repo.git('read-tree', '--empty')
+        self.assertEqual(self.repo.git('ls-files', '-z'), b'')
+        calls = []
+        original = self.repo.git
+
+        def recording_git(*args):
+            calls.append(args)
+            return original(*args)
+
+        self.repo.git = recording_git
+        try:
+            with self.assertRaises(Hold):
+                self.repo.blobs(tree)
+        finally:
+            self.repo.git = original
+        self.assertIn(('cat-file', '-s', oid), calls)
+        self.assertNotIn(('cat-file', 'blob', oid), calls)
 
     def test_tainted_blob_hidden_behind_clean_worktree(self):
         clean = self.doc.read_bytes()
@@ -185,6 +1101,34 @@ class Staging(unittest.TestCase):
         with self.assertRaises(Hold):
             self.repo.check(self.intent, self.pin, self.manifest, stage=True)
         self.assertFalse(self.repo.git('ls-files'))
+
+    def test_unborn_destination_drift_after_index_comparison_holds(self):
+        calls = []
+        original = self.repo.git
+        injected = False
+
+        def git(*args):
+            nonlocal injected
+            calls.append(args)
+            result = original(*args)
+            if not injected and args[:2] == ('diff', '--cached'):
+                injected = True
+                self.repo.git = original
+                original('config', 'remote.origin.url', 'https://example.invalid/drift.git')
+                self.repo.git = git
+            return result
+
+        self.repo.git = git
+        try:
+            with self.assertRaises(Hold):
+                self.repo.check(self.intent, self.pin, self.manifest, stage=True)
+        finally:
+            self.repo.git = original
+        self.assertTrue(injected)
+        self.assertEqual(self.repo.git('config', '--get', 'remote.origin.url').decode().strip(),
+                         'https://example.invalid/drift.git')
+        self.assertEqual(self.repo.git('show', ':README.md'), b'synthetic fixture\n')
+        self.assertFalse(any(args and args[0] in ('fetch', 'push', 'ls-remote') for args in calls))
 
     def test_byte_drift_and_signing_setting(self):
         self.doc.write_bytes(b'changed\n')
@@ -225,6 +1169,98 @@ class Content(unittest.TestCase):
                 message(bad)
 
 
+class MessageCommands(unittest.TestCase):
+    """Run the same synthetic messages through both public message gates."""
+
+    def setUp(self):
+        scratch = Path(os.environ['LAB_SCRATCH'])
+        self.root = Path(tempfile.mkdtemp(dir=scratch, prefix='message-repo-'))
+        self.private = Path(tempfile.mkdtemp(dir=scratch, prefix='message-private-'))
+        self.addCleanup(shutil.rmtree, self.root)
+        self.addCleanup(shutil.rmtree, self.private)
+        self.repo = Repo(self.root)
+        url = 'https://github.com/synthetic-example/message-fixture.git'
+        self.repo.git('init', '-b', 'main', '--template=')
+        self.repo.git('remote', 'add', 'origin', url)
+        self.repo.git('config', 'commit.gpgsign', 'true')
+        self.doc = self.root / 'README.md'
+        self.doc.write_bytes(b'synthetic message fixture\n')
+        self.doc.chmod(0o644)
+        self.intent = dict(recorded='2000-01-01T00:00:00Z', parent=None,
+                           paths=['README.md'], recheck=dict(destination=dict(clone_url=url)))
+        self.intent_pin = save(self.private / 'intent.json', self.intent)
+        self.manifest = self.repo.snapshot(self.intent, self.intent_pin)
+        self.manifest_pin = save(self.private / 'manifest.json', self.manifest)
+        self.repo.git('add', '--', 'README.md')
+
+    def run_command(self, operation, path):
+        args = ['control.py', operation]
+        if operation == 'message':
+            args.append(str(path))
+        else:
+            args.extend(['--intent', str(self.private / 'intent.json'),
+                         '--intent-pin', self.intent_pin,
+                         '--manifest', str(self.private / 'manifest.json'),
+                         '--manifest-pin', self.manifest_pin,
+                         '--message-file', str(path)])
+        stdout, stderr = io.StringIO(), io.StringIO()
+        status = 0
+        with patch.object(sys, 'argv', args), patch.object(control, 'Repo', return_value=self.repo), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                control.cli(lambda: control.main(root=self.root))
+            except SystemExit as error:
+                status = error.code if type(error.code) is int else 1
+                if error.code:
+                    print(error.code, file=stderr)
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def index_state(self):
+        return (self.repo.git('ls-files', '--stage', '-z'),
+                self.repo.git('for-each-ref', '--format=%(refname) %(objectname) %(symref)'))
+
+    def test_message_and_index_commands_share_validation_and_preserve_repo_state(self):
+        # Assemble the forbidden marker at runtime so it is not itself a source
+        # literal that resembles the marker the scanner must reject.
+        forbidden_body = b'private body ' + b'api' + b'_key=' + b'X' * 32
+        exact_limit = b'feat: limit\n\n' + b'x' * ((512 << 10) - len(b'feat: limit\n\n'))
+        cases = (
+            ('subject at 72 characters', b'feat: ' + b'x' * 66, True, None),
+            ('subject over 72 characters', b'feat: ' + b'x' * 67, False, None),
+            ('scope and bang syntax', b'feat(core/api)!: break interface\n\nBody.\n', True, None),
+            ('scope capitalization', b'feat(Core): invalid scope', False, None),
+            ('missing blank separator', b'fix: title\nbody text', False, None),
+            ('multiline body', b'docs(readme): update guide\n\nFirst line.\nSecond line.\n', True, None),
+            ('malformed UTF-8', b'fix: invalid bytes\n\n' + bytes((0xff,)), False, None),
+            ('NUL byte', b'fix: nul\n\nprivate\0body', False, None),
+            ('runtime disallowed body marker', b'fix: reject marker\n\n' + forbidden_body, False,
+             forbidden_body.decode('ascii')),
+            ('source byte limit exact fit', exact_limit, True, None),
+            ('source byte limit plus one', exact_limit + b'x', False, None),
+        )
+        baseline = self.index_state()
+        for label, raw, accepted, private_text in cases:
+            with self.subTest(case=label):
+                message_file = self.private / 'message.txt'
+                message_file.write_bytes(raw)
+                for operation in ('message', 'index'):
+                    status, stdout, stderr = self.run_command(operation, message_file)
+                    if accepted:
+                        expected = ({'message': 'valid'} if operation == 'message' else
+                                    {'paths': 1, 'operation': 'index'})
+                        self.assertEqual(status, 0)
+                        self.assertEqual(decode(stdout.encode()), expected)
+                        self.assertEqual(stderr, '')
+                    else:
+                        self.assertNotEqual(status, 0)
+                        self.assertTrue(stderr.startswith('HOLD:'), stderr)
+                        if private_text is not None:
+                            self.assertNotIn(private_text, stdout + stderr)
+                        if label == 'malformed UTF-8':
+                            self.assertEqual(stderr, 'HOLD: invalid input, storage or tool failure\n')
+                    self.assertEqual(self.index_state(), baseline)
+
+
 class PrivateFiles(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(dir=os.environ['LAB_SCRATCH'], prefix='private-files-')
@@ -247,6 +1283,14 @@ class PrivateFiles(unittest.TestCase):
         self.assertEqual(fingerprint, sha(expected))
         self.assertEqual(decode(path.read_bytes()), value)
         self.assertEqual(load(path, fingerprint), value)
+
+    def test_private_file_limit_is_separate_from_source_blob_limit(self):
+        source_limit = 512 << 10
+        self.assertGreater(MAX_FILE_BYTES, source_limit)
+        raw = b'{"value":"' + b'x' * source_limit + b'"}\n'
+        path = self.root / 'large-private.json'
+        path.write_bytes(raw)
+        self.assertEqual(load(path, sha(raw)), {'value': 'x' * source_limit})
 
     def test_second_export_keeps_original_bytes(self):
         path = self.root / 'record.json'
@@ -533,6 +1577,68 @@ class OfflineGate(unittest.TestCase):
         self.ref.write_bytes(self.git('write-tree'))
         self.hook('pre-commit', b'expected sole')
 
+    def test_successor_destination_drift_after_index_comparison_holds(self):
+        """A final local-isolation check catches config changed during index review."""
+        self.prepare()
+        manifest = self.snapshot()
+        expected = encode(manifest['files'])
+        drift = (
+            ('changed fetch URL', ('config', 'remote.origin.url',
+                                   'https://example.invalid/fetch.git')),
+            ('separate push URL', ('config', '--add', 'remote.origin.pushurl',
+                                   'https://example.invalid/push.git')),
+            ('another origin URL', ('config', '--add', 'remote.origin.url',
+                                    'https://example.invalid/extra.git')),
+            ('extra remote', ('remote', 'add', 'backup',
+                              'https://example.invalid/backup.git')),
+        )
+        for label, mutation in drift:
+            with self.subTest(drift=label):
+                self.git('reset', '--hard', self.parent)
+                self.write({p: self.source[p] for p in self.intent['changes']})
+                config_names = self.git('config', '--name-only', '--list').decode().lower().splitlines()
+                if 'remote.origin.pushurl' in config_names:
+                    self.git('config', '--unset-all', 'remote.origin.pushurl')
+                self.git('config', '--replace-all', 'remote.origin.url',
+                         self.intent['recheck']['destination']['clone_url'])
+                self.git('remote', 'remove', 'backup') if self.git('remote').splitlines() == [b'origin', b'backup'] else None
+                seen = []
+                original = self.repo.git
+                injected = False
+
+                def git(*args):
+                    nonlocal injected
+                    seen.append(args)
+                    result = original(*args)
+                    if not injected and args[:2] == ('diff', '--cached'):
+                        injected = True
+                        self.repo.git = original
+                        original(*mutation)
+                        self.repo.git = git
+                    return result
+
+                self.repo.git = git
+                try:
+                    with self.assertRaises(Hold):
+                        self.repo.check(self.intent, self.pin, manifest, stage=True)
+                finally:
+                    self.repo.git = original
+                self.assertTrue(injected)
+                self.assertEqual(encode(self.repo.blobs()), expected)
+                if label == 'changed fetch URL':
+                    self.assertEqual(self.repo.git('config', '--get', 'remote.origin.url').decode().strip(),
+                                     'https://example.invalid/fetch.git')
+                if label == 'separate push URL':
+                    self.assertEqual(self.repo.git('config', '--get', 'remote.origin.pushurl').decode().strip(),
+                                     'https://example.invalid/push.git')
+                if label == 'another origin URL':
+                    self.assertEqual(self.repo.git('config', '--get-all', 'remote.origin.url').decode().splitlines(),
+                                     [self.intent['recheck']['destination']['clone_url'],
+                                      'https://example.invalid/extra.git'])
+                if label == 'extra remote':
+                    self.assertIn(b'backup', self.repo.git('remote'))
+                self.assertFalse(any(args and args[0] in ('fetch', 'push', 'ls-remote') for args in seen))
+
     def test_external_transition_at_same_path(self):
         self.prepare(external=True)
         self.approved()
@@ -619,6 +1725,55 @@ class OfflineGate(unittest.TestCase):
         # Without the simulation, native Git must reject the unsigned commit.
         (self.tools / 'git').unlink()
         self.gate('manifest', b'signed parent verification failed')
+
+    def test_proof_freshness_boundaries(self):
+        self.prepare()
+        issued = datetime(2001, 1, 1, tzinfo=UTC)
+        exact = self.proof | {'issued': issued.isoformat(),
+                              'expires': (issued + timedelta(seconds=120)).isoformat()}
+        with patch.object(control, 'now', return_value=issued):
+            control.current(exact)
+        with patch.object(control, 'now', return_value=issued + timedelta(seconds=120)):
+            with self.assertRaisesRegex(Hold, 'stale parent'):
+                control.current(exact)
+        overlong = exact | {'expires': (issued + timedelta(seconds=120, microseconds=1)).isoformat()}
+        with patch.object(control, 'now', return_value=issued):
+            with self.assertRaisesRegex(Hold, 'stale parent'):
+                control.current(overlong)
+
+    def test_proof_expiring_during_tree_inspection_holds_before_staging(self):
+        self.prepare()
+        manifest = self.snapshot()
+        issued = datetime(2001, 1, 1, tzinfo=UTC)
+        expires = issued + timedelta(seconds=120)
+        self.proof.update(issued=issued.isoformat(), expires=expires.isoformat())
+        self.repo.proof = self.proof
+        before = self.repo.git('ls-files', '--stage', '-z')
+        # current() runs for successor verification and after the tree walk;
+        # the intent timestamp check sits between them.
+        with patch.object(control, 'now', side_effect=(issued, issued, expires)):
+            with self.assertRaisesRegex(Hold, 'stale parent'):
+                self.repo.check(self.intent, self.pin, manifest, stage=True)
+        self.assertEqual(self.repo.git('ls-files', '--stage', '-z'), before)
+
+    def test_proof_expiring_during_index_comparison_holds_without_rollback(self):
+        self.prepare()
+        manifest = self.snapshot()
+        issued = datetime(2001, 1, 1, tzinfo=UTC)
+        expires = issued + timedelta(seconds=120)
+        self.proof.update(issued=issued.isoformat(), expires=expires.isoformat())
+        self.repo.proof = self.proof
+        with patch.object(control, 'now', side_effect=(issued, issued, issued, expires)):
+            with self.assertRaisesRegex(Hold, 'stale parent'):
+                self.repo.check(self.intent, self.pin, manifest, stage=True)
+        self.assertEqual(encode(self.repo.blobs()), encode(manifest['files']))
+        # A fresh proof for the same intent and tree allows the identical check.
+        fresh = issued + timedelta(seconds=1)
+        proof = self.proof | {'issued': fresh.isoformat(),
+                              'expires': (fresh + timedelta(seconds=120)).isoformat()}
+        self.repo.proof = proof
+        with patch.object(control, 'now', return_value=fresh):
+            self.repo.check(self.intent, self.pin, manifest)
 
     def test_identity_destination_branch_hooks_and_verifier_drift(self):
         self.prepare()
@@ -1018,3 +2173,72 @@ class OfflineGate(unittest.TestCase):
         self.offer(self.commit(a))
         self.doc.write_bytes(self.after)
         self.gate('manifest', b'not the immediate')
+
+    def test_isolated_rejects_alternate_layout_without_touching_fixture(self):
+        isolation_env = {key: '' for key in (
+            'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_OBJECT_DIRECTORY', 'GIT_COMMON_DIR',
+            'GIT_NAMESPACE', 'GIT_GRAFT_FILE', 'GIT_SHALLOW_FILE', 'GIT_REPLACE_REF_BASE',
+            'GIT_INDEX_FILE')}
+        self.enterContext(patch.dict(os.environ))
+        for key in isolation_env:
+            os.environ.pop(key, None)
+        self.prepare()
+        index = self.root / '.git/index'
+        before_index = index.read_bytes()
+        before_worktree = {p: (self.root / p).read_bytes() for p in BASELINE}
+
+        cases = (
+            ('environment', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', str(self.lab)),
+            ('environment', 'GIT_OBJECT_DIRECTORY', str(self.lab / 'objects')),
+            ('environment', 'GIT_COMMON_DIR', str(self.root / '.git')),
+            ('environment', 'GIT_NAMESPACE', 'fixture'),
+            ('environment', 'GIT_GRAFT_FILE', str(self.lab / 'grafts')),
+            ('environment', 'GIT_SHALLOW_FILE', str(self.lab / 'shallow')),
+            ('environment', 'GIT_REPLACE_REF_BASE', 'refs/fixture/replace'),
+            ('redirected index', 'GIT_INDEX_FILE', str(self.lab / 'index')),
+            ('metadata', 'objects/info/alternates', str(self.lab / 'objects')),
+            ('metadata', 'commondir', '..'),
+            ('metadata', 'shallow', '0' * 40 + '\n'),
+            ('config', 'core.sparseCheckout', 'true'),
+            ('config', 'url.https://example.invalid/.insteadOf', 'https://github.com/'),
+        )
+
+        def assert_unchanged():
+            self.assertEqual(index.read_bytes(), before_index)
+            self.assertEqual({p: (self.root / p).read_bytes() for p in BASELINE}, before_worktree)
+
+        for kind, name, value in cases:
+            with self.subTest(kind=kind, setting=name):
+                if kind == 'environment':
+                    with patch.dict(os.environ, {name: value}):
+                        self.gate('manifest', b'')
+                        assert_unchanged()
+                elif kind == 'metadata':
+                    path = self.root / '.git' / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(value)
+                    try:
+                        self.gate('manifest', b'')
+                        assert_unchanged()
+                    finally:
+                        path.unlink()
+                else:
+                    key = name if kind == 'config' else None
+                    if kind == 'config':
+                        self.git('config', key, value)
+                    else:
+                        with patch.dict(os.environ, {name: value}):
+                            self.gate('manifest', b'')
+                            assert_unchanged()
+                        continue
+                    try:
+                        self.gate('manifest', b'')
+                        assert_unchanged()
+                    finally:
+                        self.git('config', '--unset', key)
+
+        # An explicit absolute path is accepted when it names the repository's
+        # normal index, and every rejected condition has been removed.
+        with patch.dict(os.environ, {'GIT_INDEX_FILE': str(index)}):
+            self.gate('manifest')
+        assert_unchanged()

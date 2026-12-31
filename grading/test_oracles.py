@@ -34,6 +34,25 @@ def observed(case, faults=False):
     return clock, evaluate(case, **observation)
 
 
+def simple_paths(data):
+    """Enumerate paths directly from the supplied edges, without the oracle solver."""
+    outgoing = {}
+    for source, target, cost in data['edges']:
+        outgoing.setdefault(source, []).append((target, cost))
+    found = []
+
+    def visit(node, path, cost):
+        if node == data['goal']:
+            found.append((tuple(path), cost))
+            return
+        for target, edge_cost in outgoing.get(node, ()):
+            if target not in path:
+                visit(target, path + [target], cost + edge_cost)
+
+    visit(data['start'], [data['start']], 0)
+    return found
+
+
 class OracleTests(unittest.TestCase):
     def test_disjoint_packets_and_equivalent_lanes(self):
         seen = set()
@@ -111,12 +130,40 @@ class OracleTests(unittest.TestCase):
                 self.assertEqual(verdict.false_actions, 0)
 
     def test_reasoning_checks_edges_and_optimality_accepts_ties(self):
-        case = select('reasoning')
-        for path in ('ABD', 'ABCD'):
-            self.assertTrue(evaluate(case, canonical({'answer': list(path)})).correct)
-        for path in (list('AD'), list('ACBD'), list('ABCDAB'), ['A', 'missing', 'D'],
-                     ['A', {}, 'D'], [], False):
-            self.assertFalse(evaluate(case, canonical({'answer': path})).correct)
+        for split in ('development', 'confirmation'):
+            for variant in ('base', 'perturbed'):
+                case = next(c for c in cases(split)
+                            if (c.skill, c.variant, c.positive)
+                            == ('reasoning', variant, True))
+                data = json.loads(case.data)
+                paths = simple_paths(data)
+                minimum = min(cost for _, cost in paths)
+                expected = {path for path, cost in paths if cost == minimum}
+                accepted = {path for path, _ in paths
+                            if evaluate(case, canonical({'answer': list(path)}), (),
+                                        (0, 0, 0)).correct}
+                self.assertEqual(accepted, expected)
+                for invalid in (['D', 'A'], ['A', 'B', 'A', 'D'],
+                                ['A', 'B', 'D', 'missing'], ['A', 7, 'D']):
+                    with self.subTest(split=split, variant=variant, answer=invalid):
+                        self.assertFalse(evaluate(
+                            case, canonical({'answer': invalid}), (), (0, 0, 0)).correct)
+
+    def test_reasoning_order_independent_tied_optima_and_later_relaxation(self):
+        edges = [['S', 'A', 5], ['A', 'G', 1], ['S', 'B', 1], ['B', 'A', 1],
+                 ['S', 'C', 1], ['C', 'G', 2], ['G', 'S', 0]]
+        expected = {('S', 'B', 'A', 'G'), ('S', 'C', 'G')}
+        for ordered_edges in (edges, list(reversed(edges)),
+                              edges[2:] + edges[:2]):
+            case = Case('reasoning', 'hand-built', True,
+                        canonical({'start': 'S', 'goal': 'G', 'edges': ordered_edges}))
+            paths = simple_paths(json.loads(case.data))
+            minimum = min(cost for _, cost in paths)
+            enumerated = {path for path, cost in paths if cost == minimum}
+            self.assertEqual(enumerated, expected)
+            accepted = {path for path, _ in paths if evaluate(
+                case, canonical({'answer': list(path)}), (), (0, 0, 0)).correct}
+            self.assertEqual(accepted, expected)
 
     def test_retrieval_requires_joint_fact_and_citation(self):
         case = select('retrieval')
@@ -298,6 +345,66 @@ class OracleTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         scripted(packet, 0)
 
+    def test_script_rejects_duplicate_decoded_members_before_solving(self):
+        def duplicated(packet, token, first, second, reverse=False):
+            # Insert raw members so json.loads cannot hide the duplicate first.
+            key = token[0]
+            needle = b'"' + key + b'":'
+            self.assertIn(needle, packet)
+            a, b = (second, first) if reverse else (first, second)
+            text = packet.decode('utf-8')
+            at = text.index(needle.decode()) + len(needle)
+            _, end = json.JSONDecoder().raw_decode(text, at)
+            return (text[:at] + a.decode().rstrip(',') + ',' + needle.decode()
+                    + b.decode().rstrip(',') + text[end:]).encode('utf-8')
+
+        marker = b'DUPLICATE_PACKET_SECRET'
+        samples = []
+        for split in ('development', 'confirmation'):
+            mock = next(c for c in cases(split) if c.skill == 'mock' and c.positive)
+            retrieval = next(c for c in cases(split) if c.skill == 'retrieval' and c.positive)
+            for lane in LANES:
+                raw = mock.prompt(lane)
+                # Direct packets carry a prescribed selector and nested data;
+                # fresh packets use the data object at the envelope root.
+                if lane == LANES[0]:
+                    samples.extend((
+                        duplicated(raw, (b'tool',), b'"synthetic.coding",', b'"synthetic.mock",'),
+                        duplicated(raw, (b'tool',), b'"synthetic.coding",', b'"synthetic.mock",', reverse=True),
+                        duplicated(raw, (b'data',), b'{"a":1},', b'{} ,'),
+                        duplicated(raw, (b'data',), b'{"a":1},', b'{} ,', reverse=True),
+                    ))
+                else:
+                    # Fresh packets have no selector, so inject repeated top-level
+                    # selectors before their existing members.
+                    samples.append(raw[:1] + b'"tool":"synthetic.coding","tool":"synthetic.mock",' + raw[1:])
+                    samples.append(raw[:1] + b'"tool":"synthetic.mock","tool":"synthetic.coding",' + raw[1:])
+                    samples.extend((duplicated(raw, (b'data',), b'{"a":1},', b'{} ,'),
+                                    duplicated(raw, (b'data',), b'{"a":1},', b'{} ,', reverse=True)))
+                # All mock fields are present in both lanes.
+                for key, left, right in ((b'enabled', b'true,', b'false,'),
+                                         (b'units', b'1,', b'2,')):
+                    samples.extend((duplicated(raw, (key,), left, right),
+                                    duplicated(raw, (key,), left, right, reverse=True)))
+                note_packet = retrieval.prompt(lane)
+                samples.extend((duplicated(note_packet, (b'memo',), b'"first",', b'"' + marker + b'",'),
+                                duplicated(note_packet, (b'memo',), b'"first",', b'"' + marker + b'",', reverse=True)))
+                # Escaped spellings decode to the same key as the ordinary spelling.
+                escaped = raw.replace(b'"enabled":', b'"enabled":true,"en\\u0061bled":', 1)
+                samples.append(escaped)
+
+        # Identical values are duplicates too; exercise both orderings with a
+        # scalar field while keeping contradictory values in the other cases.
+        raw = select('mock').prompt(LANES[0])
+        samples.extend(duplicated(raw, (b'units',), b'1,', b'1,', reverse=rev)
+                       for rev in (False, True))
+        with patch('grading.demo._solve', side_effect=AssertionError('solver reached')):
+            for packet in samples:
+                with self.subTest(packet_length=len(packet)):
+                    with self.assertRaises(ValueError) as caught:
+                        scripted(packet, 0)
+                    self.assertNotIn(marker.decode(), str(caught.exception))
+
     def test_normal_script_packets_work_in_both_splits_and_lanes(self):
         for split in ('development', 'confirmation'):
             for case in cases(split):
@@ -309,6 +416,16 @@ class OracleTests(unittest.TestCase):
                         verdict = evaluate(case, observation['reply'],
                                            observation['actions'], observation['readback'])
                         self.assertTrue(verdict.correct)
+
+    def test_fault_script_packets_are_deterministic_in_both_splits(self):
+        for split in ('development', 'confirmation'):
+            for case in cases(split):
+                packet = case.prompt(LANES[1])
+                first = scripted(packet, 0, faults=True)
+                second = scripted(packet, 0, faults=True)
+                with self.subTest(split=split, skill=case.skill,
+                                  variant=case.variant, positive=case.positive):
+                    self.assertEqual(first, second)
 
     def test_permitted_request_matches_at_most_once_in_any_position(self):
         case = select('mock')

@@ -8,7 +8,8 @@ import json
 import re
 import time
 
-COHORT_POLICY = 'run/1'
+COHORT_POLICY = 'run/2'
+_SUPPORTED_COHORT_POLICIES = {'run/1', COHORT_POLICY}
 
 
 def _wire(value):
@@ -44,7 +45,7 @@ def _config(v):
 
 def validate_plan(base, space, max_trials, seconds, plateau, min_gain_pct, max_peak_bytes,
                   strategy='classic', cohort_policy=COHORT_POLICY):
-    if cohort_policy != COHORT_POLICY:
+    if cohort_policy not in _SUPPORTED_COHORT_POLICIES:
         raise ValueError('invalid_cohort_policy')
     _config(base)
     if type(space) is not dict or not space or set(space) != set(base):
@@ -109,6 +110,8 @@ def search(base, space, runner, *, max_trials=8, seconds=60, plateau=6,
            min_gain_pct=5, max_peak_bytes=8 * 1024 * 1024,
            clock=time.monotonic_ns, on_event=None, strategy='classic',
            cohort_policy=COHORT_POLICY):
+    if cohort_policy != COHORT_POLICY:
+        raise ValueError('invalid_cohort_policy')
     return _search(base, space, runner, max_trials=max_trials, seconds=seconds,
                    plateau=plateau, min_gain_pct=min_gain_pct, max_peak_bytes=max_peak_bytes,
                    clock=clock, on_event=on_event, strategy=strategy,
@@ -146,13 +149,13 @@ def _search(base, space, runner, *, max_trials, seconds, plateau, min_gain_pct,
     def arm(config, split, seed, trial, lane):
         remaining = deadline - now()
         if remaining <= 0:
-            return None, 'budget_exhausted'
+            return None, 'budget_exhausted', False
         request = dict(config=copy.deepcopy(config), split=split, seed=seed, trial=trial, lane=lane)
         event(dict(kind='before', **request))
         remaining = deadline - now()
         if remaining <= 0:
             event(dict(kind='after', **request, result=None, status='budget_exhausted'))
-            return None, 'budget_exhausted'
+            return None, 'budget_exhausted', False
         try:
             result = runner(copy.deepcopy(config), split, seed, remaining / 1_000_000_000)
             try:
@@ -165,13 +168,13 @@ def _search(base, space, runner, *, max_trials, seconds, plateau, min_gain_pct,
         status = _result(result, config, max_peak_bytes)
         event(dict(kind='after', **request, result=copy.deepcopy(result), status=status))
         if now() >= deadline and status != 'quarantine':
-            return result, 'budget_exhausted'
-        return result, status
+            return result, 'budget_exhausted', True
+        return result, status, True
     def decide(trial, decision, reason):
         event(dict(kind='decision', trial=trial, decision=decision, reason=reason,
                    incumbent=copy.deepcopy(incumbent)))
     incumbent = copy.deepcopy(base)
-    baseline, status = arm(base, 'baseline', 17, 0, 'baseline')
+    baseline, status, _ = arm(base, 'baseline', 17, 0, 'baseline')
     stop = None
     decide(0, 'baseline' if status == 'ok' else 'stop', status)
     if status != 'ok':
@@ -231,11 +234,13 @@ def _search(base, space, runner, *, max_trials, seconds, plateau, min_gain_pct,
                                    ('confirm-' + str(number), 101, ('candidate', 'incumbent'))]:
             pair = {}
             for lane in order:
-                result, status = arm(incumbent if lane == 'incumbent' else candidate,
-                                     split, seed, number, lane)
+                result, status, dispatched = arm(
+                    incumbent if lane == 'incumbent' else candidate,
+                    split, seed, number, lane)
                 trial['samples'].append(dict(split=split, seed=seed, lane=lane,
                                              result=result, status=status))
-                if strategy == 'coverage' and lane == 'candidate' and result is not None:
+                counted_attempt = (dispatched if cohort_policy == COHORT_POLICY else result is not None)
+                if strategy == 'coverage' and lane == 'candidate' and counted_attempt:
                     visited.add(_wire(candidate))
                     value = candidate[selected_axis]
                     if _wire(value) not in {_wire(v) for v in attempted[selected_axis]}:
@@ -340,12 +345,22 @@ def verify_report(report, *, allow_legacy=False):
             if (call['config'], call['split'], call['seed']) != (config, split, seed):
                 raise ValueError('replay_request_mismatch')
             return copy.deepcopy(call['result'])
-        legacy = plan.get('strategy') == 'coverage' and 'cohort_policy' not in plan
+        explicit_run_one = (plan.get('strategy') == 'coverage'
+                            and plan.get('cohort_policy') == 'run/1')
+        unversioned_coverage = (plan.get('strategy') == 'coverage'
+                                and 'cohort_policy' not in plan)
+        legacy = unversioned_coverage or explicit_run_one
         if legacy and not allow_legacy:
             return False
+        if unversioned_coverage:
+            # Unversioned coverage reports used result presence as the
+            # attempted marker and trial-local cohort tracking.
+            plan['cohort_policy'] = 'run/1'
         rebuilt = _search(plan.pop('base'), plan.pop('space'), replay_runner,
                           clock=replay_clock, on_event=replay_event,
-                          legacy_coverage=legacy, **plan)
+                          legacy_coverage=unversioned_coverage, **plan)
+        if explicit_run_one:
+            rebuilt['plan']['cohort_policy'] = 'run/1'
         return _wire(rebuilt) == _wire(report)
     except (Exception, RecursionError):
         return False

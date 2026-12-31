@@ -263,6 +263,9 @@ class Journal:
         """Verify the complete chain, private objects and optional external head pin."""
         with self._locked() as root:
             tip, history, _ = _load(root, self._realm)
+            _ensure(expected_tip is None or
+                    (type(expected_tip) is str and
+                     re.fullmatch('[a-f0-9]{64}', expected_tip)))
             _ensure(expected_tip is None or tip['digest'] == expected_tip)
             _ensure(not _missing(root, history))
             return tip['digest']
@@ -272,6 +275,24 @@ class Journal:
         with self._locked() as root:
             _, history, _ = _load(root, self._realm)
             return tuple(history.by_id.values())
+
+    def _read_raw(self, key):
+        """Read one digest-verified private object while holding the journal lock."""
+        require(type(key) is str and re.fullmatch('[a-f0-9]{64}', key),
+                'invalid private object digest')
+        with self._locked() as root:
+            _load(root, self._realm)
+            try:
+                with _file(root / 'raw' / key) as fd:
+                    chunks = []
+                    h = sha256()
+                    while block := os.read(fd, 65536):
+                        chunks.append(block)
+                        h.update(block)
+                    _ensure(h.hexdigest() == key)
+                    return b''.join(chunks)
+            except OSError as exc:
+                raise IntegrityError('unreadable private object') from exc
 
     def project(self, review=None):
         """Regenerate allowlisted bytes under the same lock as verification."""

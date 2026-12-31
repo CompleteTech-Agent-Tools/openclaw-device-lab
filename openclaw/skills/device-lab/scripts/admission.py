@@ -38,13 +38,17 @@ def prepare(base, space, mode, index, *, run, emit, deadline, build, state):
     # Only engine alternatives are filtered. Preserve the original set for replay.
     return initial, filtered, dict(selection=decision, probes=probes, device_index=index,
                                    initial_engine=base.get('engine'),
-                                   engine_options=space.get('engine'))
+                                   engine_options=space.get('engine'),
+                                   runtime_engine_options=space.get('engine') or [])
 
 
-def validate_route(header, records, events):
+def validate_route(header, records, events, *, legacy=False):
     route, plan = header['route'], header['plan']
-    require(type(route) is dict and set(route) == {
-        'selection', 'probes', 'device_index', 'initial_engine', 'engine_options'},
+    fields = {'selection', 'probes', 'device_index', 'initial_engine', 'engine_options'}
+    runtime_fields = fields | {'runtime_engine_options'}
+    require(type(route) is dict and
+            (set(route) in (fields, runtime_fields) if legacy
+             else set(route) == runtime_fields),
         'routing_mismatch')
     base, space = dict(plan['base']), dict(plan['space'])
     if route['initial_engine'] is not None:
@@ -97,6 +101,16 @@ def validate_dispatch(config, details, total):
         batch = config.get('batch')
         variant = name.rsplit('-', 1)
         block = int(variant[1]) if len(variant) == 2 and variant[1].isdigit() else None
+        counters = ('kernel_dispatches', 'kernel_elapsed_ns',
+                    'kernel_free_bytes_before', 'kernel_total_bytes',
+                    'kernel_workspace_bytes', 'kernel_reserve_bytes')
+        accounting = all(type(details.get(key)) is int and details[key] >= 0
+                         for key in counters)
+        if accounting:
+            free = details['kernel_free_bytes_before']
+            total_bytes = details['kernel_total_bytes']
+            workspace = details['kernel_workspace_bytes']
+            reserve = details['kernel_reserve_bytes']
         require(type(total) is int and total > 0 and type(batch) is int and batch > 0 and
                 type(details.get('batch')) is int and details['batch'] == batch and
                 details['kernel_backend'] == engine(config) and
@@ -106,4 +120,8 @@ def validate_dispatch(config, details, total):
                 type(details.get('kernel_dispatches')) is int and
                 details['kernel_dispatches'] == (total + batch - 1) // batch and
                 details['kernel_synchronized'] is True and
-                details['kernel_parity_verified'] is True, 'missing_dispatch')
+                details['kernel_parity_verified'] is True and accounting and
+                reserve >= 768 * 1024 * 1024 and free >= reserve and
+                total_bytes >= free and workspace <= total_bytes - reserve and
+                (details['kernel_dispatches'] != 1 or free >= reserve + workspace),
+                'missing_dispatch')

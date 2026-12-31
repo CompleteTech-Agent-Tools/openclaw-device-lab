@@ -15,6 +15,10 @@ _MAX_READ = 65536
 # limit without increasing the limits for cgroup, memory, or device files.
 _MAX_CPUINFO_READ = 8 * 1024 * 1024
 _MAX_ENTRIES = 4096
+_MAX_INT = 2**63 - 1
+# Keep decimal parsing finite even when a source provides a pathological token.
+# Quota operands may exceed the wire bound before their exact fraction reduces.
+_MAX_DECIMAL_DIGITS = 4096
 _VENDORS = {'0x10de': 'nvidia', '0x1002': 'amd', '0x8086': 'intel'}
 
 
@@ -34,6 +38,10 @@ class Source:
 
     def physical_memory(self):
         return os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
+
+    def page_size(self):
+        """Return the kernel base page size used for cgroup v1 sentinels."""
+        return os.sysconf('SC_PAGE_SIZE')
 
     def address_limit(self):
         import resource
@@ -59,7 +67,8 @@ class Source:
 
 def _number(text):
     text = text.strip()
-    if not text or not text.isascii() or not text.isdecimal():
+    if (not text or len(text) > _MAX_DECIMAL_DIGITS or not text.isascii() or
+            not text.isdecimal()):
         raise ValueError('invalid number')
     return int(text)
 
@@ -72,7 +81,10 @@ def _meminfo(src):
             parts = value.split()
             if not sep or key in values or len(parts) != 2 or parts[1] != 'kB':
                 raise ValueError('invalid meminfo')
-            values[key] = _number(parts[0]) * 1024
+            kib = _number(parts[0])
+            if kib > _MAX_INT // 1024:
+                raise ValueError('meminfo out of range')
+            values[key] = kib * 1024
     total, available = values['MemTotal'], values['MemAvailable']
     if total <= 0 or available > total:
         raise ValueError('invalid meminfo')
@@ -99,9 +111,27 @@ def _hierarchy(src, controller):
         parts = line.split(':', 2)
         if len(parts) != 3:
             raise ValueError('invalid cgroup')
-        ctrls = parts[1].split(',') if parts[1] else []
-        if (controller in ctrls) or (parts[0] == '0' and not ctrls):
-            memberships.append((not ctrls, _absolute(parts[2])))
+        hierarchy, raw_ctrls, path = parts
+        # The unified membership has one exact spelling. In particular,
+        # "0:cpu:..." is a malformed legacy membership, not a v2 record.
+        if hierarchy == '0' and raw_ctrls == '':
+            memberships.append((True, '0', _absolute(path)))
+            continue
+
+        raw_tokens = raw_ctrls.split(',')
+        relevant = controller in raw_tokens
+        # Reject malformed lists that name the requested controller. Empty or
+        # repeated tokens otherwise make it unclear which v1 hierarchy owns
+        # the controller, so they cannot be used to select a limit path.
+        if relevant:
+            if (not hierarchy.isascii() or not hierarchy.isdecimal()
+                    or int(hierarchy) <= 0):
+                raise ValueError('invalid cgroup hierarchy')
+            if (not raw_ctrls or any(not re.fullmatch(r'[a-z][a-z0-9_]*', token)
+                                     for token in raw_tokens)
+                    or len(raw_tokens) != len(set(raw_tokens))):
+                raise ValueError('invalid cgroup controller list')
+            memberships.append((False, hierarchy, _absolute(path)))
     mounts = []
     for line in src.read('/proc/self/mountinfo').splitlines():
         before, sep, after = line.partition(' - ')
@@ -112,7 +142,7 @@ def _hierarchy(src, controller):
         if unified or (tail[0] == 'cgroup' and controller in tail[2].split(',')):
             mounts.append((unified, _absolute(_unescape(fields[3])), _absolute(_unescape(fields[4]))))
     matches = []
-    for unified, member in memberships:
+    for unified, hierarchy, member in memberships:
         for mount_unified, root, mount in mounts:
             if unified != mount_unified:
                 continue
@@ -120,10 +150,11 @@ def _hierarchy(src, controller):
                 relative = member.relative_to(root)
             except ValueError:
                 continue
-            matches.append((unified, mount, relative, root == PurePosixPath('/')))
+            matches.append((unified, hierarchy, member, root, mount, relative,
+                            root == PurePosixPath('/')))
     if len(matches) != 1:
         raise ValueError('ambiguous cgroup')
-    unified, mount, relative, apparent_root = matches[0]
+    unified, hierarchy, member, root, mount, relative, apparent_root = matches[0]
     current = mount / relative
     paths = []
     while True:
@@ -131,6 +162,17 @@ def _hierarchy(src, controller):
         if current == mount:
             break
         current = current.parent
+    # Preserve just this controller's membership and matching mount in the
+    # signature. Unrelated mount table changes do not invalidate the reading.
+    mapping = (unified, hierarchy, str(member), str(root), str(mount))
+    return unified, paths, apparent_root, mapping
+
+
+def _confirm_hierarchy(src, controller, mapping):
+    """Reject observations spanning a changed or unreadable hierarchy map."""
+    unified, paths, apparent_root, current = _hierarchy(src, controller)
+    if current != mapping:
+        raise ValueError('cgroup mapping changed')
     return unified, paths, apparent_root
 
 
@@ -151,7 +193,7 @@ def _v2_missing_is_unconstrained(src, paths, index, controller, apparent_root):
 
 
 def _memory_cgroup(src):
-    unified, paths, apparent_root = _hierarchy(src, 'memory')
+    unified, paths, apparent_root, mapping = _hierarchy(src, 'memory')
     limits, headrooms = [], []
     for index, path in enumerate(paths):
         try:
@@ -160,19 +202,32 @@ def _memory_cgroup(src):
             if unified and _v2_missing_is_unconstrained(src, paths, index, 'memory', apparent_root):
                 continue
             raise
-        # cgroup v1 expresses unlimited as a page-aligned near-LONG_MAX sentinel.
+        # cgroup v1 expresses unlimited as LONG_MAX rounded down to a base-page
+        # boundary. Only that exact value is the sentinel; nearby values remain
+        # finite. A missing or invalid page size makes the observation ambiguous.
         limit = None if unified and limit_text == 'max' else _number(limit_text)
-        if not unified and limit >= 0x7ffffffffffff000:
-            limit = None
+        if not unified and limit >= 0x7fffffffffe00000:
+            page_size = src.page_size()
+            if type(page_size) is not int or page_size <= 0 or page_size & (page_size - 1):
+                raise ValueError('invalid page size')
+            long_max = 0x7fffffffffffffff
+            sentinel = long_max - (long_max % page_size)
+            if limit == sentinel:
+                limit = None
         current = _number(src.read(path + ('/memory.current' if unified else '/memory.usage_in_bytes')))
         if limit is not None:
+            if limit > _MAX_INT or current > _MAX_INT:
+                raise ValueError('memory cgroup out of range')
             limits.append(limit)
             headrooms.append(max(0, limit - current))
+        elif current > _MAX_INT:
+            raise ValueError('memory cgroup out of range')
+    _confirm_hierarchy(src, 'memory', mapping)
     return min(limits, default=None), min(headrooms, default=None)
 
 
 def _cpu_cgroup(src):
-    unified, paths, apparent_root = _hierarchy(src, 'cpu')
+    unified, paths, apparent_root, mapping = _hierarchy(src, 'cpu')
     quotas = []
     for index, path in enumerate(paths):
         if unified:
@@ -198,15 +253,20 @@ def _cpu_cgroup(src):
             quotas.append(Fraction(quota, period))
         elif (unified and quota != 'max') or (not unified and quota != '-1'):
             raise ValueError('invalid unlimited quota')
+    _confirm_hierarchy(src, 'cpu', mapping)
     value = min(quotas, default=None)
+    if value is not None and (value.numerator > _MAX_INT or value.denominator > _MAX_INT):
+        raise ValueError('cpu quota out of range')
     return [value.numerator, value.denominator] if value is not None else None
 
 
-def _cpu_features(src, affinity):
+def _cpu_features(src, affinity, cpuinfo=None):
     # Intersect only fully identified allowed CPUs. Unknown or absent fields never
     # imply instruction support, including on heterogeneous systems.
     allowed = {'sse4_2', 'avx2', 'avx512f', 'neon', 'asimd'}
-    sections = src.read('/proc/cpuinfo').split('\n\n')
+    if cpuinfo is None:
+        cpuinfo = src.read('/proc/cpuinfo')
+    sections = cpuinfo.split('\n\n')
     rows = {}
     for section in sections:
         fields = {}
@@ -230,6 +290,19 @@ def _cpu_features(src, affinity):
     return sorted(set.intersection(*(rows[n] for n in affinity)))
 
 
+def _affinity_snapshot(src):
+    """Return an independently validated snapshot of the allowed CPU IDs."""
+    affinity = src.affinity()
+    if (not isinstance(affinity, (list, tuple, set)) or not affinity or
+            len(affinity) > _MAX_INT or
+            any(type(n) is not int or n < 0 or n > _MAX_INT for n in affinity)):
+        raise ValueError('invalid affinity')
+    snapshot = frozenset(affinity)
+    if len(snapshot) != len(affinity):
+        raise ValueError('invalid affinity')
+    return snapshot
+
+
 def _gpu(src, root, drm=False):
     counts = dict(nvidia=0, amd=0, intel=0, other=0)
     entries = src.listdir(root)
@@ -238,16 +311,23 @@ def _gpu(src, root, drm=False):
     entries = [entry for entry in entries if re.fullmatch(r'card[0-9]+', entry)] if drm else entries
     if not entries:
         return {'status': 'unknown', 'counts': None}
+    seen = {}
     for entry in entries:
         if '/' in entry or entry in ('.', '..'):
             raise ValueError('invalid entry')
+        if entry in seen:
+            if drm or seen[entry]:
+                raise ValueError('duplicate device entry')
+            continue
         base = root + '/' + entry + ('/device' if drm else '')
         if not drm:
             cls = src.read(base + '/class').strip().lower()
             if not re.fullmatch(r'0x[0-9a-f]{6}', cls):
                 raise ValueError('invalid PCI class')
             if not cls.startswith('0x03'):
+                seen[entry] = False
                 continue
+        seen[entry] = True
         vendor = src.read(base + '/vendor').strip().lower()
         if not re.fullmatch(r'0x[0-9a-f]{4}', vendor):
             raise ValueError('invalid vendor')
@@ -279,33 +359,47 @@ def probe(source=None):
         pass
     try:
         count = src.logical_count()
-        if type(count) is int and count > 0:
+        if type(count) is int and 0 < count <= _MAX_INT:
             result['cpu']['logical_count'] = count
     except (OSError, ValueError, AttributeError):
         pass
     if result['platform']['os'] != 'linux':
         try:
             total = src.physical_memory()
-            if type(total) is int and total > 0:
+            if type(total) is int and 0 < total <= _MAX_INT:
                 result['memory']['total_bytes'] = total
         except (OSError, ValueError, AttributeError):
             pass
         return result
     result['platform']['supported'] = True
     try:
-        affinity = src.affinity()
-        if not isinstance(affinity, (list, tuple, set)) or not affinity or any(type(n) is not int or n < 0 for n in affinity) or len(set(affinity)) != len(affinity):
-            raise ValueError('invalid affinity')
-        result['cpu']['affinity_count'] = len(affinity)
-        try:
-            result['cpu']['features'] = _cpu_features(src, affinity)
-        except (OSError, ValueError, KeyError, UnicodeError):
-            pass
-    except (OSError, ValueError, AttributeError):
+        affinity_before = _affinity_snapshot(src)
+    except (OSError, ValueError, AttributeError, TypeError):
         pass
+    else:
+        result['cpu']['affinity_count'] = len(affinity_before)
+        try:
+            cpuinfo = src.read('/proc/cpuinfo')
+        except (OSError, ValueError, KeyError, UnicodeError, AttributeError):
+            cpuinfo = None
+        try:
+            affinity_after = _affinity_snapshot(src)
+        except (OSError, ValueError, AttributeError, TypeError):
+            result['cpu']['affinity_count'] = None
+            result['cpu']['features'] = None
+        else:
+            if affinity_before != affinity_after:
+                result['cpu']['affinity_count'] = None
+                result['cpu']['features'] = None
+            elif cpuinfo is not None:
+                try:
+                    result['cpu']['features'] = _cpu_features(
+                        src, sorted(affinity_before), cpuinfo)
+                except (OSError, ValueError, KeyError, UnicodeError):
+                    pass
     try:
         limit = src.address_limit()
-        if limit is None or (type(limit) is int and limit >= 0):
+        if limit is None or (type(limit) is int and 0 <= limit <= _MAX_INT):
             result['memory']['address_limit_bytes'] = limit
     except (OSError, ValueError, AttributeError):
         pass
@@ -364,7 +458,7 @@ def validate_inventory(inventory):
         require(type(value) is dict and set(value) == set(expected))
 
     def optional_int(value, minimum=0):
-        return value is None or (type(value) is int and value >= minimum)
+        return value is None or (type(value) is int and minimum <= value <= _MAX_INT)
 
     fields(inventory, ('schema', 'platform', 'cpu', 'memory', 'gpu'))
     require(inventory['schema'] == SCHEMA)
@@ -392,7 +486,7 @@ def validate_inventory(inventory):
     require(features is None or cpu['affinity_count'] is not None)
     ratio = cpu['visible_quota_cores']
     require(ratio is None or (type(ratio) is list and len(ratio) == 2 and
-                              all(type(value) is int and value > 0 for value in ratio) and
+                              all(type(value) is int and 0 < value <= _MAX_INT for value in ratio) and
                               math.gcd(*ratio) == 1))
     require(cpu['quota_cores'] is None)
     require(cpu['cgroup_status'] in ('unknown', 'visible_only'))
@@ -405,6 +499,8 @@ def validate_inventory(inventory):
                     'address_limit_bytes', 'cgroup_status'))
     total, available = memory['total_bytes'], memory['available_bytes']
     require(optional_int(total, 1) and optional_int(available))
+    if os_name == 'linux':
+        require((total is None) == (available is None))
     require(available is None or total is not None)
     if available is not None:
         require(available <= total)
@@ -432,12 +528,13 @@ def validate_inventory(inventory):
             require(counts is None)
         else:
             fields(counts, ('nvidia', 'amd', 'intel', 'other'))
-            require(all(type(counts[name]) is int and counts[name] >= 0
+            require(all(type(counts[name]) is int and 0 <= counts[name] <= _MAX_INT
                         for name in ('nvidia', 'amd', 'intel', 'other')))
             require(0 < sum(counts.values()) <= _MAX_ENTRIES)
 
     if not supported:
         require(cpu['affinity_count'] is None and features is None and ratio is None and
                 cpu['quota_cores'] is None and cpu['cgroup_status'] == 'unknown')
+        require(available is None and memory['address_limit_bytes'] is None)
         require(limit is None and headroom is None and memory['cgroup_status'] == 'unknown')
         require(all(gpu[name]['status'] == 'unknown' for name in ('pci', 'drm')))

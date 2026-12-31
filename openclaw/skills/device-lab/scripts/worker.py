@@ -20,7 +20,9 @@ def measure(payload):
     common = {'controls', 'build', 'backend', 'device_index', 'kind'}
     if payload['kind'] == 'probe':
         require(set(payload) == common and target in ('cuda', 'rocm'), 'invalid_probe')
-        return {'probe': kernels.probe(target)}
+        result = {'probe': kernels.probe(target)}
+        require(payload['build'] == build_digest(), 'build_changed')
+        return result
     require(payload['kind'] == 'arm' and set(payload) == common | {
         'config', 'split', 'seed', 'device_key', 'profile', 'binding',
         'runtimes'}, 'invalid_request')
@@ -41,18 +43,20 @@ def measure(payload):
     result = profiles.measure(payload['profile'], profile, split, seed)
     result['details']['executed_backend'] = target
     if target != 'cpu':
-        admission.validate_dispatch(profile, result['details'], result['total'])
         final = kernels.probe(target)
         require(final['device_key'] == before['device_key'], 'device_changed')
+        admission.validate_dispatch(profile, result['details'], result['total'])
         result['details'].update(device_key=final['device_key'],
                                  free_device_bytes_before=before['free_bytes'],
                                  free_device_bytes_after=final['free_bytes'])
     # Check for runtime-induced drift even when the calculation was correct.
     after = system.parent_state()
     require(observed == {**settings, **after}, 'control_drift')
+    require(profiles.versions(payload['profile']) == payload['runtimes'], 'runtime_drift')
     result['effective'].update(settings)
     result['details']['controls_sha256'] = digest(observed)
     result['peak_bytes'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+    require(payload['build'] == build_digest(), 'build_changed')
     return result
 
 
@@ -61,7 +65,6 @@ def main():
             or not sys.flags.dont_write_bytecode or len(sys.argv) != 1):
         return 2
     system.guard_parent()
-    import json
     from core import canonical, Invalid
     from kernels import KernelError
     from engines import EngineError
@@ -71,14 +74,24 @@ def main():
         raw = sys.stdin.buffer.read(1048577)
         if len(raw) > 1048576:
             return 2
-        result = measure(json.loads(raw))
+        result = measure(system._worker_json(raw))
     except (KernelError, EngineError, GGUFError, Invalid) as exc:
         result = {'error': str(exc)}
     except MemoryError:
         result = {'error': 'worker_memory_limit'}
     except Exception:
         result = {'error': 'measurement_failed'}
-    sys.stdout.buffer.write(canonical(result) + b'\n')
+    reply = canonical(result) + b'\n'
+    try:
+        offset = 0
+        while offset < len(reply):
+            written = sys.stdout.buffer.write(reply[offset:])
+            if type(written) is not int or written <= 0 or written > len(reply) - offset:
+                return 2
+            offset += written
+        sys.stdout.buffer.flush()
+    except Exception:
+        return 2
     return 0
 
 

@@ -1,11 +1,14 @@
 """Offline routing tests; no device discovery or runtime initialization."""
 import copy
+import hashlib
+import json
 from pathlib import Path
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'device-lab' / 'scripts'))
 import routing
+from search import search, verify_report
 
 
 R = 768 * 1024 * 1024
@@ -14,6 +17,33 @@ R = 768 * 1024 * 1024
 def probe(name, free=2 * R):
     return {'backend': name, 'device_key': 'a' * 64, 'free_bytes': free,
             'total_bytes': 4 * R, 'reserve_bytes': R}
+
+
+class ScriptedClock:
+    """Deterministic clock for an entirely synthetic search run."""
+    def __init__(self):
+        self.value = 0
+
+    def __call__(self):
+        self.value += 1
+        return self.value
+
+
+class RecordingRunner:
+    """Return matched synthetic cohorts and retain every proposed config."""
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, config, split, seed, timeout_s):
+        self.calls.append((copy.deepcopy(config), split, seed))
+        digest = hashlib.sha256(f'{split}:{seed}'.encode()).hexdigest()
+        engine_rank = {'dense': 0, 'sparse': 0, 'cuda-64': 1,
+                       'cuda-128': 2, 'rocm-64': 1, 'rocm-128': 2}
+        elapsed = 100 - engine_rank.get(config.get('engine'), 0) * 20
+        elapsed -= 20 if config.get('batch') == 32 else 0
+        return {'elapsed_ns': elapsed, 'correct': 4, 'total': 4,
+                'peak_bytes': 100, 'effective': copy.deepcopy(config),
+                'case_digest': digest, 'restored': True, 'details': {}}
 
 
 class RoutingTests(unittest.TestCase):
@@ -141,6 +171,71 @@ class RoutingTests(unittest.TestCase):
             with self.assertRaisesRegex(routing.RoutingError, '^invalid_probe$'):
                 routing.choose(self.base, self.space, 'cuda', {'cuda': {'error': code}})
 
+    def test_signed_63_bit_probe_limits(self):
+        maximum = 2**63 - 1
+        at_limit = {'backend': 'cuda', 'device_key': 'a' * 64,
+                    'free_bytes': maximum, 'total_bytes': maximum,
+                    'reserve_bytes': maximum}
+        below_reserve = {**at_limit, 'free_bytes': maximum - 1}
+
+        _, space, decision = routing.choose(
+            self.base, self.space, 'auto-cuda', {'cuda': at_limit})
+        self.assertIn('cuda-64', space['engine'])
+        self.assertEqual(decision['reasons'], {'cuda': 'eligible'})
+        _, space, decision = routing.choose(
+            self.base, self.space, 'auto-cuda', {'cuda': below_reserve})
+        self.assertEqual(space['engine'], ['dense', 'sparse'])
+        self.assertEqual(decision['reasons'], {'cuda': 'insufficient_memory'})
+
+    def test_probe_numeric_fields_reject_out_of_range_and_non_integer_values(self):
+        maximum = 2**63 - 1
+        valid = {'backend': 'cuda', 'device_key': 'a' * 64,
+                 'free_bytes': R, 'total_bytes': 4 * R, 'reserve_bytes': R}
+        for field in ('free_bytes', 'total_bytes', 'reserve_bytes'):
+            for invalid in (maximum + 1, -1, True, 1.0):
+                malformed = {**valid, field: invalid}
+                with self.subTest(field=field, value=invalid):
+                    with self.assertRaisesRegex(routing.RoutingError, '^invalid_probe$'):
+                        routing.choose(self.base, self.space, 'auto-cuda',
+                                       {'cuda': malformed})
+
+    def test_error_code_boundaries(self):
+        longest = 'a' + 'b' * 63
+        for code in (longest,):
+            _, _, decision = routing.choose(
+                self.base, self.space, 'auto-cuda', {'cuda': {'error': code}})
+            self.assertEqual(decision['reasons'], {'cuda': code})
+        for code in (longest + 'b', 'device_busy\n', 'eligible', 'planned'):
+            with self.subTest(code=code), self.assertRaisesRegex(
+                    routing.RoutingError, '^invalid_probe$'):
+                routing.choose(self.base, self.space, 'auto-cuda',
+                               {'cuda': {'error': code}})
+
+    def test_valid_probe_failure_excludes_auto_and_stops_pin_without_mutation(self):
+        base = {'engine': 'dense', 'batch': 1}
+        space = {'engine': ['dense', 'cuda-64', 'sparse'], 'batch': [1, 32]}
+        probes = {'cuda': {'error': 'device_busy'}}
+        before = copy.deepcopy((base, space, probes))
+
+        _, filtered, decision = routing.choose(base, space, 'auto-cuda', probes)
+        self.assertEqual(filtered['engine'], ['dense', 'sparse'])
+        self.assertEqual(decision['reasons'], {'cuda': 'device_busy'})
+        self.assertEqual((base, space, probes), before)
+        with self.assertRaisesRegex(routing.RoutingError, '^device_busy$'):
+            routing.choose(base, space, 'cuda', probes)
+        self.assertEqual((base, space, probes), before)
+
+    def test_malformed_auto_probe_does_not_mutate_inputs(self):
+        base = {'engine': 'dense', 'batch': 1}
+        space = {'engine': ['dense', 'cuda-64', 'sparse'], 'batch': [1, 32]}
+        probes = {'cuda': {'backend': 'cuda', 'device_key': 'a' * 64,
+                          'free_bytes': True, 'total_bytes': 4 * R,
+                          'reserve_bytes': R}}
+        before = copy.deepcopy((base, space, probes))
+        with self.assertRaisesRegex(routing.RoutingError, '^invalid_probe$'):
+            routing.choose(base, space, 'auto-cuda', probes)
+        self.assertEqual((base, space, probes), before)
+
     def test_pinned_baseline_and_failure(self):
         base, space, sel = routing.choose(self.base, self.space, 'rocm', {'rocm': probe('rocm')})
         self.assertEqual(base['engine'], 'rocm-64')
@@ -178,6 +273,85 @@ class RoutingTests(unittest.TestCase):
             routing.choose({'engine': 'dense'}, {'engine': ['dense', 'other']})
         with self.assertRaisesRegex(routing.RoutingError, '^invalid_baseline$'):
             routing.choose({'engine': 'cuda-64'}, {'engine': ['cuda-64']}, 'cuda')
+
+    def assert_replayable_roundtrip(self, report):
+        replay = json.loads(json.dumps(report, sort_keys=True))
+        self.assertTrue(verify_report(replay))
+
+    def test_auto_selection_with_one_refused_backend_reaches_search(self):
+        base, space, selection = routing.choose(
+            self.base, self.space, 'auto',
+            {'cuda': probe('cuda'), 'rocm': {'error': 'device_busy'}})
+        self.assertEqual(base['engine'], 'dense')
+        self.assertEqual(space['engine'], ['dense', 'cuda-64', 'cuda-128', 'sparse'])
+        self.assertEqual(selection['permitted_backends'], ['cpu', 'cuda'])
+
+        runner = RecordingRunner()
+        report = search(base, space, runner, strategy='coverage',
+                        clock=ScriptedClock(), max_trials=8, plateau=8)
+
+        # The selected CPU baseline remains first even though GPU variants are
+        # available, and every later coordinate change stays within admission.
+        self.assertEqual(runner.calls[0][0], base)
+        self.assertEqual(runner.calls[0][1], 'baseline')
+        self.assertTrue(any(t['decision'] == 'promote' for t in report['trials']))
+        admitted = set(space['engine'])
+        self.assertTrue(all(call[0]['engine'] in admitted for call in runner.calls))
+        self.assertTrue(all(call[0]['engine'] not in ('rocm-64', 'rocm-128')
+                            for call in runner.calls))
+        reached = {}
+        for config, split, _ in runner.calls:
+            reached.setdefault(split, set()).add(config['engine'])
+        self.assertEqual(reached['baseline'], {'dense'})
+        self.assertTrue(reached['dev'])
+        self.assertTrue(any(split.startswith('confirm-') for split in reached))
+        self.assertTrue(all(engines <= admitted for split, engines in reached.items()
+                            if split != 'baseline'))
+        self.assertEqual(report['plan']['base'], base)
+        self.assertEqual(report['plan']['space'], space)
+        self.assert_replayable_roundtrip(report)
+
+    def test_auto_selection_with_both_backends_refused_searches_cpu_only(self):
+        base, space, selection = routing.choose(
+            self.base, self.space, 'auto',
+            {'cuda': {'error': 'device_busy'}, 'rocm': {'error': 'driver_missing'}})
+        self.assertEqual(selection['permitted_backends'], ['cpu'])
+        self.assertEqual(space['engine'], ['dense', 'sparse'])
+
+        runner = RecordingRunner()
+        report = search(base, space, runner, strategy='coverage',
+                        clock=ScriptedClock(), max_trials=6, plateau=6)
+
+        self.assertEqual(runner.calls[0][0], base)
+        self.assertTrue(all(call[0]['engine'] in ('dense', 'sparse')
+                            for call in runner.calls))
+        self.assertTrue(all(routing.backend(call[0]['engine']) == 'cpu'
+                            for call in runner.calls))
+        self.assertEqual(report['plan']['space'], space)
+        self.assert_replayable_roundtrip(report)
+
+    def test_strict_pin_search_uses_only_admitted_engine_variants(self):
+        offered_base = {'engine': 'dense', 'batch': 1}
+        offered_space = {'engine': ['cuda-128', 'dense', 'cuda-64', 'sparse'],
+                         'batch': [1, 32]}
+        base, space, selection = routing.choose(
+            offered_base, offered_space, 'cuda', {'cuda': probe('cuda')})
+        self.assertEqual(base['engine'], 'cuda-128')
+        self.assertEqual(space['engine'], ['cuda-128', 'cuda-64'])
+        self.assertEqual(selection['permitted_backends'], ['cuda'])
+
+        runner = RecordingRunner()
+        report = search(base, space, runner, strategy='coverage',
+                        clock=ScriptedClock(), max_trials=6, plateau=6)
+
+        self.assertEqual(runner.calls[0][0], base)
+        self.assertTrue(all(call[0]['engine'] in ('cuda-128', 'cuda-64')
+                            for call in runner.calls))
+        self.assertTrue(all(routing.backend(call[0]['engine']) == 'cuda'
+                            for call in runner.calls))
+        self.assertEqual(report['plan']['base'], base)
+        self.assertEqual(report['plan']['space'], space)
+        self.assert_replayable_roundtrip(report)
 
 
 if __name__ == '__main__':

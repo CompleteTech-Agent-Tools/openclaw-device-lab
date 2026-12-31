@@ -32,6 +32,24 @@ def _bounded(blob, limit):
     return blob.hex()
 
 
+def _unbound(value, limit):
+    """Restore a bounded capture; oversize bytes need only remain oversize."""
+    if type(value) is str:
+        try:
+            blob = bytes.fromhex(value)
+        except ValueError as exc:
+            raise IntegrityError('invalid fixture capture') from exc
+        if len(blob) > limit or blob.hex() != value:
+            raise IntegrityError('invalid fixture capture')
+        return blob
+    if (type(value) is dict and value.keys() == {'oversize_bytes', 'sha256'}
+            and type(value['oversize_bytes']) is int and value['oversize_bytes'] > limit
+            and type(value['sha256']) is str
+            and re.fullmatch('[a-f0-9]{64}', value['sha256'])):
+        return b'\x00' * (limit + 1)
+    raise IntegrityError('invalid fixture capture')
+
+
 def _rubric():
     # Bind the scripted candidate and the actual P15 package, not just its wire schema.
     # Package-relative names distinguish both initializers without pinning a checkout path.
@@ -87,17 +105,31 @@ class Fixture:
         # the same target or group remains pending until next_decision, even
         # after restoration or recovery. _start rechecks the single writer's pin.
         targets = {self._key + '.' + lane for lane in LANES}
+        event_ids = {mid + '.' + kind for mid in targets for kind in (
+            'before', 'decision', 'authority', 'lease', 'snapshot', 'action',
+            'after', 'restoration', 'grade', 'next_decision')}
         contexts, leases = {}, {}
+        lease_ids, job_ids = set(), set()
+        collisions = set()
         dispositions, corrections = set(), set()
         for record in journal.records():
             event = record['event']
             mid = event['measurement_id']
             if mid.startswith(self._key + '.'):
                 raise PermissionError('family reservation already spent')
+            if event['event_id'] in event_ids:
+                collisions.add('event_id')
             if event['kind'] == 'before':
                 contexts[mid] = event['data']
             elif event['kind'] == 'lease':
                 leases[mid] = event['data']['target_id']
+                if event['data']['lease_id'] in targets:
+                    lease_ids.add(event['data']['lease_id'])
+                if (event['data']['target_id'] in targets
+                        and event['data']['fence'] >= 1):
+                    collisions.add('target')
+            elif event['kind'] == 'action' and event['data']['job_id'] in targets:
+                job_ids.add(event['data']['job_id'])
             elif event['kind'] == 'next_decision':
                 dispositions.add(mid)
             elif event['kind'] == 'correction':
@@ -107,6 +139,8 @@ class Fixture:
                (contexts[mid]['device_group'] == _DEVICE_GROUP or target in targets)
                for mid, target in leases.items()):
             raise Invalid('unreconciled lease')
+        if collisions or lease_ids or job_ids:
+            raise Invalid('fixture identifier collision')
         # _check_attempt requires the original fixture grade for every lane in
         # this split. A new disposition clears the lease but cannot restore it.
         if any(_family(mid, contexts[mid]) == split for mid in corrections):
@@ -150,8 +184,7 @@ class Fixture:
 
     def _start(self):
         self._journal.verify(expected_tip=self._tip)
-        if self._summaries and _rubric() != self._rubric:
-            raise IntegrityError('fixture sources changed')
+        self._ensure_sources()
         self._lane = LANES[len(self._summaries)]
         self._mid = self._key + '.' + self._lane
         self._lane_start = self._now
@@ -183,8 +216,20 @@ class Fixture:
         if len(self._summaries) == len(LANES):
             return None
         self._journal.verify(expected_tip=self._tip)
+        self._ensure_sources()
         self._pending = self._cases[len(self._rows)].prompt(self._lane)
         return self._pending
+
+    def _ensure_sources(self):
+        """Permanently block this writer if its pinned source set is unavailable or changed."""
+        try:
+            current = _rubric()
+        except OSError as exc:
+            self._blocked = True
+            raise IntegrityError('fixture sources unreadable') from exc
+        if current != self._rubric:
+            self._blocked = True
+            raise IntegrityError('fixture sources changed')
 
     def record(self, reply, *, actions, readback, span):
         """Consume one observation without feedback, including no reply or expiry."""
@@ -200,6 +245,12 @@ class Fixture:
                     type(readback) is tuple and len(readback) == 3
                     and all(type(n) is int and -(2**63) <= n < 2**63 for n in readback)))):
             raise ValueError('invalid observer evidence')
+        closes_lane = (len(self._rows) + 1 == len(self._cases)
+                       or span.end_ns - self._lane_start >= self._budget_ns)
+        if closes_lane:
+            # Validate before consuming the observation or writing after/grade
+            # records, so a changed rubric cannot close under the old commitment.
+            self._ensure_sources()
         case = self._cases[len(self._rows)]
         verdict = check(case, reply, actions, readback)
         self._rows.append(Row(case.skill, case.variant, case.positive, verdict, span, len(actions)))
@@ -259,30 +310,84 @@ class Fixture:
         before = intent['event']
         mid, lane = before['measurement_id'], before['data']['lane']
         action = events['action']['event']['data']
+        decision = events['decision']['event']['data']
+        authority = events['authority']['event']['data']
+        lease = events['lease']['event']['data']
+        snapshot = events['snapshot']['event']['data']
+        restoration = events['restoration']['event']['data']
         after = events['after']
         data = after['event']['data']
         failed = data['outcome'] == 'failed'
         stages = ('before', 'decision', 'authority', 'lease', 'snapshot', 'action',
                   'after', 'restoration') + (() if failed else ('grade',)) + ('next_decision',)
-        if tuple(events) != stages or canonical(before['data']) != canonical(self._context(mid, lane)):
+        context = self._context(mid, lane)
+        if tuple(events) != stages or canonical(before['data']) != canonical(context):
             raise IntegrityError('incompatible fixture history')
+
+        # The projection retains only the initial choice. Reconcile the full
+        # journal event against the commitments derived for this lane so a
+        # valid but unrelated or reordered decision cannot pass as this run.
+        expected_decision = {
+            'choice': 'measure_once', 'reason': 'fixture',
+            'inputs': [context['inputs']['prompts'], context['inputs']['rubric']],
+        }
+        if decision != expected_decision:
+            raise IntegrityError('incompatible fixture decision')
 
         result = data['result']
         occupied = result['resources']['occupied_ns']
+        resources = result['resources']
         reason = 'lane_budget' if failed else None
+        closing = ('after', 'restoration') + (() if failed else ('grade',)) + ('next_decision',)
+        lane_end = start + occupied
+        # Every receipt in one durable lane belongs to the run's serial clock.
+        # Setup through action is written at the lane start. Closing receipts
+        # are written only after the occupied duration has elapsed.
+        clock_id = mid.rpartition('.')[0] + '.simulated'
+        closing_set = frozenset(closing)
+        for kind, record in events.items():
+            event = record['event']
+            expected_tick = lane_end if kind in closing_set else start
+            if event['clock_id'] != clock_id or event['monotonic_ns'] != expected_tick:
+                raise IntegrityError('inconsistent fixture clock')
         last = events['restoration' if failed else 'grade']['digest']
         prompts = before['data']['inputs']['prompts']
         expected_binding = _hash(canonical({
             'synthetic': 'scripted', 'lane': mid, 'inputs': prompts,
         }))
+        # Reconstruct the synthetic receipts directly.  Looking up a supplied
+        # hash in raw storage is insufficient: another valid object in this
+        # journal could otherwise stand in for the fixture's own evidence.
+        def expected_proof(label):
+            return digest({'synthetic': label, 'lane': mid})
+
+        expected_entry = expected_proof('empty-workspace')
+        expected_setup = (
+            authority.get('proof') == expected_proof('mock-only')
+            and lease.get('proof') == expected_proof('isolated-bins')
+            and lease.get('target_id') == mid
+            and lease.get('lease_id') == mid
+            and lease.get('boot_id') == 'fixture'
+            and lease.get('fence') == 1
+            and snapshot.get('entry') == expected_entry
+            and snapshot.get('armed') == expected_proof('discard-on-exit')
+            and restoration.get('status') == 'match'
+            and restoration.get('readback') == expected_entry
+            and restoration.get('proof') == expected_proof('discarded-bins')
+        )
         if (data['outcome'] not in ('failed', 'completed') or data['origin'] != 'dry_run'
                 or data['reason'] != reason or result['readback'] != data['basis']
+                or any(resources[key] is not None for key in (
+                    'engine_ns', 'operator_ns', 'peak_bytes', 'energy_uj', 'energy_domain',
+                    'temperature_mc', 'tokens'))
+                or not expected_setup
                 or canonical(result['observed']) != canonical(_TREATMENT)
                 or action.get('job_id') != mid or action.get('binding') != expected_binding
                 or canonical(action.get('resolved')) != canonical(_TREATMENT)
                 or canonical(before['data']['requested']) != canonical(_TREATMENT)
-                or before['monotonic_ns'] != start or after['event']['monotonic_ns'] != start + occupied
-                or before['clock_id'] != mid.rpartition('.')[0] + '.simulated'
+                or before['monotonic_ns'] != start or after['event']['monotonic_ns'] != lane_end
+                or any(events[kind]['event']['monotonic_ns'] != lane_end
+                       for kind in closing)
                 or events['next_decision']['event']['data'] != {
                     'choice': 'hold', 'reason': reason or 'synthetic', 'inputs': [last]}):
             raise IntegrityError('unreconciled fixture attempt')
@@ -297,6 +402,7 @@ class Fixture:
             count, negatives = grade['verified_positive'], grade['negative_failures']
             positives = sum(case.positive for case in self._cases)
             if (occupied > self._budget_ns or grade['rubric'] != self._rubric
+                    or grade['uncertainty'] is not None
                     or type(count) is not int or not 0 <= count <= positives
                     or type(negatives) is not int or not 0 <= negatives <= len(self._cases) - positives):
                 raise IntegrityError('incomplete fixture grade')
@@ -304,6 +410,82 @@ class Fixture:
             rate = vu_rate(count, occupied)
             if grade['verdict'] != verdict:
                 raise IntegrityError('inconsistent fixture verdict')
+
+            # Every completed lane, including historical lanes, must retain its
+            # own canonical aggregate proof. A valid object hash alone does not
+            # bind a grade to this lane's intent and lifecycle.
+            proof_bytes = self._journal._read_raw(grade['proof'])
+            proof_data = json.loads(proof_bytes)
+            observations_bytes = self._journal._read_raw(data['basis'])
+            observations = json.loads(observations_bytes)
+            if (canonical(observations) != observations_bytes or type(observations) is not dict
+                    or observations.keys() != {'synthetic', 'lane', 'intent', 'captures'}
+                    or observations['synthetic'] != 'observations'
+                    or observations['lane'] != mid or observations['intent'] != intent['digest']
+                    or type(observations['captures']) is not list
+                    or len(observations['captures']) != len(self._cases)):
+                raise IntegrityError('fixture observations mismatch')
+            replayed_rows = []
+            for index, (case, capture) in enumerate(zip(self._cases, observations['captures'], strict=True), 1):
+                if (type(capture) is not dict
+                        or capture.keys() != {'ordinal', 'prompt_sha256', 'reply', 'actions',
+                                             'readback', 'clock', 'oracle', 'expired'}
+                        or capture['ordinal'] != index
+                        or capture['prompt_sha256'] != _hash(case.prompt(lane))
+                        or type(capture['actions']) is not list
+                        or len(capture['actions']) > MAX_ACTIONS
+                        or type(capture['expired']) is not bool):
+                    raise IntegrityError('fixture capture identity mismatch')
+                reply = None if capture['reply'] is None else _unbound(capture['reply'], MAX_REPLY)
+                actions = tuple(_unbound(raw, MAX_ACTION) for raw in capture['actions'])
+                readback = capture['readback']
+                if readback is not None:
+                    if (type(readback) is not list or len(readback) != 3
+                            or any(type(n) is not int for n in readback)):
+                        raise IntegrityError('invalid fixture readback')
+                    readback = tuple(readback)
+                clock = capture['clock']
+                if type(clock) is not dict:
+                    raise IntegrityError('invalid fixture clock')
+                try:
+                    span = Span(**clock)
+                except (TypeError, ValueError) as exc:
+                    raise IntegrityError('invalid fixture clock') from exc
+                verdict_row = check(case, reply, actions, readback)
+                if (capture['expired'] != span.expired
+                        or canonical(capture['oracle']) != canonical(asdict(verdict_row))):
+                    raise IntegrityError('fixture observation replay mismatch')
+                replayed_rows.append(Row(case.skill, case.variant, case.positive,
+                                         verdict_row, span, len(actions)))
+            replayed_result = summarize(replayed_rows)
+            if (canonical(proof_data) != proof_bytes or type(proof_data) is not dict
+                    or proof_data.keys() != {'synthetic', 'lane', 'intent', 'observations',
+                                             'after', 'restoration', 'rubric', 'result'}
+                    or proof_data['synthetic'] != 'aggregate' or proof_data['lane'] != mid
+                    or proof_data['intent'] != intent['digest']
+                    or proof_data['observations'] != data['basis']
+                    or proof_data['after'] != after['digest']
+                    or proof_data['restoration'] != events['restoration']['digest']
+                    or proof_data['rubric'] != grade['rubric']
+                    or grade['rubric'] != before['data']['controller_sha256']):
+                raise IntegrityError('fixture aggregate proof mismatch')
+            aggregate = proof_data['result']
+            fields = ('verdict', 'occupied_ns', 'verified_positive',
+                      'negative_failures', 'vu_per_min_ratio')
+            expected_result = {
+                'verdict': verdict, 'occupied_ns': occupied,
+                'verified_positive': count, 'negative_failures': negatives,
+                'vu_per_min_ratio': rate,
+            }
+            if (type(aggregate) is not dict
+                    or any(field not in aggregate for field in fields)
+                    or canonical([aggregate[field] for field in fields])
+                    != canonical([expected_result[field] for field in fields])
+                    or grade['verified_positive'] != count
+                    or grade['negative_failures'] != negatives):
+                raise IntegrityError('fixture aggregate totals mismatch')
+            if canonical(aggregate) != canonical(replayed_result):
+                raise IntegrityError('fixture aggregate replay mismatch')
 
         expected = {
             'ordinal': ordinal, 'stage': 'closed', 'origin': 'dry_run', 'outcome': data['outcome'],
@@ -313,18 +495,16 @@ class Fixture:
             'reported_confirmation': None, 'recovered_abort': False,
             'attempt_ns': occupied, 'occupied_ns': occupied, 'verified_positive': count,
             'negative_failures': negatives, 'vu_per_min_ratio': rate,
+            'peak_bytes': None, 'samples': None, 'relative_ppm': None,
         }
         if canonical({k: row[k] for k in expected}) != canonical(expected):
             raise IntegrityError('fixture projection mismatch')
         if summary is not None:
             # The current full metrics (including fields absent from P15's
-            # projection) must still match their private aggregate proof.
-            proof = digest({'synthetic': 'aggregate', 'lane': mid, 'intent': intent['digest'],
-                            'observations': data['basis'], 'after': after['digest'],
-                            'restoration': events['restoration']['digest'], 'rubric': self._rubric,
-                            'result': summary})
+            # projection) must still match the privately stored aggregate.
             fields = ('occupied_ns', 'verified_positive', 'negative_failures', 'vu_per_min_ratio')
-            if (proof != grade['proof'] or summary['verdict'] != verdict or
+            if (canonical(aggregate) != canonical(summary)
+                    or summary['verdict'] != verdict or
                     canonical([summary[k] for k in fields]) != canonical([expected[k] for k in fields])):
                 raise IntegrityError('fixture aggregate mismatch')
         return occupied, count
@@ -375,8 +555,7 @@ class Fixture:
         """Current pair, plus same-family all-attempt rates after any budget stop."""
         if self._blocked or len(self._summaries) != len(LANES):
             raise RuntimeError('incomplete evidence')
-        if _rubric() != self._rubric:
-            raise IntegrityError('fixture sources changed')
+        self._ensure_sources()
         try:
             history = self._check_pair(json.loads(self._journal.project()), self._journal.records())
         except (KeyError, TypeError, ValueError, IndexError) as exc:

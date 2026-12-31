@@ -22,8 +22,8 @@ import routing
 if sys.platform == 'linux':
     import system_tuning as system
 
-SCHEMA = 'device-lab/tuning/3'
-PRIOR = ('device-lab/tuning/1', 'device-lab/tuning/2')
+SCHEMA = 'device-lab/tuning/4'
+PRIOR = ('device-lab/tuning/1', 'device-lab/tuning/2', 'device-lab/tuning/3')
 FILES = ('core', 'search', 'model', 'kernels', 'system_tuning', 'worker', 'tune',
          'profiles', 'engines', 'gguf_adapter', 'hardware', 'routing', 'admission',
          'host_trials', 'host_bridge', 'host_controls', 'host_supervisor', 'host_service',
@@ -42,8 +42,15 @@ def build_digest():
 
 
 def emit(data):
-    sys.stdout.buffer.write(canonical(data) + b'\n')
-    sys.stdout.buffer.flush()
+    line = canonical(data) + b'\n'
+    stream = sys.stdout.buffer
+    offset = 0
+    while offset < len(line):
+        written = stream.write(line[offset:])
+        if type(written) is not int or not 0 < written <= len(line) - offset:
+            raise OSError('stdout write made invalid progress')
+        offset += written
+    stream.flush()
 
 
 class Evidence:
@@ -157,8 +164,20 @@ def validate_workload(header):
                         'invalid_workload_shape')
         require(base['n_batch'] <= base['n_ctx'], 'invalid_workload_shape')
     else:
-        allowed_runtime = {'numpy', 'onnx', 'onnxruntime', 'onnxruntime-gpu', 'openvino'}
-        require({'numpy', 'onnx'} <= set(runtimes) <= allowed_runtime, 'runtime_mismatch')
+        engine_packages = {'onnxruntime': 'onnxruntime', 'onnxruntime-cuda': 'onnxruntime-gpu',
+                           'openvino': 'openvino'}
+        runtime_options = header['route']['runtime_engine_options']
+        require(type(runtime_options) is list and
+                all(type(engine) is str and engine in engine_packages
+                    for engine in runtime_options) and
+                set(options) <= set(runtime_options), 'runtime_mismatch')
+        # profiles.versions records distributions for the complete original
+        # engine list. Admission may filter that list later, so replay must
+        # bind the exact pre-filter set rather than the selected provider.
+        expected_runtimes = {'numpy', 'onnx'} | {
+            engine_packages[engine] for engine in runtime_options
+        }
+        require(set(runtimes) == expected_runtimes, 'runtime_mismatch')
         allowed = {'padding': {'context', 'bucket'}, 'memory': {'default', 'optimized'}}
         for key, choices in allowed.items():
             require(all(type(v) is str and v in choices for v in space[key]), 'invalid_workload_shape')
@@ -168,10 +187,124 @@ def validate_workload(header):
                 'invalid_workload_shape')
         require(len(space['model']) <= 2 and len(space['context']) <= 16,
                 'invalid_workload_shape')
-        engine_packages = {'onnxruntime': 'onnxruntime', 'onnxruntime-cuda': 'onnxruntime-gpu',
-                           'openvino': 'openvino'}
-        require(initial in ('onnxruntime', 'openvino') and
-                all(engine_packages.get(v) in runtimes for v in options), 'runtime_mismatch')
+        require(initial in ('onnxruntime', 'openvino'), 'runtime_mismatch')
+
+
+def validate_gguf_evidence(events):
+    """Reconcile successful GGUF arm identity claims across the whole search."""
+    by_variant = {}
+    digest_owners = {}
+    type_owners = {}
+    runtime_version = None
+    for event in events:
+        if event.get('kind') != 'after' or event.get('status') != 'ok':
+            continue
+        result = event.get('result')
+        config = event.get('config')
+        require(type(result) is dict and type(config) is dict, 'invalid_gguf_evidence')
+        details = result.get('details')
+        require(type(details) is dict and details.get('cpu_only') is True and
+                details.get('greedy') is True, 'invalid_gguf_evidence')
+        model_sha256 = details.get('model_sha256')
+        file_type = details.get('file_type')
+        version = details.get('runtime_version')
+        variant = config.get('variant')
+        require(type(variant) is str and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', variant) and
+                type(model_sha256) is str and re.fullmatch(r'[0-9a-f]{64}', model_sha256) and
+                type(file_type) is int and 0 <= file_type <= 100000 and
+                type(version) is str and re.fullmatch(r'[A-Za-z0-9.+_-]{1,64}', version),
+                'invalid_gguf_evidence')
+        if runtime_version is None:
+            runtime_version = version
+        require(runtime_version == version, 'runtime_mismatch')
+        identity = (model_sha256, file_type)
+        require(variant not in by_variant or by_variant[variant] == identity,
+                'variant_identity_mismatch')
+        require(model_sha256 not in digest_owners or digest_owners[model_sha256] == variant,
+                'variant_identity_reused')
+        require(file_type not in type_owners or type_owners[file_type] == variant,
+                'variant_identity_reused')
+        by_variant[variant] = identity
+        digest_owners[model_sha256] = variant
+        type_owners[file_type] = variant
+
+
+def validate_linear_evidence(events, workload):
+    """Reconcile successful generated and private linear arm measurements."""
+    if workload not in ('generated-classifier/1', profiles.LINEAR):
+        return
+    packed_sizes = {'i16': 4096 * 2, 'int8': 4096, 'int4': 4096 // 2}
+    expected = {'features': 1024, 'classes': 4, 'quantization_verified': True}
+    baseline = None
+    development = None
+    confirmations = {}
+    for event in events:
+        if event.get('kind') != 'after' or event.get('status') != 'ok':
+            continue
+        result, config = event.get('result'), event.get('config')
+        require(type(result) is dict and type(config) is dict,
+                'invalid_linear_evidence')
+        require({'engine', 'precision', 'context', 'memory', 'batch'} <= set(config) and
+                type(config['engine']) is str and config['engine'] in
+                ('dense', 'sparse', 'cuda-64', 'cuda-128', 'rocm-64', 'rocm-128') and
+                type(config['precision']) is str and config['precision'] in packed_sizes and
+                type(config['context']) is int and config['context'] in (16, 32, 64) and
+                type(config['memory']) is str and config['memory'] in ('stream', 'cached') and
+                type(config['batch']) is int and config['batch'] in (1, 32),
+                'invalid_linear_evidence')
+        effective = result.get('effective')
+        require(type(effective) is dict and set(effective) == set(config) and
+                all(type(effective[key]) is type(value) and effective[key] == value
+                    for key, value in config.items()), 'invalid_linear_evidence')
+        details = result.get('details')
+        require(type(details) is dict and
+                all(type(details.get(key)) is type(value) and details.get(key) == value
+                    for key, value in expected.items()) and
+                type(details.get('packed_bytes')) is int and
+                details['packed_bytes'] == packed_sizes[config['precision']] and
+                type(details.get('engine')) is str and details['engine'] == config['engine'] and
+                type(details.get('context')) is int and details['context'] == config['context'] and
+                type(details.get('memory')) is str and details['memory'] == config['memory'] and
+                type(details.get('batch')) is int and details['batch'] == config['batch'],
+                'invalid_linear_evidence')
+        total = result.get('total')
+        require(type(total) is int and total > 0 and
+                (workload != 'generated-classifier/1' or total == 256),
+                'invalid_linear_evidence')
+        if workload == profiles.LINEAR:
+            split = event.get('split')
+            identity = (result.get('case_digest'), total)
+            require(type(identity[0]) is str and
+                    re.fullmatch(r'[0-9a-f]{64}', identity[0]) is not None,
+                    'invalid_linear_evidence')
+            if split == 'baseline':
+                require(baseline is None or baseline == identity,
+                        'linear_baseline_mismatch')
+                baseline = identity
+            elif split == 'dev':
+                require(development is None or development == identity,
+                        'linear_development_drift')
+                development = identity
+            elif type(split) is str and re.fullmatch(r'confirm-[1-9][0-9]{0,5}', split):
+                require(split not in confirmations or confirmations[split] == identity,
+                        'linear_confirmation_mismatch')
+                confirmations[split] = identity
+            else:
+                require(False, 'invalid_linear_evidence')
+        entries, hits = details.get('cache_entries'), details.get('cache_hits')
+        require(type(entries) is int and entries >= 0 and
+                type(hits) is int and hits >= 0 and
+                ((entries == 0 and hits == 0) if config['memory'] == 'stream'
+                 else entries + hits == total), 'invalid_linear_evidence')
+    if workload == profiles.LINEAR and baseline is not None and development is not None:
+        require(baseline[0] != development[0], 'linear_baseline_reused')
+    if workload == profiles.LINEAR and development is not None:
+        require(all(identity[0] != development[0] for identity in confirmations.values()),
+                'linear_confirmation_reused')
+    if workload == profiles.LINEAR:
+        groups = list(confirmations.values())
+        require(len({identity[0] for identity in groups}) == len(groups),
+                'linear_confirmation_reused')
 
 
 def validate_campaign_header(header):
@@ -251,7 +384,7 @@ def replay(stream, expected_tip):
     require(canonical(report['plan']) == canonical(header['plan']) and
             search.verify_report(report, allow_legacy=True), 'replay_failed')
     if header['schema'] != PRIOR[0]:
-        admission.validate_route(header, probes, events)
+        admission.validate_route(header, probes, events, legacy=header['schema'] in PRIOR)
         if header['schema'] == SCHEMA:
             try:
                 hardware.validate_inventory(header['hardware'])
@@ -263,6 +396,9 @@ def replay(stream, expected_tip):
         require(not probes, 'unexpected_probes')
     if header['schema'] == SCHEMA:
         validate_workload(header)
+        validate_linear_evidence(events, header['workload'])
+        if header['workload'] == 'device-lab/gguf/1':
+            validate_gguf_evidence(events)
         require(header['plan'].get('strategy') == 'coverage', 'strategy_mismatch')
         try:
             host_trials.verify(header, events, receipts)
@@ -291,14 +427,22 @@ def replay(stream, expected_tip):
                   deployed=False))
         return 3
     result = summary(report)
+    # Search samples its final clock after choosing a stop reason. A campaign
+    # can therefore replay a good stop even though its final tick reached the
+    # deadline. Compare integer nanoseconds so equality is treated as expiry.
+    expired = (header['schema'] == SCHEMA and report['stop'] in GOOD_STOPS and
+               report['elapsed_ns'] >= header['plan']['seconds'] * 1_000_000_000)
     if not matches:
         result['recommendation'] = None
+    if expired:
+        result['recommendation'] = None
     selected = admission.engine(result['recommendation']) if result['recommendation'] else None
-    emit(dict(status='replayed' if matches else 'installation_hold', tip=chain.tip,
+    emit(dict(status='deadline_hold' if expired else
+              ('replayed' if matches else 'installation_hold'), tip=chain.tip,
               schema=header['schema'], workload=header['workload'], matches_install=matches,
               selected_backend=selected, selection=header.get('route', {}).get('selection'),
               host=header.get('host'), verified_transactions=len(receipts), **result))
-    return 0 if matches and report['stop'] in GOOD_STOPS else 3
+    return 0 if matches and report['stop'] in GOOD_STOPS and not expired else 3
 
 
 def campaign(args):
@@ -378,6 +522,10 @@ def execute(args, profile, mode, plan, missing, build, state, masks, inventory, 
         plan['base'], plan['space'], mode, args.device_index,
         run=None if args.action == 'plan' else system.run_worker, emit=evidence.send,
         deadline=start + plan['seconds'] * 1_000_000_000, build=build, state=state)
+    route['runtime_engine_options'] = (list(profile['space']['engine'])
+                                       if profile is not None and
+                                       profiles.name(profile) == 'device-lab/onnx-classifier/1'
+                                       else list(route['engine_options'] or []))
     search.validate_plan(**plan)
     header = dict(schema=SCHEMA, build=build, workload=profiles.name(profile), host=host,
                   manifest_sha256=args.manifest_sha256, binding=digest(profile),

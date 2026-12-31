@@ -8,6 +8,10 @@ import hashlib
 import json
 import math
 import numbers
+from decimal import Decimal
+from fractions import Fraction
+from collections.abc import Mapping, Set
+from itertools import islice
 import os
 import stat
 import re
@@ -30,6 +34,24 @@ def _hash(value):
 
 def _integer(value, low, high):
     return type(value) is int and low <= value <= high
+
+
+def _single_ort_output(result):
+    """Accept only ORT's ordered one-output result list."""
+    _need(type(result) is list and len(result) == 1, 'invalid_output')
+    return result[0]
+
+
+def _single_openvino_output(result, port):
+    """Accept one mapping-style OpenVINO result for the declared output port."""
+    try:
+        keys = list(result.keys())
+        _need(len(keys) == 1 and any(key == port for key in keys), 'invalid_output')
+        return result[port]
+    except EngineError:
+        raise
+    except Exception:
+        raise EngineError('invalid_output') from None
 
 
 def plan(manifest):
@@ -104,11 +126,32 @@ def _artifact(spec):
 
 
 def _profile_interval(event):
+    # ORT emits Chrome trace events. Only complete duration events establish
+    # interval evidence; older synthetic fixtures omitted `ph`, so keep that
+    # representation compatible while refusing every explicit non-duration or
+    # malformed phase for events considered here.
+    if 'ph' in event:
+        _need(type(event['ph']) is str and event['ph'] == 'X', 'dispatch_unverified')
     start, duration = event.get('ts'), event.get('dur')
-    _need(type(start) in (int, float) and type(duration) in (int, float) and
-          math.isfinite(start) and math.isfinite(duration) and duration >= 0 and
-          math.isfinite(start + duration), 'dispatch_unverified')
+    start = _profile_number(start)
+    duration = _profile_number(duration)
+    _need(duration >= 0, 'dispatch_unverified')
     return start, start + duration
+
+
+def _profile_number(value):
+    """Convert a bounded JSON number to an exact value for interval checks."""
+    if type(value) is int:
+        # The decoder also caps integer token length; keep this guard for direct callers.
+        _need(value.bit_length() <= 3402, 'dispatch_unverified')
+        return Fraction(value)
+    _need(type(value) is Decimal and value.is_finite(), 'dispatch_unverified')
+    _, digits, exponent = value.as_tuple()
+    # Decimal exponentiation and rational comparison must stay small and predictable.
+    _need(len(digits) <= 1024 and type(exponent) is int and abs(exponent) <= 1024,
+          'dispatch_unverified')
+    numerator, denominator = value.as_integer_ratio()
+    return Fraction(numerator, denominator)
 
 
 def _profile_json(raw):
@@ -120,9 +163,18 @@ def _profile_json(raw):
             result[key] = value
         return result
 
-    def finite_float(value):
-        number = float(value)
-        _need(math.isfinite(number), 'dispatch_unverified')
+    def bounded_int(value):
+        _need(len(value.lstrip('-')) <= 1024, 'dispatch_unverified')
+        return int(value)
+
+    def bounded_decimal(value):
+        _need(len(value) <= 2048, 'dispatch_unverified')
+        try:
+            number = Decimal(value)
+        except Exception:
+            raise EngineError('dispatch_unverified') from None
+        _need(number.is_finite(), 'dispatch_unverified')
+        _profile_number(number)
         return number
 
     def reject_constant(_value):
@@ -131,7 +183,8 @@ def _profile_json(raw):
     try:
         text = raw.decode('utf-8')
         return json.loads(text, object_pairs_hook=object_without_duplicates,
-                          parse_float=finite_float, parse_constant=reject_constant)
+                          parse_int=bounded_int, parse_float=bounded_decimal,
+                          parse_constant=reject_constant)
     except EngineError:
         raise
     except Exception:
@@ -140,25 +193,36 @@ def _profile_json(raw):
 
 class _CudaPredictor:
     """Collect private ORT node execution evidence and dispose of it on every path."""
-    def __init__(self, session, inputs, np, scratch):
-        self.session, self.inputs, self.np, self.scratch = session, inputs, np, scratch
+    def __init__(self, session, input_names, np, scratch, memory='default', profile_prefix=None):
+        self.session, self.input_names, self.np, self.scratch = session, input_names, np, scratch
+        self.memory_optimized = memory == 'optimized'
+        self.profile_prefix = profile_prefix
         self.runs = 0
 
     def _check(self):
         _need(self.session.get_providers() == ['CUDAExecutionProvider', 'CPUExecutionProvider'], 'provider_drift')
         options = self.session.get_provider_options()
         _need(options.get('CUDAExecutionProvider', {}).get('device_id') == '0', 'provider_drift')
+        actual = self.session.get_session_options()
+        _need(type(actual.enable_mem_pattern) is bool and actual.enable_mem_pattern is self.memory_optimized and
+              type(actual.enable_cpu_mem_arena) is bool and actual.enable_cpu_mem_arena is self.memory_optimized and
+              type(actual.intra_op_num_threads) is int and actual.intra_op_num_threads == 1 and
+              type(actual.inter_op_num_threads) is int and actual.inter_op_num_threads == 1 and
+              type(actual.enable_profiling) is bool and actual.enable_profiling is True and
+              actual.profile_file_prefix == self.profile_prefix and
+              actual.get_session_config_entry('session.disable_cpu_ep_fallback') == '1', 'profile_mismatch')
 
     def __call__(self, ids, mask):
         feed = {'input_ids': self.np.asarray([ids], dtype=self.np.int64),
                 'attention_mask': self.np.asarray([mask], dtype=self.np.int64)}
-        if len(self.inputs) == 3:
+        if 'token_type_ids' in self.input_names:
             feed['token_type_ids'] = self.np.zeros((1, len(ids)), dtype=self.np.int64)
         self._check()
         result = self.session.run(None, feed)
         self._check()
+        output = _single_ort_output(result)
         self.runs += 1
-        return result[0]
+        return output
 
     def finish(self, verify=True):
         try:
@@ -231,10 +295,12 @@ def _open(engine, raw, memory):
             options.intra_op_num_threads = 1
             options.inter_op_num_threads = 1
             scratch = None
+            profile_prefix = None
             if cuda:
                 scratch = tempfile.TemporaryDirectory(prefix='ort-profile-')
                 options.enable_profiling = True
-                options.profile_file_prefix = os.path.join(scratch.name, 'profile')
+                profile_prefix = os.path.join(scratch.name, 'profile')
+                options.profile_file_prefix = profile_prefix
                 options.add_session_config_entry('session.disable_cpu_ep_fallback', '1')
             try:
                 session = ort.InferenceSession(raw, sess_options=options,
@@ -249,58 +315,80 @@ def _open(engine, raw, memory):
                 if scratch is not None:
                     scratch.cleanup()
                 raise
-            actual = session.get_session_options()
-            _need(type(actual.enable_mem_pattern) is bool and
-                  actual.enable_mem_pattern is (memory == 'optimized') and
-                  type(actual.enable_cpu_mem_arena) is bool and
-                  actual.enable_cpu_mem_arena is (memory == 'optimized') and
-                  type(actual.intra_op_num_threads) is int and actual.intra_op_num_threads == 1 and
-                  type(actual.inter_op_num_threads) is int and actual.inter_op_num_threads == 1,
-                  'profile_mismatch')
-            if cuda:
-                try:
+            def check_ort_state():
+                expected_providers = (['CUDAExecutionProvider', 'CPUExecutionProvider'] if cuda
+                                      else ['CPUExecutionProvider'])
+                _need(session.get_providers() == expected_providers, 'provider_drift')
+                if cuda:
+                    _need(session.get_provider_options().get('CUDAExecutionProvider', {}).get('device_id') == '0',
+                          'provider_drift')
+                actual = session.get_session_options()
+                _need(type(actual.enable_mem_pattern) is bool and
+                      actual.enable_mem_pattern is (memory == 'optimized') and
+                      type(actual.enable_cpu_mem_arena) is bool and
+                      actual.enable_cpu_mem_arena is (memory == 'optimized') and
+                      type(actual.intra_op_num_threads) is int and actual.intra_op_num_threads == 1 and
+                      type(actual.inter_op_num_threads) is int and actual.inter_op_num_threads == 1,
+                      'profile_mismatch')
+                if cuda:
                     _need(type(actual.enable_profiling) is bool and actual.enable_profiling is True and
-                          actual.profile_file_prefix == options.profile_file_prefix and
-                          actual.get_session_config_entry('session.disable_cpu_ep_fallback') == '1', 'profile_mismatch')
-                except Exception:
-                    scratch.cleanup()
-                    raise
-            inputs = session.get_inputs()
-            _need({i.name for i in inputs} in ({'input_ids', 'attention_mask'}, {'input_ids', 'attention_mask', 'token_type_ids'}) and all(i.type == 'tensor(int64)' and len(i.shape) == 2 for i in inputs), 'unsupported_model')
+                          actual.profile_file_prefix == profile_prefix and
+                          actual.get_session_config_entry('session.disable_cpu_ep_fallback') == '1',
+                          'profile_mismatch')
+
+            check_ort_state()
+            # Consume a bounded prefix once. Some runtime adapters expose one-shot
+            # collections, and retaining the runtime collection leaves feed shape
+            # decisions vulnerable to later mutation.
+            ports = tuple(islice(iter(session.get_inputs()), 4))
+            input_names = tuple(i.name for i in ports)
+            _need(len(input_names) in (2, 3) and all(type(name) is str for name in input_names) and
+                  len(set(input_names)) == len(input_names) and
+                  set(input_names) in ({'input_ids', 'attention_mask'},
+                                       {'input_ids', 'attention_mask', 'token_type_ids'}) and
+                  all(i.type == 'tensor(int64)' and len(i.shape) == 2 for i in ports),
+                  'unsupported_model')
             _need(len(session.get_outputs()) == 1, 'unsupported_model')
             if cuda:
-                return _CudaPredictor(session, inputs, np, scratch)
+                return _CudaPredictor(session, input_names, np, scratch, memory, profile_prefix)
             def predict(ids, mask):
                 feed = {'input_ids': np.asarray([ids], dtype=np.int64), 'attention_mask': np.asarray([mask], dtype=np.int64)}
-                if len(inputs) == 3:
+                if 'token_type_ids' in input_names:
                     feed['token_type_ids'] = np.zeros((1, len(ids)), dtype=np.int64)
-                _need(session.get_providers() == ['CPUExecutionProvider'], 'provider_drift')
+                check_ort_state()
                 result = session.run(None, feed)
-                _need(session.get_providers() == ['CPUExecutionProvider'], 'provider_drift')
-                return result[0]
+                check_ort_state()
+                return _single_ort_output(result)
             return predict
         _need(memory == 'default', 'unsupported_profile')
         import openvino as ov
         core = ov.Core()
         model = core.read_model(model=raw)
         compiled = core.compile_model(model, 'CPU', {'INFERENCE_NUM_THREADS': '1'})
-        devices = compiled.get_property('EXECUTION_DEVICES')
-        _need(list(devices) == ['CPU'], 'provider_drift')
-        threads = compiled.get_property('INFERENCE_NUM_THREADS')
-        _need((type(threads) is int and threads == 1) or
-              (type(threads) is str and threads == '1'), 'profile_mismatch')
+        def check_openvino_state():
+            _need(list(compiled.get_property('EXECUTION_DEVICES')) == ['CPU'], 'provider_drift')
+            threads = compiled.get_property('INFERENCE_NUM_THREADS')
+            _need((type(threads) is int and threads == 1) or
+                  (type(threads) is str and threads == '1'), 'profile_mismatch')
+        check_openvino_state()
         inputs = list(compiled.inputs)
-        names = {p.get_any_name() for p in inputs}
-        _need(names in ({'input_ids', 'attention_mask'}, {'input_ids', 'attention_mask', 'token_type_ids'}) and all(str(p.element_type) in ('<Type: \'int64_t\'>', 'i64') and len(p.partial_shape) == 2 for p in inputs), 'unsupported_model')
+        input_names = [p.get_any_name() for p in inputs]
+        _need(len(input_names) in (2, 3) and all(type(name) is str for name in input_names) and
+              len(set(input_names)) == len(input_names) and
+              set(input_names) in ({'input_ids', 'attention_mask'},
+                                   {'input_ids', 'attention_mask', 'token_type_ids'}) and
+              all(str(p.element_type) in ('<Type: \'int64_t\'>', 'i64') and
+                  len(p.partial_shape) == 2 for p in inputs),
+              'unsupported_model')
         _need(len(compiled.outputs) == 1, 'unsupported_model')
         def predict(ids, mask):
             feed = {'input_ids': np.asarray([ids], dtype=np.int64), 'attention_mask': np.asarray([mask], dtype=np.int64)}
             if len(inputs) == 3:
                 feed['token_type_ids'] = np.zeros((1, len(ids)), dtype=np.int64)
-            _need(list(compiled.get_property('EXECUTION_DEVICES')) == ['CPU'], 'provider_drift')
+            check_openvino_state()
             result = compiled(feed)
-            _need(list(compiled.get_property('EXECUTION_DEVICES')) == ['CPU'], 'provider_drift')
-            return result[compiled.output(0)]
+            check_openvino_state()
+            return _single_openvino_output(result, compiled.output(0))
         return predict
     except EngineError:
         if scratch is not None:
@@ -330,6 +418,7 @@ def measure(manifest, config, split, seed):
     raw = _artifact(manifest['models'][config['model']])
     predict = _open(config['engine'], raw, config['memory'])
     correct = 0
+    class_count = None
     dispatch = None
     finished = False
     try:
@@ -338,15 +427,30 @@ def measure(manifest, config, split, seed):
             padded = ids + [manifest['pad_id']] * (length - len(ids))
             logits = predict(padded, [1] * len(ids) + [0] * (length - len(ids)))
             shape = logits.shape
-            _need(len(shape) == 2 and shape[0] == 1 and type(shape[1]) is int and
+            _need(len(shape) == 2 and type(shape[0]) is int and shape[0] == 1 and type(shape[1]) is int and
                   2 <= shape[1] <= 65536, 'invalid_output')
+            if class_count is None:
+                class_count = shape[1]
+            _need(shape[1] == class_count and type(row['expected']) is int and
+                  0 <= row['expected'] < class_count, 'invalid_output')
             values = logits[0]
-            _need(len(values) == shape[1] and
-                  all(isinstance(x, numbers.Real) and not isinstance(x, (bool, complex))
-                      for x in values), 'invalid_output')
+            _need(not isinstance(values, (Mapping, Set, bytes, bytearray, str)), 'invalid_output')
             try:
-                scores = [float(x) for x in values]
-            except (OverflowError, TypeError, ValueError):
+                iterator = iter(values)
+                scores = []
+                for _ in range(shape[1]):
+                    value = next(iterator)
+                    _need(isinstance(value, numbers.Real) and not isinstance(value, (bool, complex)), 'invalid_output')
+                    scores.append(float(value))
+                try:
+                    next(iterator)
+                except StopIteration:
+                    pass
+                else:
+                    raise EngineError('invalid_output')
+            except EngineError:
+                raise
+            except Exception:
                 raise EngineError('invalid_output') from None
             _need(all(math.isfinite(x) for x in scores), 'invalid_output')
             highest = max(scores)

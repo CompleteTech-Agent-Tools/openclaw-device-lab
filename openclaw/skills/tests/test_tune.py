@@ -1,11 +1,14 @@
 """Run the installed OpenClaw skill from a clean, unrelated directory."""
 import json
+import io
 import importlib.util
+import io
 from hashlib import sha256
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+from io import BytesIO
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -29,6 +32,27 @@ class InstalledTuning(unittest.TestCase):
                                 env={'HOME': str(self.root), 'PATH': '/usr/bin:/bin'})
         self.assertEqual(result.returncode, code, result.stderr or result.stdout[-1200:])
         return result.stdout
+
+    @staticmethod
+    def rechained(records):
+        tip = '0' * 64
+        output = []
+        for seq, row in enumerate(records):
+            body = dict(seq=seq, prior=tip, kind=row['kind'], data=row['data'])
+            canonical = json.dumps(body, sort_keys=True, separators=(',', ':'),
+                                   ensure_ascii=False).encode()
+            tip = sha256(canonical).hexdigest()
+            output.append(json.dumps({**body, 'sha256': tip}, sort_keys=True,
+                                     separators=(',', ':'), ensure_ascii=False).encode() + b'\n')
+        return b''.join(output), tip
+
+    def synthetic_deadline_log(self, raw, elapsed_ns):
+        records = list(map(json.loads, raw.splitlines()))
+        header, report = records[0]['data'], records[-1]['data']
+        header['plan']['seconds'] = report['plan']['seconds'] = 1
+        report['elapsed_ns'] = elapsed_ns
+        report['clock_trace'][-1] = report['clock_trace'][0] + elapsed_ns
+        return self.rechained(records)
 
     def test_plan_and_baseline_are_separate(self):
         plan = json.loads(self.invoke('plan', '--axes', 'engine'))
@@ -65,6 +89,203 @@ class InstalledTuning(unittest.TestCase):
         partial = json.loads(self.invoke('verify', data=b''.join(lines[:2]), code=3))
         self.assertEqual(partial['status'], 'incomplete_hold')
         self.assertIsNone(partial['recommendation'])
+
+    def test_current_baseline_replay_enforces_exact_campaign_deadline(self):
+        raw = self.invoke('baseline')
+        for elapsed_ns, expired in ((999_999_999, False),
+                                    (1_000_000_000, True),
+                                    (1_000_000_001, True)):
+            with self.subTest(elapsed_ns=elapsed_ns):
+                evidence, tip = self.synthetic_deadline_log(raw, elapsed_ns)
+                replay = json.loads(self.invoke('verify', '--tip', tip, data=evidence,
+                                                code=3 if expired else 0))
+                if expired:
+                    self.assertNotEqual(replay['status'], 'replayed')
+                    self.assertIsNone(replay['selected_backend'])
+                    self.assertIsNone(replay['recommendation'])
+                else:
+                    self.assertEqual(replay['status'], 'replayed')
+                    self.assertIsNotNone(replay['recommendation'])
+
+    def test_current_promoted_replay_withholds_expired_incumbent(self):
+        spec = importlib.util.spec_from_file_location('installed_tune_deadline_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+
+        def runner(config, split, seed, _timeout):
+            return {'elapsed_ns': 10 if config['engine'] == 'sparse' else 1000,
+                    'correct': 4, 'total': 4, 'peak_bytes': 1024,
+                    'effective': dict(config),
+                    'case_digest': sha256(f'{split}:{seed}'.encode()).hexdigest(),
+                    'restored': True, 'details': {}}
+
+        tick = iter(range(100, 10000, 100))
+        report = tune.search.search(
+            {'engine': 'dense'}, {'engine': ['dense', 'sparse']}, runner,
+            max_trials=1, seconds=1, plateau=1, min_gain_pct=5,
+            max_peak_bytes=4096, strategy='coverage', clock=lambda: next(tick))
+        self.assertEqual(report['stop'], 'trial_limit')
+        self.assertEqual(report['incumbent'], {'engine': 'sparse'})
+        report['elapsed_ns'] = 1_000_000_000
+        report['clock_trace'][-1] = report['clock_trace'][0] + report['elapsed_ns']
+
+        header = {'schema': tune.SCHEMA, 'plan': report['plan'],
+                  'hardware': {}, 'capability_sha256': 'a' * 64,
+                  'build': 'b' * 64, 'workload': 'generated-classifier/1',
+                  'route': {'selection': 'cpu'}, 'host': {'state': 'off'}}
+        outcome = {key: value for key, value in report.items() if key != 'events'}
+        rows = [{'kind': 'plan', 'data': header}]
+        rows.extend({'kind': 'event', 'data': event} for event in report['events'])
+        rows.append({'kind': 'outcome', 'data': outcome})
+        evidence, tip = self.rechained(rows)
+        output = BytesIO()
+        with (patch.object(tune, 'validate_campaign_header'),
+              patch.object(tune.admission, 'validate_route'),
+              patch.object(tune.hardware, 'validate_inventory'),
+              patch.object(tune.hardware, 'identity', return_value=header['capability_sha256']),
+              patch.object(tune, 'validate_workload'),
+              patch.object(tune, 'validate_linear_evidence'),
+              patch.object(tune.host_trials, 'verify'),
+              patch.object(tune, 'build_digest', return_value=header['build']),
+              patch.object(tune.admission, 'engine', return_value='cpu'),
+              patch.object(tune.sys, 'stdout', type('Stdout', (), {'buffer': output})())):
+            self.assertEqual(tune.replay(BytesIO(evidence), tip), 3)
+        replay = json.loads(output.getvalue())
+        self.assertEqual(replay['status'], 'deadline_hold')
+        self.assertIsNone(replay['selected_backend'])
+        self.assertIsNone(replay['recommendation'])
+    def test_evidence_write_completes_canonical_line_before_success(self):
+        spec = importlib.util.spec_from_file_location('installed_tune_write_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+
+        class SplitStream:
+            def __init__(self, counts):
+                self.counts = iter(counts)
+                self.data = bytearray()
+                self.flushes = 0
+
+            def write(self, data):
+                count = min(next(self.counts), len(data))
+                self.data.extend(data[:count])
+                return count
+
+            def flush(self):
+                self.flushes += 1
+
+        evidence = tune.Evidence()
+        stream = SplitStream([3, 2, 1000])
+        with patch.object(tune.sys, 'stdout', type('Stdout', (), {'buffer': stream})()):
+            evidence.send('plan', {'schema': tune.SCHEMA, 'padding': 'x' * 40})
+        expected = tune.canonical({
+            'seq': 0, 'prior': '0' * 64, 'kind': 'plan',
+            'data': {'schema': tune.SCHEMA, 'padding': 'x' * 40},
+            'sha256': evidence.tip,
+        }) + b'\n'
+        self.assertEqual(bytes(stream.data), expected)
+        self.assertEqual(stream.flushes, 1)
+        replayed = []
+        with patch.object(tune, 'emit', replayed.append):
+            self.assertEqual(tune.replay(io.BytesIO(expected), evidence.tip), 3)
+        self.assertEqual(replayed[0]['tip'], evidence.tip)
+
+    def test_evidence_write_failures_are_sanitized_and_stop_output(self):
+        spec = importlib.util.spec_from_file_location('installed_tune_write_failure_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+
+        class BoundedStream:
+            def __init__(self, mode):
+                self.mode = mode
+                self.data = bytearray()
+                self.calls = 0
+
+            def write(self, data):
+                self.calls += 1
+                if self.mode == 'raise':
+                    raise OSError('private stream detail')
+                if self.mode == 'stall':
+                    if self.calls == 1:
+                        self.data.extend(data[:2])
+                        return 2
+                    return 0
+                if self.mode == 'invalid':
+                    return len(data) + 1
+                self.data.extend(data)
+                return len(data)
+
+            def flush(self):
+                if self.mode == 'flush':
+                    raise OSError('private flush detail')
+
+        for mode in ('stall', 'invalid', 'raise', 'flush'):
+            with self.subTest(mode=mode):
+                stream = BoundedStream(mode)
+                visible = []
+                with patch.object(tune.sys, 'stdout', type('Stdout', (), {'buffer': stream})()), \
+                        patch('builtins.print', side_effect=lambda *a, **k: visible.append((a, k))):
+                    with self.assertRaises((OSError, ValueError, TypeError)):
+                        tune.emit({'ok': True})
+                self.assertFalse(visible)
+                if mode == 'stall':
+                    self.assertEqual(bytes(stream.data), tune.canonical({'ok': True})[:2])
+
+    def test_interrupted_evidence_stops_campaign_before_dispatch_or_outcome(self):
+        spec = importlib.util.spec_from_file_location('installed_tune_campaign_write_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+
+        class FailingStream:
+            def __init__(self):
+                self.data = bytearray()
+                self.calls = 0
+
+            def write(self, data):
+                self.calls += 1
+                if self.calls == 1:
+                    self.data.extend(data[:4])
+                    return 4
+                raise OSError('private stream detail')
+
+            def flush(self):
+                raise AssertionError('incomplete line must not flush')
+
+        stream = FailingStream()
+        dispatches = []
+
+        def interrupted_execute(*args):
+            evidence = args[10]
+            evidence.send('plan', {'synthetic': True})
+            dispatches.append('worker')
+            return {'stop': 'trial_limit', 'events': []}
+
+        class Stdout:
+            buffer = stream
+
+        with patch.object(tune.sys, 'argv', ['tune.py', 'run']), \
+                patch.object(tune.sys, 'stdout', Stdout()), \
+                patch.object(tune.sys, 'stdin', type('Stdin', (), {'buffer': io.BytesIO()})()), \
+                patch.object(tune.os, 'geteuid', return_value=1000), \
+                patch.object(tune.profiles, 'read', return_value=None), \
+                patch.object(tune.profiles, 'plan', return_value=({'engine': 'dense'}, {'engine': ['dense']})), \
+                patch.object(tune.system, 'control_space', return_value=({}, {})), \
+                patch.object(tune.system, 'parent_state', return_value={}), \
+                patch.object(tune.system, 'visibility_digest', return_value='masks'), \
+                patch.object(tune.hardware, 'probe', return_value={}), \
+                patch.object(tune.hardware, 'identity', return_value='capability'), \
+                patch.object(tune.host_trials, 'requested', return_value=[]), \
+                patch.object(tune.search, 'validate_plan'), \
+                patch.object(tune.admission, 'prepare', return_value=None), \
+                patch.object(tune, 'build_digest', return_value='build'), \
+                patch.object(tune, 'execute', side_effect=interrupted_execute), \
+                patch('builtins.print') as printed:
+            result = tune.main()
+
+        self.assertEqual(result, 2)
+        self.assertEqual(dispatches, [])
+        self.assertEqual(bytes(stream.data), b'{"da')
+        self.assertEqual(printed.call_count, 1)
+        self.assertEqual(printed.call_args.kwargs.get('file'), __import__('sys').stderr)
 
     def test_replay_rejects_rechained_contradictions(self):
         raw = self.invoke('baseline')
@@ -105,7 +326,7 @@ class InstalledTuning(unittest.TestCase):
         # may only be replayed for history. Unknown policies fail closed.
         def without_policy(lines):
             for line in (lines[0], lines[-1]):
-                self.assertEqual(line['data']['plan'].pop('cohort_policy'), 'run/1')
+                self.assertEqual(line['data']['plan'].pop('cohort_policy'), 'run/2')
         evidence, tip = rechained(without_policy)
         archived = json.loads(self.invoke('verify', '--tip', tip, data=evidence, code=3))
         self.assertEqual(archived['status'], 'installation_hold')
@@ -117,6 +338,26 @@ class InstalledTuning(unittest.TestCase):
         evidence, tip = rechained(unknown_policy)
         self.invoke('verify', '--tip', tip, data=evidence, code=2)
         self.invoke('verify', data=raw)
+
+    def test_tuning3_replay_accepts_five_key_route_as_historical(self):
+        records = list(map(json.loads, self.invoke('baseline').splitlines()))
+        header = records[0]['data']
+        header['schema'] = 'device-lab/tuning/3'
+        header['route'].pop('runtime_engine_options')
+        tip = '0' * 64
+        output = []
+        for line in records:
+            body = {key: line[key] for key in ('seq', 'prior', 'kind', 'data')}
+            body['prior'] = tip
+            canonical = lambda value: json.dumps(value, sort_keys=True, separators=(',', ':'),
+                                                  ensure_ascii=False).encode()
+            tip = sha256(canonical(body)).hexdigest()
+            output.append(canonical({**body, 'sha256': tip}) + b'\n')
+
+        replay = json.loads(self.invoke('verify', '--tip', tip, data=b''.join(output), code=3))
+        self.assertEqual(replay['status'], 'historical_hold')
+        self.assertEqual(replay['schema'], 'device-lab/tuning/3')
+        self.assertIsNone(replay['recommendation'])
 
     def test_campaign_header_metadata_is_checked_offline(self):
         raw = self.invoke('baseline')
@@ -210,7 +451,8 @@ except Exception as exc:
                 'plan': {'base': base, 'space': space},
                 'route': {'selection': selection, 'probes': {}, 'device_index': None,
                           'initial_engine': 'onnxruntime',
-                          'engine_options': ['onnxruntime']},
+                          'engine_options': ['onnxruntime'],
+                          'runtime_engine_options': ['onnxruntime']},
                 'manifest_sha256': 'a' * 64, 'binding': 'b' * 64,
                 'runtimes': {'numpy': None, 'onnx': None, 'onnxruntime': None},
                 'missing_confirmations': [],
@@ -232,6 +474,400 @@ except Exception as exc:
         # applies to the complete searched axis, not just observed candidates.
         validate(header(['alpha', 'beta', 'gamma'], [8]), False)
         validate(header(['alpha'], list(range(1, 18))), False)
+
+    def test_onnx_runtime_commitment_matches_profile_writer(self):
+        # Replay checks the exact distributions the writer records from the
+        # original route options, even when backend admission filters options.
+        spec = importlib.util.spec_from_file_location('installed_tune_onnx_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+
+        def header(options, selected, runtimes, runtime_options=None):
+            if runtime_options is None:
+                runtime_options = options
+            space = {
+                'engine': selected, 'model': ['alpha'], 'context': [8],
+                'padding': ['context'], 'memory': ['default'],
+                'affinity': [None], 'scheduler': ['other'],
+                'nice_delta': [0], 'address_mib': [0],
+            }
+            base = {key: values[0] for key, values in space.items()}
+            return {
+                'workload': 'device-lab/onnx-classifier/1',
+                'plan': {'base': base, 'space': space},
+                'route': {'selection': {}, 'probes': {}, 'device_index': None,
+                          'initial_engine': options[0], 'engine_options': options,
+                          'runtime_engine_options': runtime_options},
+                'manifest_sha256': 'a' * 64, 'binding': 'b' * 64,
+                'runtimes': runtimes,
+                'missing_confirmations': [],
+            }
+
+        def writer_runtimes(options):
+            profile = {
+                'schema': 'device-lab/onnx-classifier/1',
+                'space': {'engine': options},
+            }
+
+            def mocked_version(package):
+                # Exercise the writer's recorded null for an unavailable
+                # distribution without importing or probing any runtime.
+                if package == 'onnx':
+                    raise tune.profiles.PackageNotFoundError(package)
+                return '1.2.3'
+
+            with patch.object(tune.profiles, 'version', side_effect=mocked_version):
+                return tune.profiles.versions(profile)
+
+        def accepts(value, accepted):
+            if accepted:
+                tune.validate_workload(value)
+            else:
+                with self.assertRaises(tune.Invalid):
+                    tune.validate_workload(value)
+
+        cases = [
+            (['onnxruntime'], ['onnxruntime']),
+            (['openvino'], ['openvino']),
+            (['onnxruntime', 'onnxruntime-cuda', 'openvino'],
+             ['onnxruntime', 'onnxruntime-cuda', 'openvino']),
+            # The route preserves the original list; backend filtering left
+            # only the CUDA engine in the searched axis.
+            (['onnxruntime', 'onnxruntime-cuda', 'openvino'], ['onnxruntime-cuda']),
+        ]
+        for options, selected in cases:
+            with self.subTest(options=options, selected=selected):
+                expected = writer_runtimes(options)
+                value = header(options, selected, expected)
+                self.assertIsNone(expected['onnx'])
+                accepts(value, True)
+
+        # --axes model narrows the searched route to the baseline engine,
+        # while profiles.versions still records every manifest engine.
+        full_options = ['onnxruntime', 'onnxruntime-cuda', 'openvino']
+        narrowed = ['onnxruntime']
+        full_runtimes = writer_runtimes(full_options)
+        accepts(header(narrowed, narrowed, full_runtimes,
+                       runtime_options=full_options), True)
+
+        options = ['onnxruntime', 'onnxruntime-cuda', 'openvino']
+        selected = ['onnxruntime-cuda']
+        expected = writer_runtimes(options)
+        invalid = []
+        cpu_options = ['onnxruntime']
+        cpu_expected = writer_runtimes(cpu_options)
+        extra = dict(cpu_expected)
+        extra['openvino'] = '1.2.3'
+        invalid.append((cpu_options, ['onnxruntime'], extra))
+        missing = dict(expected)
+        missing.pop('numpy')
+        invalid.append((options, selected, missing))
+        swapped = dict(expected)
+        swapped['onnxruntime'] = swapped.pop('onnxruntime-gpu')
+        invalid.append((options, selected, swapped))
+        # A replay header cannot omit packages for engines that were recorded
+        # in the original route merely because only one engine was selected.
+        selected_only = writer_runtimes(selected)
+        invalid.append((options, selected, selected_only))
+        for bad_options, bad_selected, runtimes in invalid:
+            with self.subTest(runtimes=runtimes):
+                accepts(header(bad_options, bad_selected, runtimes), False)
+
+    def test_gguf_replay_binds_successful_arm_artifacts(self):
+        # Validate the replay projection directly: it uses only recorded arm
+        # evidence and never reads a model or imports the inference runtime.
+        spec = importlib.util.spec_from_file_location('installed_tune_gguf_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+
+        def arm(variant, context, digest, file_type, split='dev', status='ok', **details):
+            evidence = {'cpu_only': True, 'greedy': True, 'runtime_version': '0.4.2',
+                        'model_sha256': digest, 'file_type': file_type}
+            evidence.update(details)
+            return {'kind': 'after', 'status': status, 'split': split,
+                    'config': {'variant': variant, 'n_ctx': context},
+                    'result': {'details': evidence}}
+
+        a = 'a' * 64
+        b = 'b' * 64
+        c = 'c' * 64
+        # A variant may appear at multiple contexts. A second observed variant
+        # must have its own stable digest and type. Unvisited variants add no
+        # evidence and are therefore not required here.
+        valid = [arm('alpha', 128, a, 2, 'baseline'),
+                 arm('alpha', 256, a, 2, 'dev'),
+                 arm('beta', 128, b, 3, 'dev'),
+                 arm('beta', 256, b, 3, 'confirm-1')]
+        tune.validate_gguf_evidence(valid)
+
+        contradictions = [
+            # Each phase is independently checked, including baseline and
+            # confirmation rather than only development samples.
+            [arm('alpha', 128, a, 2, 'baseline'), arm('alpha', 256, c, 2, 'dev')],
+            [arm('alpha', 128, a, 2, 'baseline'), arm('alpha', 256, a, 2, 'dev'),
+             arm('alpha', 256, c, 2, 'confirm-1')],
+            [arm('alpha', 128, a, 2, 'baseline'), arm('alpha', 256, a, 2, 'dev'),
+             arm('beta', 128, b, 3, 'dev'), arm('beta', 256, b, 4, 'confirm-1')],
+            [arm('alpha', 128, a, 2), arm('beta', 128, a, 3)],
+            [arm('alpha', 128, a, 2), arm('beta', 128, b, 2)],
+            [arm('alpha', 128, 'A' * 64, 2, 'baseline')],
+            [arm('alpha', 128, a, True)],
+            [arm('alpha', 128, a, 2, 'baseline', cpu_only=1)],
+            [arm('alpha', 128, a, 2, 'dev', greedy=False)],
+            [arm('alpha', 128, a, 2, 'baseline'),
+             arm('alpha', 128, a, 2, 'confirm-1', runtime_version='0.4.3')],
+        ]
+        for events in contradictions:
+            with self.subTest(events=events):
+                with self.assertRaises(tune.Invalid):
+                    tune.validate_gguf_evidence(events)
+
+        # Failed arms and records for variants that were never observed as
+        # successful do not establish artifact identities.
+        tune.validate_gguf_evidence([
+            arm('alpha', 128, a, 2),
+            arm('alpha', 256, c, 7, status='failed'),
+            arm('unvisited', 128, 'malformed', -1, status='failed'),
+        ])
+
+    def test_linear_replay_reconciles_successful_arm_details(self):
+        spec = importlib.util.spec_from_file_location('installed_tune_linear_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+
+        def event(phase, *, total=19, precision='i16', memory='stream',
+                  engine='dense', context=64, batch=32, features=1024,
+                  classes=4, quantized=True, packed_bytes=None, entries=0, hits=0,
+                  detail_context=None, detail_memory=None, detail_batch=None,
+                  detail_engine=None, case_digest=None, trial=1, seed=17, lane='incumbent'):
+            packed_bytes = packed_bytes if packed_bytes is not None else {
+                'i16': 8192, 'int8': 4096, 'int4': 2048,
+            }[precision]
+            config = dict(engine=engine, precision=precision, context=context,
+                          memory=memory, batch=batch)
+            details = dict(features=features, classes=classes,
+                           packed_bytes=packed_bytes,
+                           quantization_verified=quantized,
+                           memory=memory if detail_memory is None else detail_memory,
+                           cache_entries=entries, cache_hits=hits,
+                           batch=batch if detail_batch is None else detail_batch,
+                           context=context if detail_context is None else detail_context,
+                           engine=engine if detail_engine is None else detail_engine)
+            if case_digest is None:
+                case_digest = ('0' * 64 if phase == 'baseline' else
+                               '1' * 64 if phase == 'dev' else '2' * 64)
+            return {'kind': 'after', 'status': 'ok', 'split': phase,
+                    'trial': trial, 'seed': seed, 'lane': lane, 'config': config,
+                    'result': {'total': total, 'case_digest': case_digest,
+                               'effective': dict(config),
+                               'details': details}}
+
+        # All three phases are successful evidence, and private case counts
+        # may differ from the generated fixture's fixed count.
+        valid = [event('baseline'), event('dev', precision='int8', memory='cached',
+                                          entries=19, hits=0),
+                 event('confirm-1', precision='int4', memory='cached',
+                       entries=12, hits=7)]
+        tune.validate_linear_evidence(valid, 'device-lab/linear/1')
+        tune.validate_linear_evidence([event('baseline', total=256)],
+                                      'generated-classifier/1')
+
+        invalid = [
+            [event('baseline', features=True)], [event('baseline', classes=4.0)],
+            [event('baseline', quantized=1)], [event('baseline', packed_bytes=8191)],
+            [event('baseline', detail_engine='sparse')],
+            [event('baseline', detail_context=32)],
+            [event('baseline', detail_memory='cached')],
+            [event('baseline', detail_batch=1)],
+            [event('baseline', entries=1)],
+            [event('baseline', memory='cached', entries=20, hits=0)],
+            [event('baseline', memory='cached', entries=12, hits=6)],
+            [event('baseline', total=True)], [event('baseline', features=None)],
+            [event('baseline', context=True)], [event('baseline', entries=True)],
+        ]
+        missing = event('baseline')
+        del missing['result']['details']['classes']
+        invalid.append([missing])
+        missing = event('baseline')
+        del missing['result']['details']['cache_hits']
+        invalid.append([missing])
+        missing = event('baseline')
+        del missing['result']['effective']
+        invalid.append([missing])
+        for events in invalid:
+            with self.subTest(events=events):
+                with self.assertRaises(tune.Invalid):
+                    tune.validate_linear_evidence(events, 'device-lab/linear/1')
+        with self.assertRaises(tune.Invalid):
+            tune.validate_linear_evidence([event('baseline', total=255)],
+                                          'generated-classifier/1')
+
+        # Private linear evidence can repeat the same development cohort across
+        # the three seeds and after a candidate promotion. Confirmation groups
+        # remain separate, and the baseline cohort never becomes development.
+        repeated = [
+            event('baseline', case_digest='0' * 64, trial=0, seed=17),
+            event('dev', case_digest='1' * 64, trial=1, seed=17, lane='incumbent'),
+            event('dev', case_digest='1' * 64, trial=1, seed=17, lane='candidate'),
+            event('dev', case_digest='1' * 64, trial=1, seed=29, lane='candidate'),
+            event('dev', case_digest='1' * 64, trial=1, seed=29, lane='incumbent'),
+            event('dev', case_digest='1' * 64, trial=1, seed=43, lane='incumbent'),
+            event('dev', case_digest='1' * 64, trial=1, seed=43, lane='candidate'),
+            event('confirm-1', case_digest='2' * 64, trial=1, seed=101, lane='candidate'),
+            event('confirm-1', case_digest='2' * 64, trial=1, seed=101, lane='incumbent'),
+            event('dev', case_digest='1' * 64, trial=2, seed=17, lane='incumbent'),
+            event('dev', case_digest='1' * 64, trial=2, seed=17, lane='candidate'),
+            event('confirm-2', case_digest='3' * 64, trial=2, seed=101, lane='candidate'),
+            event('confirm-2', case_digest='3' * 64, trial=2, seed=101, lane='incumbent'),
+        ]
+        tune.validate_linear_evidence(repeated, 'device-lab/linear/1')
+
+        contradictory = [
+            # Both arms of a later pair drift together, so pairwise checking
+            # alone would accept this stream.
+            [*repeated[:3], event('dev', case_digest='4' * 64, trial=1,
+                                  seed=29, lane='candidate'),
+             event('dev', case_digest='4' * 64, trial=1, seed=29, lane='incumbent')],
+            # Same digest with a different total is still a different workload.
+            [event('dev', total=19, case_digest='1' * 64, seed=17),
+             event('dev', total=20, case_digest='1' * 64, seed=29)],
+            # A promoted incumbent must retain the same dev workload in later
+            # trials even though both arms of that later pair agree.
+            [event('dev', case_digest='1' * 64, trial=1, seed=17),
+             event('dev', case_digest='1' * 64, trial=1, seed=17, lane='candidate'),
+             event('dev', case_digest='4' * 64, trial=2, seed=17),
+             event('dev', case_digest='4' * 64, trial=2, seed=17, lane='candidate')],
+            # The baseline split must not be reused as development.
+            [event('baseline', case_digest='0' * 64, trial=0),
+             event('dev', case_digest='0' * 64, trial=1, seed=17),
+             event('dev', case_digest='0' * 64, trial=1, seed=17, lane='candidate')],
+            # Confirmation cohorts are fresh and mutually distinct.
+            [event('dev', case_digest='1' * 64),
+             event('confirm-1', case_digest='2' * 64, seed=101),
+             event('confirm-2', case_digest='2' * 64, trial=2, seed=101)],
+        ]
+        for events in contradictory:
+            with self.subTest(events=events):
+                with self.assertRaises(tune.Invalid):
+                    tune.validate_linear_evidence(events, 'device-lab/linear/1')
+
+        # Rebuild every digest after changing all successful generated arms in
+        # the same way. The stream is chain-consistent, but arm evidence is not.
+        raw = self.invoke('baseline')
+        records = list(map(json.loads, raw.splitlines()))
+        changed = 0
+        for row in records:
+            data = row['data']
+            if data.get('kind') == 'after' and data.get('status') == 'ok':
+                data['result']['details']['features'] += 1
+                changed += 1
+        self.assertGreater(changed, 0)
+        tip = '0' * 64
+        output = []
+        for row in records:
+            body = {k: row[k] for k in ('seq', 'prior', 'kind', 'data')}
+            body['prior'] = tip
+            canonical = lambda x: json.dumps(x, sort_keys=True, separators=(',', ':'),
+                                              ensure_ascii=False).encode()
+            tip = sha256(canonical(body)).hexdigest()
+            output.append(canonical({**body, 'sha256': tip}) + b'\n')
+        self.invoke('verify', '--tip', tip, data=b''.join(output), code=2)
+
+    def test_private_linear_replay_rejects_rechained_cohort_drift(self):
+        spec = importlib.util.spec_from_file_location('installed_tune_linear_chain_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+        sys.path.insert(0, str(self.script.parent))
+        try:
+            import search
+        finally:
+            sys.path.pop(0)
+
+        base = dict(engine='dense', precision='i16', context=64, memory='stream', batch=32)
+        space = {**{key: [value] for key, value in base.items()},
+                 'engine': ['dense', 'sparse', 'cuda-64']}
+
+        def evidence(config, split, seed, trial, scenario):
+            cohort = '0' * 64 if split == 'baseline' else (
+                ('4' * 64 if ((scenario == 'pair_drift' and trial == 1 and seed == 29) or
+                              (scenario == 'promotion_drift' and trial == 2 and split == 'dev'))
+                 else (('2' if split == 'confirm-1' else '3') * 64
+                      if split.startswith('confirm-') else '1' * 64)))
+            total = 20 if scenario == 'total_drift' and split == 'dev' and seed == 29 else 19
+            details = dict(features=1024, classes=4, quantization_verified=True,
+                           packed_bytes=8192, engine=config['engine'],
+                           context=config['context'], memory=config['memory'], batch=config['batch'],
+                           cache_entries=0, cache_hits=0)
+            return dict(elapsed_ns=1_000_000 if config['engine'] == 'dense' else 500_000,
+                        correct=total, total=total, peak_bytes=1024,
+                        effective=dict(config), case_digest=cohort, restored=True,
+                        details=details)
+
+        # Use the generated events to bind each synthetic result to its real
+        # trial number. The fake clock and runner are deterministic.
+        def make_stream(scenario):
+            active_trial = [0]
+            clock_value = [0]
+            def clock():
+                clock_value[0] += 1
+                return clock_value[0]
+            def runner(config, split, seed, _timeout):
+                if split == 'baseline':
+                    active_trial[0] = 0
+                # Search runs each pair sequentially. The first arm has a new
+                # trial number when its seed resets to the first dev seed.
+                elif split == 'dev' and seed == 17 and active_trial[0] > 0:
+                    # This assignment is updated by the event callback below.
+                    pass
+                return evidence(config, split, seed, active_trial[0], scenario)
+            def on_event(event):
+                if event['kind'] == 'before':
+                    active_trial[0] = event['trial']
+            report = search.search(base, space, runner, max_trials=2, seconds=60,
+                                   plateau=2, min_gain_pct=5, max_peak_bytes=1_000_000,
+                                   strategy='coverage', clock=clock, on_event=on_event)
+            header = {
+                'schema': tune.SCHEMA, 'build': 'a' * 64,
+                'workload': 'device-lab/linear/1', 'host': 'test-host',
+                'manifest_sha256': 'b' * 64, 'binding': 'c' * 64,
+                'missing_confirmations': [], 'runtimes': {}, 'hardware': {},
+                'capability_sha256': 'd' * 64, 'route': {}, 'controls': 'e' * 64,
+                'masks_sha256': 'f' * 64, 'python': [3, 13, 0],
+                'utc': '2026-12-30T00:00:00+00:00', 'plan': report['plan'],
+            }
+            tip = '0' * 64
+            rows = []
+            def add(kind, data):
+                nonlocal tip
+                body = {'seq': len(rows), 'prior': tip, 'kind': kind, 'data': data}
+                tip = tune.digest(body)
+                rows.append(tune.canonical({**body, 'sha256': tip}) + b'\n')
+            add('plan', header)
+            for event in report['events']:
+                add('event', event)
+            outcome = {key: value for key, value in report.items() if key != 'events'}
+            add('outcome', outcome)
+            return b''.join(rows), tip
+
+        for scenario in ('pair_drift', 'total_drift', 'promotion_drift'):
+            with self.subTest(scenario=scenario):
+                raw, tip = make_stream(scenario)
+                events = []
+                patches = (
+                    patch.object(tune, 'validate_campaign_header'),
+                    patch.object(tune.admission, 'validate_route'),
+                    patch.object(tune, 'validate_workload'),
+                    patch.object(tune.hardware, 'validate_inventory'),
+                    patch.object(tune.hardware, 'identity', return_value='d' * 64),
+                    patch.object(tune.host_trials, 'verify'),
+                    patch.object(tune, 'build_digest', return_value='a' * 64),
+                    patch.object(tune, 'emit', side_effect=events.append),
+                )
+                with (patches[0], patches[1], patches[2], patches[3], patches[4],
+                      patches[5], patches[6], patches[7]):
+                    with self.assertRaises(tune.Invalid):
+                        tune.replay(io.BytesIO(raw), tip)
+                self.assertEqual(events, [])
 
     def test_prior_schema_completed_streams_are_safe_holds(self):
         source = list(map(json.loads, self.invoke('baseline').splitlines()))

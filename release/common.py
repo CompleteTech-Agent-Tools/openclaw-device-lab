@@ -11,6 +11,8 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+MAX_FILE_BYTES = 32 << 20
+
 
 class Hold(ValueError):
     pass
@@ -88,9 +90,23 @@ def private(path, *, write=False):
 def raw_file(path):
     p = Path(path)
     st = p.lstat()
-    require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size <= 32 << 20,
+    require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size <= MAX_FILE_BYTES,
             'unsafe file')
-    return p.read_bytes()
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    fd = os.open(p, flags)
+    with os.fdopen(fd, 'rb') as f:
+        opened = os.fstat(f.fileno())
+        require(stat.S_ISREG(opened.st_mode) and opened.st_nlink == 1 and
+                (opened.st_dev, opened.st_ino) == (st.st_dev, st.st_ino) and
+                opened.st_size <= MAX_FILE_BYTES, 'unsafe file')
+        data = f.read(MAX_FILE_BYTES + 1)
+        finished = os.fstat(f.fileno())
+        require(stat.S_ISREG(finished.st_mode) and finished.st_nlink == 1 and
+                (finished.st_dev, finished.st_ino) == (opened.st_dev, opened.st_ino) and
+                finished.st_size == opened.st_size == st.st_size and
+                len(data) == finished.st_size and len(data) <= MAX_FILE_BYTES,
+                'unsafe file')
+        return data
 
 
 def load(path, pin):
@@ -101,11 +117,17 @@ def load(path, pin):
 
 def save(path, value):
     data = encode(value) + b'\n'
+    require(len(data) <= MAX_FILE_BYTES, 'unsafe file')
     p = private(path, write=True)
     with os.fdopen(os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600), 'wb') as f:
         f.write(data)
         f.flush()
         os.fsync(f.fileno())
+    directory_fd = os.open(p.parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
     return sha(data)
 
 
