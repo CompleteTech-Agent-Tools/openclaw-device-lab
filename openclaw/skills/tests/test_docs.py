@@ -830,14 +830,8 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertEqual(lower_model["expected_decision"], "hold")
         self.assertIn("even though the service", section.lower())
 
-    def test_published_strata_inventories_match_synthetic_probe(self):
-        models = (SKILL_DIR / "MODELS.md").read_text()
-        dry_run = models.split("### Offline synthetic hardware dry run", 1)[1]
-        dry_run = dry_run.split("\n### ", 1)[0]
-        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", dry_run)
-        self.assertEqual(len(blocks), 2)
-        published = [json.loads(block, object_pairs_hook=_unique_object) for block in blocks]
-
+    @staticmethod
+    def _strata_sources():
         intel = Fake()
         intel.files["/proc/cpuinfo"] = "\n\n".join(
             f"processor: {number}\nflags: sse4_2 avx2"
@@ -859,6 +853,17 @@ class DocumentationLinkTests(unittest.TestCase):
         arm.dirs["/sys/class/drm"] = ["card0"]
         arm.files["/sys/class/drm/card0/device/vendor"] = "0x8086"
 
+        return intel, arm
+
+    def test_published_strata_inventories_match_synthetic_probe(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        dry_run = models.split("### Offline synthetic hardware dry run", 1)[1]
+        dry_run = dry_run.split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", dry_run)
+        self.assertEqual(len(blocks), 2)
+        published = [json.loads(block, object_pairs_hook=_unique_object) for block in blocks]
+
+        intel, arm = self._strata_sources()
         observed = [hardware.probe(intel), hardware.probe(arm)]
 
         required_paths = (REQUIRED_X86_STRATA_PATHS, REQUIRED_ARM_STRATA_PATHS)
@@ -887,6 +892,84 @@ class DocumentationLinkTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             json.loads('{"gpu":{"pci":1,"pci":2}}', object_pairs_hook=_unique_object)
+
+    def test_native_instruction_requirements_against_allowed_cpus(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Worked native instruction requirements"
+        self.assertEqual(models.count(heading), 1)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        examples = json.loads(blocks[0], object_pairs_hook=_unique_object)
+
+        def compare(minimum, shared):
+            # Only a feature the probe reports can be shown to be missing.
+            observable = {"sse4_2", "avx2", "avx512f", "neon", "asimd"}
+            if minimum is None or shared is None or not set(minimum) <= observable:
+                return {"minimum": minimum, "missing": None, "decision": "hold"}
+            missing = sorted(set(minimum) - set(shared))
+            return {"minimum": minimum, "missing": missing,
+                    "decision": "incompatible" if missing else "cpu-check-only"}
+
+        requirements = {
+            "x86_64": {"baseline": ["avx2"], "implicit_default": ["avx2", "avx512f"],
+                       "unknown": None},
+            "aarch64": {"baseline": ["asimd"], "unobserved": ["asimd", "sve"],
+                        "unknown": None},
+        }
+        self.assertEqual(set(examples), set(requirements))
+        intel, arm = self._strata_sources()
+        for source in (intel, arm):
+            inventory = hardware.probe(source)
+            arch = inventory["platform"]["architecture"]
+            shared = inventory["cpu"]["features"]
+            with self.subTest(architecture=arch):
+                # One digest and intersection apply to every alternative record.
+                fixture = f"synthetic-native-{arch}".encode("ascii")
+                self.assertEqual(examples[arch], {
+                    "output_sha256": hashlib.sha256(fixture).hexdigest(),
+                    "intersection": shared,
+                    "records": {name: compare(minimum, shared)
+                                for name, minimum in requirements[arch].items()},
+                })
+
+        # Even when every Arm row lists sve, this probe cannot attest to it.
+        arm.files["/proc/cpuinfo"] = arm.files["/proc/cpuinfo"].replace("asimd", "asimd sve")
+        shared = hardware.probe(arm)["cpu"]["features"]
+        self.assertEqual(shared, examples["aarch64"]["intersection"])
+        unobserved = examples["aarch64"]["records"]["unobserved"]
+        self.assertEqual(compare(unobserved["minimum"], shared), unobserved)
+        self.assertEqual(unobserved["decision"], "hold")
+
+        x86 = examples["x86_64"]
+        implicit = x86["records"]["implicit_default"]
+        self.assertEqual(implicit["decision"], "incompatible")
+        self.assertEqual(implicit["missing"], ["avx512f"])
+        self.assertEqual(set(intel.affinity()), {0, 1, 2, 3})
+
+        def probe_x86(order, with_avx512f):
+            rows = []
+            for number in order:
+                flags = "sse4_2 avx2" if number in intel.affinity() else "sse4_2"
+                if number in with_avx512f:
+                    flags += " avx512f"
+                rows.append(f"processor: {number}\nflags: {flags}")
+            intel.files["/proc/cpuinfo"] = "\n\n".join(rows)
+            return hardware.probe(intel)["cpu"]["features"]
+
+        for order in ([0, 1, 2, 3, 7], [7, 3, 0, 2, 1]):
+            for carriers in ({0, 1, 3}, {7}):
+                with self.subTest(order=order, with_avx512f=carriers):
+                    shared = probe_x86(order, carriers)
+                    self.assertEqual(shared, x86["intersection"])
+                    self.assertEqual(compare(implicit["minimum"], shared), implicit)
+
+        # CPU 2 can confirm support, or its entire record can be missing.
+        shared = probe_x86([7, 3, 0, 2, 1], {0, 1, 2, 3})
+        self.assertEqual(compare(implicit["minimum"], shared)["decision"], "cpu-check-only")
+        shared = probe_x86([7, 3, 0, 1], {0, 1, 3})
+        self.assertIsNone(shared)
+        self.assertEqual(compare(implicit["minimum"], shared)["decision"], "hold")
 
     def test_strata_synthetic_artifact_byte_comparison(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
