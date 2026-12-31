@@ -317,6 +317,43 @@ class MetricTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, '^no evidence$'):
                 summarize(rows)
 
+    def test_budget_history_accepts_one_pass_sequences_and_keeps_exact_totals(self):
+        from .metrics import budget_history
+        from .oracles import LANES
+
+        direct, fresh = LANES
+        scenarios = (
+            # Interleaved lanes with failed attempts at both ends and multiple
+            # failures in the direct lane.
+            [(direct, 11, None), (fresh, 13, 2), (direct, 17, 3),
+             (fresh, 19, None), (direct, 23, None)],
+            [(fresh, 29, 1), (direct, 31, 4), (fresh, 37, 2),
+             (direct, 41, 2), (fresh, 43, None)],
+            [(direct, 47, 1), (fresh, 53, 2)],
+        )
+
+        for items in scenarios:
+            expected = budget_history(items)
+            for supplied in (items, tuple(items), (item for item in items)):
+                with self.subTest(items=items, kind=type(supplied).__name__):
+                    self.assertEqual(budget_history(supplied), expected)
+
+        history = budget_history(scenarios[0])
+        self.assertEqual(history[direct], {
+            'attempts': 3, 'budget_failures': 2,
+            'failed_occupied_ns': 34, 'occupied_ns': 51,
+            'verified_positive': 3, 'vu_per_min_ratio': [60_000_000_000, 17],
+        })
+        self.assertEqual(history[fresh], {
+            'attempts': 2, 'budget_failures': 1,
+            'failed_occupied_ns': 19, 'occupied_ns': 32,
+            'verified_positive': 2, 'vu_per_min_ratio': [3_750_000_000, 1],
+        })
+        difference = (Fraction(60_000_000_000 * 2, 32)
+                      - Fraction(60_000_000_000 * 3, 51))
+        self.assertEqual(history['fresh_minus_direct_vu_per_min_ratio'],
+                         [difference.numerator, difference.denominator])
+
     def test_reject_bad_observer_clocks(self):
         for changes in ({'start_ns': True}, {'end_ns': 999}, {'start_ns': -1},
                         {'queue_ns': -2, 'loading_ns': 5}, {'visible_ns': False},
