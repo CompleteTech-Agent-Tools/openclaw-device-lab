@@ -1061,6 +1061,92 @@ class ProjectionTests(Synthetic):
             projections.append(f.j.project(f.review()))
         self.assertEqual(*projections)
 
+    def test_missing_authority_revocation_does_not_propagate_null(self):
+        projections = []
+        for revoke_first in (True, False):
+            f = self.new('live')
+            # Keep an eligible retained point in the same journal. Its grant
+            # is distinct from the absent proof on the revoked attempt.
+            f.complete()
+
+            f.begin()
+            f.send('decision', decision('measure_once'))
+            missing = ('authority', {'status': 'missing', 'proof': None})
+            revoke = ('revoke', {'reason': 'withdrawn', 'proof': h('revoked')})
+            if revoke_first:
+                f.send(*revoke)
+                revoked_record = f.j.records()[-1]
+                self.assertEqual(f.j.append(revoked_record['event']),
+                                 revoked_record['digest'])
+                f.send(*missing)
+                missing_record = f.j.records()[-1]
+                self.assertEqual(f.j.append(missing_record['event']),
+                                 missing_record['digest'])
+            else:
+                f.send(*missing)
+                missing_record = f.j.records()[-1]
+                self.assertEqual(f.j.append(missing_record['event']),
+                                 missing_record['digest'])
+                f.send(*revoke)
+                revoked_record = f.j.records()[-1]
+                self.assertEqual(f.j.append(revoked_record['event']),
+                                 revoked_record['digest'])
+            with self.assertRaises(Invalid):
+                f.lease()
+            # The only allowed terminal path for a missing authority is no-run.
+            f.send('after', empty('no_run'))
+            f.close()
+
+            # An attempt with no receipt is independently still unrevoked,
+            # and a separate missing receipt is likewise unable to lease.
+            f.begin()
+            f.send('decision', decision('measure_once'))
+            with self.assertRaises(Invalid):
+                f.lease()
+            f.send('after', empty('no_run'))
+            f.close()
+            f.begin()
+            f.request('missing')
+            with self.assertRaises(Invalid):
+                f.lease()
+            f.send('after', empty('no_run'))
+            f.close()
+
+            # A later independent pending attempt can receive a real grant.
+            f.begin()
+            f.send('decision', decision('measure_once'))
+            independent = f.j.put_raw(b'synthetic:independent-grant')
+            f.send('authority', {'status': 'granted', 'proof': independent})
+            f.lease()
+
+            view = f.view(f.review())
+            self.assertEqual([row['revoked'] for row in view['history']],
+                             [False, True, False, False, False])
+            self.assertEqual(view['confirmed_frontier'], [1])
+            self.assertEqual(view['history'][1]['outcome'], 'no_run')
+            reopened = Journal(f.base, f.realm)
+            review = f.review()
+            self.assertEqual(reopened.project(review), f.j.project(review))
+            self.assertEqual(reopened.project(review), reopened.project(review))
+            projections.append(reopened.project(review))
+        self.assertEqual(*projections)
+
+        # A non-null proof remains a propagation key across attempts.
+        f = self.new('live')
+        shared = f.j.put_raw(b'synthetic:shared-control-grant')
+        f.begin()
+        f.send('decision', decision('measure_once'))
+        f.send('authority', {'status': 'granted', 'proof': shared})
+        f.send('revoke', {'reason': 'withdrawn', 'proof': h('revoked')})
+        f.send('after', empty('no_run'))
+        f.close()
+        f.begin()
+        f.send('decision', decision('measure_once'))
+        f.send('authority', {'status': 'granted', 'proof': shared})
+        with self.assertRaises(Invalid):
+            f.lease()
+        self.assertTrue(all(row['revoked'] for row in f.view()['history']))
+
     def test_shared_grant_revocation_after_each_transition(self):
         def cross_revoke(f):
             # Append an independent second attempt into this journal, with its
