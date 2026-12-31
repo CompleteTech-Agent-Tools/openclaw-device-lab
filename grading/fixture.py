@@ -289,21 +289,22 @@ class Fixture:
         if tuple(events) != stages or canonical(before['data']) != canonical(self._context(mid, lane)):
             raise IntegrityError('incompatible fixture history')
 
-        # Fixture events use one simulated clock per arbitrary run key. Setup
-        # records occur at lane entry; closure records occur after all work.
-        clock_id = mid.rpartition('.')[0] + '.simulated'
-        closing = {'after', 'restoration', 'grade', 'next_decision'}
-        for kind, record in events.items():
-            event = record['event']
-            if (event['clock_id'] != clock_id
-                    or (kind not in closing and event['monotonic_ns'] != start)):
-                raise IntegrityError('inconsistent fixture clock')
-
         result = data['result']
         occupied = result['resources']['occupied_ns']
         resources = result['resources']
         reason = 'lane_budget' if failed else None
         closing = ('after', 'restoration') + (() if failed else ('grade',)) + ('next_decision',)
+        lane_end = start + occupied
+        # Every receipt in one durable lane belongs to the run's serial clock.
+        # Setup through action is written at the lane start. Closing receipts
+        # are written only after the occupied duration has elapsed.
+        clock_id = mid.rpartition('.')[0] + '.simulated'
+        closing_set = frozenset(closing)
+        for kind, record in events.items():
+            event = record['event']
+            expected_tick = lane_end if kind in closing_set else start
+            if event['clock_id'] != clock_id or event['monotonic_ns'] != expected_tick:
+                raise IntegrityError('inconsistent fixture clock')
         last = events['restoration' if failed else 'grade']['digest']
         prompts = before['data']['inputs']['prompts']
         expected_binding = _hash(canonical({
@@ -339,8 +340,8 @@ class Fixture:
                 or action.get('job_id') != mid or action.get('binding') != expected_binding
                 or canonical(action.get('resolved')) != canonical(_TREATMENT)
                 or canonical(before['data']['requested']) != canonical(_TREATMENT)
-                or before['monotonic_ns'] != start or after['event']['monotonic_ns'] != start + occupied
-                or any(events[kind]['event']['monotonic_ns'] != start + occupied
+                or before['monotonic_ns'] != start or after['event']['monotonic_ns'] != lane_end
+                or any(events[kind]['event']['monotonic_ns'] != lane_end
                        for kind in closing)
                 or events['next_decision']['event']['data'] != {
                     'choice': 'hold', 'reason': reason or 'synthetic', 'inputs': [last]}):

@@ -717,6 +717,7 @@ class HardwareTests(unittest.TestCase):
                     else:
                         source.physical_memory = lambda: physical_total
                     inventory = hardware.probe(source)
+                    self.assertEqual(inventory['cpu']['logical_count'], 8)
                     self.assertEqual(inventory['memory']['total_bytes'], physical_total)
                     self.assertIsNone(inventory['memory']['available_bytes'])
                     self.assertIsNone(inventory['memory']['address_limit_bytes'])
@@ -751,6 +752,24 @@ class HardwareTests(unittest.TestCase):
         self.assertEqual(inventory['memory']['available_bytes'], 0)
         self.assertEqual(inventory['memory']['address_limit_bytes'], 6000000)
         self.assertIsNone(hardware.validate_inventory(inventory))
+
+    def test_linux_validator_requires_total_and_available_as_a_pair(self):
+        inventory = hardware.probe(Fake())
+        self.assertEqual(inventory['platform']['os'], 'linux')
+        self.assertTrue(inventory['platform']['supported'])
+        self.assertEqual(inventory['memory']['total_bytes'], 8388608)
+        self.assertEqual(inventory['memory']['available_bytes'], 4194304)
+        self.assertIsNone(hardware.validate_inventory(inventory))
+
+        # Each one-sided state must be rejected even though the rest of the
+        # inventory still carries a valid Linux identity and other readings.
+        for field in ('total_bytes', 'available_bytes'):
+            changed = copy.deepcopy(inventory)
+            changed['memory'][field] = None
+            with self.subTest(field=field):
+                self.assertEqual(len(hardware.identity(changed)), 64)
+                with self.assertRaises(ValueError):
+                    hardware.validate_inventory(changed)
 
     def test_validator_accepts_legitimate_unknowns_and_visible_only_observations(self):
         inventory = hardware.probe(Fake())

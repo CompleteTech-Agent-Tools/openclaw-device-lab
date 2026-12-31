@@ -62,6 +62,82 @@ class ModelTests(unittest.TestCase):
                 model.measure(base, 'dev', 17)
         features.assert_not_called()
 
+    def test_same_size_corrupt_packs_refuse_generated_and_operator_measurements(self):
+        base, _ = model.plan()
+        weights = [[0] * model.FEATURES for _ in range(model.CLASSES)]
+        for label in range(model.CLASSES):
+            weights[label][label] = 7
+            weights[label][50 + label] = -7
+        # Feature 900 is not present in any operator case. Changing it must
+        # still invalidate the packed matrix before a seemingly good score.
+        weights[0][900] = 1
+        manifest = {
+            'schema': 'device-lab/linear/1',
+            'weights': weights,
+            'cases': {
+                'baseline': [{'tokens': [0], 'label': 0},
+                             {'tokens': [1, 1], 'label': 1}],
+                'dev': [{'tokens': [2, 2], 'label': 2}],
+            },
+        }
+        manifest_before = copy.deepcopy(manifest)
+        generated_weights_before = copy.deepcopy(model._train())
+        operator_base, _ = model.private_plan(manifest)
+        original_pack = model._pack
+
+        def damaged_packer(weights_to_pack, precision):
+            packed = bytearray(original_pack(weights_to_pack, precision))
+            # Each precision changes a scored entry and the unused feature;
+            # int4 additionally changes the high nibble immediately before
+            # the class 0/1 row boundary and the first value across it.
+            if precision == 'i16':
+                offsets = (0, 900 * 2, model.FEATURES * 2)
+                masks = (1, 1, 1)
+            elif precision == 'int8':
+                offsets = (0, 900, model.FEATURES)
+                masks = (1, 1, 1)
+            else:
+                offsets = (0, 900 // 2, 1023 // 2, 1024 // 2)
+                masks = (0x01, 0x01, 0x10, 0x01)
+            expected_size = {'i16': 8192, 'int8': 4096, 'int4': 2048}[precision]
+            self.assertEqual(len(packed), expected_size)
+            original = copy.deepcopy(weights_to_pack)
+            for offset, mask in zip(offsets, masks):
+                packed[offset] ^= mask
+            corrupted = bytes(packed)
+            decoded = model._unpack(corrupted, precision)
+            self.assertNotEqual(decoded, original)
+            self.assertEqual(len(corrupted), expected_size)
+            return corrupted
+
+        for engine in ('dense', 'sparse'):
+            config = {**base, 'engine': engine}
+            operator_config = {**operator_base, 'engine': engine}
+            for precision in ('i16', 'int8', 'int4'):
+                with self.subTest(engine=engine, precision=precision, workload='generated'):
+                    with patch.object(model, '_pack', side_effect=damaged_packer), \
+                            patch.object(model, '_features') as features:
+                        with self.assertRaisesRegex(ValueError, 'quantization changed'):
+                            model.measure({**config, 'precision': precision}, 'dev', 17)
+                    features.assert_not_called()
+                    self.assertEqual(model._train(), generated_weights_before)
+                    result = model.measure({**config, 'precision': precision}, 'dev', 17)
+                    self.assertTrue(result['details']['quantization_verified'])
+
+                with self.subTest(engine=engine, precision=precision, workload='operator'):
+                    with patch.object(model, '_pack', side_effect=damaged_packer), \
+                            patch.object(model, 'Counter') as feature_counts:
+                        with self.assertRaisesRegex(ValueError, 'quantization changed'):
+                            model.private_measure(
+                                manifest, {**operator_config, 'precision': precision},
+                                'baseline', 17)
+                    feature_counts.assert_not_called()
+                    self.assertEqual(manifest, manifest_before)
+                    result = model.private_measure(
+                        manifest, {**operator_config, 'precision': precision},
+                        'baseline', 17)
+                    self.assertTrue(result['details']['quantization_verified'])
+
     def test_engines_and_quantization_agree(self):
         base, axes = model.plan()
         self.assertEqual(axes['engine'], ['dense', 'sparse'])
