@@ -64,9 +64,11 @@ class PrivateExportTests(unittest.TestCase):
                 return result
 
             def write(self, data):
+                events.append(('write', path))
                 return self.raw.write(data)
 
             def flush(self):
+                events.append(('flush', path))
                 return self.raw.flush()
 
             def fileno(self):
@@ -81,7 +83,7 @@ class PrivateExportTests(unittest.TestCase):
             pin = common.save(path, {'value': 'durable'})
 
         self.assertEqual(events, [
-            ('open', path), ('fsync', path), ('close', path),
+            ('open', path), ('write', path), ('flush', path), ('fsync', path), ('close', path),
             ('open', self.root), ('fsync', self.root),
         ])
         self.assertEqual(common.load(path, pin), {'value': 'durable'})
@@ -153,6 +155,86 @@ class PrivateExportTests(unittest.TestCase):
         independently_read = path.read_bytes()
         self.assertEqual(pin, common.sha(independently_read))
         self.assertEqual(common.load(path, pin), value)
+
+    @contextlib.contextmanager
+    def wrapped_writes(self, write):
+        real_fdopen = os.fdopen
+        opened = []
+
+        @contextlib.contextmanager
+        def wrap(fd, mode):
+            with real_fdopen(fd, mode) as stream:
+                opened.append(fd)
+                original = stream.write
+                with patch.object(stream, 'write', lambda data: write(original, data)):
+                    yield stream
+
+        with patch.object(common.os, 'fdopen', wrap):
+            yield
+        self.assertEqual(len(opened), 1)
+        with self.assertRaises(OSError):
+            os.fstat(opened[0])
+
+    def test_complete_and_short_writes_acknowledge_exact_bytes(self):
+        value = {'text': 'private café 雪'}
+        expected = common.encode(value) + b'\n'
+        for limit in (len(expected), len(expected) - 1, 1):
+            with self.subTest(limit=limit):
+                path = self.root / f'write-{limit}.json'
+                remaining = expected
+
+                def write(original, data):
+                    nonlocal remaining
+                    self.assertTrue(remaining)
+                    self.assertEqual(data, remaining)
+                    count = original(data[:limit])
+                    remaining = remaining[count:]
+                    return count
+
+                with self.wrapped_writes(write):
+                    pin = common.save(path, value)
+                self.assertEqual(remaining, b'')
+                self.assertEqual(path.read_bytes(), expected)
+                self.assertEqual(pin, common.sha(expected))
+                self.assertEqual(common.load(path, pin), value)
+
+    def test_failed_writes_leave_unacknowledged_private_file_and_block_retry(self):
+        value = {'text': 'private café 雪'}
+        expected = common.encode(value) + b'\n'
+        cases = (
+            (0, 0), (0, None), (3, 0), (3, None), (3, -1), (3, True),
+            (3, 1.5), (3, '1'), (3, len(expected)), (len(expected) - 1, 0),
+            (3, OSError('private storage detail')),
+        )
+        for index, (prefix, failure) in enumerate(cases):
+            with self.subTest(prefix=prefix, failure=failure):
+                path = self.root / f'failed-{index}.json'
+                calls = 0
+
+                def write(original, data):
+                    nonlocal calls
+                    calls += 1
+                    if prefix and calls == 1:
+                        return original(data[:prefix])
+                    self.assertEqual(calls, 2 if prefix else 1)
+                    self.assertEqual(data, expected[prefix:])
+                    if isinstance(failure, OSError):
+                        raise failure
+                    return failure
+
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with self.wrapped_writes(write), patch.object(common, 'sha', wraps=common.sha) as sha, \
+                        contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit) as raised:
+                        common.cli(lambda: common.save(path, value))
+                    sha.assert_not_called()
+                self.assertEqual(raised.exception.code, 'HOLD: invalid input, storage or tool failure')
+                self.assertEqual(stdout.getvalue(), '')
+                self.assertEqual(stderr.getvalue(), '')
+                self.assertEqual(path.read_bytes(), expected[:prefix])
+                with self.assertRaises(FileExistsError):
+                    common.save(path, {'value': 'replacement'})
+                self.assertEqual(path.read_bytes(), expected[:prefix])
 
     def test_one_byte_over_limit_is_rejected_before_creation(self):
         value = {'text': 'abc'}
