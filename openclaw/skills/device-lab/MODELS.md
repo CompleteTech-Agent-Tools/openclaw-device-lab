@@ -894,6 +894,136 @@ other run artifacts under local handling rules, then verify the private
 scratch area is empty. Record shutdown and cleanup observations privately;
 do not put paths or live commands in this worksheet.
 
+### Worked separate pre-prompt observations
+
+When collecting the service row in parts, record the identity and start time
+with **each** observation. Compare both with the intended instance pinned
+before collection. Keep the observation time separate from the service start.
+In this offline example the synthetic UTC starts at 10:00 and 10:05 are
+unambiguous, even though both instances use the same label. The controls,
+loaded model, version, 8192-token context and 6.0 GiB minimum come from the
+service comparison above.
+
+In the **consistent** case both checks belong to the 10:00 start. In the
+**split** case the operator verifies the version and loaded model at 10:04.
+The service restarts at 10:05. At 10:06 the operator finds one idle slot,
+the expected context and enough memory. Combining the values would fill
+every column with a match. The first instance lacks the slot, context and
+memory checks, and the second lacks the version, model and operating controls.
+Neither has a complete record. In the **unbound** case the second check has
+no verified start. Its label and observation time cannot supply that evidence.
+
+```json
+{
+  "cases": {
+    "consistent": {
+      "intended": {"identity": "<synthetic-service-a>", "started_at": "2099-01-01T10:00:00Z"},
+      "observations": [
+        {
+          "identity": "<synthetic-service-a>", "started_at": "2099-01-01T10:00:00Z",
+          "observed_at": "2099-01-01T10:01:00Z",
+          "values": {
+            "version": "<synthetic-version-a>", "model": "<synthetic-model-a>",
+            "offline": true, "strict_model": true, "reject_overlong_input": true,
+            "bind_scope": "loopback", "drafting": false
+          }
+        },
+        {
+          "identity": "<synthetic-service-a>", "started_at": "2099-01-01T10:00:00Z",
+          "observed_at": "2099-01-01T10:02:00Z",
+          "values": {
+            "text_slots": 1, "busy": false, "context_tokens": 8192,
+            "available_service_memory_gib": 6.0
+          }
+        }
+      ],
+      "decision": "allow"
+    },
+    "split": {
+      "intended": {"identity": "<synthetic-service-a>", "started_at": "2099-01-01T10:00:00Z"},
+      "observations": [
+        {
+          "identity": "<synthetic-service-a>", "started_at": "2099-01-01T10:00:00Z",
+          "observed_at": "2099-01-01T10:04:00Z",
+          "values": {
+            "version": "<synthetic-version-a>", "model": "<synthetic-model-a>",
+            "offline": true, "strict_model": true, "reject_overlong_input": true,
+            "bind_scope": "loopback", "drafting": false
+          }
+        },
+        {
+          "identity": "<synthetic-service-a>", "started_at": "2099-01-01T10:05:00Z",
+          "observed_at": "2099-01-01T10:06:00Z",
+          "values": {
+            "text_slots": 1, "busy": false, "context_tokens": 8192,
+            "available_service_memory_gib": 6.0
+          }
+        }
+      ],
+      "decision": "hold"
+    },
+    "unbound": {
+      "intended": {"identity": "<synthetic-service-a>", "started_at": "2099-01-01T10:00:00Z"},
+      "observations": [
+        {
+          "identity": "<synthetic-service-a>", "started_at": "2099-01-01T10:00:00Z",
+          "observed_at": "2099-01-01T10:03:00Z",
+          "values": {
+            "version": "<synthetic-version-a>", "model": "<synthetic-model-a>",
+            "offline": true, "strict_model": true, "reject_overlong_input": true,
+            "bind_scope": "loopback", "drafting": false
+          }
+        },
+        {
+          "identity": "<synthetic-service-a>", "started_at": null,
+          "observed_at": "2099-01-01T10:03:30Z",
+          "values": {
+            "text_slots": 1, "busy": false, "context_tokens": 8192,
+            "available_service_memory_gib": 6.0
+          }
+        }
+      ],
+      "decision": "hold"
+    },
+    "fresh_after_hold": {
+      "intended": {"identity": "<synthetic-service-a>", "started_at": "2099-01-01T10:05:00Z"},
+      "observations": [
+        {
+          "identity": "<synthetic-service-a>", "started_at": "2099-01-01T10:05:00Z",
+          "observed_at": "2099-01-01T10:07:00Z",
+          "values": {
+            "version": "<synthetic-version-a>", "model": "<synthetic-model-a>",
+            "offline": true, "strict_model": true, "reject_overlong_input": true,
+            "bind_scope": "loopback", "drafting": false
+          }
+        },
+        {
+          "identity": "<synthetic-service-a>", "started_at": "2099-01-01T10:05:00Z",
+          "observed_at": "2099-01-01T10:08:00Z",
+          "values": {
+            "text_slots": 1, "busy": false, "context_tokens": 8192,
+            "available_service_memory_gib": 6.0
+          }
+        }
+      ],
+      "decision": "allow"
+    }
+  }
+}
+```
+
+If any observation is missing, unbound or belongs to another instance,
+**hold and do not send prompts**. Discard stale observations from the
+decision and preserve the discrepancy privately. Reconcile the change and
+explicitly pin the intended instance before starting over. Check every
+required field again against that instance, including idle status and
+available memory. Proceed only when the fresh collection passes all checks.
+
+In **fresh_after_hold**, the operator selects the 10:05 start for a new
+comparison after reconciling the split. Even the 10:06 slot reading is
+discarded. The checks at 10:07 and 10:08 together establish a complete
+record for the newly intended instance.
+
 ### Worked context fit decision
 
 This separate synthetic decision uses the worksheet's hypothetical 6 GiB
