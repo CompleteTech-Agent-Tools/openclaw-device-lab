@@ -1048,6 +1048,86 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertEqual(control.history, ['dispatch'])
         self.assertEqual(candidate.history, [])
 
+    def test_candidate_interruption_after_control_stays_held_after_operator_recovery(self):
+        control_record = server_record(memory=8_000_000_000,
+                                       fixture_id='synthetic-control')
+        candidate_record = server_record(memory=8_000_000_000,
+                                         fixture_id='synthetic-candidate')
+        control = ScriptedService(record=control_record)
+        candidate = ScriptedService(
+            record=candidate_record,
+            operator_observation=dict(ScriptedService.EXPECTED, idle=False))
+
+        choice = choose_baseline_only(
+            control, candidate, 16_000_000_000,
+            shared_accelerator_budget=16_000_000_000,
+            candidate_interrupt=True)
+
+        self.assertEqual(choice['history'], [
+            ('control', {'status': 'complete'}),
+            ('candidate', {'status': 'held_interrupted'}),
+        ])
+        self.assertEqual(choice['decision'], 'hold')
+        self.assertEqual(choice['reason'], 'candidate_request_held:held_interrupted')
+        self.assertIsNone(choice['paired_result'])
+        self.assertEqual((control.requests, candidate.requests), (1, 1))
+        self.assertEqual((control.history, candidate.history),
+                         (['dispatch'], ['dispatch']))
+
+        self.assertFalse(candidate.operator_recheck())
+        candidate.observations['operator'] = dict(ScriptedService.EXPECTED)
+        self.assertTrue(candidate.operator_recheck())
+        self.assertEqual(choice['history'][-1],
+                         ('candidate', {'status': 'held_interrupted'}))
+        self.assertEqual(choice['decision'], 'hold')
+        self.assertIsNone(choice['paired_result'])
+        self.assertEqual((control.requests, candidate.requests), (1, 1))
+        self.assertEqual(candidate.history, ['dispatch'])
+
+    def test_candidate_operator_recheck_rejects_unloaded_model_and_generation_changes(self):
+        mismatches = (
+            dict(ScriptedService.EXPECTED, loaded=False),
+            dict(ScriptedService.EXPECTED, model='model-b'),
+            dict(ScriptedService.EXPECTED, start_generation=2),
+        )
+        for observation in mismatches:
+            with self.subTest(observation=observation):
+                control = ScriptedService(record=server_record(
+                    memory=8_000_000_000, fixture_id='synthetic-control'))
+                candidate = ScriptedService(
+                    record=server_record(memory=8_000_000_000,
+                                         fixture_id='synthetic-candidate'),
+                    operator_observation=observation)
+                choice = choose_baseline_only(
+                    control, candidate, 16_000_000_000,
+                    shared_accelerator_budget=16_000_000_000,
+                    candidate_interrupt=True)
+                self.assertEqual(choice['decision'], 'hold')
+                self.assertEqual(choice['reason'],
+                                 'candidate_request_held:held_interrupted')
+                self.assertIsNone(choice['paired_result'])
+                self.assertFalse(candidate.operator_recheck())
+                self.assertEqual((control.requests, candidate.requests), (1, 1))
+                self.assertEqual(candidate.history, ['dispatch'])
+
+    def test_capacity_fallback_does_not_dispatch_interrupted_candidate(self):
+        control = ScriptedService(record=server_record(
+            memory=8_000_000_000, fixture_id='synthetic-control'))
+        candidate = ScriptedService(record=server_record(
+            memory=8_000_000_000, fixture_id='synthetic-candidate'))
+
+        choice = choose_baseline_only(
+            control, candidate, 15_999_999_999,
+            shared_accelerator_budget=16_000_000_000,
+            candidate_interrupt=True)
+
+        self.assertEqual(choice['decision'], 'baseline_only')
+        self.assertEqual(choice['reason'], 'combined_shared_ram_exceeds_budget')
+        self.assertIsNone(choice['paired_result'])
+        self.assertEqual(choice['history'], [('control', {'status': 'complete'})])
+        self.assertEqual((control.requests, candidate.requests), (1, 0))
+        self.assertEqual((control.history, candidate.history), (['dispatch'], []))
+
     def test_baseline_only_paths_hold_when_control_fails(self):
         cases = (
             ('candidate not ready',

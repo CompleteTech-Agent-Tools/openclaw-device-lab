@@ -863,6 +863,86 @@ class Checker(unittest.TestCase):
         self.assertIn('task/other', used)
         self.assertNotIn('task/' + self.roles['branch'], used)
 
+    def test_class_alias_uses_target_checks_and_its_own_acceptance(self):
+        target, alias = 'cold', 'cold-alias'
+        devices = [h('unit'), h('other-unit')]
+        rows = {row['id']: row for row in self.raw['dispatch']}
+        self.raw['dispatch'].append(dict(id=alias, requires=list(rows[target]['requires'])))
+        self.raw['equivalentRequests'] = {alias: target}
+        tags = ('class-controls actual-treatment independent-readback recovery-reserve '
+                'operation-recheck fresh-grant fenced-lease boot-inverse').split()
+
+        def build(classes=('restart',), omit=None, alias_evidence=False, shared_grant=False,
+                  release=h('active')):
+            # Rebuild selection and every receipt pin for each independent case.
+            self.select('task', alias, classes=list(classes), devices=devices, release=release)
+            self.tasks(self.roles['operation'], alias)
+            for device in devices:
+                self.checks(self.roles['operation'] + '/' + device, SIMPLE['operation'])
+                for tag in tags:
+                    prefix = alias if alias_evidence else target
+                    key = 'check/' + prefix + '/' + device + '/' + tag
+                    if key == omit:
+                        continue
+                    evidence = h('shared-grant') if shared_grant and tag == 'fresh-grant' else h(key)
+                    self.add(key, evidence=evidence)
+            if shared_grant:
+                key = 'check/' + target + '/' + devices[1] + '/fresh-grant'
+                self.add(key, evidence=h('shared-grant'))
+            self.tasks(target)
+
+        build()
+        used = self.check()
+        self.assertIn('task/' + alias, used)
+        self.assertNotIn('task/' + target, used)
+        self.assertIn('check/' + target + '/' + devices[0] + '/boot-inverse', used)
+        self.assertIn('check/' + target + '/' + devices[1] + '/independent-readback', used)
+        self.assertNotIn('check/' + alias + '/' + devices[0] + '/class-controls', used)
+
+        for missing in ('boot-inverse', 'independent-readback'):
+            with self.subTest(missing=missing):
+                key = 'check/' + target + '/' + devices[1] + '/' + missing
+                build(omit=key)
+                self.held()
+
+        build(alias_evidence=True)
+        self.held()
+
+        # A valid target receipt set cannot satisfy the class claim when the
+        # selected classes omit the target's assigned class.
+        build(classes=('speed',))
+        self.held(reason='class outside selected claims')
+
+        build(release=None)
+        self.held(reason='missing active device binding')
+
+        # Identical evidence cannot transfer the fresh grant between devices.
+        build(shared_grant=True)
+        self.held(reason='authority cannot transfer')
+
+    def test_ordinary_class_alias_and_scope_require_distinct_acceptances(self):
+        target, alias = 'hot', 'hot-alias'
+        rows = {row['id']: row for row in self.raw['dispatch']}
+        self.raw['dispatch'].append(dict(id=alias, requires=list(rows[target]['requires'])))
+        self.raw['equivalentRequests'] = {alias: target}
+        device = h('unit')
+        tags = ('class-controls actual-treatment independent-readback recovery-reserve '
+                'operation-recheck fresh-grant fenced-lease').split()
+
+        self.select('scope', 'both-class-requests', classes=['speed'], devices=[device],
+                    release=h('active'))
+        self.raw['scopedGates']['both-class-requests'] = scope([alias, target], [])
+        self.tasks(self.roles['operation'], alias, target)
+        self.checks(self.roles['operation'] + '/' + device, SIMPLE['operation'])
+        for tag in tags:
+            self.add('check/' + target + '/' + device + '/' + tag)
+        self.tasks(target, alias)
+        used = self.check()
+        self.assertIn('task/' + alias, used)
+        self.assertIn('task/' + target, used)
+        self.assertNotIn('check/' + alias + '/' + device + '/class-controls', used)
+        self.assertNotIn('check/' + target + '/' + device + '/boot-inverse', used)
+
     def test_alias_ids_and_chains_are_validated_before_lookup(self):
         mutations = (
             {'missing': 'other'},       # missing alias source

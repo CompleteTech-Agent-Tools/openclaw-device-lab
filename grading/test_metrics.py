@@ -144,6 +144,81 @@ class MetricTests(unittest.TestCase):
         shifted = replace(clock(), start_ns=500, end_ns=1500, visible_ns=510)
         self.assertEqual(summarize([replace(sample(), span=shifted)])['visible_ttft']['p50_ns'], 10)
 
+    def test_translated_spans_at_uint64_edge_preserve_aggregation(self):
+        maximum = 2**64 - 1
+
+        def span(start, duration, visible):
+            # Queue exit, then completion, then no visible event.
+            queue, loading, retrieval, retry = 10, 1, 4, 5
+            verification, ssh, grading, recovery = 6, 7, 8, 9
+            deliberation = duration - sum((queue, loading, retrieval, retry,
+                                           verification, ssh, grading, recovery))
+            return Span(start, start + duration, queue, loading, deliberation,
+                        retrieval, retry, verification, ssh, grading, recovery,
+                        1, visible)
+
+        near_zero = [span(0, 100, 10), span(0, 200, 200), span(0, 150, None)]
+        near_max = [span(maximum - 200, 100, maximum - 190),
+                    span(maximum - 200, 200, maximum),
+                    span(maximum - 150, 150, None)]
+        self.assertEqual(near_max[1].end_ns, maximum)
+        rows = lambda spans: [
+            Row('mock', 'base', positive, Check(True, False, 0, 'match'), item, 0)
+            for positive, item in zip((True, True, False), spans)
+        ]
+        low, high = summarize(rows(near_zero)), summarize(rows(near_max))
+        for key in ('occupied_ns', 'phases', 'visible_ttft', 'occupied_latency',
+                    'vu_per_min_ratio', 'expired', 'verified_positive',
+                    'negative_failures'):
+            with self.subTest(field=key):
+                self.assertEqual(high[key], low[key])
+        self.assertEqual(low['occupied_ns'], 450)
+        self.assertEqual(low['visible_ttft'], {'samples': 2, 'p50_ns': 10, 'p95_ns': 200})
+        self.assertEqual(low['vu_per_min_ratio'], [800_000_000, 3])
+        self.assertEqual(low['expired'], 0)
+
+    def test_translated_deadline_expiration_at_uint64_edge(self):
+        maximum = 2**64 - 1
+        deadline = DEADLINE_NS
+
+        def span(duration):
+            # End at the maximum tick for both the exact deadline and its predecessor.
+            start = maximum - duration
+            queue, loading, retrieval, retry = 10, 1, 4, 5
+            verification, ssh, grading, recovery = 6, 7, 8, 9
+            deliberation = duration - sum((queue, loading, retrieval, retry,
+                                           verification, ssh, grading, recovery))
+            return Span(start, maximum, queue, loading, deliberation, retrieval,
+                        retry, verification, ssh, grading, recovery, 1, start + queue)
+
+        translated = [span(deadline - 1), span(deadline)]
+        baseline = [replace(item, start_ns=0, end_ns=item.occupied_ns,
+                            visible_ns=item.queue_ns) for item in translated]
+        low = summarize([sample(ns=deadline - 1), sample(ns=deadline)])
+        high = summarize([
+            Row('mock', 'base', True, Check(True, False, 0, 'match'), item, 0)
+            for item in translated
+        ])
+        self.assertEqual([item.expired for item in translated], [False, True])
+        self.assertEqual([item.expired for item in baseline], [False, True])
+        self.assertEqual(high['occupied_ns'], low['occupied_ns'])
+        self.assertEqual(high['occupied_latency'], low['occupied_latency'])
+        self.assertEqual(high['visible_ttft'], low['visible_ttft'])
+        self.assertEqual(high['vu_per_min_ratio'], low['vu_per_min_ratio'])
+        self.assertEqual(high['expired'], low['expired'])
+        self.assertEqual(high['verified_positive'], low['verified_positive'])
+        self.assertEqual(high['verified_positive'], 1)
+
+    def test_reject_uint64_overflow_and_wrapping_phase_reconciliation(self):
+        maximum = 2**64 - 1
+        for changes in ({'start_ns': maximum + 1}, {'end_ns': maximum + 1},
+                        {'queue_ns': maximum + 1}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError,
+                                                                         'unsigned counters'):
+                replace(clock(), **changes)
+        with self.assertRaisesRegex(ValueError, '^unreconciled span$'):
+            Span(0, 1, maximum, 0, 0, 0, 0, 1, 0, 1, 0, 1, None)
+
     def test_no_success_no_visibility_no_invented_ratios(self):
         stats = summarize([sample(correct=False, visible=None, calls=0)])
         self.assertEqual(stats['vu_per_min_ratio'], [0, 1])
