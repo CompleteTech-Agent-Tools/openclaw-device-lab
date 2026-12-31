@@ -147,6 +147,84 @@ class ProjectionPrivacyTests(Synthetic):
         self.assertNotIn(b'private-', reopened.project(base_review))
         self.assertEqual(reopened.verify(), tip)
 
+    def _boundary_history(self, f, variant, boundary):
+        """Build one valid attempt stopped at a public lifecycle boundary."""
+        private = lambda field: f.j.put_raw(f'private-{field}-{variant}'.encode())
+        f.begin(request_id=f'private-request-{variant}',
+                session_id=f'private-session-{variant}',
+                transaction_id=f'private-transaction-{variant}',
+                model={'route': f'private-route-{variant}', 'revision': h(f'rev-{variant}')},
+                requested=treatment(threads=variant + 2))
+        f.send('decision', {'choice': 'measure_once', 'reason': f'why-{variant}',
+                            'inputs': [h(f'input-{variant}')]})
+        f.send('authority', {'status': 'granted', 'proof': private('grant')})
+        f.send('lease', {'lease_id': f'lease-{variant}', 'target_id': f'target-{variant}',
+                         'boot_id': f'boot-{variant}', 'fence': 1,
+                         'proof': private('lease')})
+        if boundary == 'leased':
+            return
+        entry = private('snapshot')
+        f.send('snapshot', {'entry': entry, 'armed': private('armed')})
+        if boundary == 'armed':
+            return
+        f.send('action', {'job_id': f'job-{variant}', 'binding': private('binding'),
+                          'resolved': treatment(threads=variant + 2)})
+        if boundary == 'dispatched':
+            return
+        result = f.result()
+        result['result']['readback'] = private('readback')
+        result['basis'] = private('basis')
+        f.send('after', result)
+        if boundary == 'restoration_due':
+            return
+        failed_readback = private('failed-readback')
+        f.send('restoration', {'status': 'mismatch', 'readback': failed_readback,
+                               'proof': private('restore')})
+        if boundary == 'quarantined':
+            return
+        f.send('recovery', {'clearance': private('clearance'), 'proof': private('recovery'),
+                            'readback': entry})
+
+    def test_open_attempt_boundaries_hide_private_history_byte_for_byte(self):
+        expected = {
+            'leased': ('leased', False, False),
+            'armed': ('armed', False, False),
+            'dispatched': ('dispatched', False, False),
+            'restoration_due': ('restore_due', False, True),
+            'quarantined': ('quarantined', False, True),
+            'recovered_abort': ('recovered_abort', True, True),
+        }
+        for boundary, (stage, recovered, has_cost) in expected.items():
+            left, right = self.new('live'), self.new('live')
+            self._boundary_history(left, 21, boundary)
+            self._boundary_history(right, 87, boundary)
+            left.j.verify()
+            right.j.verify()
+            a = Journal(left.base, 'live').project(left.review())
+            b = Journal(right.base, 'live').project(right.review())
+            self.assertEqual(a, b, boundary)
+            row = json.loads(a)['history'][0]
+            self.assertEqual(set(row), ROW_KEYS)
+            self.assertEqual((row['stage'], row['recovered_abort']), (stage, recovered))
+            self.assertFalse(row['eligible'])
+            self.assertEqual(row['restoration'], 'mismatch' if boundary in
+                             ('quarantined', 'recovered_abort') else None)
+            self.assertEqual(row['occupied_ns'] is not None, has_cost)
+            self.assertEqual(row['peak_bytes'] is not None, has_cost)
+            self.assertEqual(json.loads(a)['confirmed_frontier'], [])
+
+    def test_interleaved_open_attempt_cannot_hide_completed_review_eligibility(self):
+        left, right = self.new('live'), self.new('live')
+        for f, variant in ((left, 14), (right, 92)):
+            f.complete()
+            self._boundary_history(f, variant, 'dispatched')
+        self.assertEqual(left.j.project(left.review()), right.j.project(right.review()))
+        projection = json.loads(left.j.project(left.review()))
+        self.assertEqual([r['ordinal'] for r in projection['history']], [1, 2])
+        self.assertTrue(projection['history'][0]['eligible'])
+        self.assertFalse(projection['history'][1]['eligible'])
+        self.assertEqual(projection['confirmed_frontier'], [1])
+
     def test_private_histories_have_identical_reopened_projection_bytes(self):
         left = make_history(self.new('live'), 1)
         right = make_history(self.new('live'), 9)
@@ -178,3 +256,18 @@ class ProjectionPrivacyTests(Synthetic):
         self.assertEqual(a['history'][0]['vu_per_min_ratio'], [210, 1])
         self.assertEqual(b['history'][0]['vu_per_min_ratio'], [240, 1])
         self.assertNotEqual(a, b)
+
+    def test_single_public_resource_observation_changes_projected_cost(self):
+        first, second = self.new('live'), self.new('live')
+        first.complete(result=first.result(occupied_ns=2_000_000_000))
+        second.complete(result=second.result(occupied_ns=3_000_000_000))
+        a_bytes = Journal(first.base, 'live').project(first.review())
+        b_bytes = Journal(second.base, 'live').project(second.review())
+        a, b = json.loads(a_bytes)['history'][0], json.loads(b_bytes)['history'][0]
+        self.assertEqual(a['occupied_ns'], 2_000_000_000)
+        self.assertEqual(b['occupied_ns'], 3_000_000_000)
+        self.assertEqual(a['vu_per_min_ratio'], [210, 1])
+        self.assertEqual(b['vu_per_min_ratio'], [140, 1])
+        self.assertEqual({key for key in a if a[key] != b[key]},
+                         {'occupied_ns', 'vu_per_min_ratio'})
+        self.assertNotEqual(a_bytes, b_bytes)

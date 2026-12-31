@@ -165,6 +165,25 @@ class RecordingStream(BytesIO):
         return False
 
 
+class ProbeStream:
+    """Return scripted values to verify the one-byte unpinned probe."""
+
+    def __init__(self, first, *, terminal=False, later=b''):
+        self.first = first
+        self.terminal = terminal
+        self.later = later
+        self.read_sizes = []
+
+    def isatty(self):
+        return self.terminal
+
+    def read(self, size=-1):
+        self.read_sizes.append(size)
+        if len(self.read_sizes) == 1:
+            return self.first
+        return self.later
+
+
 class ProfileRead(unittest.TestCase):
     def pin(self, raw):
         return sha256(raw).hexdigest()
@@ -255,6 +274,48 @@ class ProfileRead(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'manifest_pin_required'):
             profiles.read(supplied, None)
         self.assertEqual(supplied.read_sizes, [1])
+
+    def test_unpinned_probe_accepts_only_binary_eof_and_terminal_shortcut(self):
+        stream = ProbeStream(b'')
+        self.assertIsNone(profiles.read(stream, None))
+        self.assertEqual(stream.read_sizes, [1])
+
+        terminal = ProbeStream(None, terminal=True)
+        self.assertIsNone(profiles.read(terminal, None))
+        self.assertEqual(terminal.read_sizes, [])
+
+        supplied = ProbeStream(b'\0')
+        with self.assertRaisesRegex(ValueError, 'manifest_pin_required'):
+            profiles.read(supplied, None)
+        self.assertEqual(supplied.read_sizes, [1])
+
+    def test_unpinned_invalid_probe_rejects_without_reading_another_chunk_or_dispatching(self):
+        invalid = (None, '', 0, False, bytearray(), b'xy')
+        gguf = profiles.ADAPTERS['device-lab/gguf/1']
+        onnx = profiles.ADAPTERS['device-lab/onnx-classifier/1']
+        with patch.object(profiles.model, 'plan') as generated_plan, \
+                patch.object(profiles.model, 'private_plan') as private_plan, \
+                patch.object(gguf, 'plan') as gguf_plan, patch.object(onnx, 'plan') as onnx_plan:
+            for response in invalid:
+                stream = ProbeStream(response, later=b'')
+                with self.subTest(response=response), \
+                        self.assertRaisesRegex(ValueError, 'manifest_read_invalid'):
+                    profile = profiles.read(stream, None)
+                    profiles.plan(profile, cuda=False)
+                self.assertEqual(stream.read_sizes, [1])
+        for mock in (generated_plan, private_plan, gguf_plan, onnx_plan):
+            mock.assert_not_called()
+
+    def test_unpinned_probe_read_failure_propagates_without_retry(self):
+        class FailingProbe(ProbeStream):
+            def read(self, size=-1):
+                self.read_sizes.append(size)
+                raise OSError('probe failed')
+
+        stream = FailingProbe(None)
+        with self.assertRaisesRegex(OSError, 'probe failed'):
+            profiles.read(stream, None)
+        self.assertEqual(stream.read_sizes, [1])
 
     def test_rejected_private_input_cannot_select_generated_workload(self):
         prefix = b'{"schema":"device-lab/linear/1"}'

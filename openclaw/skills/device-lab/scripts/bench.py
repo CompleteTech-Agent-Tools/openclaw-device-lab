@@ -12,7 +12,7 @@ import tracemalloc
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from core import Invalid, canonical, decision, digest, require
 from protocol import (BASE_DECISION, EVIDENCE, LIMITS, PHASES, PROBES, binding,
-                      error_ns, expected_control, grade, open_wire, prepare, seal, validate_baseline)
+                      error_ns, expected_control, grade, open_wire, prepare, seal, validate_baseline, validate_timing)
 from retrieval import CASES, DOCUMENTS, PLANS, Scan
 
 clock = time.monotonic_ns
@@ -136,6 +136,7 @@ def experiment(plan, stream, state):
     phases['bookkeeping'] = occupied - sum(phases.values())
     result = {'samples': samples, 'phases_ns': phases, 'occupied_ns': occupied, 'peak_bytes': peak,
               'time_error_ns': error_ns(c, occupied), 'signal': signal_counts}
+    validate_timing(c, result, start, end)
     graded = grade(c, result)
     if old is not None:
         verdict = decision(old, graded)
