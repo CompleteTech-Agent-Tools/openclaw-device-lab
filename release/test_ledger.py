@@ -344,6 +344,114 @@ os._exit(73)'''
         with self.assertRaises(Hold):
             self.append('outcome', dict(id=number(3), value=bad))
 
+    def test_review_reservation_requires_completed_independent_target(self):
+        def at(tag, timestamp=WHEN):
+            return request(tag) | {'utc': timestamp}
+
+        def result_at(tag, timestamp=WHEN, *, reviewer=False, empty=False, failed=False):
+            body = outcome(tag, reviewer=reviewer, empty=empty)
+            body['native']['start'] = timestamp
+            body['native']['end'] = timestamp
+            if failed:
+                body['native']['terminalStop'] = 'fixture failure'
+            return body
+
+        # The imported third reservation remains open; the other cases exercise
+        # every recorded state that must not accept an independent review.
+        reserved = number(3)
+        interrupted = self.append('reserve', at('review-interrupted'))
+        self.append('interrupt', dict(id=interrupted,
+                                      value=dict(utc=WHEN, evidence_sha256=h('review-stop'))))
+        abandoned = self.append('reserve', at('review-abandoned'))
+        self.append('outcome', dict(id=abandoned,
+                                    value=result_at('review-abandoned', empty=True)))
+        failed = self.append('reserve', at('review-failed'))
+        self.append('outcome', dict(id=failed,
+                                    value=result_at('review-failed', failed=True)))
+        same_model = self.append('reserve', at('review-same-model') | {'model': 'other'})
+        self.append('outcome', dict(id=same_model,
+                                    value=result_at('review-same-model', reviewer=True)))
+
+        completed = self.append('reserve', at('review-chronology'))
+        completion = '2001-01-01T00:00:30Z'
+        self.append('outcome', dict(id=completed, value=result_at('review-chronology', completion)))
+
+        cases = (
+            ('reserved', reserved, WHEN),
+            ('interrupted', interrupted, WHEN),
+            ('abandoned', abandoned, WHEN),
+            ('failed-with-response', failed, WHEN),
+            ('reviewer-model', same_model, WHEN),
+            ('before-completion', completed, '2001-01-01T00:00:29Z'),
+        )
+        supplied_reference = 'retry-after-refusals'
+        for label, target, timestamp in cases:
+            with self.subTest(label=label):
+                checkpoint = self.head
+                with journal(self.db, head=checkpoint) as log:
+                    prior_index = encode(log.index())
+                    prior_projection = encode(log.imported)
+                    log.compare(self.data, self.pin)
+                prior_pin = (self.root / 'projection').read_bytes()
+                with self.assertRaises(Hold):
+                    self.append('reserve', request('refused-' + label, 'review', target) |
+                                {'utc': timestamp, 'privateReference': supplied_reference})
+                self.assertEqual(self.head, checkpoint)
+                with journal(self.db, head=checkpoint) as log:
+                    self.assertEqual(log.head, checkpoint)
+                    self.assertEqual(encode(log.index()), prior_index)
+                    self.assertEqual(encode(log.imported), prior_projection)
+                    log.compare(self.data, self.pin)
+                    self.assertEqual(number(len(log.records) + 1), number(9))
+                self.assertEqual((self.root / 'projection').read_bytes(), prior_pin)
+
+        # Equality with native completion is eligible, and the private reference
+        # supplied to every refused attempt is still available for this reserve.
+        exact = self.append('reserve', request('review-at-completion', 'review', completed) |
+                            {'utc': completion, 'privateReference': supplied_reference})
+        self.assertEqual(exact, number(9))
+
+    def test_reconciled_interruption_accepts_independent_review_and_bound_decision(self):
+        def at(tag, timestamp):
+            return request(tag) | {'utc': timestamp}
+
+        def result_at(tag, timestamp, *, reviewer=False):
+            body = outcome(tag, reviewer=reviewer)
+            body['native']['start'] = timestamp
+            body['native']['end'] = timestamp
+            return body
+
+        target = self.append('reserve', at('reconcile-review-target',
+                                           '2001-01-01T00:00:30Z'))
+        interruption = dict(utc='2001-01-01T00:00:31Z',
+                            evidence_sha256=h('reconcile-review-interruption'))
+        self.append('interrupt', dict(id=target, value=interruption))
+        self.append('outcome', dict(id=target, value=result_at(
+            'reconcile-review-target', '2001-01-01T00:00:32Z')))
+        with journal(self.db, head=self.head) as log:
+            self.assertEqual(log.records[target]['interruption'], interruption)
+            self.assertEqual(log.index()['entries'][-1],
+                             dict(position=4, kind='turn', state='completed', prompt='recorded'))
+            log.compare(self.data, self.pin)
+
+        review = self.append('reserve', at('independent-review', '2001-01-01T00:00:32Z') |
+                             {'kind': 'review', 'parentOC': target, 'actor': 'reviewer',
+                              'model': 'other', 'plan': 'Z91'})
+        self.append('outcome', dict(id=review, value=result_at(
+            'independent-review', '2001-01-01T00:00:33Z', reviewer=True)))
+        verdict = dict(target=target, digest=h('reconcile-review-target:response'),
+                       review=review, reviewDigest=h('independent-review:response'),
+                       verdict='ACCEPT', appliesTo='Z90',
+                       operatorChecks='synthetic bounded review',
+                       time='2001-01-01T00:00:34Z')
+        self.append('decision', dict(id=review, value=verdict))
+        with journal(self.db, head=self.head) as log:
+            self.assertEqual(log.records[review]['verdict'], verdict)
+            self.assertEqual(log.records[target]['interruption'], interruption)
+            self.assertEqual(log.index()['entries'][-1],
+                             dict(position=5, kind='review', state='completed', prompt='recorded'))
+            log.compare(self.data, self.pin)
+
     def test_child_review_rejection_correction_and_decision_are_distinct(self):
         def at(tag, plan):
             return request(tag) | {'plan': plan}
