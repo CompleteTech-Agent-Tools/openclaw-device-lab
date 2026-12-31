@@ -265,6 +265,84 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertEqual(match.group(1), heading_anchor)
         self.assertRegex(models, r"(?m)^## Strata preparation worksheet$")
 
+    def test_strata_context_ceiling_reconciliation_is_self_consistent(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Worked context ceiling reconciliation"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0], object_pairs_hook=_unique_object)
+        self.assertEqual(set(example), {"cases"})
+        cases = example["cases"]
+        self.assertEqual(set(cases), {
+            "exact_8192_fit", "model_ceiling_below_request",
+            "missing_or_conflicting_ceiling",
+        })
+
+        expected_fields = {
+            "inventory", "advertised_model_tokens", "advertised_build_tokens",
+            "affordable_per_slot_tokens", "selected_context_tokens",
+            "observed_context_tokens", "capacity_components_gib",
+            "affordable_per_slot_gib", "service_accepts_selected",
+            "ceiling_evidence_status", "expected_decision",
+        }
+        for name, case in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(set(case), expected_fields)
+                self.assertRegex(case["inventory"], r"^<synthetic-(?:x86|arm|x86-or-arm)-inventory>$")
+                components = case["capacity_components_gib"]
+                self.assertEqual(set(components), {
+                    "weights", "runtime", "context_cache", "other_allocations",
+                    "safety_reserve",
+                })
+                self.assertTrue(all(type(value) in (int, float) and value >= 0
+                                    for value in components.values()))
+                self.assertAlmostEqual(sum(components.values()),
+                                       case["affordable_per_slot_gib"])
+                self.assertEqual(case["affordable_per_slot_gib"], 6.0)
+                self.assertTrue(type(case["affordable_per_slot_tokens"]) is int)
+                self.assertTrue(type(case["selected_context_tokens"]) is int)
+                self.assertTrue(type(case["observed_context_tokens"]) is int)
+                self.assertIs(type(case["service_accepts_selected"]), bool)
+                self.assertTrue(case["service_accepts_selected"])
+
+                if case["ceiling_evidence_status"] == "verified":
+                    ceilings = (
+                        case["advertised_model_tokens"],
+                        case["advertised_build_tokens"],
+                        case["affordable_per_slot_tokens"],
+                    )
+                    self.assertTrue(all(type(value) is int and value > 0 for value in ceilings))
+                    allowed = min(ceilings)
+                    self.assertEqual(
+                        case["expected_decision"],
+                        "allow" if case["selected_context_tokens"] <= allowed
+                        and case["observed_context_tokens"] == case["selected_context_tokens"]
+                        else "hold",
+                    )
+                else:
+                    self.assertEqual(case["ceiling_evidence_status"], "missing-or-conflicting")
+                    self.assertEqual(case["expected_decision"], "hold")
+                    self.assertIsNone(case["advertised_model_tokens"])
+
+        exact = cases["exact_8192_fit"]
+        self.assertEqual(exact["expected_decision"], "allow")
+        self.assertEqual(exact["affordable_per_slot_tokens"], 8192)
+        self.assertEqual(exact["selected_context_tokens"], 8192)
+        self.assertEqual(exact["observed_context_tokens"], 8192)
+        self.assertEqual(exact["advertised_model_tokens"], 12288)
+        self.assertEqual(exact["advertised_build_tokens"], 16384)
+
+        lower_model = cases["model_ceiling_below_request"]
+        self.assertEqual(lower_model["advertised_model_tokens"], 4096)
+        self.assertGreater(lower_model["advertised_build_tokens"], 8192)
+        self.assertGreater(lower_model["affordable_per_slot_tokens"], 8192)
+        self.assertEqual(lower_model["selected_context_tokens"], 8192)
+        self.assertEqual(lower_model["observed_context_tokens"], 8192)
+        self.assertEqual(lower_model["expected_decision"], "hold")
+        self.assertIn("even though the service", section.lower())
+
     def test_published_strata_inventories_match_synthetic_probe(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
         dry_run = models.split("### Offline synthetic hardware dry run", 1)[1]
