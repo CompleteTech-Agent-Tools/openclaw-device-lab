@@ -63,8 +63,64 @@ class HistoricalIdentity(unittest.TestCase):
         with patch.object(evidence, 'now', return_value=datetime(2000, 1, 1, 0, 3, tzinfo=UTC)):
             evidence.identity(*fixture, accepted=datetime(2000, 1, 1, 0, 0, tzinfo=UTC))
 
+    def set_destination_name(self, fixture, full_name, organization=None):
+        dest, ready, intent, _turn = fixture
+        current = dest['current']
+        current['full_name'] = full_name
+        url = 'https://github.com/' + full_name + '.git' if type(full_name) is str else full_name
+        current['clone_url'] = current['intendedFetch'] = current['intendedPush'] = url
+        dest['preserved']['full_name'] = full_name + '-2' if type(full_name) is str else full_name
+        if organization is not None:
+            dest['organization'] = organization
+        ready['destination'] = copy.deepcopy(current)
+        intent['recheck']['destination'] = copy.deepcopy(current)
+
     def test_accepts_exact_120_seconds(self):
         self.audit(self.fixture())
+
+    def test_destination_identity_names_must_have_safe_two_component_shape(self):
+        malformed = (
+            None, 7, [], {}, '', '   ',
+            'empty', 'synthetic-example/', '/empty', 'synthetic-example//empty',
+            'synthetic-example/empty/extra', '../empty', './empty',
+            'synthetic-example/..', 'synthetic-example/.',
+            'synthetic\\example/empty', 'synthetic-example\\empty',
+            'synthetic-example/empty?query', 'synthetic-example/empty#fragment',
+            ' synthetic-example/empty', 'synthetic-example/empty ',
+            'synthetic-example /empty', 'synthetic-example/ empty',
+        )
+        for full_name in malformed:
+            fixture = self.fixture()
+            self.set_destination_name(fixture, full_name)
+            with self.subTest(full_name=type(full_name).__name__), \
+                    self.assertRaises(Hold) as caught:
+                self.audit(fixture)
+            self.assertEqual(str(caught.exception), 'invalid evidence')
+
+    def test_organization_must_be_printable_nonblank_text_and_match_owner(self):
+        for organization in (None, 7, [], {}, '', '   ', 'synthetic\nexample',
+                             'synthetic-example/other', 'other-org'):
+            fixture = self.fixture()
+            fixture[0]['organization'] = organization
+            with self.subTest(organization=type(organization).__name__), \
+                    self.assertRaises(Hold) as caught:
+                self.audit(fixture)
+            self.assertEqual(str(caught.exception), 'invalid evidence')
+
+    def test_destination_identity_accepts_valid_punctuation(self):
+        fixture = self.fixture()
+        self.set_destination_name(fixture, 'synthetic_org.example/repo-name.git',
+                                  'synthetic_org.example')
+        self.audit(fixture)
+
+    def test_malformed_destination_identity_hold_is_sanitized(self):
+        bad_name = 'hidden-name?query#fragment'
+        fixture = self.fixture()
+        self.set_destination_name(fixture, 'synthetic-example/' + bad_name)
+        with self.assertRaises(Hold) as caught:
+            self.audit(fixture)
+        self.assertEqual(str(caught.exception), 'invalid evidence')
+        self.assertNotIn(bad_name, str(caught.exception))
 
     def test_blank_destination_claims_are_checked_independently(self):
         # Keep the ready and intent recheck byte-identical to the current
@@ -241,6 +297,46 @@ class HistoricalIdentity(unittest.TestCase):
                 edit(fixture)
                 with self.assertRaises(Hold):
                     self.audit(fixture)
+
+    def test_repository_and_owner_ids_must_be_positive(self):
+        # Keep all copies of each identifier equal so the rejection reaches
+        # the identifier range check rather than the surrounding bindings.
+        def set_id(fixture, name, value):
+            dest, ready, intent, _turn = fixture
+            recheck = intent['recheck']
+            if name == 'preserved':
+                dest['preserved']['id'] = value
+                ready['original'] = recheck['original'] = value
+            elif name == 'current':
+                dest['current']['id'] = value
+                ready['destination']['id'] = recheck['destination']['id'] = value
+            elif name == 'owner':
+                dest['orgID'] = intent['owner'] = value
+            else:
+                raise AssertionError(name)
+
+        for name in ('preserved', 'current', 'owner'):
+            for value in (0, -1):
+                fixture = self.fixture()
+                set_id(fixture, name, value)
+                with self.subTest(identifier=name, value=value), self.assertRaises(Hold):
+                    self.audit(fixture)
+
+    def test_repository_and_owner_id_copies_must_remain_bound(self):
+        edits = (
+            ('preserved repository', lambda f: f[0]['preserved'].__setitem__('id', 203)),
+            ('original repository', lambda f: f[1].__setitem__('original', 203)),
+            ('current repository', lambda f: f[0]['current'].__setitem__('id', 102)),
+            ('rechecked current repository',
+             lambda f: f[2]['recheck']['destination'].__setitem__('id', 102)),
+            ('destination owner', lambda f: f[0].__setitem__('orgID', 304)),
+            ('intent owner', lambda f: f[2].__setitem__('owner', 304)),
+        )
+        for label, edit in edits:
+            fixture = self.fixture()
+            edit(fixture)
+            with self.subTest(copy=label), self.assertRaises(Hold):
+                self.audit(fixture)
 
     def test_rejects_stale_or_reversed_observation_times(self):
         for ready_time, intent_time in (
@@ -499,6 +595,44 @@ class HistoricalBootstrap(unittest.TestCase):
         intent['recorded'] = '2001-01-01T00:10:00Z'
         with self.assertRaises(Hold):
             evidence.bootstrap(routes, data, intent)
+
+    def test_rejects_delayed_earlier_review_decision_after_later_acceptance(self):
+        for verdict in ('HOLD', 'REJECT', 'CHANGES REQUIRED'):
+            routes, data, intent = self.fixture()
+            records = data['records']
+            original, first_review, identity, identity_review, old_turn = records
+            first_review['verdict']['verdict'] = verdict
+            # The first review slot's decision arrives last. The later slot
+            # has an earlier decision, despite its later reservation position.
+            first_review['verdict']['time'] = '2001-01-01T00:06:00+00:00'
+            later = dict(id=oc(5), plan='work', parentOC=original['id'], actor='reviewer',
+                         utc='2001-01-01T00:02:00Z', model='review-model', effort='fixture',
+                         paths=[], scope='bootstrap', base_revision=None)
+            later['native'] = dict(sessionId='synthetic', session_key='synthetic', **{RUN_ID: 'later-work-review'},
+                model='review-model', effort='fixture', start='2001-01-01T00:02:00Z',
+                end='2001-01-01T00:03:00Z', requestCount=1, history_sha256=sha(b'later-work-review'),
+                response_sha256=sha(b'later-work-review-response'), terminalStop='stop',
+                client_sha256=sha(b'later-work-review-client'), finalLFomitted=True, costType='unknown')
+            later['verdict'] = first_review['verdict'] | {
+                'review': later['id'], 'target': original['id'],
+                'digest': original['native']['response_sha256'],
+                'reviewDigest': later['native']['response_sha256'], 'verdict': 'ACCEPT',
+                'time': '2001-01-01T00:05:00Z'}
+            identity['utc'] = '2001-01-01T00:06:30Z'
+            identity['native'] = identity['native'] | {
+                'start': '2001-01-01T00:06:30Z', 'end': '2001-01-01T00:07:30Z'}
+            identity_review['utc'] = '2001-01-01T00:07:30Z'
+            identity_review['native'] = identity_review['native'] | {
+                'start': '2001-01-01T00:07:30Z', 'end': '2001-01-01T00:08:30Z'}
+            identity_review['verdict']['time'] = '2001-01-01T00:08:45Z'
+            turn = old_turn | {'id': oc(6), 'utc': '2001-01-01T00:09:00Z'}
+            data['records'] = [original, first_review, later, identity, identity_review, turn]
+            data['current'] = turn['id']
+            data['prerequisites']['work'] = later['verdict']
+            intent['oc'] = turn['id']
+            intent['recorded'] = '2001-01-01T00:10:00Z'
+            with self.subTest(verdict=verdict), self.assertRaises(Hold):
+                evidence.bootstrap(routes, data, intent)
 
     def test_rejects_shared_reviewer_model(self):
         routes, data, intent = self.fixture()
@@ -1401,3 +1535,72 @@ class OfflineGate(unittest.TestCase):
         self.offer(self.commit(a))
         self.doc.write_bytes(self.after)
         self.gate('manifest', b'not the immediate')
+
+    def test_isolated_rejects_alternate_layout_without_touching_fixture(self):
+        isolation_env = {key: '' for key in (
+            'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_OBJECT_DIRECTORY', 'GIT_COMMON_DIR',
+            'GIT_NAMESPACE', 'GIT_GRAFT_FILE', 'GIT_SHALLOW_FILE', 'GIT_REPLACE_REF_BASE',
+            'GIT_INDEX_FILE')}
+        self.enterContext(patch.dict(os.environ))
+        for key in isolation_env:
+            os.environ.pop(key, None)
+        self.prepare()
+        index = self.root / '.git/index'
+        before_index = index.read_bytes()
+        before_worktree = {p: (self.root / p).read_bytes() for p in BASELINE}
+
+        cases = (
+            ('environment', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', str(self.lab)),
+            ('environment', 'GIT_OBJECT_DIRECTORY', str(self.lab / 'objects')),
+            ('environment', 'GIT_COMMON_DIR', str(self.root / '.git')),
+            ('environment', 'GIT_NAMESPACE', 'fixture'),
+            ('environment', 'GIT_GRAFT_FILE', str(self.lab / 'grafts')),
+            ('environment', 'GIT_SHALLOW_FILE', str(self.lab / 'shallow')),
+            ('environment', 'GIT_REPLACE_REF_BASE', 'refs/fixture/replace'),
+            ('redirected index', 'GIT_INDEX_FILE', str(self.lab / 'index')),
+            ('metadata', 'objects/info/alternates', str(self.lab / 'objects')),
+            ('metadata', 'commondir', '..'),
+            ('metadata', 'shallow', '0' * 40 + '\n'),
+            ('config', 'core.sparseCheckout', 'true'),
+            ('config', 'url.https://example.invalid/.insteadOf', 'https://github.com/'),
+        )
+
+        def assert_unchanged():
+            self.assertEqual(index.read_bytes(), before_index)
+            self.assertEqual({p: (self.root / p).read_bytes() for p in BASELINE}, before_worktree)
+
+        for kind, name, value in cases:
+            with self.subTest(kind=kind, setting=name):
+                if kind == 'environment':
+                    with patch.dict(os.environ, {name: value}):
+                        self.gate('manifest', b'')
+                        assert_unchanged()
+                elif kind == 'metadata':
+                    path = self.root / '.git' / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(value)
+                    try:
+                        self.gate('manifest', b'')
+                        assert_unchanged()
+                    finally:
+                        path.unlink()
+                else:
+                    key = name if kind == 'config' else None
+                    if kind == 'config':
+                        self.git('config', key, value)
+                    else:
+                        with patch.dict(os.environ, {name: value}):
+                            self.gate('manifest', b'')
+                            assert_unchanged()
+                        continue
+                    try:
+                        self.gate('manifest', b'')
+                        assert_unchanged()
+                    finally:
+                        self.git('config', '--unset', key)
+
+        # An explicit absolute path is accepted when it names the repository's
+        # normal index, and every rejected condition has been removed.
+        with patch.dict(os.environ, {'GIT_INDEX_FILE': str(index)}):
+            self.gate('manifest')
+        assert_unchanged()
