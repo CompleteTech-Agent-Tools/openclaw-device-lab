@@ -841,11 +841,12 @@ instance. An interrupted busy service still requires operator reconciliation
 and fresh evidence.
 
 After verified closeout, remove only disposable run files confirmed as
-created for this run, under local handling rules. Keep pinned source, model,
-tokenizer, and build artifacts intact; they are inputs or evidence, not run
-scratch. Preserve pre-existing operator data. When ownership or disposition
-is unclear, leave the item untouched and preserve the unresolved evidence
-privately for operator reconciliation.
+created for this run, under local handling rules. Until then, keep those
+files private and intact so unresolved closeout evidence remains available.
+Keep pinned source, model, tokenizer, and build artifacts intact; they are
+inputs or evidence, not run scratch. Preserve pre-existing operator data.
+When ownership or disposition is unclear, leave the item untouched and
+preserve the unresolved evidence privately for operator reconciliation.
 
 ### Sanitized preparation summary
 
@@ -944,9 +945,3 @@ does not change the allowlisted summary. The first inventory's `x86_64` target
 is only a target to investigate; the second's `aarch64` target is only a target
 to research. Both retain their 8K hold. The mismatch and missing evidence
 remain explicit blocks after sanitization.
-created for this run, under local handling rules. Until then, keep those
-files private and intact so unresolved closeout evidence remains available.
-Keep pinned source, model, tokenizer, and build artifacts intact; they are
-inputs or evidence, not run scratch. Preserve pre-existing operator data.
-When ownership or disposition is unclear, leave the item untouched and
-preserve the unresolved evidence privately for operator reconciliation.

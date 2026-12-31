@@ -88,6 +88,17 @@ class DocumentationLinkTests(unittest.TestCase):
         models = (SKILL_DIR / "MODELS.md").read_text()
         heading = "### Sanitized preparation summary"
         self.assertIn(heading, models)
+        closeout = (
+            "After verified closeout, remove only disposable run files confirmed as\n"
+            "created for this run, under local handling rules. Until then, keep those\n"
+            "files private and intact so unresolved closeout evidence remains available.\n"
+            "Keep pinned source, model, tokenizer, and build artifacts intact; they are\n"
+            "inputs or evidence, not run scratch. Preserve pre-existing operator data.\n"
+            "When ownership or disposition is unclear, leave the item untouched and\n"
+            "preserve the unresolved evidence privately for operator reconciliation."
+        )
+        self.assertEqual(models.count(closeout), 1)
+        self.assertLess(models.index(closeout), models.index(heading))
         section = models.split(heading, 1)[1].split("\n### ", 1)[0]
         blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
         self.assertEqual(len(blocks), 1)
