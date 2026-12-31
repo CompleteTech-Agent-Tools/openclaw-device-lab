@@ -688,6 +688,87 @@ class ContractTests(unittest.TestCase):
                     self.assertEqual(caught.exception.args, ('dispatch_unverified',))
                 self.assertFalse(os.path.exists(scratch.name))
 
+    def test_cuda_profile_file_lifecycle_and_size_limit(self):
+        import tempfile
+
+        limit = 16 * 1024 * 1024
+        profile = (b'[{"cat":"Session","name":"model_run","ts":0,"dur":3},'
+                   b'{"cat":"Node","name":"x_kernel_time","ts":1,"dur":1,'
+                   b'"args":{"provider":"CUDAExecutionProvider"}}]')
+
+        def run_case(kind):
+            scratch = tempfile.TemporaryDirectory()
+            path = os.path.join(scratch.name, 'profile.json')
+            outside = None
+            if kind in ('limit', 'oversize'):
+                raw = profile + b' ' * (limit + (kind == 'oversize') - len(profile))
+                with open(path, 'wb') as stream:
+                    stream.write(raw)
+            elif kind == 'missing':
+                pass
+            elif kind == 'directory':
+                os.mkdir(path)
+            elif kind == 'symlink':
+                target = os.path.join(scratch.name, 'target.json')
+                with open(target, 'wb') as stream:
+                    stream.write(profile)
+                os.symlink(target, path)
+            elif kind == 'outside':
+                outside = tempfile.NamedTemporaryFile(delete=False)
+                outside.write(profile)
+                outside.close()
+                path = outside.name
+            def end_profiling():
+                if kind == 'end_error':
+                    raise RuntimeError('private profiler detail')
+                return path
+            predictor = engines._CudaPredictor(
+                types.SimpleNamespace(end_profiling=end_profiling), [], None, scratch)
+            predictor.runs = 1
+            try:
+                if kind == 'limit':
+                    result = predictor.finish()
+                    self.assertEqual(result, {
+                        'dispatch_verified': True, 'backend': 'CUDAExecutionProvider',
+                        'cuda_node_events': 1, 'inference_runs': 1, 'instrumented': True})
+                else:
+                    with self.assertRaisesRegex(engines.EngineError, '^dispatch_unverified$') as caught:
+                        predictor.finish()
+                    self.assertEqual(caught.exception.args, ('dispatch_unverified',))
+                    self.assertNotIn(scratch.name, str(caught.exception))
+                    self.assertNotIn('private profiler detail', str(caught.exception))
+            finally:
+                if outside is not None:
+                    os.unlink(outside.name)
+            self.assertFalse(os.path.exists(scratch.name))
+
+        for kind in ('limit', 'oversize', 'missing', 'directory', 'symlink', 'outside', 'end_error'):
+            with self.subTest(profile=kind):
+                run_case(kind)
+
+    def test_cuda_prediction_failure_survives_profiler_cleanup_failure(self):
+        m = manifest()
+        m['space']['engine'].append('onnxruntime-cuda')
+        cfg = {**m['baseline'], 'engine': 'onnxruntime-cuda'}
+
+        class BrokenPredictor:
+            def __init__(self):
+                self.finish_calls = []
+            def __call__(self, *_):
+                raise engines.EngineError('invalid_output')
+            def finish(self, verify=True):
+                self.finish_calls.append(verify)
+                raise RuntimeError('private profiler detail')
+
+        predictor = BrokenPredictor()
+        with patch.object(engines, '_artifact', return_value=b'model'), \
+                patch.object(engines, '_open', return_value=predictor), \
+                self.assertRaisesRegex(engines.EngineError, '^invalid_output$') as caught:
+            engines.measure(m, cfg, 'baseline', 1)
+        self.assertEqual(caught.exception.args, ('invalid_output',))
+        self.assertNotIn('private profiler detail', str(caught.exception))
+        self.assertEqual(predictor.finish_calls, [False])
+
     def test_non_regular_and_inert_context_refused(self):
         import os
         import tempfile
