@@ -1512,18 +1512,21 @@ class OfflineGate(unittest.TestCase):
                         f'exec {shlex.quote(self.real_git)} "$@"\n')
         shim.chmod(0o755)
 
-    def prepare(self, *, external=False, wider=False):
+    def prepare_parent(self, previous, *, external):
         self.location = 'release/hooks'
         if external:
             self.external = self.lab / 'installed'
             self.external.mkdir()
             self.location = str(self.external)
-            self.install(OLDER)
+            self.install(previous)
         self.git('config', 'core.hooksPath', self.location)
-        self.write(self.source | OLDER)
-        self.git('add', '--', *BASELINE)
+        self.write(previous)
+        self.git('add', '--', *previous)
         self.parent = self.commit()
         self.ref.write_text(self.parent + '\n')
+
+    def prepare(self, *, external=False, wider=False):
+        self.prepare_parent(self.source | OLDER, external=external)
         if external:
             self.hook('pre-commit', b'requires unborn main')
         self.verifier(self.parent)
@@ -1638,6 +1641,100 @@ class OfflineGate(unittest.TestCase):
                 if label == 'extra remote':
                     self.assertIn(b'backup', self.repo.git('remote'))
                 self.assertFalse(any(args and args[0] in ('fetch', 'push', 'ls-remote') for args in seen))
+
+    def prepare_external_hooks(self):
+        # Each hook changes by one byte. Only read these fixtures, never run them.
+        self.old_pair = {'release/hooks/commit-msg': b'# msg A\n', 'release/hooks/pre-commit': b'# pre A\n'}
+        self.new_pair = {'release/hooks/commit-msg': b'# msg B\n', 'release/hooks/pre-commit': b'# pre B\n'}
+        self.prepare_parent(self.old_pair, external=True)
+        self.verifier(self.parent)
+        self.write(self.new_pair)
+        self.describe(self.new_pair, paths=HOOKS)
+        return self.repo.snapshot(self.intent, self.pin, clean=True)
+
+    def exercise_external_hooks(self, manifest, *, staged):
+        expected, other = (self.new_pair, self.old_pair) if staged else (self.old_pair, self.new_pair)
+        tree = self.git('write-tree')
+
+        def check():
+            if staged:
+                self.repo.check(self.intent, self.pin, manifest)
+            else:
+                self.assertEqual(self.repo.snapshot(self.intent, self.pin, clean=True), manifest)
+
+        def unchanged():
+            self.assertEqual(self.git('write-tree'), tree)
+            self.assertEqual(self.git('rev-parse', 'HEAD'), (self.parent + '\n').encode())
+            self.assertEqual(self.git('config', '--path', '--get', 'core.hooksPath'),
+                             (self.location + '\n').encode())
+
+        def accept(mode):
+            check()
+            unchanged()
+            for name, data in expected.items():
+                path = self.external / Path(name).name
+                self.assertEqual(path.read_bytes(), data)
+                self.assertEqual(stat.S_IMODE(path.lstat().st_mode), mode)
+
+        def refuse_then_restore(reason, attempt=check):
+            try:
+                with self.assertRaisesRegex(Hold, reason):
+                    attempt()
+                unchanged()
+            finally:
+                self.install(expected)
+            accept(0o755)
+
+        mismatch = 'unreviewed or mixed hooks'
+        unsafe = 'inactive or unsafe hook'
+        if staged:
+            # The complete old installation survived staging, but cannot pass index.
+            refuse_then_restore(mismatch)
+        # Even an exact copy in the worktree must match the configured location.
+        refuse_then_restore('hook location changed',
+                            lambda: self.repo.hooks('release/hooks', manifest['files']))
+        for name in expected:
+            path = self.external / Path(name).name
+            with self.subTest(hook=name, case='mixed pair'):
+                self.install(expected | {name: other[name]})
+                refuse_then_restore(mismatch)
+            with self.subTest(hook=name, case='missing'):
+                path.unlink()
+                refuse_then_restore(unsafe)
+            with self.subTest(hook=name, case='inactive'):
+                path.chmod(0o644)
+                refuse_then_restore(unsafe)
+            with self.subTest(hook=name, case='unapproved executable mode'):
+                path.chmod(0o775)
+                refuse_then_restore(unsafe)
+            with self.subTest(hook=name, case='symlink'):
+                target = self.lab / path.name
+                path.rename(target)
+                path.symlink_to(target)
+                refuse_then_restore(unsafe)
+            with self.subTest(hook=name, case='hard link'):
+                (self.lab / (path.name + '.link')).hardlink_to(path)
+                refuse_then_restore('unsafe file')
+            with self.subTest(hook=name, case='same-length edit'):
+                changed = expected[name][:-2] + b'X\n'
+                self.install(expected | {name: changed})
+                refuse_then_restore(mismatch)
+        for name in expected:
+            (self.external / Path(name).name).chmod(0o700)
+        accept(0o700)
+
+    def test_external_hook_pair_review(self):
+        manifest = self.prepare_external_hooks()
+        self.assertEqual(self.git('write-tree').decode().strip(), self.proof['tree'])
+        self.exercise_external_hooks(manifest, staged=False)
+        self.install(self.new_pair)
+        self.assertEqual(self.repo.snapshot(self.intent, self.pin, clean=True), manifest)
+
+    def test_external_hook_pair_index(self):
+        manifest = self.prepare_external_hooks()
+        self.repo.check(self.intent, self.pin, manifest, stage=True)
+        self.assertNotEqual(self.git('write-tree').decode().strip(), self.proof['tree'])
+        self.exercise_external_hooks(manifest, staged=True)
 
     def test_external_transition_at_same_path(self):
         self.prepare(external=True)
