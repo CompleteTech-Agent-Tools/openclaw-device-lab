@@ -13,14 +13,43 @@ SCRIPTS = Path(__file__).resolve().parents[1] / 'device-lab' / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
 import system_tuning as tuning
 import worker
+from core import canonical
 
 
 @unittest.skipUnless(sys.platform == 'linux', 'Linux controls')
 class Controls(unittest.TestCase):
-    def invoke_worker_main(self, raw, measure):
+    class ScriptedSink:
+        def __init__(self, script=(), flush_error=None):
+            self.script = iter(script)
+            self.data = bytearray()
+            self.flush_error = flush_error
+
+        def write(self, value):
+            action = next(self.script, None)
+            if isinstance(action, BaseException):
+                raise action
+            if action is None:
+                self.data.extend(value)
+                return len(value)
+            if action == 'absent':
+                self.data.extend(value)
+                return None
+            if action == 'zero':
+                return 0
+            if action == 'impossible':
+                return len(value) + 1
+            amount = min(action, len(value))
+            self.data.extend(value[:amount])
+            return amount
+
+        def flush(self):
+            if self.flush_error:
+                raise self.flush_error
+
+    def invoke_worker_main(self, raw, measure, sink=None):
         stdin = SimpleNamespace(buffer=io.BytesIO(raw))
-        stdout_buffer = io.BytesIO()
-        stdout = SimpleNamespace(buffer=stdout_buffer)
+        sink = sink or io.BytesIO()
+        stdout = SimpleNamespace(buffer=sink)
         fake_sys = SimpleNamespace(platform='linux',
                                    flags=SimpleNamespace(isolated=1, dont_write_bytecode=1),
                                    argv=['worker.py'], stdin=stdin, stdout=stdout)
@@ -29,7 +58,61 @@ class Controls(unittest.TestCase):
              patch.object(worker.system, 'guard_parent') as guard, \
              patch.object(worker, 'measure', side_effect=measure) as measured:
             code = worker.main()
-        return code, stdout_buffer.getvalue(), guard, measured
+        return code, bytes(sink.data) if hasattr(sink, 'data') else sink.getvalue(), guard, measured
+
+    def test_worker_main_retries_short_output_writes_and_flushes(self):
+        payload = {'sample': 'complete'}
+        expected = canonical(payload) + b'\n'
+        sink = self.ScriptedSink([1, 2, 3])
+        code, output, _guard, measured = self.invoke_worker_main(
+            b'{}', lambda _payload: payload, sink)
+        self.assertEqual(code, 0)
+        self.assertEqual(output, expected)
+        measured.assert_called_once()
+
+    def test_worker_main_output_failures_never_append_an_error_reply(self):
+        cases = [
+            ('last_byte', [len(canonical({'ok': True}) + b'\n') - 1,
+                           BrokenPipeError('private pipe detail')],
+             canonical({'ok': True})),
+            ('zero', ['zero'], b''),
+            ('absent', ['absent'], canonical({'ok': True}) + b'\n'),
+            ('impossible', ['impossible'], b''),
+            ('broken_pipe', [BrokenPipeError('private pipe detail')], b''),
+        ]
+        raw = b'{}'
+        for name, script, prefix in cases:
+            with self.subTest(name=name):
+                sink = self.ScriptedSink(script)
+                code, output, _guard, measured = self.invoke_worker_main(
+                    raw, lambda _payload: {'ok': True}, sink)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(output, prefix)
+                self.assertEqual(measured.call_count, 1)
+                self.assertNotIn(b'private pipe detail', output)
+
+    def test_worker_main_flush_failure_after_success_and_error_envelopes(self):
+        for result in ({'ok': True}, {'error': 'measurement_failed'}):
+            with self.subTest(result=result):
+                expected = canonical(result) + b'\n'
+                sink = self.ScriptedSink(flush_error=OSError('private flush detail'))
+                code, output, _guard, measured = self.invoke_worker_main(
+                    b'{}', lambda _payload: result, sink)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(output, expected)
+                self.assertEqual(measured.call_count, 1)
+                self.assertNotIn(b'private flush detail', output)
+
+    def test_worker_main_short_writes_for_existing_error_envelope(self):
+        envelope = {'error': 'measurement_failed'}
+        expected = canonical(envelope) + b'\n'
+        sink = self.ScriptedSink([1, 1, 2, 3])
+        code, output, _guard, measured = self.invoke_worker_main(
+            b'{}', lambda _payload: (_ for _ in ()).throw(RuntimeError('private detail')), sink)
+        self.assertEqual(code, 0)
+        self.assertEqual(output, expected)
+        self.assertEqual(measured.call_count, 1)
+        self.assertNotIn(b'private detail', output)
 
     def test_worker_main_uses_strict_request_decoder(self):
         invalid = [

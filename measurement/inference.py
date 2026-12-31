@@ -141,6 +141,12 @@ def _probe(backend, batch, profiles, answer):
         return 'insufficient_evidence', 'profile_missing', None
     if None in (profile['probe_answer_sha256'], profile['probe_capture_sha256']):
         return 'insufficient_evidence', 'probe_missing', None
+    capture = profile['probe_capture_sha256']
+    setting = (backend, batch)
+    if any((other_backend, other_batch) != setting and
+           other['probe_capture_sha256'] == capture
+           for (other_backend, other_batch), other in profiles.items()):
+        return 'insufficient_evidence', 'shared_probe_capture', None
     if profile['probe_answer_sha256'] != answer:
         return 'unsupported', 'incompatible_probe', None
     return 'supported', 'probe_match', profile
@@ -159,6 +165,11 @@ def _select(request, profiles, answer):
             status = 'insufficient_evidence'
     return {'status': status, 'backend': profile['backend'] if profile else None,
             'reasons': reasons}, profile
+
+
+def _capture_is_probe(capture, profiles):
+    return any(profile['probe_capture_sha256'] == capture
+               for profile in profiles.values() if profile['probe_capture_sha256'] is not None)
 
 
 def _grade(c, result):
@@ -254,13 +265,23 @@ def verify(packet, *, pins=None):
     answer = c['cases'][0]['expected_sha256']
     out['support'], selected = _select(request, profiles, answer)
     if selected is None:
+        if any(reason.endswith('_shared_probe_capture') for reason in out['support']['reasons']):
+            return finish('hold', 'candidate_profile_shared_probe_capture')
         return finish('hold', 'no_qualified_candidate_profile')
     if a['profile_sha256'] != digest(selected):
         return finish('hold', 'candidate_observed_profile_mismatch')
     incumbent = next((v for v in profiles.values() if digest(v) == b['profile_sha256']), None)
-    if (incumbent is None or incumbent['batch'] > c['max_batch'] or
-            _probe(incumbent['backend'], incumbent['batch'], profiles, answer)[2] is None):
+    incumbent_probe = (None if incumbent is None else
+                       _probe(incumbent['backend'], incumbent['batch'], profiles, answer))
+    if (incumbent is not None and incumbent['batch'] <= c['max_batch'] and
+            incumbent_probe[1] == 'shared_probe_capture'):
+        return finish('hold', 'baseline_profile_shared_probe_capture')
+    if (incumbent is None or incumbent['batch'] > c['max_batch'] or incumbent_probe[2] is None):
         return finish('hold', 'baseline_profile_unqualified')
+    if _capture_is_probe(b['capture_sha256'], profiles):
+        return finish('hold', 'baseline_benchmark_probe_capture_reuse')
+    if _capture_is_probe(a['capture_sha256'], profiles):
+        return finish('hold', 'candidate_benchmark_probe_capture_reuse')
     metrics, issues = {}, {}
     for lane, run in runs.items():
         metrics[lane], issues[lane] = _grade(c, run['result'])
