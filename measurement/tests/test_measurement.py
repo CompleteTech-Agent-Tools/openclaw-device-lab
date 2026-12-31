@@ -936,6 +936,97 @@ class ProjectionTests(Synthetic):
         self.assertEqual(view['confirmed_frontier'], [1])
         self.assertEqual(sum(row['eligible'] for row in view['history']), 1)
 
+    def test_frontier_requires_three_way_treatment_and_readback_agreement(self):
+        f = self.new('live')
+        requested = {'profile': 'private-request-profile',
+                     'parameters': {'private-width-key': 2, 'private-label-key': 'private-label'}}
+
+        def complete(*, resolved=None, observed=None, readback=h('readback'), positive=7,
+                     occupied_ns=2_000_000_000, peak_bytes=500):
+            f.begin(requested=requested)
+            f.request()
+            f.lease()
+            f.arm_snapshot()
+            f.action(resolved=requested if resolved is None else resolved)
+            result = f.result(occupied_ns=occupied_ns, peak_bytes=peak_bytes)
+            result['result']['observed'] = observed if observed is not None else requested
+            result['result']['readback'] = readback
+            f.send('after', result)
+            f.restore()
+            f.send('grade', grade(verified_positive=positive))
+            f.confirm()
+            f.close('retain')
+
+        # Each inconsistent row has a much better rate and memory use than the
+        # valid control, so admitting one would visibly change the frontier.
+        changed_profile = {'profile': 'private-resolved-profile',
+                           'parameters': dict(requested['parameters'])}
+        missing_parameter = {'profile': requested['profile'],
+                             'parameters': {'private-width-key': 2}}
+        string_spelling = {'profile': requested['profile'],
+                           'parameters': {'private-width-key': '2',
+                                          'private-label-key': 'private-label'}}
+        complete(resolved=changed_profile, observed=changed_profile,
+                 positive=700, occupied_ns=1_000_000_000, peak_bytes=100)
+        complete(resolved=requested, observed=missing_parameter,
+                 positive=700, occupied_ns=1_000_000_000, peak_bytes=100)
+        complete(resolved=string_spelling, observed=requested,
+                 positive=700, occupied_ns=1_000_000_000, peak_bytes=100)
+        f.begin(requested=requested)
+        f.request()
+        f.lease()
+        f.arm_snapshot()
+        f.action(resolved=requested)
+        missing_readback = f.result(occupied_ns=1_000_000_000, peak_bytes=100)
+        missing_readback['result']['observed'] = requested
+        missing_readback['result']['readback'] = None
+        tip_before_rejection = f.j.verify()
+        records_before_rejection = f.j.records()
+        with self.assertRaises(Invalid):
+            f.send('after', missing_readback)
+        self.assertEqual(f.j.verify(), tip_before_rejection)
+        self.assertEqual(f.j.records(), records_before_rejection)
+        # The closed schema permits missing observation and readback together;
+        # its eligibility is still false and the high-work row cannot dominate.
+        missing_readback['result']['observed'] = None
+        f.send('after', missing_readback)
+        f.restore()
+        f.send('grade', grade(verified_positive=700))
+        f.confirm()
+        f.close('retain')
+
+        # Mapping insertion order is not semantic treatment disagreement.
+        reordered_requested = {'profile': requested['profile'], 'parameters': {
+            'private-label-key': 'private-label', 'private-width-key': 2}}
+        complete(resolved=reordered_requested, observed=dict(reordered_requested),
+                 positive=7, occupied_ns=2_000_000_000, peak_bytes=500)
+
+        review = f.review()
+        view = f.view(review)
+        self.assertEqual([row['ordinal'] for row in view['history']], [1, 2, 3, 4, 5])
+        self.assertEqual([row['eligible'] for row in view['history']],
+                         [False, False, False, False, True])
+        self.assertEqual(view['confirmed_frontier'], [5])
+        public = f.j.project(review).decode('ascii')
+        for private in ('private-request-profile', 'private-resolved-profile',
+                        'private-width-key', 'private-label-key', 'private-label'):
+            self.assertNotIn(private, public)
+
+        tip = f.j.verify()
+        journal_bytes = (f.path / 'events.jsonl').read_bytes()
+        tip_bytes = (f.path / 'tip.json').read_bytes()
+        reviewed_bytes = f.j.project(review)
+        unreviewed_bytes = f.j.project()
+        reopened = Journal(f.base, 'live')
+        self.assertEqual(reopened.verify(), tip)
+        self.assertEqual(reopened.project(review), reviewed_bytes)
+        self.assertEqual(json.loads(reopened.project(review))['confirmed_frontier'], [5])
+        self.assertEqual(json.loads(reopened.project())['confirmed_frontier'], [])
+        self.assertEqual(reopened.project(), unreviewed_bytes)
+        self.assertEqual((f.path / 'events.jsonl').read_bytes(), journal_bytes)
+        self.assertEqual((f.path / 'tip.json').read_bytes(), tip_bytes)
+        self.assertEqual(reopened.verify(), tip)
+
     def test_missing_raw_evidence_is_not_a_zero(self):
         f = self.new('live')
         f.complete()
