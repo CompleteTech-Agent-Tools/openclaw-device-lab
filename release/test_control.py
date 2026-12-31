@@ -22,6 +22,135 @@ from common import MAX_FILE_BYTES, Hold, decode, encode, load, now, save, sha
 from control import BRANCH, HOOKS, Repo, checked_paths, message, scan
 
 
+class ExactControlArguments(unittest.TestCase):
+    def parse_rejected(self, argv, value):
+        stderr = io.StringIO()
+        with (patch.object(sys, 'argv', ['control.py', *argv]),
+              patch.object(control, 'load', side_effect=AssertionError('loaded private input')),
+              patch.object(control, 'Repo', side_effect=AssertionError('inspected Git')),
+              patch.object(control, 'save', side_effect=AssertionError('created manifest')),
+              patch.object(control, 'raw_file', side_effect=AssertionError('opened message')),
+              patch.object(sys, 'stderr', stderr), self.assertRaises(SystemExit)):
+            control.main('synthetic-root')
+        self.assertNotIn(value, stderr.getvalue())
+
+    def test_options_are_exact_and_scalar_values_are_single_use(self):
+        sentinel = '/synthetic/private/path-value'
+        pairs = (
+            ('manifest', '--intent'),
+            ('manifest', '--intent-pin'),
+            ('manifest', '--manifest'),
+            ('manifest', '--parent-proof'),
+            ('manifest', '--parent-proof-pin'),
+            ('index', '--message-file'),
+        )
+        for operation, option in pairs:
+            with self.subTest(operation=operation, option=option):
+                self.parse_rejected([operation, option, sentinel, option + '=' + sentinel], sentinel)
+        self.parse_rejected(['manifest', '--inten=' + sentinel], sentinel)
+        self.parse_rejected(['message', sentinel, sentinel], sentinel)
+        self.parse_rejected(['stage', 'stage'], 'stage')
+
+    def test_help_is_available_without_loading_private_inputs(self):
+        for argv in (['--help'], ['message', '--help'], ['manifest', '--help'], ['index', '--help']):
+            with self.subTest(argv=argv):
+                output = io.StringIO()
+                with (patch.object(sys, 'argv', ['control.py', *argv]),
+                      patch.object(control, 'load', side_effect=AssertionError('loaded private input')),
+                      patch.object(control, 'Repo', side_effect=AssertionError('inspected Git')),
+                      contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as caught):
+                    control.main('synthetic-root')
+                self.assertEqual(caught.exception.code, 0)
+
+    def test_environment_defaults_and_one_explicit_override(self):
+        env = {
+            'LAB_INTENT': '/synthetic/env/intent',
+            'LAB_INTENT_PIN': 'a' * 64,
+            'LAB_MANIFEST': '/synthetic/env/manifest',
+            'LAB_PARENT_PROOF': '',
+            'LAB_PARENT_PROOF_PIN': '',
+        }
+        calls = []
+
+        class FakeRepo:
+            def __init__(self, root, proof):
+                self.root, self.proof = root, proof
+
+            def snapshot(self, intent, pin, clean=False):
+                calls.append(('snapshot', intent, pin, clean))
+                return {'files': []}
+
+        def fake_load(path, pin):
+            calls.append(('load', path, pin))
+            return {'parent': None}
+
+        with (patch.dict(os.environ, env, clear=False),
+              patch.object(sys, 'argv', ['control.py', 'manifest', '--intent', '/synthetic/explicit/intent']),
+              patch.object(control, 'load', side_effect=fake_load),
+              patch.object(control, 'Repo', FakeRepo),
+              patch.object(control, 'save', return_value='b' * 64)):
+            result = control.main('synthetic-root')
+        self.assertEqual(result, {'paths': 0, 'sha256': 'b' * 64})
+        self.assertEqual(calls, [
+            ('load', '/synthetic/explicit/intent', 'a' * 64),
+            ('snapshot', {'parent': None}, 'a' * 64, True),
+        ])
+
+    def test_evidence_options_are_exact_single_use_and_fail_before_io(self):
+        sentinel = '/synthetic/private/evidence-value'
+        values = {
+            '--db': sentinel,
+            '--head': 'c' * 64,
+            '--handoff': sentinel,
+            '--intent': sentinel,
+            '--pin': 'd' * 64,
+            '--bindings': sentinel,
+            '--bindings-pin': 'e' * 64,
+        }
+        for option, value in values.items():
+            with self.subTest(option=option):
+                stderr = io.StringIO()
+                argv = []
+                for key, item in values.items():
+                    if key == option:
+                        argv.extend((key, item, key + '=' + item))
+                    else:
+                        argv.extend((key, item))
+                with (patch.object(sys, 'argv', ['evidence.py', *argv]),
+                      patch.object(evidence, 'load', side_effect=AssertionError('loaded private input')),
+                      patch.object(evidence, 'journal', side_effect=AssertionError('opened SQLite')),
+                      patch.object(evidence, 'Routes', side_effect=AssertionError('built routes')),
+                      patch.object(sys, 'stderr', stderr), self.assertRaises(ValueError) as caught):
+                    evidence.main()
+                self.assertNotIn(value, str(caught.exception))
+                self.assertNotIn(value, stderr.getvalue())
+
+        argv = ['evidence.py']
+        for key, value in values.items():
+            argv.extend((key, value))
+        with (patch.object(sys, 'argv', ['evidence.py', '--han=' + sentinel]),
+              patch.object(evidence, 'load', side_effect=AssertionError('loaded private input')),
+              self.assertRaises(ValueError) as caught):
+            evidence.main()
+        self.assertNotIn(sentinel, str(caught.exception))
+
+    def test_evidence_help_and_complete_options_parse_without_side_effects(self):
+        with (patch.object(sys, 'argv', ['evidence.py', '--help']),
+              patch.object(evidence, 'load', side_effect=AssertionError('loaded private input')),
+              contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as caught):
+            evidence.main()
+        self.assertEqual(caught.exception.code, 0)
+
+        stop = RuntimeError('parser accepted all options')
+        with (patch.object(sys, 'argv', [
+                'evidence.py', '--db', '/synthetic/db', '--head', 'c' * 64,
+                '--handoff', '/synthetic/handoff', '--intent', '/synthetic/intent', '--pin', 'd' * 64,
+                '--bindings', '/synthetic/bindings', '--bindings-pin', 'e' * 64]),
+              patch.object(evidence, 'load', side_effect=stop), self.assertRaises(RuntimeError) as caught):
+            evidence.main()
+        self.assertIs(caught.exception, stop)
+
+
 def oc(number):
     return 'OC-' + f'{number:03d}'
 

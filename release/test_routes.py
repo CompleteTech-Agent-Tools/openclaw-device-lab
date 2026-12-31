@@ -1619,6 +1619,60 @@ class Checker(unittest.TestCase):
         }
         self.assertEqual(set(used), expected)
 
+    def test_cli_requires_exact_single_options_before_loading_inputs(self):
+        import contextlib
+        import io
+        import routes as routes_cli
+        from unittest.mock import patch
+
+        marker = 'PRIVATE_ROUTE_MARKER_9b31'
+        base = ['routes.py', '--routes', 'r', '--bindings', 'b', '--catalog', 'c',
+                '--pin', 'p', '--bundle', 'u', '--stage', 'pre']
+        invalid = [
+            ['--r', marker],
+            ['--routes', marker, '--routes', marker],
+            ['--routes=' + marker, '--routes', marker],
+            ['--bindings=' + marker, '--bindings', marker],
+            ['--catalog', marker, '--catalog=' + marker],
+            ['--stage', 'pre', '--stage=pre'],
+            ['--pin=' + marker, '--pin', marker],
+            ['--bundle', marker, '--bundle=' + marker],
+        ]
+        for extra in invalid:
+            with self.subTest(extra=extra):
+                argv = base + extra
+                # Replace a base scalar if the case is testing that option.
+                if extra[0] in ('--r', '--routes', '--routes=' + marker):
+                    argv = [arg for arg in argv if arg not in ('--routes', 'r')]
+                elif extra[0].startswith('--bindings'):
+                    argv = [arg for arg in argv if arg not in ('--bindings', 'b')]
+                elif extra[0].startswith('--catalog'):
+                    argv = [arg for arg in argv if arg not in ('--catalog', 'c')]
+                elif extra[0].startswith('--stage'):
+                    # Keep the base stage and both repeated forms so the
+                    # parser sees a valid but ambiguous scalar option.
+                    pass
+                elif extra[0].startswith('--pin'):
+                    argv = [arg for arg in argv if arg not in ('--pin', 'p')]
+                elif extra[0].startswith('--bundle'):
+                    argv = [arg for arg in argv if arg not in ('--bundle', 'u')]
+                err = io.StringIO()
+                with patch.object(sys, 'argv', argv), patch.object(routes_cli, 'load') as load, \
+                        contextlib.redirect_stderr(err):
+                    with self.assertRaises(SystemExit):
+                        routes_cli.main()
+                load.assert_not_called()
+                self.assertNotIn(marker, err.getvalue())
+
+        err = io.StringIO()
+        with patch.object(sys, 'argv', ['routes.py', '--help']), \
+                patch.object(routes_cli, 'load') as load, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as raised:
+                routes_cli.main()
+        self.assertEqual(raised.exception.code, 0)
+        load.assert_not_called()
+
     def test_action_authority_transfer_from_prerequisite_device_receipt(self):
         operation, treatment = self.roles['operation'], 'hot'
         cases = (

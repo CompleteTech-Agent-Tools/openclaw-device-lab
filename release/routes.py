@@ -348,11 +348,22 @@ class Gate:
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    class ExactParser(argparse.ArgumentParser):
+        def error(self, message):
+            # argparse's default diagnostic may include an untrusted option value.
+            self.exit(2, 'HOLD: invalid command line\n')
+
+    parser = ExactParser(description=__doc__, allow_abbrev=False)
     for name in ('routes', 'bindings', 'catalog', 'pin', 'bundle'):
-        parser.add_argument('--' + name, required=True)
-    parser.add_argument('--stage', choices=STAGES, required=True)
+        parser.add_argument('--' + name, action='append', required=True)
+    parser.add_argument('--stage', action='append', choices=STAGES, required=True)
     args = parser.parse_args()
+    values = vars(args)
+    if any(len(values[name]) != 1 for name in
+           ('routes', 'bindings', 'catalog', 'pin', 'bundle', 'stage')):
+        parser.exit(2, 'HOLD: invalid command line\n')
+    for name in ('routes', 'bindings', 'catalog', 'pin', 'bundle', 'stage'):
+        setattr(args, name, values[name][0])
     catalog = load(args.catalog, args.pin)
     routes = Routes(load(args.routes, catalog['routes']), load(args.bindings, catalog['bindings']))
     bundle = decode(raw_file(private(args.bundle)))
