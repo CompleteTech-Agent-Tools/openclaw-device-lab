@@ -1,7 +1,7 @@
 """The documented demo entry point is a deterministic offline process."""
 
 import json
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from fractions import Fraction
 import io
 from pathlib import Path
@@ -117,6 +117,67 @@ class DemoTests(unittest.TestCase):
                               journal=demo.Journal(Path(owned, '.fixture-damaged'), 'fixture'))
             self.assertEqual(replay['fresh_openclaw']['verified_positive'], 11)
             self.assertEqual(replay['fresh_openclaw']['negative_failures'], 1)
+    @staticmethod
+    def _packet_with_data(packet, **changes):
+        envelope = json.loads(packet)
+        if 'tool' in envelope or 'arguments' in envelope:
+            data = envelope['arguments']['data']
+        else:
+            data = envelope['data']
+        data.update(changes)
+        return json.dumps(envelope, separators=(',', ':'))
+
+    def test_raster_and_audio_packets_are_validated_before_reply(self):
+        raster = next(case for case in cases('development') if case.skill == 'raster')
+        audio = next(case for case in cases('development') if case.skill == 'audio')
+        raster_invalid = (
+            {'gray8': b64encode(bytes(34)).decode('ascii')},  # truncated: 7 * 5 required
+            {'gray8': b64encode(bytes(36)).decode('ascii')},  # surplus
+            {'gray8': '!!!!'},
+            {'width': True},
+            {'height': False},
+            {'width': 0},
+            {'height': -1},
+            {'width': 7.0},
+            {'height': '5'},
+        )
+        audio_invalid = (
+            {'pcm16le': b64encode(b'\x7f').decode('ascii')},  # incomplete PCM16 sample
+            {'pcm16le': '!!!!'},
+            {'sample_hz': True},
+            {'sample_hz': 0},
+            {'sample_hz': -8000},
+            {'sample_hz': 8000.0},
+            {'sample_hz': '8000'},
+        )
+        for lane in ('direct_tool', 'fresh_openclaw'):
+            for changes in raster_invalid:
+                packet = self._packet_with_data(raster.prompt(lane), **changes)
+                with self.subTest(kind='raster', lane=lane, changes=changes):
+                    with patch.object(demo, '_solve', wraps=demo._solve) as solve:
+                        with self.assertRaisesRegex(ValueError, '^invalid synthetic media packet$'):
+                            demo.scripted(packet, 0, faults=True)
+                        solve.assert_not_called()
+            for changes in audio_invalid:
+                packet = self._packet_with_data(audio.prompt(lane), **changes)
+                with self.subTest(kind='audio', lane=lane, changes=changes):
+                    with patch.object(demo, '_solve', wraps=demo._solve) as solve:
+                        with self.assertRaisesRegex(ValueError, '^invalid synthetic media packet$'):
+                            demo.scripted(packet, 0, faults=True)
+                        solve.assert_not_called()
+
+    def test_audio_signed_boundaries_and_threshold_are_decoded_as_pcm16le(self):
+        audio = next(case for case in cases('development') if case.skill == 'audio')
+        # -32768, +32767, -999, +999, -1000, +1000 in little-endian PCM16.
+        pcm = bytes.fromhex('0080 ff7f 19fc e703 18fc e803')
+        packet_changes = {'sample_hz': 16000,
+                          'pcm16le': b64encode(pcm).decode('ascii')}
+        for lane in ('direct_tool', 'fresh_openclaw'):
+            packet = self._packet_with_data(audio.prompt(lane), **packet_changes)
+            with self.subTest(lane=lane):
+                observation = demo.scripted(packet, 0)
+                self.assertEqual(json.loads(observation['reply']),
+                                 {'answer': [0, 1, 4, 5]})
 
     def test_scripted_fault_attribution_and_clean_control(self):
         # Expected denominators come from the published development cases;
