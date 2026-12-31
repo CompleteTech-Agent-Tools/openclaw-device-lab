@@ -111,6 +111,7 @@ class ScriptedService:
         self.clock = Clock(ticks)
         self.requests = 0
         self.history = []
+        self.original_lost = False
 
     def observe(self, point):
         observation = self.observations[point]
@@ -157,6 +158,7 @@ class ScriptedService:
         if restart_during and self.state is not None:
             self.state['start_generation'] += 1
             restarted = True
+            self.original_lost = True
         if interrupt:
             if self.state is not None:
                 self.state['idle'] = False
@@ -183,6 +185,8 @@ class ScriptedService:
         return {'status': 'complete'}
 
     def operator_recheck(self):
+        if self.original_lost:
+            return False
         observation = self.observe('operator')
         return observation_matches(observation, self.EXPECTED)
 
@@ -379,7 +383,7 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertEqual(service.requests, 1)
         self.assertEqual(service.history, ['dispatch'])
         self.assertEqual(service.state['start_generation'], 2)
-        self.assertTrue(service.operator_recheck())
+        self.assertFalse(service.operator_recheck())
         self.assertEqual(result['status'], 'held_completion_state')
         self.assertEqual(service.requests, 1)
         self.assertEqual(service.history, ['dispatch'])
@@ -591,6 +595,36 @@ class ServerRecoveryTests(unittest.TestCase):
         result = service.request(interrupt=True)
         self.assertEqual(result['status'], 'held_interrupted')
         self.assertTrue(service.operator_recheck())
+        self.assertTrue(service.operator_recheck())
+        self.assertEqual(result['status'], 'held_interrupted')
+        self.assertEqual(service.requests, 1)
+        self.assertEqual(service.history, ['dispatch'])
+
+    def test_interrupted_restart_cannot_be_recovered_by_cached_or_new_idle_status(self):
+        old_idle = dict(ScriptedService.EXPECTED)
+        service = ScriptedService(operator_observation=old_idle)
+        result = service.request(interrupt=True, restart_during=True)
+        self.assertEqual(result['status'], 'held_interrupted')
+        self.assertEqual(service.state['start_generation'], 2)
+        self.assertEqual(service.requests, 1)
+        self.assertEqual(service.history, ['dispatch'])
+
+        # A cached idle observation for the original generation cannot erase
+        # the known restart, even when checked repeatedly.
+        self.assertFalse(service.operator_recheck())
+        self.assertFalse(service.operator_recheck())
+
+        new_idle = dict(old_idle, start_generation=2)
+        service.observations['operator'] = new_idle
+        self.assertFalse(service.operator_recheck())
+
+        service.observations['operator'] = None
+        self.assertFalse(service.operator_recheck())
+
+        busy_replacement = dict(old_idle, identity='replacement-service', idle=False)
+        service.observations['operator'] = busy_replacement
+        self.assertFalse(service.operator_recheck())
+        self.assertFalse(service.operator_recheck())
         self.assertEqual(result['status'], 'held_interrupted')
         self.assertEqual(service.requests, 1)
         self.assertEqual(service.history, ['dispatch'])
