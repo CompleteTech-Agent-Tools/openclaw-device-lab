@@ -56,6 +56,16 @@ def _lookup_data(data, selector):
             raise ValueError(_INVALID_LOOKUP)
 
 
+def _unique_members(pairs):
+    """Build a JSON object only when its decoded member names are unique."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate JSON member')
+        result[key] = value
+    return result
+
+
 def _solve(selector, data):
     # This public script only uses the input packet. No oracle or reference calls.
     if selector == 'synthetic.coding':
@@ -95,7 +105,7 @@ def _solve(selector, data):
 
 def scripted(packet, start, *, faults=False):
     """One isolated invocation; explicit synthetic times in milliseconds, no clocks read."""
-    envelope = json.loads(packet)
+    envelope = json.loads(packet, object_pairs_hook=_unique_members)
     direct = 'tool' in envelope or 'arguments' in envelope
     if direct:
         selector = envelope.get('tool')
