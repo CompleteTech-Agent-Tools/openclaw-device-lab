@@ -347,18 +347,18 @@ def verify_report(report, *, allow_legacy=False):
             return copy.deepcopy(call['result'])
         explicit_run_one = (plan.get('strategy') == 'coverage'
                             and plan.get('cohort_policy') == 'run/1')
-        legacy = (plan.get('strategy') == 'coverage'
-                  and ('cohort_policy' not in plan or explicit_run_one))
+        unversioned_coverage = (plan.get('strategy') == 'coverage'
+                                and 'cohort_policy' not in plan)
+        legacy = unversioned_coverage or explicit_run_one
         if legacy and not allow_legacy:
             return False
-        if legacy and 'cohort_policy' not in plan:
+        if unversioned_coverage:
             # Unversioned coverage reports used result presence as the
-            # attempted marker. Versioned run/1 reports used the same rule;
-            # preserve their explicit policy while reconstructing either.
+            # attempted marker and trial-local cohort tracking.
             plan['cohort_policy'] = 'run/1'
         rebuilt = _search(plan.pop('base'), plan.pop('space'), replay_runner,
                           clock=replay_clock, on_event=replay_event,
-                          legacy_coverage=legacy, **plan)
+                          legacy_coverage=unversioned_coverage, **plan)
         if explicit_run_one:
             rebuilt['plan']['cohort_policy'] = 'run/1'
         return _wire(rebuilt) == _wire(report)

@@ -363,7 +363,7 @@ class SearchTests(unittest.TestCase):
         self.assertTrue(verify_report(old, allow_legacy=True))
         old['plan']['cohort_policy'] = 'run/1'
         self.assertFalse(verify_report(old))
-        self.assertTrue(verify_report(old, allow_legacy=True))
+        self.assertFalse(verify_report(old, allow_legacy=True))
         with self.assertRaises(ValueError):
             self.run_search(strategy='coverage', cohort_policy='unknown')
 
@@ -781,7 +781,7 @@ class SearchTests(unittest.TestCase):
         def historical(measured, versioned):
             report = _search(base, space, measured, max_trials=2, seconds=1,
                              plateau=6, min_gain_pct=5, max_peak_bytes=100,
-                             clock=Ticks(), legacy_coverage=True,
+                             clock=Ticks(), legacy_coverage=not versioned,
                              strategy='coverage', cohort_policy='run/1')
             if versioned:
                 report['plan']['cohort_policy'] = 'run/1'
