@@ -369,5 +369,24 @@ def encode_report(report):
                 raise ValueError('invalid comparison history totals')
         fields['comparison_history'] = history
     canonical(fields)  # Keep all other wire type, depth and range checks.
+
+    # Ratios are claims about the counters above, not independent report
+    # fields. Check them only after canonical has applied the established wire
+    # type and range rules. History's occupied total already includes failed
+    # budget attempts, so its full occupied_ns is the denominator exactly once.
+    def checked_vu_rate(row):
+        occupied = row['occupied_ns']
+        verified = row['verified_positive']
+        if occupied <= 0:
+            raise ValueError('invalid occupied duration')
+        expected = vu_rate(verified, occupied)
+        if row['vu_per_min_ratio'] != expected:
+            raise ValueError('invalid vu_per_min_ratio')
+
+    for name in LANES:
+        checked_vu_rate(fields[name])
+    if 'comparison_history' in fields:
+        for name in LANES:
+            checked_vu_rate(fields['comparison_history'][name])
     return json.dumps(report, sort_keys=True, separators=(',', ':'),
                       ensure_ascii=True, allow_nan=False).encode('ascii')
