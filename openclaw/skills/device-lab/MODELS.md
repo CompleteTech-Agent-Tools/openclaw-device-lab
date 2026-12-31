@@ -1109,7 +1109,7 @@ preparation. Removing private detail from the summary must not remove a block.
   "private_record": {
     "local_artifact_locations": ["<synthetic-private-path-a>", "<synthetic-private-path-b>"],
     "service_identity": "<synthetic-service-a>",
-    "service_started_at": "<synthetic-time-a>",
+    "service_started_at": "<synthetic-minute-a>",
     "pin_evidence": [
       {"item": "source", "private_pin_record": "<synthetic-record-a>", "private_observed_value": "<synthetic-value-a>", "outcome": "match"},
       {"item": "tokenizer", "private_pin_record": "<synthetic-record-b>", "private_observed_value": "<synthetic-value-c>", "outcome": "mismatch"},
