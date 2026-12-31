@@ -1,3 +1,4 @@
+import hashlib
 import json
 import copy
 import pathlib
@@ -371,6 +372,82 @@ class DocumentationLinkTests(unittest.TestCase):
                 )
                 for name, contents in sentinels.items():
                     self.assertEqual((work / name).read_bytes(), contents)
+
+    def test_strata_synthetic_build_selection_keeps_evidence_together(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Synthetic native and Nix output selection"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0], object_pairs_hook=_unique_object)
+        builds = {build["id"]: build for build in example["builds"]}
+        native_id = next(key for key in builds if key.startswith("native"))
+        nix_id = next(key for key in builds if key.startswith("nix"))
+        self.assertEqual(set(builds), {native_id, nix_id})
+
+        # Both outputs claim the same revision and version. Those two fields
+        # cannot establish which executable, options, help, and model check
+        # belong to an observation.
+        native, nix = builds[native_id], builds[nix_id]
+        self.assertEqual(native["source_revision"], nix["source_revision"])
+        self.assertEqual(native["version"], nix["version"])
+        self.assertNotEqual(native["options"], nix["options"])
+        self.assertNotEqual(native["output_sha256"], nix["output_sha256"])
+        self.assertNotEqual(native["output_bytes_hex"], nix["output_bytes_hex"])
+        for build in (native, nix):
+            self.assertEqual(
+                hashlib.sha256(bytes.fromhex(build["output_bytes_hex"])).hexdigest(),
+                build["output_sha256"],
+            )
+        self.assertNotEqual(native["help"], nix["help"])
+
+        def evidence_is_coherent(case):
+            build = builds[case["build_id"]]
+            return (
+                case["output_ref"] == build["output_ref"]
+                and case["help"] == build["help"]
+                and case["model_evidence_build"] == build["strict_model"]["evidence_build"]
+                and build["strict_model"]["evidence_build"] == build["id"]
+            )
+
+        def conclusion(case):
+            return "complete" if evidence_is_coherent(case) else "inconsistent"
+
+        cases = example["cases"]
+        selected = cases["selected"]
+        self.assertTrue(evidence_is_coherent(selected))
+        self.assertEqual(conclusion(selected), selected["conclusion"])
+        self.assertEqual(selected["conclusion"], "complete")
+        self.assertEqual(selected["fresh_checks"], "required-on-selected-output")
+        self.assertEqual(builds[selected["build_id"]]["strict_model"]["result"], "pass")
+
+        mixed = cases["mixed"]
+        self.assertFalse(evidence_is_coherent(mixed))
+        self.assertEqual(mixed["conclusion"], "inconsistent")
+        self.assertNotEqual(mixed["model_evidence_build"], mixed["build_id"])
+
+        fallback = cases["native_fallback"]
+        self.assertEqual(fallback["build_id"], native_id)
+        self.assertTrue(evidence_is_coherent(fallback))
+        self.assertEqual(fallback["conclusion"], "incomplete-until-fresh-checks")
+        self.assertEqual(fallback["fresh_checks"], "required-and-pending-on-native-output")
+        missing = cases["missing_locked_inputs"]
+        self.assertEqual(missing["conclusion"], "stop-nix-path")
+        self.assertEqual(cases["native_fallback"]["availability"], "Nix unavailable")
+        self.assertEqual(missing["availability"], "offline input missing")
+
+        # Change only one reference at a time; the record must cease to bind
+        # to the selected executable in either case.
+        bad_help = copy.deepcopy(selected)
+        bad_help["help"] = nix["help"] if selected["build_id"] == native_id else native["help"]
+        self.assertNotEqual(conclusion(bad_help), conclusion(selected))
+        self.assertEqual(conclusion(bad_help), "inconsistent")
+        bad_output = copy.deepcopy(selected)
+        other = nix_id if selected["build_id"] == native_id else native_id
+        bad_output["output_ref"] = builds[other]["output_ref"]
+        self.assertNotEqual(conclusion(bad_output), conclusion(selected))
+        self.assertEqual(conclusion(bad_output), "inconsistent")
 
     def test_this_test_is_included_in_source_archives(self):
         repo = SKILL_DIR.parents[2]
