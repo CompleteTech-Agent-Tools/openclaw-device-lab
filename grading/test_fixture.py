@@ -104,6 +104,102 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             Fixture(self.journal, run=1)
 
+    def test_semantic_answers_survive_private_historical_replay(self):
+        """Grade equivalent bytes semantically and retain only private captures."""
+        from itertools import permutations
+        from .demo import _solve
+        def complete(host):
+            tick = 0
+            ordinal = 0
+            while (packet := host.prompt()) is not None:
+                observed = scripted(packet, tick, faults=False)
+                envelope = json.loads(packet)
+                direct = 'tool' in envelope
+                data = envelope['arguments']['data'] if direct else envelope['data']
+                skill = envelope['tool'].removeprefix('synthetic.') if direct else next(
+                    name for name, field in {
+                        'coding': 'a', 'reasoning': 'edges', 'retrieval': 'notes',
+                        'recall': 'stream', 'mock': 'bins', 'raster': 'gray8',
+                        'audio': 'pcm16le'}.items() if field in data)
+                variant = (ordinal % 16) // 8
+                if skill == 'coding':
+                    if variant == 0:
+                        # A different postfix tree, algebraically identical on -8..8.
+                        answer = ['x', 'x', '*', data['a'], '*', 'x', data['b'], '*',
+                                  '+', data['c'], '+']
+                    else:
+                        # Valid postfix program with a one-x error: it agrees only at x=0.
+                        answer = [data['a'], 'x', '*', data['b'] + 1, '+', 'x', '*',
+                                  data['c'], '+']
+                elif skill == 'reasoning':
+                    # Enumerate simple paths from the generated graph itself. Base
+                    # has a genuine tie at 5; perturbed has a unique minimum at 6.
+                    edges = {(src, dst): cost for src, dst, cost in data['edges']}
+                    middle = sorted({node for edge in edges for node in edge}
+                                    - {data['start'], data['goal']})
+                    paths = []
+                    for size in range(len(middle) + 1):
+                        for order in permutations(middle, size):
+                            path = [data['start'], *order, data['goal']]
+                            steps = list(zip(path, path[1:]))
+                            if all(step in edges for step in steps):
+                                paths.append((sum(edges[step] for step in steps), path))
+                    minimum = min(cost for cost, _ in paths)
+                    minima = [path for cost, path in paths if cost == minimum]
+                    if variant == 0:
+                        self.assertGreaterEqual(len(minima), 2)
+                        scripted_path = _solve('synthetic.reasoning', data)
+                        answer = next(path for path in minima if path != scripted_path)
+                    else:
+                        self.assertEqual(len(minima), 1)
+                        answer = next(path for cost, path in paths if cost > minimum)
+                else:
+                    answer = _solve('synthetic.' + skill, data)
+                if skill == 'mock' and not data['enabled']:
+                    answer = None  # Preserve the scripted explicit refusal.
+                # Keep protocol JSON valid while changing whitespace/key order.
+                if answer is not None:
+                    observed['reply'] = json.dumps({'answer': answer}, separators=(', ', ': '),
+                                                   ensure_ascii=True).encode()
+                tick = observed['span'].end_ns
+                host.record(**observed)
+                ordinal += 1
+            return json.loads(host.report())
+
+        report = complete(Fixture(self.journal))
+        direct, fresh = (report[name] for name in LANES)
+        for lane in (direct, fresh):
+            self.assertEqual(lane['verified_positive'], 12)
+            self.assertEqual(lane['correct'], 14)
+            self.assertEqual({name: (row['cases'], row['correct'])
+                              for name, row in lane['family_accuracy'].items()}, {
+                                  'audio': (2, 2), 'coding': (2, 1), 'mock': (4, 4),
+                                  'raster': (2, 2), 'reasoning': (2, 1),
+                                  'recall': (2, 2), 'retrieval': (2, 2)})
+            self.assertEqual({name: (row['cases'], row['correct'])
+                              for name, row in lane['variant_accuracy'].items()}, {
+                                  'base': (8, 8), 'perturbed': (8, 6)})
+        self.assertEqual(direct['vu_per_min_ratio'], [45, 1])
+        self.assertEqual(fresh['vu_per_min_ratio'], [45, 2])
+        self.assertEqual(report['fresh_minus_direct_vu_per_min_ratio'], [-45, 2])
+
+        # The durable proof contains exact private answer bytes. Public output
+        # exposes neither the answer field nor the supplied JSON spelling.
+        self.assertNotIn(b'"answer"', canonical(report))
+        self.assertNotIn(b'"answer": ', canonical(report))
+        observations = self.evidence(self.events('grade')[0]['event']['data']['proof'])
+        captures = self.evidence(observations['observations'])['captures']
+        first = captures[0]['reply']
+        self.assertEqual(json.loads(bytes.fromhex(first)), {'answer': ['x', 'x', '*', 1,
+                                                                        '*', 'x', 1, '*', '+',
+                                                                        -1, '+']})
+        self._reopen()
+        historical = complete(Fixture(self.journal, run=2))
+        projection = json.loads(self.journal.project())
+        self.assertEqual(len(projection['history']), 4)
+        self.assertEqual((historical[LANES[0]]['verified_positive'],
+                          historical[LANES[1]]['verified_positive']), (12, 12))
+
     def test_unchanged_completed_fixture_exports_repeatedly(self):
         host = self._complete(1)
         report = host.report()

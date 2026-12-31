@@ -724,12 +724,12 @@ class MainWatchdogTests(unittest.TestCase):
     def test_traced_peak_exact_cap_is_accepted_and_one_over_is_redacted(self):
         (code, raw, err, _, _), out, reads, work = self.run_with_peak()
         self.assertEqual((code, raw, err, out.getvalue().count(b'\n')), (0, out.getvalue(), b'', 1))
-        self.assertEqual(reads[-1], 52)
+        self.assertEqual(reads[-1], 53)
         self.assertEqual(work, {'builds': 1, 'predictions': len(wire.prepare().context['cases'])})
         result = wire.open_wire(raw)
         self.assertEqual(result['after']['result']['peak_bytes'], bench.LIMITS['max_peak_bytes'])
 
-        (code, raw, err, _, _), out, reads, work = self.run_with_peak(peak_at=51,
+        (code, raw, err, _, _), out, reads, work = self.run_with_peak(peak_at=52,
                                                                       peak=bench.LIMITS['max_peak_bytes'] + 1)
         error = json.loads(err)
         self.assertEqual((code, raw, out.getvalue()), (1, b'', b''))
@@ -737,15 +737,15 @@ class MainWatchdogTests(unittest.TestCase):
                          ('failed', 'allocation_limit', 'local_index'))
         self.assertIsNone(error['result']); self.assertIsNone(error['grading'])
         self.assertEqual(error['restoration']['status'], 'match')
-        self.assertEqual(reads[-1], 51)
+        self.assertEqual(reads[-1], 52)
         self.assertEqual(work, {'builds': 1, 'predictions': len(wire.prepare().context['cases'])})
         self.assertFalse(tracemalloc.is_tracing())
 
     def test_traced_peak_guard_covers_control_entry_query_and_restoration(self):
         cap = bench.LIMITS['max_peak_bytes']
         cases = ((1, 'none', 'not_activated', 0, 2),
-                 (3, 'local_index', 'match', 1, 1),
-                 (51, 'local_index', 'match', len(wire.prepare().context['cases']), 1))
+                 (4, 'local_index', 'match', 1, 1),
+                 (52, 'local_index', 'match', len(wire.prepare().context['cases']), 1))
         for call, action, restoration, predictions, code_expected in cases:
             with self.subTest(call=call):
                 (code, raw, err, _, _), out, reads, work = self.run_with_peak(
@@ -760,6 +760,88 @@ class MainWatchdogTests(unittest.TestCase):
                 self.assertEqual(reads[-1], call)
                 self.assertEqual(work, {'builds': 0 if action == 'none' else 1,
                                         'predictions': predictions})
+                self.assertFalse(tracemalloc.is_tracing())
+
+    def test_entry_rechecks_deadline_and_inclusive_peak_before_trial(self):
+        cap = bench.LIMITS['max_peak_bytes']
+        cases = (('deadline', bench.LIMITS['max_occupied_ns'], cap, 1,
+                  'interrupted', 'budget_or_stop', 'not_activated'),
+                 ('peak_cap', 0, cap, 0, None, None, 'match'),
+                 ('peak_over', 0, cap + 1, 2, 'denied', 'allocation_limit', 'not_activated'))
+        for name, entry_clock, peak, expected_code, outcome, reason, restoration in cases:
+            with self.subTest(case=name):
+                now = [0]
+                reads = []
+                peak_reads = []
+                builds = []
+                predictions = []
+                grades = []
+                original_readback = bench.Control.readback
+                original_init = nn.Index.__init__
+                original_predict = nn.Index.predict
+                original_grade = bench.grade
+
+                def clock():
+                    if name == 'peak_cap':
+                        now[0] += 1
+                    return now[0]
+
+                def entry_readback(control, task):
+                    result = original_readback(control, task)
+                    reads.append(result)
+                    if len(reads) == 1 and entry_clock:
+                        now[0] = entry_clock
+                    return result
+
+                def build(engine, docs):
+                    builds.append(1)
+                    return original_init(engine, docs)
+
+                def predict(engine, query):
+                    predictions.append(query)
+                    return original_predict(engine, query)
+
+                def grade(*args, **kwargs):
+                    grades.append(1)
+                    return original_grade(*args, **kwargs)
+
+                out = BytesIO()
+                def peak_reading():
+                    peak_reads.append(1)
+                    value = cap if name == 'peak_over' else peak
+                    if name == 'peak_over' and len(peak_reads) == 2:
+                        value = cap + 1
+                    return 0, value
+
+                with patch.object(bench, 'clock', side_effect=clock), \
+                     patch.object(bench.tracemalloc, 'get_traced_memory', side_effect=peak_reading), \
+                     patch.object(bench.Control, 'readback', entry_readback), \
+                     patch.object(nn.Index, '__init__', build), \
+                     patch.object(nn.Index, 'predict', predict), \
+                     patch.object(bench, 'grade', grade):
+                    code, raw, err, _, _ = self.run_main(
+                        ['compare', '--candidate', 'index'], BytesIO(CLITests.raw), out)
+
+                if name == 'peak_cap':
+                    self.assertEqual((code, err), (0, b''))
+                    self.assertEqual(len(builds), 1)
+                    self.assertEqual(len(predictions), len(wire.prepare().context['cases']))
+                    self.assertGreater(len(grades), 0)
+                else:
+                    error = json.loads(err)
+                    self.assertEqual((code, raw, out.getvalue()), (expected_code, b'', b''))
+                    self.assertEqual((error['outcome'], error['reason'], error['action']),
+                                     (outcome, reason, 'none'))
+                    self.assertIsNone(error['grading'])
+                    self.assertIsNone(error['result'])
+                    self.assertEqual(error['restoration']['status'], restoration)
+                    self.assertEqual(builds, [])
+                    self.assertEqual(predictions, [])
+                    self.assertEqual(grades, [])
+                    if name == 'deadline':
+                        self.assertEqual(len(reads), 1)
+                    if name == 'peak_over':
+                        self.assertEqual(len(peak_reads), 2)
                 self.assertFalse(tracemalloc.is_tracing())
 
     def test_active_allocation_tracer_is_preserved_for_its_owner(self):

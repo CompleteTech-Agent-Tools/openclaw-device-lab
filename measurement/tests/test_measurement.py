@@ -11,6 +11,96 @@ from .support import Synthetic, context, decision, empty, grade, h, treatment
 
 
 class ContractTests(Synthetic):
+    def test_p15_nested_collection_and_scalar_boundaries(self):
+        f = self.new()
+
+        def sized_map(size, prefix, value):
+            return {f'{prefix}{index}': value(index) for index in range(size)}
+
+        # Each collection gets its own minimum and maximum. Keep the event well
+        # below MAX_EVENT so failures identify the collection rule.
+        for size in (1, 128):
+            data = context()
+            data['seeds'] = sized_map(size, 's', lambda index: index)
+            data['inputs'] = sized_map(size, 'i', lambda index: h(f'input-{index}'))
+            data['requested'] = {'profile': 'p', 'parameters':
+                                 sized_map(size, 'p', lambda index: index)}
+            validate(f.event('before', data))
+        for field, value in (
+                ('seeds', {}), ('seeds', sized_map(129, 's', lambda index: index)),
+                ('inputs', {}), ('inputs', sized_map(129, 'i', lambda index: h(f'i-{index}'))),
+                ('requested', {'profile': 'p', 'parameters': {}}),
+                ('requested', {'profile': 'p', 'parameters':
+                               sized_map(129, 'p', lambda index: index)})):
+            data = context()
+            data[field] = value
+            with self.subTest(field=field, size=len(value) if field != 'requested'
+                              else len(value['parameters'])), self.assertRaises(Invalid):
+                validate(f.event('before', data))
+
+        # Decision lineage is intentionally different: an empty digest list is
+        # valid, as is the 128 item ceiling.
+        for count in (0, 128):
+            validate(f.event('decision', decision('measure_once', *([h(f'd-{i}')
+                                                                     for i in range(count)]))))
+        with self.assertRaises(Invalid):
+            validate(f.event('decision', decision('measure_once', *([h(f'd-{i}')
+                                                                     for i in range(129)]))))
+
+        # IDs accept 128 characters and reject 129. A setting may be either an
+        # integer in the signed 64-bit range or an ID string.
+        data = context()
+        data['request_id'] = 'r' * 128
+        data['requested'] = {'profile': 'p' * 128,
+                             'parameters': {'low': -(2**63), 'high': 2**63 - 1,
+                                            'numeric_text': '123'}}
+        validate(f.event('before', data, event_id='e' * 128,
+                         measurement_id='m' * 128, producer='p' * 128,
+                         clock_id='c' * 128))
+        for data_change, event_change in (
+                ({'request_id': 'r' * 129}, {}),
+                ({'requested': {'profile': 'p' * 129, 'parameters': {'x': 1}}}, {}),
+                ({'requested': {'profile': 'p', 'parameters': {'x': -(2**63) - 1}}}, {}),
+                ({'requested': {'profile': 'p', 'parameters': {'x': 2**63}}}, {}),
+                ({}, {'event_id': 'e' * 129}),):
+            invalid_data = {**context(), **data_change}
+            with self.assertRaises(Invalid):
+                validate(f.event('before', invalid_data, **event_change))
+
+        f.begin()
+        original_head, original_records = f.j.verify(), f.j.records()
+        invalid = f.event('decision', decision('measure_once', *([h(f'x-{i}')
+                                                                   for i in range(129)])),
+                          event_id='too-many-inputs')
+        with self.assertRaises(Invalid):
+            f.j.append(invalid)
+        self.assertEqual(f.j.verify(), original_head)
+        self.assertEqual(f.j.records(), original_records)
+
+        private_keys = {'private-seed-key', 'private-input-key', 'private-setting-key'}
+        private_values = {h('private-input-value'), 'private-setting-value'}
+        accepted = f.event('decision', decision('measure_once', *([h(f'ok-{i}')
+                                                                   for i in range(128)])),
+                           event_id='valid-boundary-decision')
+        f.j.append(accepted)
+        reopened = Journal(f.base, f.realm)
+        self.assertEqual(reopened.verify(), f.j.verify())
+        self.assertEqual(len(reopened.records()), len(original_records) + 1)
+
+        # A normal event carrying distinct private map content is excluded from
+        # the sanitized view, including the map keys and arbitrary setting text.
+        private_before = context()
+        private_before['seeds'] = {'private-seed-key': 1}
+        private_before['inputs'] = {'private-input-key': h('private-input-value')}
+        private_before['requested'] = {'profile': 'private-profile',
+                                       'parameters': {'private-setting-key':
+                                                      'private-setting-value'}}
+        g = self.new()
+        g.begin(**private_before)
+        projected = g.j.project().decode('ascii')
+        for private in private_keys | private_values | {'private-profile'}:
+            self.assertNotIn(private, projected)
+
     def test_closed_schema_and_pre_release_build(self):
         f = self.new()
         before = f.event('before', context())
