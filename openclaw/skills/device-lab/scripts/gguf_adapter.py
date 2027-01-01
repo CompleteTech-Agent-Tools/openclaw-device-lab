@@ -24,7 +24,10 @@ def _need(condition, code='invalid_manifest'):
 
 
 def _keys(value, keys):
-    return type(value) is dict and set(value) == set(keys)
+    expected = set(keys)
+    return (type(value) is dict
+            and len(value) == len(expected)
+            and all(type(key) is str and key in expected for key in value))
 
 
 def _integer(value, low, high):
@@ -54,7 +57,7 @@ def _config_value(key, value, variants):
 
 def _validate(manifest):
     _need(_keys(manifest, ('schema', 'model', 'base', 'space', 'cases')))
-    _need(manifest['schema'] == 'device-lab/gguf/1')
+    _need(type(manifest['schema']) is str and manifest['schema'] == 'device-lab/gguf/1')
     model = manifest['model']
     _need(_keys(model, ('family', 'revision', 'tokenizer', 'variants')))
     for key in ('family', 'revision', 'tokenizer'):
@@ -76,7 +79,9 @@ def _validate(manifest):
         file_types.add(variant['file_type'])
     config_keys = ('variant', 'n_ctx', 'n_batch', 'n_threads', 'use_mmap')
     base, space = manifest['base'], manifest['space']
-    _need(_keys(base, config_keys) and type(space) is dict and set(space) <= set(config_keys))
+    _need(_keys(base, config_keys)
+          and type(space) is dict
+          and all(type(key) is str and key in config_keys for key in space))
     for key in config_keys:
         _need(_config_value(key, base[key], names))
     for key, values in space.items():
@@ -86,10 +91,13 @@ def _validate(manifest):
         _need(base[key] in values or len(values) < 32)
     _need(base['n_batch'] <= base['n_ctx'])
     cases = manifest['cases']
-    _need(type(cases) is dict and 'baseline' in cases and 'dev' in cases)
+    _need(type(cases) is dict
+          and all(type(group) is str for group in cases)
+          and 'baseline' in cases
+          and 'dev' in cases)
     seen = set()
     for group, entries in cases.items():
-        _need(type(group) is str and (group in ('baseline', 'dev') or re.fullmatch(r'confirm-[1-9][0-9]*', group) is not None))
+        _need(group in ('baseline', 'dev') or re.fullmatch(r'confirm-[1-9][0-9]*', group) is not None)
         _need(type(entries) is list and 0 < len(entries) <= 10000)
         local = set()
         for case in entries:

@@ -118,6 +118,110 @@ class GGUFTests(unittest.TestCase):
         self.assertEqual(space['use_mmap'], [True, False])
         self.assertEqual(space['n_ctx'], [16])
 
+    def test_plain_string_keys_and_schema_required_for_manifest_and_config(self):
+        copy_calls = []
+
+        class PlainKeyViolation(str):
+            def __copy__(self):
+                copy_calls.append(('copy', str(self)))
+                raise AssertionError('copy hook ran on rejected input')
+
+            def __deepcopy__(self, memo):
+                copy_calls.append(('deepcopy', str(self)))
+                raise AssertionError('deepcopy hook ran on rejected input')
+
+        def replace_key(mapping, target):
+            return {PlainKeyViolation(target) if key == target else key: value
+                    for key, value in mapping.items()}
+
+        def build_manifest():
+            return copy.deepcopy(self.manifest)
+
+        manifest_cases = (
+            ('manifest schema key', lambda m: replace_key(m, 'schema')),
+            ('manifest model key', lambda m: replace_key(m, 'model')),
+            ('manifest base key', lambda m: replace_key(m, 'base')),
+            ('manifest space key', lambda m: replace_key(m, 'space')),
+            ('manifest cases key', lambda m: replace_key(m, 'cases')),
+            ('schema value', lambda m: dict(m, schema=PlainKeyViolation('device-lab/gguf/1'))),
+            ('model family key', lambda m: dict(m, model=replace_key(m['model'], 'family'))),
+            ('model revision key', lambda m: dict(m, model=replace_key(m['model'], 'revision'))),
+            ('model tokenizer key', lambda m: dict(m, model=replace_key(m['model'], 'tokenizer'))),
+            ('model variants key', lambda m: dict(m, model=replace_key(m['model'], 'variants'))),
+            ('variant id key', lambda m: dict(
+                m, model=dict(m['model'], variants=[replace_key(m['model']['variants'][0], 'id')]))),
+            ('variant path key', lambda m: dict(
+                m, model=dict(m['model'], variants=[replace_key(m['model']['variants'][0], 'path')]))),
+            ('variant sha256 key', lambda m: dict(
+                m, model=dict(m['model'], variants=[replace_key(m['model']['variants'][0], 'sha256')]))),
+            ('variant file_type key', lambda m: dict(
+                m, model=dict(m['model'], variants=[replace_key(m['model']['variants'][0], 'file_type')]))),
+            ('base variant key', lambda m: dict(m, base=replace_key(m['base'], 'variant'))),
+            ('base n_ctx key', lambda m: dict(m, base=replace_key(m['base'], 'n_ctx'))),
+            ('base n_batch key', lambda m: dict(m, base=replace_key(m['base'], 'n_batch'))),
+            ('base n_threads key', lambda m: dict(m, base=replace_key(m['base'], 'n_threads'))),
+            ('base use_mmap key', lambda m: dict(m, base=replace_key(m['base'], 'use_mmap'))),
+            ('space n_threads key', lambda m: dict(m, space=replace_key(m['space'], 'n_threads'))),
+            ('space use_mmap key', lambda m: dict(m, space=replace_key(m['space'], 'use_mmap'))),
+            ('space sparse extra key', lambda m: dict(
+                m, space={**m['space'], PlainKeyViolation('n_ctx'): [16]})),
+            ('cases baseline key', lambda m: dict(m, cases=replace_key(m['cases'], 'baseline'))),
+            ('cases dev key', lambda m: dict(m, cases=replace_key(m['cases'], 'dev'))),
+            ('cases confirm key', lambda m: dict(m, cases=replace_key(m['cases'], 'confirm-1'))),
+            ('case prompt key', lambda m: dict(
+                m, cases={**m['cases'], 'baseline': [replace_key(m['cases']['baseline'][0], 'prompt')]})),
+            ('case expected_token key', lambda m: dict(
+                m, cases={**m['cases'], 'dev': [replace_key(m['cases']['dev'][0], 'expected_token')]})),
+        )
+
+        for label, mutate in manifest_cases:
+            with self.subTest(case=label):
+                copy_calls.clear()
+                FakeLlama.instances = []
+                bad_manifest = mutate(build_manifest())
+                with mock.patch('os.open', side_effect=AssertionError('artifact accessed')) as opened:
+                    with self.assertRaisesRegex(gguf.GGUFError, '^invalid_manifest$') as plan_err:
+                        gguf.plan(bad_manifest)
+                    self.assertEqual(str(plan_err.exception), 'invalid_manifest')
+                    self.assertNotIn(self.path, str(plan_err.exception))
+                    self.assertNotIn('secret prompt', str(plan_err.exception))
+                    with self.assertRaisesRegex(gguf.GGUFError, '^invalid_manifest$') as measure_err:
+                        gguf.measure(bad_manifest, self.manifest['base'], 'baseline', 42)
+                    self.assertEqual(str(measure_err.exception), 'invalid_manifest')
+                    self.assertNotIn(self.path, str(measure_err.exception))
+                    self.assertNotIn('secret prompt', str(measure_err.exception))
+                    opened.assert_not_called()
+                self.assertEqual(FakeLlama.instances, [])
+                self.assertEqual(copy_calls, [])
+
+        for key in ('variant', 'n_ctx', 'n_batch', 'n_threads', 'use_mmap'):
+            with self.subTest(config_key=key):
+                copy_calls.clear()
+                FakeLlama.instances = []
+                bad_config = replace_key(self.manifest['base'], key)
+                with mock.patch('os.open', side_effect=AssertionError('artifact accessed')) as opened:
+                    with self.assertRaisesRegex(gguf.GGUFError, '^invalid_config$') as err:
+                        gguf.measure(self.manifest, bad_config, 'baseline', 42)
+                    self.assertEqual(str(err.exception), 'invalid_config')
+                    self.assertNotIn(self.path, str(err.exception))
+                    self.assertNotIn('secret prompt', str(err.exception))
+                    opened.assert_not_called()
+                self.assertEqual(FakeLlama.instances, [])
+                self.assertEqual(copy_calls, [])
+
+        sparse_manifest = build_manifest()
+        sparse_manifest['space'] = {}
+        with mock.patch('os.open', side_effect=AssertionError('artifact accessed')) as opened:
+            base, space = gguf.plan(sparse_manifest)
+            opened.assert_not_called()
+        base['n_ctx'] = 4
+        space['n_ctx'].append(8)
+        self.assertEqual(sparse_manifest['base']['n_ctx'], 16)
+        self.assertEqual(sparse_manifest['space'], {})
+        result = gguf.measure(sparse_manifest, sparse_manifest['base'], 'baseline', 42)
+        self.assertEqual((result['correct'], result['total']), (1, 1))
+        self.assertTrue(result['details']['cpu_only'])
+
     def test_prompt_utf8_byte_ceiling_and_unencodable_surrogate(self):
         at_limit = '\N{LATIN SMALL LETTER E WITH ACUTE}' * 32768
         self.assertEqual(len(at_limit.encode('utf-8')), 65536)
