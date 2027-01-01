@@ -348,6 +348,122 @@ class DocumentationLinkTests(unittest.TestCase):
                        "overlong", "loopback", "idle"):
             self.assertIn(phrase, normalized_section)
 
+    def test_worked_mapped_artifact_range_check_recomputes_inputs(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Worked mapped artifact range check"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0], object_pairs_hook=_unique_object)
+        self.assertEqual(set(example), {"cases"})
+
+        dry_run = models.split("### Offline synthetic hardware dry run", 1)[1]
+        dry_run = dry_run.split("\n### ", 1)[0]
+        inventory_blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", dry_run)
+        self.assertEqual(len(inventory_blocks), 2)
+        published = {
+            item["platform"]["architecture"]: item
+            for item in (json.loads(block, object_pairs_hook=_unique_object)
+                         for block in inventory_blocks)
+        }
+        x86_inventory = published["x86_64"]
+        arm_inventory = published["aarch64"]
+        self.assertIsNone(x86_inventory["memory"]["effective_available_bytes"])
+        self.assertIsNone(arm_inventory["memory"]["total_bytes"])
+        self.assertEqual(arm_inventory["memory"]["cgroup_status"], "unknown")
+        self.assertEqual(arm_inventory["gpu"]["backend_status"], "not_checked")
+
+        def evaluate_case(case):
+            granularity = case["mapping_granularity_bytes"]
+            self.assertIs(type(granularity), int)
+            self.assertGreater(granularity, 0)
+            rule = case["loader_rule"]
+            total_span = 0
+            reason = None
+            for shard in case["shards"]:
+                offset = shard["offset_bytes"]
+                length = shard["length_bytes"]
+                file_len = shard["file_length_bytes"]
+                aligned_base = (offset // granularity) * granularity
+                leading = offset - aligned_base
+                span = leading + length
+                range_end = aligned_base + span
+                self.assertEqual(shard["aligned_base_bytes"], aligned_base)
+                self.assertEqual(shard["leading_bytes"], leading)
+                self.assertEqual(shard["required_span_bytes"], span)
+                self.assertEqual(shard["range_end_bytes"], range_end)
+                self.assertEqual(range_end, offset + length)
+                total_span += span
+                if reason is None and range_end > file_len:
+                    reason = "truncated_shard"
+                if reason is None and rule == "requires_aligned_offset" and leading != 0:
+                    reason = "unaligned_offset"
+            if rule == "unknown":
+                reason = "unknown_loader_rule"
+            elif rule not in ("adjusts_base", "requires_aligned_offset"):
+                raise AssertionError(f"unexpected loader_rule: {rule}")
+            if reason is None and total_span > case["address_space_limit_bytes"]:
+                reason = "address_space_exceeded"
+            return (total_span, "pass_conditional" if reason is None else "hold", reason)
+
+        cases = example["cases"]
+        expected_cases = {
+            "unaligned_adjusts_base": ("pass_conditional", None),
+            "unaligned_requires_aligned": ("hold", "unaligned_offset"),
+            "exact_eof_fit": ("pass_conditional", None),
+            "truncated_second_shard": ("hold", "truncated_shard"),
+            "unknown_loader_rule": ("hold", "unknown_loader_rule"),
+        }
+        self.assertEqual(set(cases), set(expected_cases))
+
+        for name, (expected_decision, expected_reason) in expected_cases.items():
+            with self.subTest(case=name):
+                case = cases[name]
+                self.assertIs(case["inventory_hold_retained"], True)
+                self.assertRegex(case["artifact_digest"], r"^<synthetic-[^>]+>$")
+                self.assertEqual(case["granularity_source"], "<separate-placeholder-documentation>")
+                if case["inventory"] == "<synthetic-x86-inventory>":
+                    self.assertEqual(case["address_space_limit_bytes"],
+                                     x86_inventory["memory"]["address_limit_bytes"])
+                    self.assertEqual(case["address_space_source"],
+                                     "inventory.memory.address_limit_bytes")
+                else:
+                    self.assertEqual(case["inventory"], "<synthetic-arm-inventory>")
+                    self.assertEqual(case["address_space_source"],
+                                     "<separate-placeholder-documentation>")
+                total_span, decision, reason = evaluate_case(case)
+                self.assertEqual(case["total_required_span_bytes"], total_span)
+                self.assertEqual(case["range_decision"], decision)
+                self.assertEqual(case["hold_reason"], reason)
+                self.assertEqual((decision, reason), (expected_decision, expected_reason))
+
+        adjusts = cases["unaligned_adjusts_base"]
+        aligned = cases["unaligned_requires_aligned"]
+        self.assertEqual(adjusts["artifact_digest"], aligned["artifact_digest"])
+        self.assertEqual(adjusts["mapping_granularity_bytes"], aligned["mapping_granularity_bytes"])
+        self.assertEqual(adjusts["address_space_limit_bytes"], aligned["address_space_limit_bytes"])
+        self.assertEqual(adjusts["shards"], aligned["shards"])
+        self.assertGreater(adjusts["shards"][0]["leading_bytes"], 0)
+        self.assertNotEqual(adjusts["loader_rule"], aligned["loader_rule"])
+
+        eof = cases["exact_eof_fit"]["shards"][0]
+        self.assertEqual(eof["range_end_bytes"], eof["file_length_bytes"])
+
+        truncated = cases["truncated_second_shard"]["shards"]
+        self.assertEqual(len(truncated), 2)
+        self.assertLessEqual(truncated[0]["range_end_bytes"], truncated[0]["file_length_bytes"])
+        self.assertEqual(truncated[1]["range_end_bytes"] - truncated[1]["file_length_bytes"], 1)
+
+        short_address_space = copy.deepcopy(adjusts)
+        short_address_space["address_space_limit_bytes"] = adjusts["total_required_span_bytes"] - 1
+        self.assertEqual(evaluate_case(short_address_space)[1:], ("hold", "address_space_exceeded"))
+
+        normalized = " ".join(section.split()).lower()
+        for phrase in ("does not assume", "infer page size", "map any files",
+                       "claim platform support", "existing inventory hold"):
+            self.assertIn(phrase, normalized)
+
     def test_worked_service_closeout_documents_safe_decisions(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
         heading = "### Worked service closeout"
