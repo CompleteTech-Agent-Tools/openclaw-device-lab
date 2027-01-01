@@ -287,6 +287,130 @@ consistency with the recorded bytes and labels, not authorship. It does not
 prove that the components are compatible, that Strata supports them, or that the
 template has the intended behavior.
 
+### Worked ordered artifact row reconciliation
+
+Converting an ordered list of artifact records directly into a lookup table
+(for example, a dictionary keyed by `(role, component)`) before checking
+uniqueness silently discards earlier rows. If a conflicting revision or byte
+pin appears before a matching row, last-write-wins overwrites the conflict and
+can report a false match. It also hides identical repeated entries and can mask
+a missing component when the total row count still matches.
+
+Use synthetic ordered row lists for both the independent requirements
+(`required_rows`) and the locally observed bundle (`observed_rows`). Identify
+each row by its `(role, component)` pair, including individual shards such as
+`shard-1` and `shard-2` when a role spans multiple artifacts. Before comparing
+revisions or digests, verify that every `(role, component)` pair appears
+**exactly once** on each side and that both sides cover the exact same set of
+pairs. Different roles (here `tokenizer` and `template`) may reference
+identical bytes when each role is explicitly pinned on both sides. Recompute
+each observed row's SHA-256 from its UTF-8 `bytes` value and verify both
+`revision` and `sha256` against the matching required row.
+
+This remains an offline operator worksheet using synthetic placeholders only.
+It adds no client manifest, upstream format claim, download, or command to
+start a service.
+
+```json
+{
+  "required_rows": [
+    {"role": "model", "component": "shard-1", "revision": "<synthetic-model-r1>", "sha256": "88a29f611a3cc8a4a18def18ec8663facfcb03f3e3eff50ae4f6d29cf75c87fe"},
+    {"role": "model", "component": "shard-2", "revision": "<synthetic-model-r1>", "sha256": "5d44f55fd6af6992197ff82c61486b3222063a07e2236c76c6fb45724837b2f4"},
+    {"role": "tokenizer", "component": "primary", "revision": "<synthetic-tokenizer-r1>", "sha256": "ff8c00b71583c779a838652618e83d77e1d99da90d59c217a020aed1bb2f5b42"},
+    {"role": "template", "component": "primary", "revision": "<synthetic-template-r1>", "sha256": "ff8c00b71583c779a838652618e83d77e1d99da90d59c217a020aed1bb2f5b42"}
+  ],
+  "cases": {
+    "conflicting_duplicate_bad_first": {
+      "observed_rows": [
+        {"role": "model", "component": "shard-1", "revision": "<synthetic-model-r1>", "bytes": "synthetic-model-shard-1-v1", "record_sha256": "88a29f611a3cc8a4a18def18ec8663facfcb03f3e3eff50ae4f6d29cf75c87fe"},
+        {"role": "model", "component": "shard-2", "revision": "<synthetic-model-r2>", "bytes": "synthetic-model-shard-2-v2", "record_sha256": "f90a51d24f727686b1ae5d204a1946242c668609b42a9761b81b340e9eddf5db"},
+        {"role": "model", "component": "shard-2", "revision": "<synthetic-model-r1>", "bytes": "synthetic-model-shard-2-v1", "record_sha256": "5d44f55fd6af6992197ff82c61486b3222063a07e2236c76c6fb45724837b2f4"},
+        {"role": "tokenizer", "component": "primary", "revision": "<synthetic-tokenizer-r1>", "bytes": "synthetic-shared-bytes-v1", "record_sha256": "ff8c00b71583c779a838652618e83d77e1d99da90d59c217a020aed1bb2f5b42"},
+        {"role": "template", "component": "primary", "revision": "<synthetic-template-r1>", "bytes": "synthetic-shared-bytes-v1", "record_sha256": "ff8c00b71583c779a838652618e83d77e1d99da90d59c217a020aed1bb2f5b42"}
+      ],
+      "naive_lookup_result": "allow",
+      "ordered_decision": "stop: duplicate conflicting entry for model/shard-2; last-write-wins lookup would drop the conflict"
+    },
+    "conflicting_duplicate_bad_last": {
+      "observed_rows": [
+        {"role": "model", "component": "shard-1", "revision": "<synthetic-model-r1>", "bytes": "synthetic-model-shard-1-v1", "record_sha256": "88a29f611a3cc8a4a18def18ec8663facfcb03f3e3eff50ae4f6d29cf75c87fe"},
+        {"role": "model", "component": "shard-2", "revision": "<synthetic-model-r1>", "bytes": "synthetic-model-shard-2-v1", "record_sha256": "5d44f55fd6af6992197ff82c61486b3222063a07e2236c76c6fb45724837b2f4"},
+        {"role": "model", "component": "shard-2", "revision": "<synthetic-model-r2>", "bytes": "synthetic-model-shard-2-v2", "record_sha256": "f90a51d24f727686b1ae5d204a1946242c668609b42a9761b81b340e9eddf5db"},
+        {"role": "tokenizer", "component": "primary", "revision": "<synthetic-tokenizer-r1>", "bytes": "synthetic-shared-bytes-v1", "record_sha256": "ff8c00b71583c779a838652618e83d77e1d99da90d59c217a020aed1bb2f5b42"},
+        {"role": "template", "component": "primary", "revision": "<synthetic-template-r1>", "bytes": "synthetic-shared-bytes-v1", "record_sha256": "ff8c00b71583c779a838652618e83d77e1d99da90d59c217a020aed1bb2f5b42"}
+      ],
+      "naive_lookup_result": "mismatch",
+      "ordered_decision": "stop: duplicate conflicting entry for model/shard-2; last-write-wins lookup hides the earlier row"
+    },
+    "identical_repeated_entry": {
+      "observed_rows": [
+        {"role": "model", "component": "shard-1", "revision": "<synthetic-model-r1>", "bytes": "synthetic-model-shard-1-v1", "record_sha256": "88a29f611a3cc8a4a18def18ec8663facfcb03f3e3eff50ae4f6d29cf75c87fe"},
+        {"role": "model", "component": "shard-1", "revision": "<synthetic-model-r1>", "bytes": "synthetic-model-shard-1-v1", "record_sha256": "88a29f611a3cc8a4a18def18ec8663facfcb03f3e3eff50ae4f6d29cf75c87fe"},
+        {"role": "model", "component": "shard-2", "revision": "<synthetic-model-r1>", "bytes": "synthetic-model-shard-2-v1", "record_sha256": "5d44f55fd6af6992197ff82c61486b3222063a07e2236c76c6fb45724837b2f4"},
+        {"role": "tokenizer", "component": "primary", "revision": "<synthetic-tokenizer-r1>", "bytes": "synthetic-shared-bytes-v1", "record_sha256": "ff8c00b71583c779a838652618e83d77e1d99da90d59c217a020aed1bb2f5b42"},
+        {"role": "template", "component": "primary", "revision": "<synthetic-template-r1>", "bytes": "synthetic-shared-bytes-v1", "record_sha256": "ff8c00b71583c779a838652618e83d77e1d99da90d59c217a020aed1bb2f5b42"}
+      ],
+      "naive_lookup_result": "allow",
+      "ordered_decision": "stop: identical repeated entry for model/shard-1 requires reconciliation"
+    },
+    "missing_component_masked_by_count": {
+      "observed_rows": [
+        {"role": "model", "component": "shard-1", "revision": "<synthetic-model-r1>", "bytes": "synthetic-model-shard-1-v1", "record_sha256": "88a29f611a3cc8a4a18def18ec8663facfcb03f3e3eff50ae4f6d29cf75c87fe"},
+        {"role": "model", "component": "shard-1", "revision": "<synthetic-model-r1>", "bytes": "synthetic-model-shard-1-v1", "record_sha256": "88a29f611a3cc8a4a18def18ec8663facfcb03f3e3eff50ae4f6d29cf75c87fe"},
+        {"role": "tokenizer", "component": "primary", "revision": "<synthetic-tokenizer-r1>", "bytes": "synthetic-shared-bytes-v1", "record_sha256": "ff8c00b71583c779a838652618e83d77e1d99da90d59c217a020aed1bb2f5b42"},
+        {"role": "template", "component": "primary", "revision": "<synthetic-template-r1>", "bytes": "synthetic-shared-bytes-v1", "record_sha256": "ff8c00b71583c779a838652618e83d77e1d99da90d59c217a020aed1bb2f5b42"}
+      ],
+      "naive_lookup_result": "missing",
+      "ordered_decision": "stop: row count matches but model/shard-1 is duplicated and model/shard-2 is missing"
+    },
+    "clean_reordered_bundle": {
+      "observed_rows": [
+        {"role": "template", "component": "primary", "revision": "<synthetic-template-r1>", "bytes": "synthetic-shared-bytes-v1", "record_sha256": "ff8c00b71583c779a838652618e83d77e1d99da90d59c217a020aed1bb2f5b42"},
+        {"role": "model", "component": "shard-2", "revision": "<synthetic-model-r1>", "bytes": "synthetic-model-shard-2-v1", "record_sha256": "5d44f55fd6af6992197ff82c61486b3222063a07e2236c76c6fb45724837b2f4"},
+        {"role": "tokenizer", "component": "primary", "revision": "<synthetic-tokenizer-r1>", "bytes": "synthetic-shared-bytes-v1", "record_sha256": "ff8c00b71583c779a838652618e83d77e1d99da90d59c217a020aed1bb2f5b42"},
+        {"role": "model", "component": "shard-1", "revision": "<synthetic-model-r1>", "bytes": "synthetic-model-shard-1-v1", "record_sha256": "88a29f611a3cc8a4a18def18ec8663facfcb03f3e3eff50ae4f6d29cf75c87fe"}
+      ],
+      "naive_lookup_result": "allow",
+      "ordered_decision": "allow: all required role/component pairs match once; identical pinned bytes across tokenizer and template are permitted"
+    }
+  },
+  "inventory_applications": [
+    {
+      "inventory_architecture": "x86_64",
+      "bundle_case": "clean_reordered_bundle",
+      "bundle_decision": "allow",
+      "capability_decision": "hold",
+      "preparation_status": "hold",
+      "note": "clean bundle consistency does not clear unknown effective memory, target support, or build flags"
+    },
+    {
+      "inventory_architecture": "aarch64",
+      "bundle_case": "missing_component_masked_by_count",
+      "bundle_decision": "stop",
+      "capability_decision": "hold",
+      "preparation_status": "stop",
+      "note": "unresolved duplicate and missing shard stop preparation; memory and accelerator placement stay on separate hold"
+    }
+  ]
+}
+```
+
+In both conflicting duplicate cases, the naive lookup table discards one of
+the two `model/shard-2` records; when the bad row comes first, it silently
+reports `allow`. In the identical repeated entry case, the lookup table drops
+the extra `model/shard-1` row instead of forcing reconciliation. In the
+missing-component case, the observed list has four rows just like
+`required_rows`, so a count check alone misses that `model/shard-2` is absent
+while `model/shard-1` is listed twice. Only the clean reordered bundle passes,
+and it intentionally allows `tokenizer/primary` and `template/primary` to
+share the same explicitly pinned byte digest.
+
+Keep bundle reconciliation separate from hardware capability decisions. On the
+synthetic `x86_64` dry run, the clean reordered bundle does not clear the hold
+on unknown effective memory, target support, or build flags. On the synthetic
+`aarch64` dry run, the unresolved bundle stops preparation independently of
+the separate hold on unknown memory and accelerator placement.
+
 ### Worked offline build record
 
 Carry the selected build path through to the exact binary under review. Use
