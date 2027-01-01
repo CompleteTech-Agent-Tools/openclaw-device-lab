@@ -3,6 +3,7 @@ import copy
 import contextlib
 import io
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -2396,3 +2397,314 @@ class OfflineGate(unittest.TestCase):
         with patch.dict(os.environ, {'GIT_INDEX_FILE': str(index)}):
             self.gate('manifest')
         assert_unchanged()
+
+    def init_object_format(self, object_format):
+        shim = self.tools / 'git'
+        if shim.exists() or shim.is_symlink():
+            shim.unlink()
+        shutil.rmtree(self.root)
+        self.root.mkdir()
+        os.environ.update(LAB_INTENT='', LAB_INTENT_PIN='', LAB_MANIFEST='',
+                          LAB_MANIFEST_PIN='', LAB_PARENT_PROOF='', LAB_PARENT_PROOF_PIN='')
+        proc = subprocess.run(
+            [self.real_git, '--no-optional-locks', '--no-replace-objects', '--literal-pathspecs',
+             '-C', str(self.root), 'init', '-b', 'main', '--template=',
+             f'--object-format={object_format}'],
+            capture_output=True, text=True,
+            env=dict(os.environ, GIT_ALLOW_PROTOCOL='', GIT_NO_LAZY_FETCH='1'))
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            lowered = detail.lower()
+            if any(marker in lowered for marker in (
+                    'unknown option', 'object-format', 'hash algorithm',
+                    'unsupported', 'not compiled')):
+                self.skipTest(f'Git does not support --object-format={object_format}: {detail}')
+            self.fail(f'unexpected git init failure for {object_format}: {detail}')
+        self.assertEqual(self.git('rev-parse', '--show-object-format').decode().strip(),
+                         object_format)
+        url = 'https://github.com/synthetic-example/fixture.git'
+        self.git('remote', 'add', 'origin', url)
+        self.git('config', 'commit.gpgsign', 'true')
+        self.msg.write_text('test: check fixture\n')
+        self.intent = dict(recorded='2001-01-01T00:00:00Z', parent=None, paths=sorted(BASELINE),
+                           recheck=dict(destination=dict(clone_url=url)))
+        self.repo.proof = None
+        return 40 if object_format == 'sha1' else 64
+
+    def read_repository_oids(self, commit, expected_len):
+        pattern = rf'[0-9a-f]{{{expected_len}}}'
+        head = self.git('rev-parse', '--verify', 'HEAD').decode().strip()
+        self.assertEqual(head, commit)
+        self.assertIsNotNone(re.fullmatch(pattern, commit))
+        self.assertEqual(self.git('cat-file', '-t', commit), b'commit\n')
+
+        parent_tree = self.git('rev-parse', '--verify', commit + '^{tree}').decode().strip()
+        self.assertIsNotNone(re.fullmatch(pattern, parent_tree))
+        self.assertEqual(self.git('cat-file', '-t', parent_tree), b'tree\n')
+
+        staged_tree = self.git('write-tree').decode().strip()
+        self.assertIsNotNone(re.fullmatch(pattern, staged_tree))
+        self.assertEqual(self.git('cat-file', '-t', staged_tree), b'tree\n')
+
+        parent_blobs = {}
+        for raw in self.git('ls-tree', '-rz', '--full-tree', commit).split(b'\0'):
+            if not raw:
+                continue
+            info, path = raw.split(b'\t', 1)
+            mode, kind, oid = info.decode().split()
+            self.assertEqual(kind, 'blob')
+            self.assertIsNotNone(re.fullmatch(pattern, oid))
+            self.assertEqual(self.git('cat-file', '-t', oid), b'blob\n')
+            parent_blobs[path.decode()] = (mode, oid)
+
+        staged_blobs = {}
+        for raw in self.git('ls-files', '--stage', '-v', '-z').split(b'\0'):
+            if not raw:
+                continue
+            info, path = raw.split(b'\t', 1)
+            tag, mode, oid, stage = info.decode().split()
+            self.assertEqual(tag, 'H')
+            self.assertEqual(stage, '0')
+            self.assertIsNotNone(re.fullmatch(pattern, oid))
+            self.assertEqual(self.git('cat-file', '-t', oid), b'blob\n')
+            staged_blobs[path.decode()] = (mode, oid)
+
+        return dict(commit=commit, parent_tree=parent_tree, staged_tree=staged_tree,
+                    parent_blobs=parent_blobs, staged_blobs=staged_blobs)
+
+    def assert_ref_and_staged_intact(self, expected_parent, expected_index, expected_staged_bytes):
+        self.assertEqual(self.ref.read_text(), expected_parent + '\n')
+        self.assertEqual(self.git('rev-parse', '--verify', 'HEAD').decode().strip(),
+                         expected_parent)
+        self.assertEqual(self.git('for-each-ref', '--format=%(refname) %(objectname) %(symref)'),
+                         f'{BRANCH} {expected_parent} \n'.encode())
+        self.assertEqual(self.git('ls-files', '--stage', '-v', '-z'), expected_index)
+        for path, data in expected_staged_bytes.items():
+            self.assertEqual(self.git('show', ':' + path), data)
+
+    def exercise_object_format_successor(self, object_format):
+        expected_len = self.init_object_format(object_format)
+        self.prepare(wider=True)
+        self.assertIsNotNone(re.fullmatch(rf'[0-9a-f]{{{expected_len}}}', self.parent))
+
+        candidate_manifest = self.snapshot()
+        pre_index = self.git('ls-files', '--stage', '-v', '-z')
+        pre_bytes = {p: self.git('show', ':' + p)
+                     for p in ('README.md', 'release/control.py', *HOOKS)}
+
+        parent_tree = self.git('rev-parse', '--verify', self.parent + '^{tree}').decode().strip()
+        unrelated = self.git('commit-tree', parent_tree, '--no-gpg-sign',
+                             '-m', 'test: unrelated synthetic commit').decode().strip()
+        self.assertNotEqual(unrelated, self.parent)
+        self.assertNotEqual(unrelated, parent_tree)
+        self.assertEqual(len(unrelated), expected_len)
+        self.assertEqual(self.git('cat-file', '-t', unrelated), b'commit\n')
+
+        def bound_case(parent_id, *, proof_parent=None, proof_tree=None, refs=None):
+            bad_intent = self.intent | {
+                'parent': parent_id,
+                'refs': {BRANCH: parent_id} if refs is None else refs,
+            }
+            bad_pin = sha(encode(bad_intent) + b'\n')
+            bad_proof = self.proof | {
+                'intent': bad_pin,
+                'parent': parent_id if proof_parent is None else proof_parent,
+                'tree': parent_tree if proof_tree is None else proof_tree,
+            }
+            return bad_intent, bad_pin, bad_proof
+
+        def check_rejected_parent_cases(manifest_for_check, stage, expected_index, expected_bytes):
+            def assert_rejected(label, bad_intent, bad_pin, bad_proof, pattern):
+                bad_repo = Repo(self.root, bad_proof)
+                bad_manifest = manifest_for_check | {
+                    'parent': bad_intent['parent'],
+                    'intent': bad_pin,
+                }
+                with self.subTest(format=object_format, stage=stage, case=label):
+                    with self.assertRaisesRegex(Hold, pattern):
+                        bad_repo.successor(bad_intent, bad_pin)
+                    self.assert_ref_and_staged_intact(self.parent, expected_index, expected_bytes)
+                    with self.assertRaisesRegex(Hold, pattern):
+                        bad_repo.check(bad_intent, bad_pin, bad_manifest, stage=stage)
+                    self.assert_ref_and_staged_intact(self.parent, expected_index, expected_bytes)
+
+            opposite = 'a' * (64 if expected_len == 40 else 40)
+            cases = [
+                ('opposite accepted length', bound_case(opposite), 'expected sole'),
+                ('mismatched proof parent',
+                 bound_case(self.parent, proof_parent=unrelated), 'parent not approved'),
+                ('mismatched proof tree',
+                 bound_case(self.parent, proof_tree=unrelated), 'unapproved parent tree'),
+                ('mismatched intent refs',
+                 bound_case(self.parent, refs={BRANCH: unrelated}), 'unexpected base'),
+                ('same-length unrelated commit',
+                 bound_case(unrelated), 'expected sole'),
+            ]
+            for label, case, pattern in cases:
+                assert_rejected(label, *case, pattern)
+
+            self.verifier(self.parent, unrelated)
+            try:
+                assert_rejected('same-length unrelated commit with dual verifier',
+                                *bound_case(unrelated), 'expected sole')
+            finally:
+                self.verifier(self.parent)
+
+            if expected_len == 64:
+                prefix40 = self.parent[:40]
+                self.assertEqual(
+                    self.git('rev-parse', '--verify', prefix40).decode().strip(),
+                    self.parent)
+                truncated_cases = (
+                    ('truncated 63-char long identifier',
+                     bound_case(self.parent[:63]), 'unexpected base'),
+                    ('truncated 40-char sha256 prefix',
+                     bound_case(prefix40), 'expected sole'),
+                    ('truncated 39-char identifier',
+                     bound_case(self.parent[:39]), 'unexpected base'),
+                )
+            else:
+                truncated_cases = (
+                    ('truncated 63-char long identifier',
+                     bound_case('a' * 63), 'unexpected base'),
+                    ('truncated 39-char identifier',
+                     bound_case(self.parent[:39]), 'unexpected base'),
+                )
+            for label, case, pattern in truncated_cases:
+                assert_rejected(label, *case, pattern)
+
+        check_rejected_parent_cases(candidate_manifest, stage=True,
+                                    expected_index=pre_index, expected_bytes=pre_bytes)
+
+        base_rows = self.repo.successor(self.intent, self.pin)
+        self.assertEqual([row['path'] for row in base_rows], sorted(BASELINE))
+        for row in base_rows:
+            self.assertEqual(row['mode'], '100755' if row['path'] in HOOKS else '100644')
+
+        manifest = self.approved()
+        self.gate('index')
+        self.hook('pre-commit')
+        self.hook('commit-msg')
+        self.repo.check(self.intent, self.pin, manifest, stage=False)
+
+        oids = self.read_repository_oids(self.parent, expected_len)
+        self.assertEqual(oids['parent_tree'], self.proof['tree'])
+        self.assertNotEqual(oids['staged_tree'], oids['parent_tree'])
+
+        for path in ('README.md', 'release/control.py', 'grading/rubric.py'):
+            self.assertEqual(oids['staged_blobs'][path][0], '100644')
+        for path in ('README.md', 'release/control.py'):
+            self.assertEqual(oids['parent_blobs'][path][0], '100644')
+        for path in HOOKS:
+            self.assertEqual(oids['staged_blobs'][path][0], '100755')
+            self.assertEqual(oids['parent_blobs'][path][0], '100755')
+
+        expected_rows = []
+        for path in self.intent['paths']:
+            raw = (self.root / path).read_bytes()
+            expected_rows.append(dict(
+                path=path,
+                bytes=len(raw),
+                sha256=sha(raw),
+                mode='100755' if path in HOOKS else '100644',
+            ))
+        self.assertEqual(manifest['files'], expected_rows)
+        self.assertEqual(sorted(oids['staged_blobs']), self.intent['paths'])
+        for row in manifest['files']:
+            staged_data = self.git('show', ':' + row['path'])
+            self.assertEqual(len(staged_data), row['bytes'])
+            self.assertEqual(sha(staged_data), row['sha256'])
+            blob_mode, blob_oid = oids['staged_blobs'][row['path']]
+            self.assertEqual(blob_mode, row['mode'])
+            self.assertNotEqual(blob_oid, row['sha256'])
+
+        post_index = self.git('ls-files', '--stage', '-v', '-z')
+        post_bytes = {p: self.git('show', ':' + p)
+                      for p in ('README.md', 'release/control.py', WIDER[0], *HOOKS)}
+        check_rejected_parent_cases(manifest, stage=False,
+                                    expected_index=post_index, expected_bytes=post_bytes)
+
+        ordinary = self.root / WIDER[0]
+        executable = self.root / HOOKS[0]
+        ordinary.chmod(0o755)
+        try:
+            with self.assertRaisesRegex(Hold, 'unexpected mode'):
+                self.repo.check(self.intent, self.pin, manifest, stage=False)
+        finally:
+            ordinary.chmod(0o644)
+
+        executable.chmod(0o644)
+        try:
+            with self.assertRaisesRegex(Hold, 'unexpected mode'):
+                self.repo.check(self.intent, self.pin, manifest, stage=False)
+        finally:
+            executable.chmod(0o755)
+
+        self.git('update-index', '--chmod=+x', '--', WIDER[0])
+        try:
+            with self.assertRaisesRegex(Hold, 'unexpected mode'):
+                self.repo.check(self.intent, self.pin, manifest, stage=False)
+        finally:
+            self.git('update-index', '--chmod=-x', '--', WIDER[0])
+
+        self.git('update-index', '--chmod=-x', '--', HOOKS[0])
+        try:
+            with self.assertRaisesRegex(Hold, 'unexpected mode'):
+                self.repo.check(self.intent, self.pin, manifest, stage=False)
+        finally:
+            self.git('update-index', '--chmod=+x', '--', HOOKS[0])
+
+        self.assert_ref_and_staged_intact(self.parent, post_index, post_bytes)
+        self.repo.check(self.intent, self.pin, manifest, stage=False)
+        return manifest, oids
+
+    def test_successor_sha1_object_format_parent_and_index_checks(self):
+        self.exercise_object_format_successor('sha1')
+
+    def test_successor_sha256_object_format_parent_and_index_checks(self):
+        self.exercise_object_format_successor('sha256')
+
+    def test_successor_object_format_parity_preserves_manifest_commitments_and_modes(self):
+        sha1_manifest, sha1_oids = self.exercise_object_format_successor('sha1')
+        sha256_manifest, sha256_oids = self.exercise_object_format_successor('sha256')
+
+        for key in ('commit', 'parent_tree', 'staged_tree'):
+            self.assertEqual(len(sha1_oids[key]), 40)
+            self.assertEqual(len(sha256_oids[key]), 64)
+            self.assertNotEqual(sha1_oids[key], sha256_oids[key])
+
+        self.assertNotEqual(sha1_manifest['parent'], sha256_manifest['parent'])
+        self.assertNotEqual(sha1_manifest['intent'], sha256_manifest['intent'])
+        self.assertEqual(sha1_manifest['files'], sha256_manifest['files'])
+        self.assertEqual(encode(sha1_manifest['files']), encode(sha256_manifest['files']))
+
+        sha1_by_path = {row['path']: row for row in sha1_manifest['files']}
+        sha256_by_path = {row['path']: row for row in sha256_manifest['files']}
+        for path in ('README.md', 'release/control.py', 'grading/rubric.py'):
+            self.assertEqual(sha1_by_path[path]['mode'], '100644')
+            self.assertEqual(sha256_by_path[path]['mode'], '100644')
+            self.assertEqual(sha1_oids['staged_blobs'][path][0], '100644')
+            self.assertEqual(sha256_oids['staged_blobs'][path][0], '100644')
+        for path in HOOKS:
+            self.assertEqual(sha1_by_path[path]['mode'], '100755')
+            self.assertEqual(sha256_by_path[path]['mode'], '100755')
+            self.assertEqual(sha1_oids['staged_blobs'][path][0], '100755')
+            self.assertEqual(sha256_oids['staged_blobs'][path][0], '100755')
+
+        self.assertEqual(set(sha1_oids['staged_blobs']), set(sha256_oids['staged_blobs']))
+        for path in sha1_oids['staged_blobs']:
+            sha1_mode, sha1_oid = sha1_oids['staged_blobs'][path]
+            sha256_mode, sha256_oid = sha256_oids['staged_blobs'][path]
+            self.assertEqual(sha1_mode, sha256_mode)
+            self.assertEqual(len(sha1_oid), 40)
+            self.assertEqual(len(sha256_oid), 64)
+            self.assertNotEqual(sha1_oid, sha256_oid)
+
+        self.assertEqual(set(sha1_oids['parent_blobs']), set(sha256_oids['parent_blobs']))
+        for path in sha1_oids['parent_blobs']:
+            sha1_mode, sha1_oid = sha1_oids['parent_blobs'][path]
+            sha256_mode, sha256_oid = sha256_oids['parent_blobs'][path]
+            self.assertEqual(sha1_mode, sha256_mode)
+            self.assertEqual(len(sha1_oid), 40)
+            self.assertEqual(len(sha256_oid), 64)
+            self.assertNotEqual(sha1_oid, sha256_oid)
