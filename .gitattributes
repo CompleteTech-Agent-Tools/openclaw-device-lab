@@ -82,6 +82,7 @@
 /openclaw/skills/tests/test_kernels.py -export-ignore
 /openclaw/skills/tests/test_model.py -export-ignore
 /openclaw/skills/tests/test_profiles.py -export-ignore
+/openclaw/skills/tests/test_retrieval_baseline_encoding.py -export-ignore
 /openclaw/skills/tests/test_routing.py -export-ignore
 /openclaw/skills/tests/test_search.py -export-ignore
 /openclaw/skills/tests/test_system_tuning.py -export-ignore
