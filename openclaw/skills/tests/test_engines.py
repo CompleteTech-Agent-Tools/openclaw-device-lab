@@ -922,6 +922,152 @@ class ContractTests(unittest.TestCase):
             with self.subTest(profile=kind):
                 run_case(kind)
 
+    def test_cuda_profile_stream_reads_until_eof_and_enforces_limits(self):
+        import tempfile
+
+        limit = 16 * 1024 * 1024
+        single_trace = (b'[{"cat":"Session","name":"model_run","ts":0,"dur":3},'
+                        b'{"cat":"Node","name":"x_kernel_time","ts":1,"dur":1,'
+                        b'"args":{"provider":"CUDAExecutionProvider"}}]')
+        multi_trace = (b'[{"cat":"Session","name":"model_run","ts":0,"dur":3},'
+                       b'{"cat":"Session","name":"model_run","ts":4,"dur":3},'
+                       b'{"cat":"Node","name":"a_kernel_time","ts":1,"dur":1,'
+                       b'"args":{"provider":"CUDAExecutionProvider"}},'
+                       b'{"cat":"Node","name":"b_kernel_time","ts":1,"dur":1,'
+                       b'"args":{"provider":"CUDAExecutionProvider"}},'
+                       b'{"cat":"Node","name":"c_kernel_time","ts":5,"dur":1,'
+                       b'"args":{"provider":"CUDAExecutionProvider"}}]')
+
+        class FragmentedStream:
+            def __init__(self, fd, steps):
+                self._fd = fd
+                self._steps = iter(steps)
+                self.requests = []
+                self.closed = False
+            def fileno(self):
+                return self._fd
+            def read(self, size=-1):
+                self.requests.append(size)
+                step = next(self._steps, b'')
+                if isinstance(step, BaseException):
+                    raise step
+                return step
+            def close(self):
+                if not self.closed:
+                    self.closed = True
+                    os.close(self._fd)
+            def __enter__(self):
+                return self
+            def __exit__(self, exc_type, exc, tb):
+                self.close()
+                return False
+
+        def run_stream_case(steps, runs):
+            scratch = tempfile.TemporaryDirectory()
+            path = os.path.join(scratch.name, 'profile.json')
+            with open(path, 'wb') as handle:
+                handle.write(b'[]')
+            holder = []
+            def fake_fdopen(fd, mode):
+                self.assertEqual(mode, 'rb')
+                stream = FragmentedStream(fd, steps)
+                holder.append(stream)
+                return stream
+            predictor = engines._CudaPredictor(
+                types.SimpleNamespace(end_profiling=lambda: path), [], None, scratch)
+            predictor.runs = runs
+            with patch.object(os, 'fdopen', side_effect=fake_fdopen):
+                try:
+                    return predictor.finish(), scratch, holder[0]
+                except engines.EngineError as exc:
+                    return exc, scratch, holder[0]
+
+        cases = [
+            ('one-byte chunks', [bytes([b]) for b in multi_trace] + [b''], 2,
+             {'dispatch_verified': True, 'backend': 'CUDAExecutionProvider',
+              'cuda_node_events': 3, 'inference_runs': 2, 'instrumented': True}),
+            ('valid prefix followed by garbage', [single_trace, b' trailing', b''], 1, None),
+            ('valid prefix followed by second array', [single_trace, b'[]', b''], 1, None),
+            ('late io error after valid prefix',
+             [single_trace, OSError('private disk detail')], 1, None),
+            ('indeterminate None after valid prefix', [single_trace, None], 1, None),
+            ('exact limit fragmented with final eof',
+             [single_trace, b' ' * (limit - len(single_trace)), b''], 1,
+             {'dispatch_verified': True, 'backend': 'CUDAExecutionProvider',
+              'cuda_node_events': 1, 'inference_runs': 1, 'instrumented': True}),
+            ('one byte over limit at final check',
+             [single_trace, b' ' * (limit - len(single_trace)), b' '], 1, None),
+            ('single chunk over limit', [single_trace + b' ' * (limit + 1 - len(single_trace))], 1, None),
+            ('non-bytes str chunk', ['[]', b''], 1, None),
+            ('non-bytes bytearray chunk', [bytearray(single_trace), b''], 1, None),
+        ]
+        for label, steps, runs, expected in cases:
+            with self.subTest(stream=label):
+                outcome, scratch, stream = run_stream_case(steps, runs)
+                self.assertTrue(stream.closed)
+                self.assertFalse(os.path.exists(scratch.name))
+                if expected is not None:
+                    self.assertEqual(outcome, expected)
+                    if label == 'exact limit fragmented with final eof':
+                        self.assertEqual(stream.requests[-1], 1)
+                else:
+                    self.assertIsInstance(outcome, engines.EngineError)
+                    self.assertEqual(outcome.args, ('dispatch_unverified',))
+                    self.assertNotIn('private disk detail', str(outcome))
+                    self.assertNotIn(scratch.name, str(outcome))
+
+        # Baseline full-file read produces identical counts as one-byte chunks.
+        scratch = tempfile.TemporaryDirectory()
+        path = os.path.join(scratch.name, 'profile.json')
+        with open(path, 'wb') as handle:
+            handle.write(multi_trace)
+        predictor = engines._CudaPredictor(
+            types.SimpleNamespace(end_profiling=lambda: path), [], None, scratch)
+        predictor.runs = 2
+        self.assertEqual(predictor.finish(), {
+            'dispatch_verified': True, 'backend': 'CUDAExecutionProvider',
+            'cuda_node_events': 3, 'inference_runs': 2, 'instrumented': True,
+        })
+        self.assertFalse(os.path.exists(scratch.name))
+
+    def test_cuda_profile_fdopen_failure_closes_fd_and_cleans_scratch(self):
+        import tempfile
+
+        profile = (b'[{"cat":"Session","name":"model_run","ts":0,"dur":3},'
+                   b'{"cat":"Node","name":"x_kernel_time","ts":1,"dur":1,'
+                   b'"args":{"provider":"CUDAExecutionProvider"}}]')
+        real_close = os.close
+        for already_closed in (False, True):
+            with self.subTest(already_closed=already_closed):
+                scratch = tempfile.TemporaryDirectory()
+                path = os.path.join(scratch.name, 'profile.json')
+                with open(path, 'wb') as handle:
+                    handle.write(profile)
+                opened_fds = []
+                closed_fds = []
+                def fake_fdopen(fd, mode):
+                    opened_fds.append(fd)
+                    if already_closed:
+                        real_close(fd)
+                    raise OSError('private fdopen failure')
+                def spy_close(fd):
+                    closed_fds.append(fd)
+                    return real_close(fd)
+                predictor = engines._CudaPredictor(
+                    types.SimpleNamespace(end_profiling=lambda: path), [], None, scratch)
+                predictor.runs = 1
+                with patch.object(os, 'fdopen', side_effect=fake_fdopen), \
+                        patch.object(os, 'close', side_effect=spy_close), \
+                        self.assertRaisesRegex(engines.EngineError, '^dispatch_unverified$') as caught:
+                    predictor.finish()
+                self.assertEqual(caught.exception.args, ('dispatch_unverified',))
+                self.assertNotIn('private fdopen failure', str(caught.exception))
+                self.assertNotIn(scratch.name, str(caught.exception))
+                self.assertEqual(len(opened_fds), 1)
+                self.assertGreaterEqual(len(closed_fds), 1)
+                self.assertEqual(closed_fds[0], opened_fds[0])
+                self.assertFalse(os.path.exists(scratch.name))
+
     def test_cuda_prediction_failure_survives_profiler_cleanup_failure(self):
         m = manifest()
         m['space']['engine'].append('onnxruntime-cuda')

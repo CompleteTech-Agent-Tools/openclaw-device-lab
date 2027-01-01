@@ -232,10 +232,25 @@ class _CudaPredictor:
             # Only accept the profiler's regular file within the worker-owned directory.
             _need(type(path) is str and os.path.dirname(os.path.abspath(path)) == self.scratch.name, 'dispatch_unverified')
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-            with os.fdopen(fd, 'rb') as f:
+            try:
+                stream = os.fdopen(fd, 'rb')
+            except BaseException:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+            limit = 16 * 1024 * 1024
+            raw = bytearray()
+            with stream as f:
                 _need(stat.S_ISREG(os.fstat(f.fileno()).st_mode), 'dispatch_unverified')
-                raw = f.read(16 * 1024 * 1024 + 1)
-            _need(len(raw) <= 16 * 1024 * 1024, 'dispatch_unverified')
+                while True:
+                    chunk = f.read(limit + 1 - len(raw))
+                    _need(type(chunk) is bytes, 'dispatch_unverified')
+                    if not chunk:
+                        break
+                    _need(len(chunk) <= limit - len(raw), 'dispatch_unverified')
+                    raw.extend(chunk)
             events = _profile_json(raw)
             _need(type(events) is list, 'dispatch_unverified')
             nodes = []
