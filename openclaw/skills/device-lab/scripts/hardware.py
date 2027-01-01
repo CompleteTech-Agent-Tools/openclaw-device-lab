@@ -501,6 +501,8 @@ def validate_inventory(inventory):
     require(optional_int(total, 1) and optional_int(available))
     if os_name == 'linux':
         require((total is None) == (available is None))
+        if total is not None:
+            require(total % 1024 == 0 and available % 1024 == 0)
     require(available is None or total is not None)
     if available is not None:
         require(available <= total)
