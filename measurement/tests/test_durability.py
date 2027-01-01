@@ -2180,6 +2180,126 @@ class DurabilityTests(Synthetic):
         self.assertEqual(f.j.recover(), f.j.append(action))
         self.assertEqual(len(f.j.records()), 6)
 
+    def test_repeated_partial_recovery_progress_and_divergent_suffix(self):
+        f = self.new()
+        event = f.event('before', context())
+        self.child(_CRASH, f.base, 'partial', stdin=canonical(event), expected=73)
+
+        tip_path = f.path / 'tip.json'
+        log_path = f.path / 'events.jsonl'
+        pending_tip_bytes = tip_path.read_bytes()
+        pending_tip = json.loads(pending_tip_bytes)['body']
+        pending = pending_tip['pending']
+        self.assertIsNotNone(pending)
+        expected_tip = pending['digest']
+        canonical_line = canonical(pending) + b'\n'
+        initial_prefix = log_path.read_bytes()
+        self.assertGreater(len(initial_prefix), 0)
+        self.assertLess(len(initial_prefix), len(canonical_line) - 1)
+        self.assertTrue(canonical_line.startswith(initial_prefix))
+
+        unrelated = f.event('before', context(), event_id='e-unrelated',
+                            measurement_id='m-unrelated')
+
+        def assert_blocked(journal):
+            snapshot = files(f.path)
+            for operation in (journal.verify, journal.records, journal.project,
+                              lambda: journal.append(unrelated)):
+                with self.assertRaises(Interrupted):
+                    operation()
+                self.assertEqual(files(f.path), snapshot)
+
+        real_write = os.write
+        real_fsync = os.fsync
+
+        def interrupt_append_before_sync(journal, stop_at):
+            wrote = 0
+            log_syncs = 0
+
+            def short_write(fd, data):
+                nonlocal wrote
+                if os.path.samestat(os.fstat(fd), log_path.stat()):
+                    remaining = stop_at - log_path.stat().st_size
+                    self.assertGreater(remaining, 0)
+                    self.assertLess(remaining, len(data))
+                    wrote += real_write(fd, data[:remaining])
+                    raise OSError(errno.EIO, 'synthetic partial recovery write failure before sync')
+                return real_write(fd, data)
+
+            def forbid_log_sync(fd):
+                nonlocal log_syncs
+                if os.path.samestat(os.fstat(fd), log_path.stat()):
+                    log_syncs += 1
+                    raise AssertionError('unexpected fsync after short recovery write failure')
+                real_fsync(fd)
+
+            with patch.object(os, 'write', short_write), \
+                    patch.object(os, 'fsync', forbid_log_sync), \
+                    self.assertRaisesRegex(OSError, 'write failure before sync'):
+                journal.recover()
+            self.assertGreater(wrote, 0)
+            self.assertEqual(log_syncs, 0)
+
+        # First interruption: advance past the crash prefix into the missing suffix.
+        first_stop = len(initial_prefix) + max(1, (len(canonical_line) - 1 - len(initial_prefix)) // 2)
+        second_stop = len(canonical_line) - 1  # Just before the final newline.
+        self.assertLess(first_stop, second_stop)
+
+        first = Journal(f.base, f.realm)
+        assert_blocked(first)
+        interrupt_append_before_sync(first, first_stop)
+        self.assertEqual(log_path.read_bytes(), canonical_line[:first_stop])
+        self.assertEqual(tip_path.read_bytes(), pending_tip_bytes)
+
+        # Second interruption: reopen and advance to just before the final newline.
+        second = Journal(f.base, f.realm)
+        assert_blocked(second)
+        interrupt_append_before_sync(second, second_stop)
+        self.assertEqual(log_path.read_bytes(), canonical_line[:second_stop])
+        self.assertFalse(log_path.read_bytes().endswith(b'\n'))
+        self.assertEqual(tip_path.read_bytes(), pending_tip_bytes)
+
+        reopened = Journal(f.base, f.realm)
+        assert_blocked(reopened)
+
+        # A divergent byte after the second interruption must be preserved and refused.
+        divergent_base = self.area / 'divergent-after-second-interruption'
+        divergent_base.mkdir(mode=0o700)
+        shutil.copytree(f.path, divergent_base / f.realm)
+        divergent_root = divergent_base / f.realm
+        divergent_log = divergent_root / 'events.jsonl'
+        divergent_bytes = canonical_line[:-1] + b'X'
+        divergent_log.write_bytes(divergent_bytes)
+        divergent_snapshot = files(divergent_root)
+        divergent = Journal(divergent_base, f.realm)
+        for operation in (divergent.recover, divergent.verify, divergent.records,
+                          divergent.project, lambda: divergent.append(event),
+                          lambda: divergent.append(unrelated)):
+            with self.assertRaises(IntegrityError) as err:
+                operation()
+            self.assertNotIsInstance(err.exception, Interrupted)
+            self.assertEqual(files(divergent_root), divergent_snapshot)
+        self.assertEqual(divergent_log.read_bytes(), divergent_bytes)
+
+        # Finish recovery on a fresh Journal using the untouched log.
+        final = Journal(f.base, f.realm)
+        recovered = final.recover()
+        self.assertEqual(recovered, expected_tip)
+        self.assertEqual(log_path.read_bytes(), canonical_line)
+        final_tip = json.loads(tip_path.read_bytes())['body']
+        self.assertIsNone(final_tip['pending'])
+        self.assertEqual((final_tip['digest'], final_tip['size']),
+                         (expected_tip, len(canonical_line)))
+        self.assertEqual(final.verify(expected_tip=expected_tip), expected_tip)
+
+        committed_files = files(f.path)
+        self.assertEqual(final.recover(), expected_tip)
+        self.assertEqual(final.append(event), expected_tip)
+        self.assertEqual(files(f.path), committed_files)
+        self.assertEqual(len(final.records()), 1)
+        self.assertEqual(final.records()[0]['event'], event)
+        self.assertEqual(log_path.read_bytes().splitlines(keepends=True), [canonical_line])
+
     def test_recovery_refuses_an_unrelated_partial_suffix(self):
         f, _ = self.crash('partial')
         path = f.path / 'events.jsonl'
