@@ -82,15 +82,29 @@ def observation_matches(observation, expected):
     )
 
 
+def load_evidence_matches(observed, expected):
+    """Compare independent synthetic load generation without numeric coercion."""
+    return (type(observed) is int and
+            type(expected) is int and
+            observed >= 1 and
+            expected >= 1 and
+            observed == expected)
+
+
 class ScriptedService:
     """Closed synthetic observation and dispatch protocol, not an upstream API."""
     EXPECTED = {'identity': 'fixture-service', 'version': 'v1', 'model': 'model-a',
                 'context': 'ctx-a', 'start_generation': 1, 'loaded': True, 'idle': True}
+    EXPECTED_LOAD_GENERATION = 1
     MISSING = object()
     INVALID = object()
 
     def __init__(self, *, state=MISSING, preflight_observation=MISSING,
                  completion_observation=MISSING, operator_observation=MISSING,
+                 load_generation=MISSING, expected_load_generation=MISSING,
+                 preflight_load_observation=MISSING,
+                 completion_load_observation=MISSING,
+                 operator_load_observation=MISSING,
                  record=MISSING, completion_record=MISSING, operator_limits=MISSING,
                  memory=8_000_000_000,
                  deadline=100,
@@ -100,6 +114,19 @@ class ScriptedService:
             'preflight': preflight_observation,
             'completion': completion_observation,
             'operator': operator_observation,
+        }
+        self.expected_load_generation = (
+            self.EXPECTED_LOAD_GENERATION
+            if expected_load_generation is self.MISSING
+            else expected_load_generation)
+        self.load_generation = (
+            self.EXPECTED_LOAD_GENERATION
+            if load_generation is self.MISSING
+            else load_generation)
+        self.load_observations = {
+            'preflight': preflight_load_observation,
+            'completion': completion_load_observation,
+            'operator': operator_load_observation,
         }
         self.memory = memory
         self.record = (server_record(memory=memory) if record is self.MISSING
@@ -112,6 +139,29 @@ class ScriptedService:
         self.requests = 0
         self.history = []
         self.original_lost = False
+
+    def reload_model(self):
+        """Simulate unload and reload of the same model inside a surviving process."""
+        if type(self.load_generation) is int and self.load_generation >= 1:
+            self.load_generation += 1
+        else:
+            self.load_generation = None
+        self.original_lost = True
+
+    def observe_load(self, point):
+        """Return independent synthetic evidence of which model load is resident."""
+        observation = self.load_observations[point]
+        if observation is not self.MISSING:
+            if observation is None:
+                return None
+            if not load_evidence_matches(observation, self.expected_load_generation):
+                return self.INVALID
+            return observation
+        if self.load_generation is None:
+            return None
+        if not load_evidence_matches(self.load_generation, self.expected_load_generation):
+            return self.INVALID
+        return self.load_generation
 
     def observe(self, point):
         observation = self.observations[point]
@@ -133,6 +183,15 @@ class ScriptedService:
             return 'missing_status'
         if not observation_matches(obs, self.EXPECTED):
             return 'state_mismatch'
+        if self.expected_load_generation is None:
+            return 'missing_load_evidence'
+        load_obs = self.observe_load('preflight')
+        if load_obs is None:
+            return 'missing_load_evidence'
+        if not load_evidence_matches(load_obs, self.expected_load_generation):
+            return 'load_mismatch'
+        if self.original_lost:
+            return 'original_lost'
         try:
             resource_check = compare(self.record, self.operator_limits)
         except Invalid:
@@ -148,7 +207,8 @@ class ScriptedService:
             return 'deadline'
         return None
 
-    def request(self, *, interrupt=False, restart_during=False, change_during=None):
+    def request(self, *, interrupt=False, restart_during=False, reload_during=False,
+                change_during=None):
         reason = self.preflight()
         if reason:
             return {'status': 'hold', 'reason': reason}
@@ -159,6 +219,9 @@ class ScriptedService:
             self.state['start_generation'] += 1
             restarted = True
             self.original_lost = True
+        if reload_during and self.state is not None:
+            self.reload_model()
+            restarted = True
         if change_during is not None and self.state is not None:
             if change_during not in ('version', 'context'):
                 raise ValueError('unknown scripted state change')
@@ -177,6 +240,9 @@ class ScriptedService:
         after = self.observe('completion')
         if restarted or not observation_matches(after, self.EXPECTED):
             return {'status': 'held_completion_state'}
+        if not load_evidence_matches(self.observe_load('completion'),
+                                     self.expected_load_generation):
+            return {'status': 'held_completion_state'}
         try:
             resource_check = compare(self.completion_record, self.operator_limits)
         except Invalid:
@@ -194,12 +260,17 @@ class ScriptedService:
         if self.original_lost:
             return False
         observation = self.observe('operator')
-        return observation_matches(observation, self.EXPECTED)
+        if not observation_matches(observation, self.EXPECTED):
+            return False
+        return load_evidence_matches(self.observe_load('operator'),
+                                     self.expected_load_generation)
 
     def current_role_binding(self):
         """Inspect live fixture state without consuming the separate operator script."""
         return (not self.original_lost and
-                observation_matches(self.state, self.EXPECTED))
+                observation_matches(self.state, self.EXPECTED) and
+                load_evidence_matches(self.load_generation,
+                                      self.expected_load_generation))
 
 
 def choose_baseline_only(control, candidate, budget, *, shared_accelerator_budget=None,
@@ -342,6 +413,23 @@ def choose_baseline_only(control, candidate, budget, *, shared_accelerator_budge
     if not observation_matches(final_control, control.EXPECTED):
         return {'history': history, 'decision': 'hold',
                 'reason': 'control_state_changed_after_candidate',
+                'paired_result': None}
+    if control.original_lost:
+        return {'history': history, 'decision': 'hold',
+                'reason': 'control_load_changed_after_candidate',
+                'paired_result': None}
+    if control.expected_load_generation is None:
+        return {'history': history, 'decision': 'hold',
+                'reason': 'missing_control_load_evidence_after_candidate',
+                'paired_result': None}
+    final_control_load = control.observe_load('operator')
+    if final_control_load is None:
+        return {'history': history, 'decision': 'hold',
+                'reason': 'missing_control_load_evidence_after_candidate',
+                'paired_result': None}
+    if not load_evidence_matches(final_control_load, control.expected_load_generation):
+        return {'history': history, 'decision': 'hold',
+                'reason': 'control_load_changed_after_candidate',
                 'paired_result': None}
     try:
         final_control_check = compare(control.completion_record, control.operator_limits)
@@ -2303,6 +2391,322 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertIsNone(choice['paired_result'])
         self.assertEqual((control.requests, candidate.requests), (1, 1))
         self.assertEqual((control.history, candidate.history), (['dispatch'], ['dispatch']))
+
+    def test_same_process_reload_differs_from_service_restart(self):
+        restarted = ScriptedService()
+        self.assertEqual(restarted.request(restart_during=True),
+                         {'status': 'held_completion_state'})
+        self.assertEqual(restarted.state['start_generation'], 2)
+        self.assertEqual(restarted.load_generation, 1)
+        self.assertTrue(restarted.original_lost)
+        self.assertFalse(restarted.operator_recheck())
+        self.assertFalse(restarted.current_role_binding())
+        self.assertEqual((restarted.requests, restarted.history), (1, ['dispatch']))
+
+        reloaded = ScriptedService()
+        self.assertEqual(reloaded.request(reload_during=True),
+                         {'status': 'held_completion_state'})
+        self.assertEqual(reloaded.state, ScriptedService.EXPECTED)
+        self.assertEqual(reloaded.state['start_generation'], 1)
+        self.assertEqual(reloaded.state['model'], 'model-a')
+        self.assertTrue(reloaded.state['loaded'])
+        self.assertTrue(reloaded.state['idle'])
+        self.assertEqual(reloaded.load_generation, 2)
+        self.assertTrue(reloaded.original_lost)
+        self.assertFalse(reloaded.operator_recheck())
+        self.assertFalse(reloaded.current_role_binding())
+        self.assertEqual((reloaded.requests, reloaded.history), (1, ['dispatch']))
+
+    def test_unchanged_load_evidence_allows_completion_pair_and_operator_recheck(self):
+        service = ScriptedService(
+            expected_load_generation=1,
+            load_generation=1,
+            preflight_load_observation=1,
+            completion_load_observation=1,
+            operator_load_observation=1,
+        )
+        self.assertEqual(service.request(), {'status': 'complete'})
+        self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+        self.assertTrue(service.current_role_binding())
+        self.assertTrue(service.operator_recheck())
+
+        control, candidate = self.capacity_pair()
+        choice = choose_baseline_only(control, candidate, 20_000_000_000)
+        self.assertEqual(choice, {
+            'history': [('control', {'status': 'complete'}),
+                        ('candidate', {'status': 'complete'})],
+            'decision': 'paired',
+            'reason': None,
+            'paired_result': ('complete', 'complete'),
+        })
+        self.assertEqual((control.requests, candidate.requests), (1, 1))
+
+        interrupted = ScriptedService(
+            expected_load_generation=1,
+            load_generation=1,
+            operator_observation=dict(ScriptedService.EXPECTED),
+            operator_load_observation=1,
+        )
+        attempt = interrupted.request(interrupt=True)
+        self.assertEqual(attempt, {'status': 'held_interrupted'})
+        self.assertTrue(interrupted.operator_recheck())
+        self.assertEqual(attempt, {'status': 'held_interrupted'})
+        self.assertEqual((interrupted.requests, interrupted.history), (1, ['dispatch']))
+
+    def test_missing_or_invalid_load_evidence_blocks_preflight_without_dispatch(self):
+        self.failed_preflight(
+            ScriptedService(expected_load_generation=None), 'missing_load_evidence')
+        self.failed_preflight(
+            ScriptedService(load_generation=None), 'missing_load_evidence')
+        self.failed_preflight(
+            ScriptedService(preflight_load_observation=None), 'missing_load_evidence')
+        for bad in (2, True, False, 0, -1, 1.0, '1'):
+            with self.subTest(preflight_load_observation=bad):
+                service = ScriptedService(preflight_load_observation=bad)
+                self.assertEqual(service.state, ScriptedService.EXPECTED)
+                self.failed_preflight(service, 'load_mismatch')
+
+    def test_replacement_between_readiness_and_dispatch_holds_without_retry(self):
+        # Control reloaded after initial preflight succeeds, even with stale load evidence.
+        for stale in (ScriptedService.MISSING, 1):
+            with self.subTest(side='control', stale=stale is not ScriptedService.MISSING):
+                control, candidate = self.capacity_pair()
+                control.load_observations['preflight'] = stale
+                original_preflight = control.preflight
+                calls = 0
+
+                def preflight_then_reload():
+                    nonlocal calls
+                    calls += 1
+                    result = original_preflight()
+                    if calls == 1:
+                        control.reload_model()
+                    return result
+
+                with patch.object(control, 'preflight', side_effect=preflight_then_reload):
+                    choice = choose_baseline_only(control, candidate, 20_000_000_000)
+                self.assertEqual(choice['decision'], 'hold')
+                self.assertEqual(choice['reason'], 'control_request_held:hold')
+                self.assertIsNone(choice['paired_result'])
+                self.assertEqual(control.state, ScriptedService.EXPECTED)
+                self.assertEqual(control.load_generation, 2)
+                self.assertEqual((control.requests, candidate.requests), (0, 0))
+                self.assertEqual((control.history, candidate.history), ([], []))
+
+        # Control loses load evidence between initial preflight and dispatch.
+        control, candidate = self.capacity_pair()
+        original_preflight = control.preflight
+        calls = 0
+
+        def preflight_then_drop_load():
+            nonlocal calls
+            calls += 1
+            result = original_preflight()
+            if calls == 1:
+                control.load_observations['preflight'] = None
+            return result
+
+        with patch.object(control, 'preflight', side_effect=preflight_then_drop_load):
+            choice = choose_baseline_only(control, candidate, 20_000_000_000)
+        self.assertEqual(choice['decision'], 'hold')
+        self.assertEqual(choice['history'], [
+            ('control', {'status': 'hold', 'reason': 'missing_load_evidence'})])
+        self.assertEqual((control.requests, candidate.requests), (0, 0))
+
+        # Candidate reloaded after control completes, even with stale load evidence.
+        for stale in (ScriptedService.MISSING, 1):
+            with self.subTest(side='candidate', stale=stale is not ScriptedService.MISSING):
+                control, candidate = self.capacity_pair()
+                candidate.load_observations['preflight'] = stale
+                original_request = control.request
+
+                def complete_control_then_reload_candidate(*, interrupt=False):
+                    result = original_request(interrupt=interrupt)
+                    candidate.reload_model()
+                    return result
+
+                with patch.object(control, 'request',
+                                  side_effect=complete_control_then_reload_candidate):
+                    choice = choose_baseline_only(control, candidate, 20_000_000_000)
+                self.assertEqual(choice['decision'], 'hold')
+                self.assertEqual(choice['reason'],
+                                 'candidate_role_binding_changed_after_control')
+                self.assertIsNone(choice['paired_result'])
+                self.assertEqual(candidate.state, ScriptedService.EXPECTED)
+                self.assertEqual(candidate.load_generation, 2)
+                self.assertEqual((control.requests, candidate.requests), (1, 0))
+                self.assertEqual((control.history, candidate.history), (['dispatch'], []))
+
+        # Candidate loses load evidence after control completes.
+        control, candidate = self.capacity_pair()
+        original_request = control.request
+
+        def complete_control_then_drop_candidate_load(*, interrupt=False):
+            result = original_request(interrupt=interrupt)
+            candidate.load_observations['preflight'] = None
+            return result
+
+        with patch.object(control, 'request',
+                          side_effect=complete_control_then_drop_candidate_load):
+            choice = choose_baseline_only(control, candidate, 20_000_000_000)
+        self.assertEqual(choice['decision'], 'hold')
+        self.assertEqual(choice['reason'], 'candidate_request_held:hold')
+        self.assertEqual(choice['history'], [
+            ('control', {'status': 'complete'}),
+            ('candidate', {'status': 'hold', 'reason': 'missing_load_evidence'}),
+        ])
+        self.assertEqual((control.requests, candidate.requests), (1, 0))
+
+        # Control reloaded after control completes before candidate dispatch.
+        control, candidate = self.capacity_pair()
+        original_request = control.request
+
+        def complete_control_then_reload_control(*, interrupt=False):
+            result = original_request(interrupt=interrupt)
+            control.reload_model()
+            return result
+
+        with patch.object(control, 'request',
+                          side_effect=complete_control_then_reload_control):
+            choice = choose_baseline_only(control, candidate, 20_000_000_000)
+        self.assertEqual(choice['decision'], 'hold')
+        self.assertEqual(choice['reason'], 'control_role_binding_changed_after_control')
+        self.assertEqual(control.state, ScriptedService.EXPECTED)
+        self.assertEqual(control.load_generation, 2)
+        self.assertEqual((control.requests, candidate.requests), (1, 0))
+
+    def test_reload_during_execution_holds_both_positions_with_identical_status(self):
+        cases = (
+            ('default', ScriptedService.MISSING),
+            ('stale clean', 1),
+            ('replaced', 2),
+            ('missing', None),
+        )
+        for side in ('control', 'candidate'):
+            for label, completion_load in cases:
+                with self.subTest(side=side, completion_load=label):
+                    control, candidate = self.capacity_pair()
+                    target = control if side == 'control' else candidate
+                    target.observations['completion'] = dict(ScriptedService.EXPECTED)
+                    target.load_observations['completion'] = completion_load
+                    target.observations['operator'] = dict(ScriptedService.EXPECTED)
+                    target.load_observations['operator'] = 1
+                    target.request = lambda **kwargs: ScriptedService.request(
+                        target, reload_during=True, **kwargs)
+                    choice = choose_baseline_only(control, candidate, 20_000_000_000)
+                    self.assertEqual(choice['decision'], 'hold')
+                    self.assertIsNone(choice['paired_result'])
+                    self.assertEqual(
+                        choice['reason'],
+                        'control_request_held:held_completion_state'
+                        if side == 'control'
+                        else 'candidate_request_held:held_completion_state')
+                    self.assertEqual(target.state, ScriptedService.EXPECTED)
+                    self.assertEqual(target.load_generation, 2)
+                    self.assertFalse(target.operator_recheck())
+                    self.assertEqual(
+                        (control.requests, candidate.requests),
+                        (1, 0) if side == 'control' else (1, 1))
+                    self.assertEqual(control.history, ['dispatch'])
+                    self.assertEqual(
+                        candidate.history, [] if side == 'control' else ['dispatch'])
+
+    def test_completion_load_evidence_faults_hold_single_attempt_without_retry(self):
+        for bad in (None, 2, True, '1'):
+            with self.subTest(completion_load_observation=bad):
+                service = ScriptedService(
+                    completion_observation=dict(ScriptedService.EXPECTED),
+                    completion_load_observation=bad,
+                )
+                self.assertEqual(service.request(), {'status': 'held_completion_state'})
+                self.assertEqual(service.state, ScriptedService.EXPECTED)
+                self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+
+    def test_idle_replacement_cannot_establish_recovery_of_interrupted_load(self):
+        for side in ('control', 'candidate'):
+            with self.subTest(side=side):
+                control, candidate = self.capacity_pair()
+                target = control if side == 'control' else candidate
+                choice = choose_baseline_only(
+                    control, candidate, 20_000_000_000,
+                    control_interrupt=(side == 'control'),
+                    candidate_interrupt=(side == 'candidate'))
+                self.assertEqual(choice['decision'], 'hold')
+                self.assertEqual(
+                    choice['reason'],
+                    f'{side}_request_held:held_interrupted')
+                target.reload_model()
+                # Every observed status field returns identical to EXPECTED, including loaded and idle.
+                target.state['idle'] = True
+                self.assertEqual(target.state, ScriptedService.EXPECTED)
+                self.assertEqual(target.load_generation, 2)
+                for operator_load in (ScriptedService.MISSING, 1, 2, None):
+                    target.observations['operator'] = dict(ScriptedService.EXPECTED)
+                    target.load_observations['operator'] = operator_load
+                    self.assertFalse(target.operator_recheck())
+                self.assertEqual(
+                    (control.requests, candidate.requests),
+                    (1, 0) if side == 'control' else (1, 1))
+
+        # Missing or invalid operator load evidence fails even without a known replacement.
+        for operator_load in (None, 2, True, '1'):
+            with self.subTest(operator_load_without_reload=operator_load):
+                service = ScriptedService(
+                    operator_observation=dict(ScriptedService.EXPECTED),
+                    operator_load_observation=operator_load,
+                )
+                self.assertEqual(service.request(interrupt=True),
+                                 {'status': 'held_interrupted'})
+                self.assertFalse(service.operator_recheck())
+                self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+
+        # Interruption combined with reload during execution cannot be recovered as idle.
+        service = ScriptedService(
+            operator_observation=dict(ScriptedService.EXPECTED),
+            operator_load_observation=1,
+        )
+        self.assertEqual(service.request(interrupt=True, reload_during=True),
+                         {'status': 'held_interrupted'})
+        self.assertEqual(service.state['start_generation'], 1)
+        self.assertEqual(service.load_generation, 2)
+        self.assertFalse(service.operator_recheck())
+        self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+
+    def test_post_candidate_control_reload_or_missing_load_evidence_holds_pair(self):
+        # Reloaded control after candidate completes, with identical state and stale operator obs.
+        control, candidate = self.capacity_pair()
+        control.observations['operator'] = dict(ScriptedService.EXPECTED)
+        control.load_observations['operator'] = 1
+        original_request = candidate.request
+
+        def candidate_then_reload_control(*, interrupt=False):
+            result = original_request(interrupt=interrupt)
+            control.reload_model()
+            return result
+
+        with patch.object(candidate, 'request', side_effect=candidate_then_reload_control):
+            choice = choose_baseline_only(control, candidate, 20_000_000_000)
+        self.assertEqual(choice['decision'], 'hold')
+        self.assertEqual(choice['reason'], 'control_load_changed_after_candidate')
+        self.assertIsNone(choice['paired_result'])
+        self.assertEqual(control.state, ScriptedService.EXPECTED)
+        self.assertEqual((control.requests, candidate.requests), (1, 1))
+        self.assertEqual((control.history, candidate.history), (['dispatch'], ['dispatch']))
+
+        # Missing or mismatched control load evidence after candidate completes.
+        for operator_load, expected_reason in (
+                (None, 'missing_control_load_evidence_after_candidate'),
+                (2, 'control_load_changed_after_candidate'),
+                (True, 'control_load_changed_after_candidate')):
+            with self.subTest(operator_load=operator_load):
+                control, candidate = self.capacity_pair()
+                control.observations['operator'] = dict(ScriptedService.EXPECTED)
+                control.load_observations['operator'] = operator_load
+                choice = choose_baseline_only(control, candidate, 20_000_000_000)
+                self.assertEqual(choice['decision'], 'hold')
+                self.assertEqual(choice['reason'], expected_reason)
+                self.assertIsNone(choice['paired_result'])
+                self.assertEqual((control.requests, candidate.requests), (1, 1))
 
 
 if __name__ == '__main__':
