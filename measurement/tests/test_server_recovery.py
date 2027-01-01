@@ -85,7 +85,8 @@ def observation_matches(observation, expected):
 class ScriptedService:
     """Closed synthetic observation and dispatch protocol, not an upstream API."""
     EXPECTED = {'identity': 'fixture-service', 'version': 'v1', 'model': 'model-a',
-                'context': 'ctx-a', 'start_generation': 1, 'loaded': True, 'idle': True}
+                'context': 'ctx-a', 'start_generation': 1, 'loaded': True, 'idle': True,
+                'offline': True, 'strict_model': True, 'reject_overlong_input': True}
     MISSING = object()
     INVALID = object()
 
@@ -474,6 +475,25 @@ def choose_control_first(control, candidate, budget, *, shared_accelerator_budge
 
 
 class ServerRecoveryTests(unittest.TestCase):
+    POLICY_FIELDS = ('offline', 'strict_model', 'reject_overlong_input')
+    POLICY_MUTATIONS = (
+        ('absent', None),
+        ('false', False),
+        ('unknown', 'unknown'),
+        ('null', None),
+        ('int_one', 1),
+        ('int_zero', 0),
+    )
+
+    @classmethod
+    def policy_observation(cls, field, label, value):
+        observation = dict(ScriptedService.EXPECTED)
+        if label == 'absent':
+            del observation[field]
+        else:
+            observation[field] = value
+        return observation
+
     @staticmethod
     def fault_observation(kind):
         observation = dict(ScriptedService.EXPECTED)
@@ -483,6 +503,12 @@ class ServerRecoveryTests(unittest.TestCase):
             observation['loaded'] = False
         elif kind == 'wrong_model':
             observation['model'] = 'model-b'
+        elif kind in ('offline_false', 'strict_model_false',
+                      'reject_overlong_input_false'):
+            observation[kind.removesuffix('_false')] = False
+        elif kind in ('offline_unknown', 'strict_model_unknown',
+                      'reject_overlong_input_unknown'):
+            observation[kind.removesuffix('_unknown')] = 'unknown'
         else:
             raise AssertionError(f'unknown synthetic fault: {kind}')
         return observation
@@ -533,6 +559,11 @@ class ServerRecoveryTests(unittest.TestCase):
             ('identity', 'other-service'), ('version', 'v2'), ('model', 'model-b'),
             ('context', 'ctx-b'), ('start_generation', 2), ('loaded', False),
             ('idle', False), ('start_generation', True), ('loaded', 1), ('idle', 1),
+            ('offline', False), ('offline', 'unknown'), ('offline', 1), ('offline', 0),
+            ('strict_model', False), ('strict_model', 'unknown'),
+            ('strict_model', 1), ('strict_model', 0),
+            ('reject_overlong_input', False), ('reject_overlong_input', 'unknown'),
+            ('reject_overlong_input', 1), ('reject_overlong_input', 0),
         )
         for field, value in mutations:
             observation = dict(ScriptedService.EXPECTED)
@@ -567,7 +598,15 @@ class ServerRecoveryTests(unittest.TestCase):
     def test_state_field_must_match_at_completion_after_one_dispatch(self):
         for field, value in (('model', 'model-b'), ('start_generation', 2),
                              ('loaded', False), ('idle', False),
-                             ('start_generation', True), ('loaded', 1)):
+                             ('start_generation', True), ('loaded', 1),
+                             ('offline', False), ('offline', 'unknown'),
+                             ('offline', 1), ('offline', 0),
+                             ('strict_model', False), ('strict_model', 'unknown'),
+                             ('strict_model', 1), ('strict_model', 0),
+                             ('reject_overlong_input', False),
+                             ('reject_overlong_input', 'unknown'),
+                             ('reject_overlong_input', 1),
+                             ('reject_overlong_input', 0)):
             observation = dict(ScriptedService.EXPECTED)
             observation[field] = value
             with self.subTest(field=field, value=value):
@@ -2303,6 +2342,173 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertIsNone(choice['paired_result'])
         self.assertEqual((control.requests, candidate.requests), (1, 1))
         self.assertEqual((control.history, candidate.history), (['dispatch'], ['dispatch']))
+
+    def test_policy_flags_require_explicit_true_booleans_at_each_boundary(self):
+        healthy = ScriptedService()
+        for field in self.POLICY_FIELDS:
+            self.assertIs(ScriptedService.EXPECTED[field], True)
+            self.assertIs(healthy.state[field], True)
+        self.assertIsNone(healthy.preflight())
+        self.assertEqual(healthy.request(), {'status': 'complete'})
+        self.assertEqual((healthy.requests, healthy.history), (1, ['dispatch']))
+        self.assertTrue(healthy.operator_recheck())
+
+        for field in self.POLICY_FIELDS:
+            for label, value in self.POLICY_MUTATIONS:
+                bad = self.policy_observation(field, label, value)
+                with self.subTest(point='preflight', field=field, variant=label):
+                    service = ScriptedService(preflight_observation=bad)
+                    self.failed_preflight(service, 'state_mismatch')
+                    self.assertNotIn('promote', service.history)
+
+                with self.subTest(point='completion', field=field, variant=label):
+                    service = ScriptedService(completion_observation=bad)
+                    self.assertEqual(service.request(),
+                                     {'status': 'held_completion_state'})
+                    self.assertEqual((service.requests, service.history),
+                                     (1, ['dispatch']))
+                    self.assertNotIn('promote', service.history)
+
+                with self.subTest(point='operator_recheck', field=field, variant=label):
+                    service = ScriptedService(operator_observation=bad)
+                    self.assertEqual(service.request(interrupt=True),
+                                     {'status': 'held_interrupted'})
+                    self.assertEqual((service.requests, service.history),
+                                     (1, ['dispatch']))
+                    self.assertFalse(service.operator_recheck())
+                    self.assertNotIn('promote', service.history)
+
+    def test_policy_drift_through_pair_selectors_preserves_valid_baseline(self):
+        for selector_name, selector in (
+                ('choose_baseline_only', choose_baseline_only),
+                ('choose_control_first', choose_control_first)):
+            with self.subTest(selector=selector_name, case='healthy_pair'):
+                control, candidate = self.capacity_pair()
+                choice = selector(control, candidate, 20_000_000_000)
+                self.assertEqual(choice['decision'], 'paired')
+                self.assertIsNone(choice['reason'])
+                self.assertEqual(choice['paired_result'], ('complete', 'complete'))
+                self.assertEqual((control.requests, candidate.requests), (1, 1))
+                self.assertEqual((control.history, candidate.history),
+                                 (['dispatch'], ['dispatch']))
+
+            for field in self.POLICY_FIELDS:
+                for label, value in self.POLICY_MUTATIONS:
+                    bad = self.policy_observation(field, label, value)
+                    with self.subTest(selector=selector_name, side='control',
+                                      point='preflight', field=field, variant=label):
+                        control, candidate = self.capacity_pair()
+                        control.observations['preflight'] = bad
+                        choice = selector(control, candidate, 20_000_000_000)
+                        self.assertEqual(choice['decision'], 'hold')
+                        self.assertEqual(choice['reason'],
+                                         'control_not_ready:state_mismatch')
+                        self.assertIsNone(choice['paired_result'])
+                        self.assertEqual((control.requests, candidate.requests), (0, 0))
+                        self.assertEqual((control.history, candidate.history), ([], []))
+                        self.assertIsNone(candidate.clock.previous)
+
+                    with self.subTest(selector=selector_name, side='candidate',
+                                      point='preflight', field=field, variant=label):
+                        control, candidate = self.capacity_pair()
+                        candidate.observations['preflight'] = bad
+                        choice = selector(control, candidate, 20_000_000_000)
+                        self.assertEqual(choice['decision'], 'baseline_only')
+                        self.assertEqual(choice['reason'],
+                                         'candidate_not_ready:state_mismatch')
+                        self.assertIsNone(choice['paired_result'])
+                        self.assertEqual(choice['history'],
+                                         [('control', {'status': 'complete'})])
+                        self.assertEqual((control.requests, candidate.requests), (1, 0))
+                        self.assertEqual((control.history, candidate.history),
+                                         (['dispatch'], []))
+
+                    with self.subTest(selector=selector_name, side='control',
+                                      point='completion', field=field, variant=label):
+                        control, candidate = self.capacity_pair()
+                        control.observations['completion'] = bad
+                        choice = selector(control, candidate, 20_000_000_000)
+                        self.assertEqual(choice['decision'], 'hold')
+                        self.assertEqual(choice['reason'],
+                                         'control_request_held:held_completion_state')
+                        self.assertIsNone(choice['paired_result'])
+                        self.assertEqual(choice['history'],
+                                         [('control', {'status': 'held_completion_state'})])
+                        self.assertEqual((control.requests, candidate.requests), (1, 0))
+                        self.assertEqual((control.history, candidate.history),
+                                         (['dispatch'], []))
+
+                    with self.subTest(selector=selector_name, side='candidate',
+                                      point='completion', field=field, variant=label):
+                        control, candidate = self.capacity_pair()
+                        candidate.observations['completion'] = bad
+                        choice = selector(control, candidate, 20_000_000_000)
+                        self.assertEqual(choice['decision'], 'hold')
+                        self.assertEqual(choice['reason'],
+                                         'candidate_request_held:held_completion_state')
+                        self.assertIsNone(choice['paired_result'])
+                        self.assertEqual(choice['history'], [
+                            ('control', {'status': 'complete'}),
+                            ('candidate', {'status': 'held_completion_state'}),
+                        ])
+                        self.assertEqual((control.requests, candidate.requests), (1, 1))
+                        self.assertEqual((control.history, candidate.history),
+                                         (['dispatch'], ['dispatch']))
+
+    def test_baseline_only_policy_drift_at_post_control_and_final_checks(self):
+        for field in self.POLICY_FIELDS:
+            for side in ('control', 'candidate'):
+                for label, value in self.POLICY_MUTATIONS:
+                    with self.subTest(point='post_control', side=side,
+                                      field=field, variant=label):
+                        control, candidate = self.capacity_pair()
+                        target = control if side == 'control' else candidate
+                        original_request = control.request
+
+                        def complete_control_then_drift(*, interrupt=False):
+                            result = original_request(interrupt=interrupt)
+                            if label == 'absent':
+                                del target.state[field]
+                            else:
+                                target.state[field] = value
+                            return result
+
+                        with patch.object(control, 'request',
+                                          side_effect=complete_control_then_drift):
+                            choice = choose_baseline_only(control, candidate, 20_000_000_000)
+                        self.assertEqual(choice['decision'], 'hold')
+                        self.assertEqual(
+                            choice['reason'],
+                            f'{side}_role_binding_changed_after_control')
+                        self.assertIsNone(choice['paired_result'])
+                        self.assertEqual(choice['history'],
+                                         [('control', {'status': 'complete'})])
+                        self.assertEqual((control.requests, candidate.requests), (1, 0))
+                        self.assertEqual((control.history, candidate.history),
+                                         (['dispatch'], []))
+
+            for kind in (f'{field}_false', f'{field}_unknown'):
+                with self.subTest(point='final_operator', kind=kind):
+                    control, candidate = self.capacity_pair()
+                    self.script_observations(control, {
+                        'preflight': [dict(ScriptedService.EXPECTED),
+                                      dict(ScriptedService.EXPECTED)],
+                        'completion': [dict(ScriptedService.EXPECTED)],
+                        'operator': [self.fault_observation(kind)],
+                    })
+                    choice = choose_baseline_only(control, candidate, 20_000_000_000)
+                    self.assertEqual(choice['decision'], 'hold')
+                    self.assertEqual(choice['reason'],
+                                     'control_state_changed_after_candidate')
+                    self.assertIsNone(choice['paired_result'])
+                    self.assertEqual(choice['history'], [
+                        ('control', {'status': 'complete'}),
+                        ('candidate', {'status': 'complete'}),
+                    ])
+                    self.assertEqual((control.requests, candidate.requests), (1, 1))
+                    self.assertEqual((control.history, candidate.history),
+                                     (['dispatch'], ['dispatch']))
+                    self.assertEqual(control.observation_reads['operator'], 1)
 
 
 if __name__ == '__main__':
