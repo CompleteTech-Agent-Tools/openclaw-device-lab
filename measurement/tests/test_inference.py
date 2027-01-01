@@ -1257,6 +1257,117 @@ class PairTests(unittest.TestCase):
         assert_fixture_verdict(result, 'prefer_candidate', ['bounded_correct_work_gain'])
         self.assertEqual(set(result['metrics']), {'baseline', 'candidate'})
 
+    def test_pinned_unsuccessful_comparisons_match_dry_run_verdicts(self):
+        def make_case(origin, mutate):
+            realm = 'fixture' if origin == 'dry_run' else 'live'
+            packet = fixture(realm=realm, origin=origin)
+            expected_outcome = 'reported' if origin == 'measured_elsewhere' else 'completed'
+            self.assertEqual(packet['baseline']['outcome'], expected_outcome)
+            self.assertEqual(packet['candidate']['run']['outcome'], expected_outcome)
+            if mutate is not None:
+                mutate(packet)
+            self.rebind(packet, candidate_setting=('cuda', 2))
+            pins = (None if origin == 'dry_run' else
+                    MeasurementPins(origin, digest(packet['baseline']), digest(packet)))
+            return packet, pins
+
+        def fail_negative_control(packet):
+            packet['candidate']['run']['result']['samples'][1]['answer_sha256'] = h(
+                'wrong candidate negative')
+
+        def wrong_incumbent(packet):
+            packet['baseline']['result']['samples'][0]['answer_sha256'] = h(
+                'wrong incumbent positive')
+
+        def missing_sample(packet):
+            packet['candidate']['run']['result']['samples'].pop()
+
+        def resource_breach(packet):
+            packet['candidate']['run']['result']['peak_bytes'] = packet['contract']['max_peak_bytes'] + 1
+
+        def gain_within_uncertainty(packet):
+            packet['candidate']['run']['result'].update(occupied_ns=2 * SECOND - 1, time_error_ns=1)
+
+        def assert_no_authority(verdict):
+            self.assertEqual((verdict['action'], verdict['device_authority'],
+                              verdict['restoration'], verdict['confirmation']),
+                             ('none', 'none', 'not_verified', 'not_verified'))
+
+        cases = [
+            ('clean_control', None, 'prefer_candidate', ['bounded_correct_work_gain'],
+             True, (1, 0), (1, 0)),
+            ('candidate_negative_control', fail_negative_control, 'reject_candidate',
+             ['candidate_quality_failed'], True, (1, 0), (1, 1)),
+            ('incorrect_incumbent', wrong_incumbent, 'hold', ['baseline_quality_failed'],
+             True, (0, 0), (1, 0)),
+            ('missing_sample', missing_sample, 'hold', ['candidate_input_manifest_mismatch'],
+             False, None, None),
+            ('resource_breach', resource_breach, 'reject_candidate', ['candidate_resource_limit'],
+             True, (1, 0), (1, 0)),
+            ('gain_within_uncertainty', gain_within_uncertainty, 'keep_incumbent',
+             ['gain_within_uncertainty'], True, (1, 0), (1, 0)),
+        ]
+
+        stale_pair = h('stale synthetic pair commitment')
+        for name, mutate, decision, reasons, has_metrics, base_counts, cand_counts in cases:
+            with self.subTest(case=name):
+                dry_packet, _ = make_case('dry_run', mutate)
+                dry_verdict = verify(dry_packet)
+                assert_no_authority(dry_verdict)
+                self.assertEqual((dry_verdict['decision'], dry_verdict['reasons']),
+                                 (decision, reasons))
+                self.assertEqual(dry_verdict['origins'],
+                                 {'capability': 'dry_run', 'baseline': 'dry_run',
+                                  'candidate': 'dry_run'})
+
+                if has_metrics:
+                    self.assertEqual(dry_verdict['benchmark_admissibility'], 'fixture_only')
+                    self.assertEqual(set(dry_verdict['metrics']), {'baseline', 'candidate'})
+                    base_m = dry_verdict['metrics']['baseline']
+                    cand_m = dry_verdict['metrics']['candidate']
+                    self.assertEqual((base_m['verified_positive'], base_m['negative_failures']),
+                                     base_counts)
+                    self.assertEqual((cand_m['verified_positive'], cand_m['negative_failures']),
+                                     cand_counts)
+                    if name == 'candidate_negative_control':
+                        self.assertEqual(base_m['vu_per_min_ratio'], [30, 1])
+                        self.assertEqual(cand_m['vu_per_min_ratio'], [60, 1])
+                    elif name == 'incorrect_incumbent':
+                        self.assertEqual(base_m['vu_per_min_ratio'], [0, 1])
+                        self.assertEqual(cand_m['vu_per_min_ratio'], [60, 1])
+                    elif name == 'resource_breach':
+                        self.assertEqual(cand_m['peak_bytes'],
+                                         dry_packet['contract']['max_peak_bytes'] + 1)
+                    elif name == 'gain_within_uncertainty':
+                        self.assertEqual(cand_m['rate_lower'], base_m['rate_upper'])
+                else:
+                    self.assertEqual(dry_verdict['benchmark_admissibility'], 'inadmissible')
+                    self.assertIsNone(dry_verdict['metrics'])
+
+                for origin in ('measured_here', 'measured_elsewhere'):
+                    with self.subTest(case=name, origin=origin):
+                        live_packet, pins = make_case(origin, mutate)
+                        verdict = verify(live_packet, pins=pins)
+                        assert_no_authority(verdict)
+                        self.assertEqual(verdict['decision'], dry_verdict['decision'])
+                        self.assertEqual(verdict['reasons'], dry_verdict['reasons'])
+                        self.assertEqual(verdict['metrics'], dry_verdict['metrics'])
+                        self.assertEqual(verdict['support'], dry_verdict['support'])
+                        self.assertEqual(verdict['origins'],
+                                         {'capability': origin, 'baseline': origin,
+                                          'candidate': origin})
+                        expected_admissibility = ('independently_pinned_measurement'
+                                                  if has_metrics else 'inadmissible')
+                        self.assertEqual(verdict['benchmark_admissibility'], expected_admissibility)
+
+                        stale_pins = MeasurementPins(origin, digest(live_packet['baseline']),
+                                                     stale_pair)
+                        stale_verdict = self.held(live_packet, 'independent_pins_mismatch',
+                                                  pins=stale_pins)
+                        assert_no_authority(stale_verdict)
+                        self.assertEqual(stale_verdict['support'],
+                                         {'status': 'not_evaluated', 'backend': None, 'reasons': []})
+
 
 class CliTests(Synthetic):
     def test_output_delivery_handles_short_writes_and_flushes_each_document(self):
