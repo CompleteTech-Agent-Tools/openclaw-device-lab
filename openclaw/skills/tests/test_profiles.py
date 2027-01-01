@@ -1,4 +1,5 @@
 """Installed manifest admission, real CPU evaluation and private input handling."""
+from contextlib import contextmanager
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -8,12 +9,13 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 SKILL = Path(__file__).resolve().parents[1] / 'device-lab'
 sys.path.insert(0, str(SKILL / 'scripts'))
 import tune
 import profiles
+from core import Invalid
 
 
 def wire(data):
@@ -565,6 +567,8 @@ class WorkerMeasure(unittest.TestCase):
             with self.subTest(label=label), \
                  patch.object(worker.system, 'parent_state', return_value=state), \
                  patch('kernels.probe', return_value=evidence) as probe, \
+                 patch.object(profiles, 'versions') as versions, \
+                 patch.object(profiles, 'measure') as measure, \
                  patch.object(tune, 'build_digest', side_effect=observations) as build:
                 if error:
                     with self.assertRaisesRegex(Exception, error):
@@ -573,6 +577,8 @@ class WorkerMeasure(unittest.TestCase):
                     self.assertEqual(worker.measure(payload), {'probe': evidence})
                 self.assertEqual(build.call_count, 2)
                 probe.assert_called_once_with('cuda')
+                versions.assert_not_called()
+                measure.assert_not_called()
 
     def test_cpu_arm_rechecks_build_after_last_readback(self):
         worker = self.worker
@@ -697,6 +703,109 @@ class WorkerMeasure(unittest.TestCase):
 
     def accelerator_probe(self, key='device-a', free=900):
         return {'backend': 'cuda', 'device_key': key, 'free_bytes': free}
+
+    @contextmanager
+    def mocked_arm(self, payload, state):
+        settings = {k: payload['config'][k] for k in
+                    ('affinity', 'scheduler', 'nice_delta', 'address_mib')}
+        result = (self.accelerator_result() if payload['backend'] == 'cuda' else
+                  {'details': {}, 'effective': {}, 'total': 4})
+        system = self.worker.system
+        with patch.object(system, 'parent_state', return_value=state), \
+             patch.object(system, 'control_space', return_value=(settings, {})), \
+             patch.object(system, 'apply_controls', return_value={**settings, **state}), \
+             patch('kernels.probe', return_value=self.accelerator_probe()), \
+             patch.object(profiles, 'measure', return_value=result) as measure, \
+             patch.object(tune, 'build_digest', return_value='build-pin') as build, \
+             patch('resource.getrusage') as usage:
+            usage.return_value.ru_maxrss = 1
+            yield measure, build
+
+    def test_scoring_cannot_change_bound_cases(self):
+        for make_payload in (self.payload, self.accelerator_payload):
+            # False compares equal to the original 0, and floats are not wire values.
+            for label in (1, False, 0.0):
+                payload, state = make_payload()
+
+                def score(profile, config, split, seed):
+                    profile['cases'][split][0]['label'] = label
+                    return DEFAULT
+
+                with self.subTest(backend=payload['backend'], label=label), \
+                     self.mocked_arm(payload, state) as (measure, _):
+                    measure.side_effect = score
+                    with self.assertRaisesRegex(Invalid, '^manifest_drift$'):
+                        self.worker.measure(payload)
+                    measure.assert_called_once()
+
+    def test_final_package_lookup_cannot_change_artifact_pin(self):
+        payload, state = self.payload()
+        profile = supplied_gguf('/not/read/model.gguf')
+        settings = {k: payload['config'][k] for k in
+                    ('affinity', 'scheduler', 'nice_delta', 'address_mib')}
+        payload.update(profile=profile, binding=self.digest(profile),
+                       config={**profile['base'], **settings}, runtimes={'llama-cpp-python': '1'})
+
+        def lookup(package):
+            if measure.called:
+                profile['model']['variants'][0]['sha256'] = '1' * 64
+            return '1'
+
+        with self.mocked_arm(payload, state) as (measure, _), \
+             patch.object(profiles, 'version', side_effect=lookup) as version:
+            with self.assertRaisesRegex(Invalid, '^manifest_drift$'):
+                self.worker.measure(payload)
+        measure.assert_called_once()
+        self.assertEqual(version.call_count, 2)
+
+    def test_accelerator_final_version_lookup_cannot_change_weights(self):
+        payload, state = self.accelerator_payload()
+
+        def versions(profile):
+            if measure.called:
+                profile['weights'][0][0] = 2
+            return {}
+
+        with self.mocked_arm(payload, state) as (measure, _), \
+             patch.object(profiles, 'versions', side_effect=versions) as snapshots:
+            with self.assertRaisesRegex(Invalid, '^manifest_drift$'):
+                self.worker.measure(payload)
+        measure.assert_called_once()
+        self.assertEqual(snapshots.call_count, 2)
+
+    def test_final_build_readback_cannot_rebind_changed_manifest(self):
+        payload, state = self.payload()
+
+        def read_build():
+            if measure.called:
+                payload['profile']['cases']['dev'][0]['tokens'].append(23)
+                payload['binding'] = self.digest(payload['profile'])
+            return 'build-pin'
+
+        with self.mocked_arm(payload, state) as (measure, build):
+            build.side_effect = read_build
+            with self.assertRaisesRegex(Invalid, '^manifest_drift$'):
+                self.worker.measure(payload)
+        self.assertEqual(build.call_count, 2)
+
+    def test_unchanged_reordered_and_generated_arms_succeed(self):
+        def reorder(profile, config, split, seed):
+            case = profile['cases'][split][0]
+            case['tokens'] = case.pop('tokens')
+            return DEFAULT
+
+        for make_payload in (self.payload, self.accelerator_payload):
+            for mode in ('unchanged', 'reordered', 'generated'):
+                payload, state = make_payload()
+                if mode == 'generated':
+                    payload.update(profile=None, binding=self.digest(None))
+                with self.subTest(backend=payload['backend'], mode=mode), \
+                     self.mocked_arm(payload, state) as (measure, _):
+                    if mode == 'reordered':
+                        measure.side_effect = reorder
+                    self.assertIs(self.worker.measure(payload), measure.return_value)
+                    measure.assert_called_once()
+                    self.assertEqual(measure.call_args.args[0], payload['profile'])
 
     def test_accelerator_wrong_initial_device_prevents_inference(self):
         worker = self.worker

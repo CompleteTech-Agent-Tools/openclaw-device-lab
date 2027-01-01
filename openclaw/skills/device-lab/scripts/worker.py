@@ -9,7 +9,7 @@ import system_tuning as system
 
 def measure(payload):
     import resource
-    from core import digest, require
+    from core import Invalid, digest, require
     import admission
     import kernels
     import profiles
@@ -26,7 +26,8 @@ def measure(payload):
     require(payload['kind'] == 'arm' and set(payload) == common | {
         'config', 'split', 'seed', 'device_key', 'profile', 'binding',
         'runtimes'}, 'invalid_request')
-    require(digest(payload['profile']) == payload['binding'], 'manifest_drift')
+    binding = payload['binding']
+    require(digest(payload['profile']) == binding, 'manifest_drift')
     require(profiles.versions(payload['profile']) == payload['runtimes'], 'runtime_drift')
     config, split, seed = payload['config'], payload['split'], payload['seed']
     controls, _ = system.control_space()
@@ -57,6 +58,12 @@ def measure(payload):
     result['details']['controls_sha256'] = digest(observed)
     result['peak_bytes'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
     require(payload['build'] == build_digest(), 'build_changed')
+    # The adapter and version lookups share the mutable manifest. Check it last.
+    try:
+        final_binding = digest(payload['profile'])
+    except Invalid:
+        raise Invalid('manifest_drift') from None
+    require(final_binding == binding, 'manifest_drift')
     return result
 
 
