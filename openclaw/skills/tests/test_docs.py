@@ -348,6 +348,145 @@ class DocumentationLinkTests(unittest.TestCase):
                        "overlong", "loopback", "idle"):
             self.assertIn(phrase, normalized_section)
 
+    def test_worked_context_cache_block_reservation_recomputes_totals(self):
+        import math
+
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Worked context cache block reservation"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0], object_pairs_hook=_unique_object)
+        self.assertEqual(set(example), {"declaration", "cases", "inventory_holds"})
+
+        declaration = example["declaration"]
+        self.assertEqual(set(declaration), {
+            "source", "text_slots", "drafting", "usable_tokens_per_block",
+            "bytes_per_block", "fixed_overhead_bytes", "non_cache_bytes",
+        })
+        self.assertTrue(declaration["source"].startswith("<synthetic-"))
+        self.assertEqual(declaration["text_slots"], 1)
+        self.assertIs(declaration["drafting"], False)
+        self.assertEqual(type(declaration["non_cache_bytes"]), int)
+        self.assertEqual(declaration["non_cache_bytes"], 5 * 1024 ** 3)
+        non_cache = declaration["non_cache_bytes"]
+
+        def evaluate(case):
+            usable = case["usable_tokens_per_block"]
+            bpb = case["bytes_per_block"]
+            overhead = case["fixed_overhead_bytes"]
+            requested = case["requested_tokens"]
+            budget = case["cache_budget_bytes"]
+            if any(value is None for value in (usable, bpb, overhead, requested, budget)):
+                return {
+                    "blocks": None,
+                    "reserved_tokens": None,
+                    "nominal_cache_bytes": None,
+                    "reserved_cache_bytes": None,
+                    "total_service_bytes": None,
+                    "nominal_fits": None,
+                    "decision": "unknown",
+                }
+            for value in (usable, bpb, overhead, requested, budget):
+                self.assertIs(type(value), int)
+            self.assertGreater(usable, 0)
+            self.assertGreater(bpb, 0)
+            self.assertGreaterEqual(overhead, 0)
+            self.assertGreater(requested, 0)
+            block_count = math.ceil(requested / usable)
+            reserved_tokens = block_count * usable
+            nominal_bytes = (requested * bpb + usable - 1) // usable + overhead
+            reserved_bytes = block_count * bpb + overhead
+            return {
+                "blocks": block_count,
+                "reserved_tokens": reserved_tokens,
+                "nominal_cache_bytes": nominal_bytes,
+                "reserved_cache_bytes": reserved_bytes,
+                "total_service_bytes": non_cache + reserved_bytes,
+                "nominal_fits": nominal_bytes <= budget,
+                "decision": "fit" if reserved_bytes <= budget else "exceeds_budget",
+            }
+
+        expected_cases = {
+            "requested_8192", "requested_4096_rounding_exceeds",
+            "boundary_3840", "boundary_plus_one_3841",
+            "boundary_7680", "boundary_plus_one_7681",
+            "missing_layout_evidence",
+        }
+        cases = example["cases"]
+        self.assertEqual(set(cases), expected_cases)
+        case_fields = {
+            "label", "supported_by_build", "usable_tokens_per_block",
+            "bytes_per_block", "fixed_overhead_bytes", "requested_tokens",
+            "cache_budget_bytes", "blocks", "reserved_tokens",
+            "nominal_cache_bytes", "reserved_cache_bytes",
+            "total_service_bytes", "nominal_fits", "decision",
+        }
+        for name, case in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(set(case), case_fields)
+                self.assertTrue(case["label"].startswith("<synthetic-"))
+                self.assertIs(case["supported_by_build"], True)
+                recomputed = evaluate(case)
+                for field, value in recomputed.items():
+                    self.assertEqual(case[field], value, f"{name}.{field}")
+
+        # 8192 request distinguishes requested ceiling from reserved capacity.
+        c8192 = cases["requested_8192"]
+        self.assertEqual(c8192["requested_tokens"], 8192)
+        self.assertGreater(c8192["reserved_tokens"], c8192["requested_tokens"])
+        self.assertEqual(c8192["decision"], "exceeds_budget")
+
+        # Smaller supported size: nominal bytes fit, rounding exceeds budget.
+        c4096 = cases["requested_4096_rounding_exceeds"]
+        self.assertLess(c4096["requested_tokens"], 8192)
+        self.assertIs(c4096["nominal_fits"], True)
+        self.assertEqual(c4096["decision"], "exceeds_budget")
+        self.assertGreater(c4096["reserved_cache_bytes"], c4096["cache_budget_bytes"])
+        self.assertLessEqual(c4096["nominal_cache_bytes"], c4096["cache_budget_bytes"])
+
+        # Block boundary and one token beyond both budgets.
+        for low_name, high_name in (
+            ("boundary_3840", "boundary_plus_one_3841"),
+            ("boundary_7680", "boundary_plus_one_7681"),
+        ):
+            low, high = cases[low_name], cases[high_name]
+            self.assertEqual(low["requested_tokens"] % low["usable_tokens_per_block"], 0)
+            self.assertEqual(high["requested_tokens"], low["requested_tokens"] + 1)
+            self.assertEqual(high["blocks"], low["blocks"] + 1)
+            self.assertEqual(low["cache_budget_bytes"], high["cache_budget_bytes"])
+            self.assertEqual(low["decision"], "fit")
+            self.assertEqual(high["decision"], "exceeds_budget")
+            self.assertIs(high["nominal_fits"], True)
+
+        # Missing layout evidence stays unknown for every derived field.
+        missing = cases["missing_layout_evidence"]
+        self.assertIsNone(missing["usable_tokens_per_block"])
+        self.assertEqual(missing["decision"], "unknown")
+        self.assertIsNone(missing["blocks"])
+        self.assertIsNone(missing["reserved_tokens"])
+        self.assertIsNone(missing["nominal_cache_bytes"])
+        self.assertIsNone(missing["reserved_cache_bytes"])
+        self.assertIsNone(missing["total_service_bytes"])
+
+        # Existing inventory holds remain in place with resolving evidence.
+        holds = example["inventory_holds"]
+        self.assertEqual(set(holds), {"x86_64", "aarch64"})
+        for arch in ("x86_64", "aarch64"):
+            hold = holds[arch]
+            self.assertEqual(set(hold), {"status", "existing_hold_reason", "resolving_evidence"})
+            self.assertEqual(hold["status"], "hold")
+            self.assertTrue(hold["existing_hold_reason"])
+            self.assertTrue(hold["resolving_evidence"])
+            self.assertTrue(all(item.startswith("<") and item.endswith(">")
+                                for item in hold["resolving_evidence"]))
+
+        normalized = " ".join(section.split()).lower()
+        for phrase in ("weight quantization", "upstream allocation rule",
+                       "one text slot", "drafting disabled", "unknown"):
+            self.assertIn(phrase, normalized)
+
     def test_worked_service_closeout_documents_safe_decisions(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
         heading = "### Worked service closeout"

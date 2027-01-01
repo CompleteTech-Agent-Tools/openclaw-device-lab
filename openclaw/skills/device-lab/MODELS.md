@@ -1104,6 +1104,204 @@ calculation with the separately supplied budget; it does not authorize a
 smaller context. If support is absent or unknown, or the new observation
 still reports 8192, stop without prompts.
 
+### Worked context cache block reservation
+
+`### Worked context fit decision` takes the context cache byte count as an
+input. When documentation for the exact pinned build declares that it reserves
+context cache in whole blocks, derive the cache allowance from those declared
+parameters before entering it into the fit calculation. All values below are
+synthetic offline placeholders for one text slot with drafting disabled. They
+do not represent an upstream Strata allocation rule. Never assume an upstream
+allocation rule or infer cache layout, block size, bytes per block, or overhead
+from weight quantization.
+
+Keep the requested token ceiling distinct from the reserved capacity:
+
+- `blocks = ceil(requested_tokens / usable_tokens_per_block)`
+- `reserved_tokens = blocks * usable_tokens_per_block`
+- `reserved_cache_bytes = blocks * bytes_per_block + fixed_overhead_bytes`
+- `nominal_cache_bytes = ceil(requested_tokens * bytes_per_block / usable_tokens_per_block) + fixed_overhead_bytes`
+- `total_service_bytes = non_cache_bytes + reserved_cache_bytes`
+
+If any layout input (`usable_tokens_per_block`, `bytes_per_block`, or
+`fixed_overhead_bytes`) is missing, leave block count, reserved capacity, byte
+totals, and decision as `unknown` and hold. Do not guess or infer missing
+layout values.
+
+The synthetic declaration below uses `usable_tokens_per_block = 768`,
+`bytes_per_block = 100663296` (96 MiB, an exact 131,072 bytes per usable
+token), and `fixed_overhead_bytes = 33554432` (32 MiB), with
+`non_cache_bytes = 5368709120` (the 5 GiB sum of weights, runtime, other
+allocations, and reserve from the fit decision above).
+
+```json
+{
+  "declaration": {
+    "source": "<synthetic-build-declaration>",
+    "text_slots": 1,
+    "drafting": false,
+    "usable_tokens_per_block": 768,
+    "bytes_per_block": 100663296,
+    "fixed_overhead_bytes": 33554432,
+    "non_cache_bytes": 5368709120
+  },
+  "cases": {
+    "requested_8192": {
+      "label": "<synthetic-requested-8192>",
+      "supported_by_build": true,
+      "usable_tokens_per_block": 768,
+      "bytes_per_block": 100663296,
+      "fixed_overhead_bytes": 33554432,
+      "requested_tokens": 8192,
+      "cache_budget_bytes": 1073741824,
+      "blocks": 11,
+      "reserved_tokens": 8448,
+      "nominal_cache_bytes": 1107296256,
+      "reserved_cache_bytes": 1140850688,
+      "total_service_bytes": 6509559808,
+      "nominal_fits": false,
+      "decision": "exceeds_budget"
+    },
+    "requested_4096_rounding_exceeds": {
+      "label": "<synthetic-smaller-supported-4096>",
+      "supported_by_build": true,
+      "usable_tokens_per_block": 768,
+      "bytes_per_block": 100663296,
+      "fixed_overhead_bytes": 33554432,
+      "requested_tokens": 4096,
+      "cache_budget_bytes": 603979776,
+      "blocks": 6,
+      "reserved_tokens": 4608,
+      "nominal_cache_bytes": 570425344,
+      "reserved_cache_bytes": 637534208,
+      "total_service_bytes": 6006243328,
+      "nominal_fits": true,
+      "decision": "exceeds_budget"
+    },
+    "boundary_3840": {
+      "label": "<synthetic-boundary-5-blocks>",
+      "supported_by_build": true,
+      "usable_tokens_per_block": 768,
+      "bytes_per_block": 100663296,
+      "fixed_overhead_bytes": 33554432,
+      "requested_tokens": 3840,
+      "cache_budget_bytes": 603979776,
+      "blocks": 5,
+      "reserved_tokens": 3840,
+      "nominal_cache_bytes": 536870912,
+      "reserved_cache_bytes": 536870912,
+      "total_service_bytes": 5905580032,
+      "nominal_fits": true,
+      "decision": "fit"
+    },
+    "boundary_plus_one_3841": {
+      "label": "<synthetic-boundary-plus-one-6-blocks>",
+      "supported_by_build": true,
+      "usable_tokens_per_block": 768,
+      "bytes_per_block": 100663296,
+      "fixed_overhead_bytes": 33554432,
+      "requested_tokens": 3841,
+      "cache_budget_bytes": 603979776,
+      "blocks": 6,
+      "reserved_tokens": 4608,
+      "nominal_cache_bytes": 537001984,
+      "reserved_cache_bytes": 637534208,
+      "total_service_bytes": 6006243328,
+      "nominal_fits": true,
+      "decision": "exceeds_budget"
+    },
+    "boundary_7680": {
+      "label": "<synthetic-boundary-10-blocks>",
+      "supported_by_build": true,
+      "usable_tokens_per_block": 768,
+      "bytes_per_block": 100663296,
+      "fixed_overhead_bytes": 33554432,
+      "requested_tokens": 7680,
+      "cache_budget_bytes": 1073741824,
+      "blocks": 10,
+      "reserved_tokens": 7680,
+      "nominal_cache_bytes": 1040187392,
+      "reserved_cache_bytes": 1040187392,
+      "total_service_bytes": 6408896512,
+      "nominal_fits": true,
+      "decision": "fit"
+    },
+    "boundary_plus_one_7681": {
+      "label": "<synthetic-boundary-plus-one-11-blocks>",
+      "supported_by_build": true,
+      "usable_tokens_per_block": 768,
+      "bytes_per_block": 100663296,
+      "fixed_overhead_bytes": 33554432,
+      "requested_tokens": 7681,
+      "cache_budget_bytes": 1073741824,
+      "blocks": 11,
+      "reserved_tokens": 8448,
+      "nominal_cache_bytes": 1040318464,
+      "reserved_cache_bytes": 1140850688,
+      "total_service_bytes": 6509559808,
+      "nominal_fits": true,
+      "decision": "exceeds_budget"
+    },
+    "missing_layout_evidence": {
+      "label": "<synthetic-missing-layout>",
+      "supported_by_build": true,
+      "usable_tokens_per_block": null,
+      "bytes_per_block": 100663296,
+      "fixed_overhead_bytes": 33554432,
+      "requested_tokens": 4096,
+      "cache_budget_bytes": 603979776,
+      "blocks": null,
+      "reserved_tokens": null,
+      "nominal_cache_bytes": null,
+      "reserved_cache_bytes": null,
+      "total_service_bytes": null,
+      "nominal_fits": null,
+      "decision": "unknown"
+    }
+  },
+  "inventory_holds": {
+    "x86_64": {
+      "status": "hold",
+      "existing_hold_reason": "effective_available_bytes is null and upstream target support, build flags, pinned source, and toolchain are unverified",
+      "resolving_evidence": [
+        "<independent-effective-memory-and-service-budget-record>",
+        "<pinned-build-cache-layout-declaration-for-exact-revision>",
+        "<verified-target-support-and-build-flags-for-exact-revision>"
+      ]
+    },
+    "aarch64": {
+      "status": "hold",
+      "existing_hold_reason": "memory and effective limits are unknown, overlapping Intel PCI and DRM views lack accelerator placement evidence, and upstream target and service prerequisites are unverified",
+      "resolving_evidence": [
+        "<independent-memory-and-effective-service-budget-record>",
+        "<independent-accelerator-placement-and-backend-readiness-record>",
+        "<pinned-build-cache-layout-declaration-for-exact-revision>",
+        "<verified-target-support-offline-strict-model-and-overlong-checks>"
+      ]
+    }
+  }
+}
+```
+
+At `requested_8192`, rounding up to 11 whole blocks reserves 8448 tokens and
+1,140,850,688 cache bytes (6,509,559,808 total service bytes), exceeding the
+1 GiB cache allowance. At the smaller supported `4096` size against a 576 MiB
+(603,979,776-byte) cache allowance, nominal bytes are 570,425,344 and would
+appear to fit, yet whole-block rounding reserves 6 blocks (4608 tokens) and
+637,534,208 bytes, exceeding the allowance. Exact block boundaries (`3840` and
+`7680`) reserve no extra tokens and fit their respective allowances; adding one
+token (`3841` or `7681`) adds a full 768-token block and exceeds the allowance
+even though nominal bytes still fit. When layout evidence is absent
+(`missing_layout_evidence`), every derived field stays `unknown` and the
+decision stays `unknown`.
+
+Both synthetic hardware inventories keep their existing holds. A block-cache
+calculation cannot lift either hold: `x86_64` still needs independent effective
+memory/budget evidence, a pinned build declaration, and verified target support
+and build flags; `aarch64` still needs independent memory/budget evidence,
+accelerator placement evidence, a pinned build declaration, and verified target
+and service capability checks.
+
 ### Worked service closeout
 
 Closeout applies only to the instance admitted by the pre-prompt check. Keep
