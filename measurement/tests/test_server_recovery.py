@@ -52,18 +52,33 @@ class Clock:
     def __init__(self, ticks=(10, 20, 30, 40, 50, 60, 70, 80)):
         self.ticks = iter(ticks)
         self.previous = None
+        self.previous_bound = None
 
-    def now(self):
+    def reading(self):
         try:
-            tick = next(self.ticks)
+            entry = next(self.ticks)
         except (StopIteration, TypeError):
             return None
-        if type(tick) is not int or tick < 0:
+        if type(entry) is tuple:
+            if len(entry) != 2:
+                return None
+            tick, error_bound = entry
+        else:
+            tick, error_bound = entry, 0
+        if (type(tick) is not int or tick < 0 or
+                type(error_bound) is not int or error_bound < 0):
             return None
         if self.previous is not None and tick < self.previous:
             return None
         self.previous = tick
-        return tick
+        self.previous_bound = error_bound
+        return (tick, error_bound)
+
+    def now(self):
+        reading = self.reading()
+        if reading is None:
+            return None
+        return reading[0]
 
 
 def observation_matches(observation, expected):
@@ -127,6 +142,15 @@ class ScriptedService:
             return self.INVALID
         return dict(self.state)
 
+    def _latest_tick(self):
+        tick = self.clock.now()
+        if tick is None or type(tick) is not int or tick < 0:
+            return None
+        error_bound = getattr(self.clock, 'previous_bound', 0)
+        if type(error_bound) is not int or error_bound < 0:
+            return None
+        return tick + error_bound
+
     def preflight(self):
         obs = self.observe('preflight')
         if obs is None:
@@ -141,10 +165,10 @@ class ScriptedService:
             return resource_check['hold_reasons'][0]
         if type(self.deadline) is not int or self.deadline < 0:
             return 'invalid_timing'
-        tick = self.clock.now()
-        if tick is None:
+        latest_tick = self._latest_tick()
+        if latest_tick is None:
             return 'invalid_timing'
-        if tick >= self.deadline:
+        if latest_tick >= self.deadline:
             return 'deadline'
         return None
 
@@ -169,10 +193,10 @@ class ScriptedService:
             if self.state is not None:
                 self.state['idle'] = False
             return {'status': 'held_interrupted'}
-        tick = self.clock.now()
-        if tick is None or type(self.deadline) is not int or self.deadline < 0:
+        latest_tick = self._latest_tick()
+        if latest_tick is None or type(self.deadline) is not int or self.deadline < 0:
             return {'status': 'held_completion_timing'}
-        if tick >= self.deadline:
+        if latest_tick >= self.deadline:
             return {'status': 'held_completion_deadline'}
         after = self.observe('completion')
         if restarted or not observation_matches(after, self.EXPECTED):
@@ -2303,6 +2327,205 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertIsNone(choice['paired_result'])
         self.assertEqual((control.requests, candidate.requests), (1, 1))
         self.assertEqual((control.history, candidate.history), (['dispatch'], ['dispatch']))
+
+    def test_clock_error_bound_clear_touching_and_crossing_same_nominal_tick(self):
+        for deadline, preflight_result, completion_result in (
+                (15, {'status': 'complete'}, {'status': 'complete'}),
+                (14, {'status': 'hold', 'reason': 'deadline'},
+                 {'status': 'held_completion_deadline'}),
+                (13, {'status': 'hold', 'reason': 'deadline'},
+                 {'status': 'held_completion_deadline'})):
+            with self.subTest(point='preflight', deadline=deadline):
+                service = ScriptedService(deadline=deadline, ticks=((10, 4), (10, 4)))
+                result = service.request()
+                self.assertEqual(result, preflight_result)
+                expected_dispatches = 1 if deadline == 15 else 0
+                self.assertEqual(service.requests, expected_dispatches)
+                self.assertEqual(service.history, ['dispatch'] * expected_dispatches)
+                self.assertNotIn('promote', service.history)
+
+            with self.subTest(point='completion', deadline=deadline):
+                service = ScriptedService(deadline=deadline, ticks=((10, 0), (10, 4)))
+                result = service.request()
+                self.assertEqual(result, completion_result)
+                self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+                self.assertNotIn('promote', service.history)
+
+    def test_clock_zero_bound_is_distinct_from_invalid_or_unavailable_bounds(self):
+        exact = ScriptedService(deadline=11, ticks=(10, 10))
+        explicit_zero = ScriptedService(deadline=11, ticks=((10, 0), (10, 0)))
+        self.assertEqual(exact.request(), {'status': 'complete'})
+        self.assertEqual(explicit_zero.request(), {'status': 'complete'})
+        self.assertEqual((exact.requests, exact.history), (1, ['dispatch']))
+        self.assertEqual((explicit_zero.requests, explicit_zero.history), (1, ['dispatch']))
+
+        malformed = (
+            (10, None),
+            (10, -1),
+            (10, True),
+            (10, False),
+            (10, 0.0),
+            (10, 1.5),
+            (10, '0'),
+            (10,),
+            (10, 0, 0),
+            [10, 0],
+        )
+        for bad_reading in malformed:
+            with self.subTest(point='preflight', reading=bad_reading):
+                service = ScriptedService(deadline=100, ticks=(bad_reading,))
+                self.assertEqual(service.request(), {
+                    'status': 'hold', 'reason': 'invalid_timing'})
+                self.assertEqual((service.requests, service.history), (0, []))
+                self.assertIsNone(service.clock.previous)
+                self.assertIsNone(service.clock.previous_bound)
+
+            with self.subTest(point='completion', reading=bad_reading):
+                service = ScriptedService(deadline=100, ticks=((10, 0), bad_reading))
+                self.assertEqual(service.request(), {'status': 'held_completion_timing'})
+                self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+                self.assertEqual(service.clock.previous, 10)
+                self.assertEqual(service.clock.previous_bound, 0)
+
+    def test_clock_error_bound_preserves_monotonicity_and_integer_arithmetic(self):
+        for ticks in (((10, 0), (9, 0)), ((10, 5), (9, 0))):
+            with self.subTest(ticks=ticks):
+                service = ScriptedService(deadline=100, ticks=ticks)
+                self.assertEqual(service.request(), {'status': 'held_completion_timing'})
+                self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+
+        for tick, bound, expected in (
+                (MAX_COUNTER - 2, 1, {'status': 'complete'}),
+                (MAX_COUNTER - 1, 1, {'status': 'hold', 'reason': 'deadline'}),
+                (MAX_COUNTER - 1, 2, {'status': 'hold', 'reason': 'deadline'})):
+            with self.subTest(tick=tick, bound=bound):
+                service = ScriptedService(deadline=MAX_COUNTER,
+                                          ticks=((tick, bound), (tick, bound)))
+                result = service.request()
+                self.assertEqual(result, expected)
+                expected_dispatches = 1 if expected['status'] == 'complete' else 0
+                self.assertEqual(service.requests, expected_dispatches)
+                self.assertEqual(service.history, ['dispatch'] * expected_dispatches)
+
+    def test_uncertainty_growing_after_dispatch_holds_and_survives_operator_idle_check(self):
+        service = ScriptedService(
+            deadline=15,
+            ticks=((10, 1), (10, 5)),
+            operator_observation=dict(ScriptedService.EXPECTED))
+        result = service.request()
+        self.assertEqual(result, {'status': 'held_completion_deadline'})
+        self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+        self.assertTrue(service.operator_recheck())
+        self.assertEqual(result, {'status': 'held_completion_deadline'})
+        self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+        self.assertNotIn('promote', service.history)
+
+    def test_selectors_hold_uncertain_control_and_candidate_without_retry_or_promotion(self):
+        selectors = (
+            ('baseline_only', choose_baseline_only),
+            ('control_first', choose_control_first),
+        )
+        for selector_name, selector in selectors:
+            with self.subTest(selector=selector_name, lane='control', point='preflight'):
+                control = ScriptedService(
+                    record=server_record(memory=1_000_000_000, fixture_id='synthetic-control'),
+                    deadline=15,
+                    ticks=((10, 5), (10, 5)),
+                    operator_observation=dict(ScriptedService.EXPECTED))
+                candidate = ScriptedService(
+                    record=server_record(memory=1_000_000_000, fixture_id='synthetic-candidate'),
+                    deadline=100,
+                    ticks=((10, 0), (10, 0)))
+                choice = selector(control, candidate, 20_000_000_000)
+                self.assertEqual(choice, {
+                    'history': [],
+                    'decision': 'hold',
+                    'reason': 'control_not_ready:deadline',
+                    'paired_result': None,
+                })
+                self.assertTrue(control.operator_recheck())
+                self.assertEqual(choice['decision'], 'hold')
+                self.assertIsNone(choice['paired_result'])
+                self.assertEqual((control.requests, candidate.requests), (0, 0))
+                self.assertEqual((control.history, candidate.history), ([], []))
+                self.assertIsNone(candidate.clock.previous)
+
+            with self.subTest(selector=selector_name, lane='control', point='completion'):
+                control = ScriptedService(
+                    record=server_record(memory=1_000_000_000, fixture_id='synthetic-control'),
+                    deadline=15,
+                    ticks=((10, 0), (10, 0), (10, 5)),
+                    operator_observation=dict(ScriptedService.EXPECTED))
+                candidate = ScriptedService(
+                    record=server_record(memory=1_000_000_000, fixture_id='synthetic-candidate'),
+                    deadline=100,
+                    ticks=((10, 0), (10, 0)))
+                choice = selector(control, candidate, 20_000_000_000)
+                self.assertEqual(choice, {
+                    'history': [('control', {'status': 'held_completion_deadline'})],
+                    'decision': 'hold',
+                    'reason': 'control_request_held:held_completion_deadline',
+                    'paired_result': None,
+                })
+                self.assertTrue(control.operator_recheck())
+                self.assertEqual(choice['decision'], 'hold')
+                self.assertIsNone(choice['paired_result'])
+                self.assertEqual((control.requests, candidate.requests), (1, 0))
+                self.assertEqual((control.history, candidate.history), (['dispatch'], []))
+
+            with self.subTest(selector=selector_name, lane='candidate', point='preflight'):
+                control = ScriptedService(
+                    record=server_record(memory=1_000_000_000, fixture_id='synthetic-control'),
+                    deadline=100,
+                    ticks=((10, 0), (10, 0), (10, 0)))
+                candidate = ScriptedService(
+                    record=server_record(memory=1_000_000_000, fixture_id='synthetic-candidate'),
+                    deadline=15,
+                    ticks=((10, 5), (10, 5)),
+                    operator_observation=dict(ScriptedService.EXPECTED))
+                choice = selector(control, candidate, 20_000_000_000)
+                self.assertEqual(choice, {
+                    'history': [('control', {'status': 'complete'})],
+                    'decision': 'baseline_only',
+                    'reason': 'candidate_not_ready:deadline',
+                    'paired_result': None,
+                })
+                self.assertTrue(candidate.operator_recheck())
+                self.assertEqual(choice['decision'], 'baseline_only')
+                self.assertIsNone(choice['paired_result'])
+                self.assertEqual((control.requests, candidate.requests), (1, 0))
+                self.assertEqual((control.history, candidate.history), (['dispatch'], []))
+
+            with self.subTest(selector=selector_name, lane='candidate', point='completion'):
+                control = ScriptedService(
+                    record=server_record(memory=1_000_000_000, fixture_id='synthetic-control'),
+                    deadline=100,
+                    ticks=((10, 0), (10, 0), (10, 0)))
+                candidate = ScriptedService(
+                    record=server_record(memory=1_000_000_000, fixture_id='synthetic-candidate'),
+                    deadline=15,
+                    ticks=((10, 0), (10, 0), (10, 5)),
+                    operator_observation=dict(ScriptedService.EXPECTED))
+                choice = selector(control, candidate, 20_000_000_000)
+                self.assertEqual(choice, {
+                    'history': [
+                        ('control', {'status': 'complete'}),
+                        ('candidate', {'status': 'held_completion_deadline'}),
+                    ],
+                    'decision': 'hold',
+                    'reason': 'candidate_request_held:held_completion_deadline',
+                    'paired_result': None,
+                })
+                self.assertTrue(candidate.operator_recheck())
+                self.assertEqual(choice['decision'], 'hold')
+                self.assertEqual(choice['history'], [
+                    ('control', {'status': 'complete'}),
+                    ('candidate', {'status': 'held_completion_deadline'}),
+                ])
+                self.assertIsNone(choice['paired_result'])
+                self.assertEqual((control.requests, candidate.requests), (1, 1))
+                self.assertEqual((control.history, candidate.history),
+                                 (['dispatch'], ['dispatch']))
 
 
 if __name__ == '__main__':
