@@ -373,6 +373,184 @@ os._exit(73)'''
             self.assertEqual((row['state'], row['prompt']), ('interrupted', 'unknown'))
             self.assertNotIn('native', log.records[number(4)])
 
+    def test_process_death_before_commit_rolls_back_all_writes(self):
+        def fresh_db(name):
+            db = self.root / name
+            with journal(db, create=True) as log:
+                log.migrate(self.data, self.pin)
+                checkpoint = log.head
+            return db, checkpoint
+
+        def event_count(db):
+            with closing(sqlite3.connect(db)) as connection:
+                return connection.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+
+        def run_child(db, checkpoint, payload, *, commit):
+            script = '''import json, os, sys
+from common import decode
+from ledger import journal
+db_path, checkpoint, raw_payload, mode = sys.argv[1:5]
+payload = decode(raw_payload.encode())
+expected = payload['expected_events']
+with journal(db_path, head=checkpoint, write=True) as log:
+    for op, body in payload['ops']:
+        log.append(op, body)
+    count = log.db.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+    if count != expected:
+        raise AssertionError((count, expected))
+    print(json.dumps({'head': log.head, 'events': count}), flush=True)
+    if mode == 'crash':
+        os._exit(74)
+'''
+            proc = subprocess.run(
+                [sys.executable, '-BEs', '-c', script, db, checkpoint,
+                 encode(payload).decode(), 'commit' if commit else 'crash'],
+                cwd=HERE, capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 0 if commit else 74, msg=proc.stderr)
+            report = decode(proc.stdout.strip().encode())
+            self.assertEqual(report['events'], payload['expected_events'])
+            return report['head']
+
+        with self.subTest(scenario='reservation'):
+            db, checkpoint = fresh_db('pre-commit-reserve')
+            control_db, control_checkpoint = fresh_db('pre-commit-reserve-control')
+            reserve_req = request('before-commit-reserve')
+            payload = dict(ops=[['reserve', reserve_req]], expected_events=8)
+            with journal(db, head=checkpoint) as log:
+                prior_index = log.index()
+                prior_seq = log.seq
+            self.assertEqual(prior_seq, 7)
+
+            tentative_head = run_child(db, checkpoint, payload, commit=False)
+            self.assertNotEqual(tentative_head, checkpoint)
+            self.assertEqual(event_count(db), prior_seq)
+            with self.assertRaisesRegex(Hold, 'stale or missing checkpoint'):
+                with journal(db, head=tentative_head):
+                    self.fail('uncommitted tentative head verified')
+            with journal(db, head=checkpoint) as log:
+                self.assertEqual(log.head, checkpoint)
+                self.assertEqual(log.seq, prior_seq)
+                self.assertEqual(log.index(), prior_index)
+                self.assertNotIn(number(4), log.records)
+                self.assertNotIn(reserve_req['privateReference'], log.refs)
+                log.compare(self.data, self.pin)
+                self.assertEqual(log.imported, self.data)
+
+            # Retry the identical reservation; it commits once without skipping an ID.
+            with journal(db, head=checkpoint, write=True) as log:
+                allocated = log.append('reserve', reserve_req)
+                committed_head = log.head
+            self.assertEqual(allocated, number(4))
+            self.assertEqual(committed_head, tentative_head)
+            with self.assertRaises(Hold):
+                with journal(db, head=committed_head, write=True) as log:
+                    log.append('reserve', reserve_req)
+            self.assertEqual(event_count(db), 8)
+            with journal(db, head=committed_head) as log:
+                self.assertEqual(log.records[number(4)]['privateReference'],
+                                 reserve_req['privateReference'])
+                log.compare(self.data, self.pin)
+
+            control_head = run_child(control_db, control_checkpoint, payload, commit=True)
+            self.assertEqual(event_count(control_db), 8)
+            with journal(control_db, head=control_head) as log:
+                self.assertEqual(log.records[number(4)]['privateReference'],
+                                 reserve_req['privateReference'])
+                self.assertEqual(len(log.index()['entries']), 4)
+                log.compare(self.data, self.pin)
+
+        with self.subTest(scenario='reconcile-and-review'):
+            target = number(4)
+            review = number(5)
+            target_req = request('interrupted-slot') | {'utc': '2001-01-01T00:00:10Z'}
+            interruption = dict(utc='2001-01-01T00:00:11Z',
+                                evidence_sha256=h('slot-interruption'))
+            target_outcome = outcome('interrupted-slot')
+            target_outcome['native']['start'] = target_outcome['native']['end'] = \
+                '2001-01-01T00:00:12Z'
+            review_req = request('dependent-review', 'review', target) | {
+                'utc': '2001-01-01T00:00:12Z'}
+            review_outcome = outcome('dependent-review', reviewer=True)
+            review_outcome['native']['start'] = review_outcome['native']['end'] = \
+                '2001-01-01T00:00:13Z'
+            verdict = dict(target=target, digest=h('interrupted-slot:response'),
+                           review=review, reviewDigest=h('dependent-review:response'),
+                           verdict='ACCEPT', appliesTo='Z90',
+                           operatorChecks='synthetic pre-commit review',
+                           time='2001-01-01T00:00:14Z')
+
+            def prepare(name):
+                db, checkpoint = fresh_db(name)
+                with journal(db, head=checkpoint, write=True) as log:
+                    allocated = log.append('reserve', target_req)
+                    self.assertEqual(allocated, target)
+                    log.append('interrupt', dict(id=target, value=interruption))
+                    return db, log.head, log.seq, log.index()
+
+            db, checkpoint, prior_seq, prior_index = prepare('pre-commit-multi')
+            control_db, control_checkpoint, _, _ = prepare('pre-commit-multi-control')
+            self.assertEqual(prior_seq, 9)
+
+            ops = [
+                ['outcome', dict(id=target, value=target_outcome)],
+                ['reserve', review_req],
+                ['outcome', dict(id=review, value=review_outcome)],
+                ['decision', dict(id=review, value=verdict)],
+            ]
+            payload = dict(ops=ops, expected_events=prior_seq + len(ops))
+
+            tentative_head = run_child(db, checkpoint, payload, commit=False)
+            self.assertNotEqual(tentative_head, checkpoint)
+            self.assertEqual(event_count(db), prior_seq)
+            with self.assertRaisesRegex(Hold, 'stale or missing checkpoint'):
+                with journal(db, head=tentative_head):
+                    self.fail('uncommitted tentative head verified')
+            with journal(db, head=checkpoint) as log:
+                self.assertEqual(log.head, checkpoint)
+                self.assertEqual(log.seq, prior_seq)
+                self.assertEqual(log.index(), prior_index)
+                self.assertEqual(log.records[target]['interruption'], interruption)
+                self.assertNotIn('native', log.records[target])
+                self.assertNotIn(review, log.records)
+                self.assertNotIn('interrupted-slot', log.seen)
+                self.assertNotIn('dependent-review', log.seen)
+                self.assertNotIn(review_req['privateReference'], log.refs)
+                log.compare(self.data, self.pin)
+                self.assertEqual(log.imported, self.data)
+
+            # Retry the identical multi-event transaction; every event commits once.
+            with journal(db, head=checkpoint, write=True) as log:
+                for op, body in ops:
+                    log.append(op, body)
+                committed_head = log.head
+            self.assertEqual(committed_head, tentative_head)
+            self.assertEqual(event_count(db), prior_seq + len(ops))
+            with journal(db, head=committed_head) as log:
+                self.assertEqual(log.records[target]['interruption'], interruption)
+                self.assertEqual(log.records[target]['native']['runId'], 'interrupted-slot')
+                self.assertEqual(log.records[review]['native']['runId'], 'dependent-review')
+                self.assertEqual(log.records[review]['verdict'], verdict)
+                self.assertEqual(log.index()['entries'][-2:], [
+                    dict(position=4, kind='turn', state='completed', prompt='recorded'),
+                    dict(position=5, kind='review', state='completed', prompt='recorded'),
+                ])
+                log.compare(self.data, self.pin)
+            with self.assertRaises(Hold):
+                with journal(db, head=committed_head, write=True) as log:
+                    log.append('outcome', dict(id=target, value=target_outcome))
+            self.assertEqual(event_count(db), prior_seq + len(ops))
+
+            control_head = run_child(control_db, control_checkpoint, payload, commit=True)
+            self.assertEqual(event_count(control_db), prior_seq + len(ops))
+            with journal(control_db, head=control_head) as log:
+                self.assertEqual(log.records[target]['interruption'], interruption)
+                self.assertEqual(log.records[review]['verdict'], verdict)
+                self.assertEqual(log.index()['entries'][-2:], [
+                    dict(position=4, kind='turn', state='completed', prompt='recorded'),
+                    dict(position=5, kind='review', state='completed', prompt='recorded'),
+                ])
+                log.compare(self.data, self.pin)
+
     def test_interruption_reconciles_without_reusing_or_rewriting_evidence(self):
         interruption = dict(utc=WHEN, evidence_sha256=h('synthetic-interruption'))
         failed = outcome('reconciled-failed')
