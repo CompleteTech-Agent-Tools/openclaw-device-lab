@@ -96,6 +96,41 @@ class LedgerTests(unittest.TestCase):
             self.assertEqual(log.index(), index)
             log.compare(original, pin)
 
+    def test_migration_preserves_reserved_and_reconciled_interruptions(self):
+        data = register()
+        first, _, pending = data['records']
+        # The native run ended before the operator annotated it.
+        first['interruption'] = dict(utc='2001-01-01T00:00:10Z', evidence_sha256=h('first-stop'))
+        pending['interruption'] = dict(utc='2001-01-01T00:00:20Z', evidence_sha256=h('open-stop'))
+        source = self.root / 'interrupted-projection'
+        pin = save(source, data)
+        db = self.root / 'interrupted-ledger'
+        with journal(db, create=True) as log:
+            log.migrate(load(source, pin), pin)
+            head = log.head
+
+        entries = [
+            dict(position=1, kind='turn', state='completed', prompt='recorded'),
+            dict(position=2, kind='turn', state='abandoned', prompt='no-gateway-event'),
+            dict(position=3, kind='turn', state='interrupted', prompt='unknown'),
+        ]
+        expected_index = dict(publication='PENDING INDEPENDENT REVIEW', entries=entries)
+        later = outcome('open-reconciled')
+        with journal(db, head=head, write=True) as log:
+            log.compare(data, pin)
+            self.assertEqual(log.projection(), data)
+            self.assertEqual(log.index(), expected_index)
+            log.append('outcome', dict(id=pending['id'], value=later))
+            head = log.head
+
+        with journal(db, head=head) as log:
+            log.compare(load(source, pin), pin)
+            self.assertEqual(log.records[first['id']]['interruption'], first['interruption'])
+            self.assertEqual(log.records[pending['id']]['interruption'], pending['interruption'])
+            self.assertEqual(log.records[pending['id']]['native'], later['native'])
+            entries[-1].update(state='completed', prompt='recorded')
+            self.assertEqual(log.index(), expected_index)
+
     def test_reservation_and_interruption_detach_supplied_values(self):
         body = request('detached') | {'paths': ['original']}
         interruption = dict(utc=WHEN, evidence_sha256=h('original'))
@@ -466,6 +501,27 @@ os._exit(73)'''
         mismatch = register()
         mismatch['records'][-1]['status'] = 'completed'
         cases['projection-mismatch'] = (mismatch, 'projection mismatch')
+
+        annotation = dict(utc=WHEN, evidence_sha256=h('stop'))
+        for label, value, reason in (
+            ('null', None, 'missing or unexpected field'),
+            ('missing-digest', dict(utc=WHEN), 'missing or unexpected field'),
+            ('extra-field', annotation | dict(extra=True), 'missing or unexpected field'),
+            ('bad-digest', annotation | dict(evidence_sha256='bad'), 'invalid evidence'),
+            ('early', annotation | dict(utc='2000-12-31T23:59:59Z'), 'invalid evidence'),
+            ('future', annotation | dict(utc='9999-01-01T00:00:00Z'), 'invalid evidence'),
+        ):
+            data = register()
+            data['records'][-1]['interruption'] = value
+            cases[label] = (data, reason)
+
+        label_only = register()
+        label_only['records'][-1]['status'] = 'interrupted'
+        cases['label-only'] = (label_only, 'projection mismatch')
+
+        contradictory = register()
+        contradictory['records'][0].update(interruption=annotation, status='reserved')
+        cases['reserved-with-outcome'] = (contradictory, 'projection mismatch')
 
         for label, (data, reason) in cases.items():
             with self.subTest(label=label):
