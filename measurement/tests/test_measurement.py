@@ -1134,6 +1134,82 @@ class ProjectionTests(Synthetic):
         self.assertFalse(row['revoked'])
         self.assertTrue(row['eligible'])
 
+    def test_review_revokes_decision_inputs_including_superseded_dispositions(self):
+        f = self.new('live')
+        initial = h('initial-only')
+        disposition = h('disposition-only')
+        shared = h('shared-decision-input')
+        original = h('initial-before-correction')
+        retired = h('retired-disposition')
+        replacement = h('replacement-disposition')
+
+        def complete(initial_inputs, disposition_inputs):
+            f.begin()
+            f.send('decision', decision('measure_once', *initial_inputs))
+            f.send('authority', {'status': 'granted', 'proof': h('grant')})
+            f.lease()
+            f.arm_snapshot()
+            f.action()
+            f.send('after', f.result())
+            f.restore()
+            f.send('grade', grade())
+            f.confirm()
+            f.send('next_decision', decision('retain', *disposition_inputs))
+
+        # All four points tie, so each eligible ordinal must be on the frontier.
+        complete([initial, shared], [])
+        complete([], [shared, disposition])
+        complete([original], [retired])
+        f.send('correction', {'reason': 'regrade', 'supersedes': f.hashes['grade'],
+                              'grade': grade(proof=h('corrected'))})
+        f.confirm()
+        f.send('next_decision', decision('retain', f.last, replacement))
+        f.complete()  # Unrelated control
+
+        review = f.review()
+        tip = review.tip
+        stale_tip = f.hashes['confirmation']  # Just before the final disposition
+        private_inputs = set(context()['inputs'].values())
+        for record in f.j.records():
+            event = record['event']
+            if event['kind'] in ('decision', 'next_decision'):
+                private_inputs.update(event['data']['inputs'])
+
+        def check(journal, snapshot, frontier, revoked):
+            exported = journal.project(snapshot)
+            for value in private_inputs:
+                self.assertNotIn(value.encode(), exported)
+            view = json.loads(exported)
+            rows = view['history']
+            self.assertEqual(view['confirmed_frontier'], frontier)
+            self.assertEqual([r['ordinal'] for r in rows], [1, 2, 3, 4])
+            self.assertEqual([r['corrections'] for r in rows], [0, 0, 1, 0])
+            self.assertEqual([r['missing_raw'] for r in rows], [False] * 4)
+            for row in rows:
+                self.assertIs(row['eligible'], row['ordinal'] in frontier)
+                self.assertIs(row['revoked'], row['ordinal'] in revoked)
+            return exported
+
+        def check_reviews(journal):
+            baseline = check(journal, review, [1, 2, 3, 4], [])
+            for label, value, frontier, revoked in (
+                    ('initial', initial, [2, 3, 4], [1]),
+                    ('disposition', disposition, [1, 3, 4], [2]),
+                    ('shared', shared, [3, 4], [1, 2]),
+                    ('initial before correction', original, [1, 2, 4], [3]),
+                    ('retired', retired, [1, 2, 4], [3]),
+                    ('replacement', replacement, [1, 2, 4], [3])):
+                with self.subTest(input=label):
+                    denied = replace(review, revoked=frozenset([value]))
+                    check(journal, denied, frontier, revoked)
+                    check(journal, replace(denied, tip=stale_tip), [], [])
+                    fresh = replace(denied, revoked=frozenset())
+                    self.assertEqual(check(journal, fresh, [1, 2, 3, 4], []), baseline)
+            self.assertEqual(journal.verify(expected_tip=tip), tip)
+
+        check_reviews(f.j)
+        check_reviews(Journal(f.base, 'live'))
+
     def test_review_revocation_scope_and_reopened_projection(self):
         f = self.new('live')
         f.complete()
