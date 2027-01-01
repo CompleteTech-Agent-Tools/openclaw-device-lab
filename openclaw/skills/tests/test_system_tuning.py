@@ -396,6 +396,93 @@ print(json.dumps({'received':len(payload['v']), 'private':os.getcwd()==os.enviro
         self.assertEqual(result['CUDA_VISIBLE_DEVICES'], '7,5')
         self.assertEqual(result['HIP_VISIBLE_DEVICES'], '1,0')
 
+    def test_visibility_parser_entry_count_and_integer_boundaries(self):
+        parse = tuning._parse_mask
+        accepted_256 = ','.join(str(i) for i in range(256))
+        rejected_257 = accepted_256 + ',256'
+        self.assertEqual(len(parse(accepted_256)), 256)
+        with self.assertRaisesRegex(ValueError, '^unsupported_visibility$'):
+            parse(rejected_257)
+        self.assertEqual(parse('2147483647'), ['2147483647'])
+        for value in ('2147483648', '00', '01', '٠', '１２'):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    ValueError, '^unsupported_visibility$'):
+                parse(value)
+
+    def test_visibility_uuid_and_integer_only_mask_validation(self):
+        parse = tuning._parse_mask
+        uuid_upper = 'GPU-12345678-9ABC-DEF0-1234-56789ABCDEF0'
+        uuid_lower = uuid_upper.lower()
+        self.assertEqual(parse(uuid_upper, uuids=True), [uuid_upper])
+        with self.assertRaisesRegex(ValueError, '^unsupported_visibility$'):
+            parse(uuid_upper + ',' + uuid_lower, uuids=True)
+        for value in (uuid_upper, '2147483648', '٠'):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    ValueError, '^unsupported_visibility$'):
+                parse(value)
+
+    def test_visibility_selection_limits_preserve_spelling_and_validate_all(self):
+        tokens = [str(i) for i in range(63)] + ['2147483647']
+        # UUID spellings are retained by the selected mask; comparison remains
+        # case insensitive when validating duplicates.
+        uuids = [f'GPU-{i:08X}-0000-0000-0000-000000000000' for i in range(64)]
+        selected_uuid = uuids[63]
+        self.assertEqual(tuning._visibility(
+            {'backend': 'cuda', 'device_index': 63},
+            {'CUDA_VISIBLE_DEVICES': ','.join(uuids)})['CUDA_VISIBLE_DEVICES'], selected_uuid)
+        self.assertEqual(tuning._visibility(
+            {'backend': 'cuda', 'device_index': 63},
+            {'CUDA_VISIBLE_DEVICES': ','.join(tokens)})['CUDA_VISIBLE_DEVICES'], '2147483647')
+        self.assertEqual(tuning._visibility(
+            {'backend': 'rocm', 'device_index': 63},
+            {'GPU_DEVICE_ORDINAL': ','.join(tokens)})['GPU_DEVICE_ORDINAL'],
+            '2147483647')
+        with self.assertRaisesRegex(ValueError, '^unsupported_visibility$'):
+            tuning._visibility({'backend': 'cuda', 'device_index': 64},
+                               {'CUDA_VISIBLE_DEVICES': ','.join(tokens)})
+        for mask in ('0,' + ','.join(str(i) for i in range(1, 63)) + ',bad',
+                     '0,' + ','.join(str(i) for i in range(1, 63)) + ',01'):
+            with self.subTest(mask=mask), self.assertRaisesRegex(
+                    ValueError, '^unsupported_visibility$'):
+                tuning._visibility({'backend': 'cuda', 'device_index': 0},
+                                   {'CUDA_VISIBLE_DEVICES': mask})
+
+    def test_visibility_rocr_hip_stage_limits_are_distinct(self):
+        # The enclosing ROCr map may exceed the selected HIP list's limit.
+        rocr = ','.join(str(i) for i in range(65))
+        self.assertEqual(tuning._visibility(
+            {'backend': 'rocm', 'device_index': 63},
+            {'ROCR_VISIBLE_DEVICES': rocr, 'HIP_VISIBLE_DEVICES': ','.join(
+                str(i) for i in range(64))})['HIP_VISIBLE_DEVICES'], '63')
+        with self.assertRaisesRegex(ValueError, '^unsupported_visibility$'):
+            tuning._visibility({'backend': 'rocm', 'device_index': 64},
+                               {'ROCR_VISIBLE_DEVICES': rocr,
+                                'HIP_VISIBLE_DEVICES': ','.join(str(i) for i in range(65))})
+
+    def test_invalid_visibility_rejected_before_spawn_and_cpu_ignores_inherited(self):
+        invalid = [
+            ({'backend': 'cuda', 'device_index': 0},
+             {'CUDA_VISIBLE_DEVICES': '0,' + ','.join(str(i) for i in range(1, 63)) + ',bad'}),
+            ({'backend': 'cuda', 'device_index': 0},
+             {'CUDA_VISIBLE_DEVICES': '0,' + ','.join(str(i) for i in range(1, 63)) + ',01'}),
+            ({'backend': 'cuda'}, {'CUDA_VISIBLE_DEVICES': '０'}),
+            ({'backend': 'rocm'},
+             {'ROCR_VISIBLE_DEVICES': '0,1', 'HIP_VISIBLE_DEVICES': '2'}),
+        ]
+        for payload, source in invalid:
+            with self.subTest(source=source), \
+                 patch.dict(os.environ, source, clear=True), \
+                 patch.object(tuning.subprocess, 'Popen', side_effect=AssertionError('spawned')):
+                result = tuning.run_worker(payload, 1)
+                self.assertEqual(result['error'], 'unsupported_visibility')
+                self.assertIsNone(result['restored'])
+                self.assertFalse(result['started'])
+        unrelated = {'CUDA_VISIBLE_DEVICES': 'not-a-mask', 'ROCR_VISIBLE_DEVICES': '٠',
+                     'HIP_VISIBLE_DEVICES': '0,0', 'GPU_DEVICE_ORDINAL': 'bad'}
+        self.assertEqual(tuning._visibility({'backend': 'cpu'}, unrelated), {
+            'CUDA_VISIBLE_DEVICES': '-1', 'HIP_VISIBLE_DEVICES': '-1',
+            'ROCR_VISIBLE_DEVICES': '', 'GPU_DEVICE_ORDINAL': ''})
+
     def test_visibility_refuses_ambiguous_or_invalid_before_spawn(self):
         bad = [({'backend': 'cuda', 'device_index': 2}, {'CUDA_VISIBLE_DEVICES': '7,3'}),
                ({'backend': 'cuda'}, {'CUDA_VISIBLE_DEVICES': '0,0'}),
