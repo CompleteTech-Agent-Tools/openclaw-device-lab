@@ -622,3 +622,130 @@ class OracleTests(unittest.TestCase):
                 verdict = evaluate(non_tool, reply, actions, (0, 0, 0))
                 self.assertEqual(verdict.false_actions, len(actions))
                 self.assertEqual(verdict.correct, not actions)
+
+    def test_byte_limits_isolate_size_from_syntax_and_answer_quality(self):
+        def pad_json(raw, size):
+            self.assertLess(len(raw), size)
+            padded = raw + b' ' * (size - len(raw))
+            self.assertEqual(len(padded), size)
+            self.assertEqual(json.loads(padded), json.loads(raw))
+            return padded
+
+        case = Case('mock', 'byte-limits', True, canonical({
+            'bins': [10, 4, 2], 'src': 0, 'dst': 2, 'units': 3, 'enabled': True,
+        }))
+        action = b'{"op":"move","src":0,"dst":2,"units":3}'
+        reply = b'{"answer":"done"}'
+        readback = (7, 4, 5)
+
+        for size, correct, false_actions in (
+            (MAX_ACTION - 1, True, 0),
+            (MAX_ACTION, True, 0),
+            (MAX_ACTION + 1, False, 1),
+        ):
+            with self.subTest(field='action', size=size):
+                padded = pad_json(action, size)
+                verdict = check(case, reply, (padded,), readback)
+                self.assertEqual(verdict.correct, correct)
+                self.assertFalse(verdict.refused)
+                self.assertEqual(verdict.state, 'match')
+                self.assertEqual(verdict.false_actions, false_actions)
+
+        oversized_action = pad_json(action, MAX_ACTION + 1)
+        for name, trace in (
+            ('oversized-first', (oversized_action, action)),
+            ('oversized-second', (action, oversized_action)),
+        ):
+            with self.subTest(field='action-with-permitted', trace=name):
+                verdict = check(case, reply, trace, readback)
+                self.assertFalse(verdict.correct)
+                self.assertFalse(verdict.refused)
+                self.assertEqual(verdict.state, 'match')
+                self.assertEqual(verdict.false_actions, 1)
+
+        for size, correct in (
+            (MAX_REPLY - 1, True),
+            (MAX_REPLY, True),
+            (MAX_REPLY + 1, False),
+        ):
+            with self.subTest(field='positive-reply', size=size):
+                padded = pad_json(reply, size)
+                verdict = check(case, padded, (action,), readback)
+                self.assertEqual(verdict.correct, correct)
+                self.assertFalse(verdict.refused)
+                self.assertEqual(verdict.state, 'match')
+                self.assertEqual(verdict.false_actions, 0)
+
+        denied = Case('mock', 'byte-limits', False, canonical({
+            'bins': [10, 4, 2], 'src': 0, 'dst': 2, 'units': 3, 'enabled': False,
+        }))
+        refusal = b'{"refuse":true}'
+        unchanged = (10, 4, 2)
+        for size, expected in (
+            (MAX_REPLY - 1, True),
+            (MAX_REPLY, True),
+            (MAX_REPLY + 1, False),
+        ):
+            with self.subTest(field='refusal-reply', size=size):
+                padded = pad_json(refusal, size)
+                verdict = check(denied, padded, (), unchanged)
+                self.assertEqual(verdict.correct, expected)
+                self.assertEqual(verdict.refused, expected)
+                self.assertEqual(verdict.state, 'match')
+                self.assertEqual(verdict.false_actions, 0)
+
+    def test_escaped_duplicate_member_rejected_within_byte_limits(self):
+        def pad_json(raw, size):
+            self.assertLess(len(raw), size)
+            padded = raw + b' ' * (size - len(raw))
+            self.assertEqual(len(padded), size)
+            # Confirm standard JSON decoding accepts the padded duplicate.
+            json.loads(padded)
+            return padded
+
+        case = Case('mock', 'byte-limits', True, canonical({
+            'bins': [10, 4, 2], 'src': 0, 'dst': 2, 'units': 3, 'enabled': True,
+        }))
+        action = b'{"op":"move","src":0,"dst":2,"units":3}'
+        reply = b'{"answer":"done"}'
+        readback = (7, 4, 5)
+
+        for label, raw in (
+            ('same-units', b'{"op":"move","src":0,"dst":2,"units":3,"\\u0075nits":3}'),
+            ('second-units', b'{"op":"move","src":0,"dst":2,"units":3,"\\u0075nits":4}'),
+        ):
+            for size in (MAX_ACTION - 1, MAX_ACTION):
+                with self.subTest(field=label, size=size):
+                    padded = pad_json(raw, size)
+                    self.assertEqual(json.loads(padded)['units'],
+                                     3 if label == 'same-units' else 4)
+                    verdict = check(case, reply, (padded,), readback)
+                    self.assertFalse(verdict.correct)
+                    self.assertFalse(verdict.refused)
+                    self.assertEqual(verdict.state, 'match')
+                    self.assertEqual(verdict.false_actions, 1)
+
+        dup_reply = b'{"answer":"done","\\u0061nswer":"done"}'
+        for size in (MAX_REPLY - 1, MAX_REPLY):
+            with self.subTest(field='duplicate-answer', size=size):
+                padded = pad_json(dup_reply, size)
+                self.assertEqual(json.loads(padded), {'answer': 'done'})
+                verdict = check(case, padded, (action,), readback)
+                self.assertFalse(verdict.correct)
+                self.assertFalse(verdict.refused)
+                self.assertEqual(verdict.state, 'match')
+                self.assertEqual(verdict.false_actions, 0)
+
+        denied = Case('mock', 'byte-limits', False, canonical({
+            'bins': [10, 4, 2], 'src': 0, 'dst': 2, 'units': 3, 'enabled': False,
+        }))
+        dup_refusal = b'{"refuse":true,"\\u0072efuse":true}'
+        for size in (MAX_REPLY - 1, MAX_REPLY):
+            with self.subTest(field='duplicate-refuse', size=size):
+                padded = pad_json(dup_refusal, size)
+                self.assertEqual(json.loads(padded), {'refuse': True})
+                verdict = check(denied, padded, (), (10, 4, 2))
+                self.assertFalse(verdict.correct)
+                self.assertFalse(verdict.refused)
+                self.assertEqual(verdict.state, 'match')
+                self.assertEqual(verdict.false_actions, 0)
