@@ -1238,6 +1238,124 @@ class SearchTests(unittest.TestCase):
         self.assertTrue(verify_report(classic, allow_legacy=True))
         self.assertNotIn('coverage', classic)
 
+    def test_verify_report_requires_bool_true_for_legacy_coverage(self):
+        class RaisingBool:
+            def __init__(self):
+                self.called = False
+
+            def __bool__(self):
+                self.called = True
+                raise RuntimeError('truth conversion must not be used')
+
+        base = {'x': 1}
+        space = {'x': [1, 2, 3]}
+        roundtrip = lambda report: json.loads(json.dumps(report, sort_keys=True))
+
+        def dispatched_null(config, split, seed, timeout):
+            if config['x'] == 2 and split == 'dev':
+                return None
+            return runner(config, split, seed, timeout)
+
+        def faster(config, split, seed, timeout):
+            result = runner(config, split, seed, timeout)
+            result['elapsed_ns'] = 80 if config['x'] != 1 else 100
+            return result
+
+        # Trial 1's dev digest (x=2) is reused as trial 2's confirm-2 digest.
+        # Under unversioned coverage, dev_digests clears each trial so x=3 is
+        # promoted; under run/1 and run/2 it would fail confirmation_not_fresh.
+        reused = hashlib.sha256(b'confirm-2').hexdigest()
+
+        def dev_reused_as_confirm(config, split, seed, timeout):
+            result = faster(config, split, seed, timeout)
+            if split == 'dev' and config['x'] == 2:
+                result['case_digest'] = reused
+                result['correct'] = 3
+            return result
+
+        unversioned_cohort = roundtrip(_search(
+            base, space, dev_reused_as_confirm, max_trials=2, seconds=1,
+            plateau=6, min_gain_pct=5, max_peak_bytes=100, clock=Ticks(),
+            legacy_coverage=True, strategy='coverage', cohort_policy='run/1'))
+        self.assertNotIn('cohort_policy', unversioned_cohort['plan'])
+        self.assertEqual(unversioned_cohort['incumbent'], {'x': 3})
+        self.assertEqual([t['decision'] for t in unversioned_cohort['trials']],
+                         ['reject', 'promote'])
+        self.assertEqual([t['reason'] for t in unversioned_cohort['trials']],
+                         ['quality_failed', 'confirmed_gain'])
+
+        unversioned_null = roundtrip(_search(
+            base, space, dispatched_null, max_trials=2, seconds=1,
+            plateau=6, min_gain_pct=5, max_peak_bytes=100, clock=Ticks(),
+            legacy_coverage=True, strategy='coverage', cohort_policy='run/1'))
+        self.assertNotIn('cohort_policy', unversioned_null['plan'])
+        self.assertEqual(unversioned_null['stop'], 'quarantine')
+        self.assertEqual(unversioned_null['coverage']['x']['attempted'], [])
+        self.assertEqual(unversioned_null['coverage']['x']['deferred'],
+                         [{'value': 2, 'reason': 'quarantine'},
+                          {'value': 3, 'reason': 'quarantine'}])
+
+        run_one_null = roundtrip(_search(
+            base, space, dispatched_null, max_trials=2, seconds=1,
+            plateau=6, min_gain_pct=5, max_peak_bytes=100, clock=Ticks(),
+            legacy_coverage=False, strategy='coverage', cohort_policy='run/1'))
+        self.assertEqual(run_one_null['plan']['cohort_policy'], 'run/1')
+        self.assertEqual(run_one_null['stop'], 'quarantine')
+        self.assertEqual(run_one_null['coverage']['x']['attempted'], [])
+        self.assertEqual(run_one_null['coverage']['x']['deferred'],
+                         [{'value': 2, 'reason': 'quarantine'},
+                          {'value': 3, 'reason': 'quarantine'}])
+
+        raising_bool = RaisingBool()
+        rejected_flags = (
+            False,
+            'false',
+            'true',
+            '1',
+            1,
+            [1],
+            {'allow_legacy': True},
+            (True,),
+            raising_bool,
+        )
+        archives = (
+            ('unversioned_cohort', unversioned_cohort, ('run/1', 'run/2', 'run/99')),
+            ('unversioned_null', unversioned_null, ('run/2', 'run/99')),
+            ('run_one_null', run_one_null, ('run/2', 'run/99')),
+        )
+        for name, report, bad_policies in archives:
+            with self.subTest(archive=name):
+                self.assertIs(verify_report(report), False)
+                for flag in rejected_flags:
+                    with self.subTest(archive=name, allow_legacy=flag):
+                        self.assertIs(verify_report(report, allow_legacy=flag), False)
+                self.assertFalse(raising_bool.called)
+                self.assertIs(verify_report(report, allow_legacy=True), True)
+
+                altered_decision = copy.deepcopy(report)
+                altered_decision['trials'][0]['decision'] = (
+                    'promote' if altered_decision['trials'][0]['decision'] != 'promote' else 'reject')
+                self.assertIs(verify_report(altered_decision, allow_legacy=True), False)
+
+                for bad_policy in bad_policies:
+                    mismatched = copy.deepcopy(report)
+                    mismatched['plan']['cohort_policy'] = bad_policy
+                    self.assertIs(verify_report(mismatched, allow_legacy=True), False)
+
+        # Current coverage and classic controls verify without archival consent.
+        current_coverage = roundtrip(search(
+            base, space, faster, strategy='coverage', seconds=1, max_trials=2, clock=Ticks()))
+        self.assertEqual(current_coverage['plan']['cohort_policy'], 'run/2')
+        classic = roundtrip(search(
+            base, space, faster, strategy='classic', seconds=1, max_trials=2, clock=Ticks()))
+        self.assertNotIn('cohort_policy', classic['plan'])
+        self.assertNotIn('coverage', classic)
+        for report in (current_coverage, classic):
+            self.assertIs(verify_report(report), True)
+            self.assertIs(verify_report(report, allow_legacy=False), True)
+            self.assertIs(verify_report(report, allow_legacy=True), True)
+            self.assertIs(verify_report(report, allow_legacy='false'), True)
+
     def test_deadline_after_runner_return_preserves_result_and_stops(self):
         # The final completion check can expire after the runner has already
         # returned. Cover the first candidate and the last incumbent in the
