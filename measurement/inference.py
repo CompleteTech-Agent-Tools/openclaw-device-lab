@@ -283,6 +283,8 @@ def verify(packet, *, pins=None):
         return finish('hold', 'baseline_benchmark_probe_capture_reuse')
     if _capture_is_probe(a['capture_sha256'], profiles):
         return finish('hold', 'candidate_benchmark_probe_capture_reuse')
+    if b['profile_sha256'] == a['profile_sha256']:
+        return finish('hold', 'same_observed_profile')
     metrics, issues = {}, {}
     for lane, run in runs.items():
         metrics[lane], issues[lane] = _grade(c, run['result'])
