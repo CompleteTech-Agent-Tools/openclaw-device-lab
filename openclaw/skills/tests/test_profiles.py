@@ -172,9 +172,11 @@ class ProbeStream:
         self.first = first
         self.terminal = terminal
         self.later = later
+        self.isatty_calls = 0
         self.read_sizes = []
 
     def isatty(self):
+        self.isatty_calls += 1
         return self.terminal
 
     def read(self, size=-1):
@@ -213,7 +215,9 @@ class ProfileRead(unittest.TestCase):
     def test_fragmented_utf8_and_split_final_newline_are_fully_read(self):
         raw = '{"schema":"device-lab/linear/1","label":"café"}\n'.encode()
         stream = RecordingStream(raw, fragments=[1] * len(raw))
-        self.assertEqual(profiles.read(stream, self.pin(raw))['label'], 'café')
+        with patch.object(stream, 'isatty', side_effect=AssertionError('unexpected isatty')) as isatty:
+            self.assertEqual(profiles.read(stream, self.pin(raw))['label'], 'café')
+        isatty.assert_not_called()
         self.assertEqual(stream.eof_reads, 1)
         self.assertEqual(stream.read_lengths[-2:], [1, 0])
 
@@ -276,18 +280,55 @@ class ProfileRead(unittest.TestCase):
         self.assertEqual(supplied.read_sizes, [1])
 
     def test_unpinned_probe_accepts_only_binary_eof_and_terminal_shortcut(self):
-        stream = ProbeStream(b'')
+        stream = ProbeStream(b'', terminal=False)
         self.assertIsNone(profiles.read(stream, None))
+        self.assertEqual(stream.isatty_calls, 1)
         self.assertEqual(stream.read_sizes, [1])
 
         terminal = ProbeStream(None, terminal=True)
         self.assertIsNone(profiles.read(terminal, None))
+        self.assertEqual(terminal.isatty_calls, 1)
         self.assertEqual(terminal.read_sizes, [])
 
-        supplied = ProbeStream(b'\0')
+        supplied = ProbeStream(b'\0', terminal=False)
         with self.assertRaisesRegex(ValueError, 'manifest_pin_required'):
             profiles.read(supplied, None)
+        self.assertEqual(supplied.isatty_calls, 1)
         self.assertEqual(supplied.read_sizes, [1])
+
+    def test_unpinned_invalid_terminal_status_rejects_without_reading_or_dispatching(self):
+        class BrokenBool:
+            def __bool__(self):
+                raise AssertionError('unexpected truth conversion')
+
+        invalid = (1, 'yes', [True], 0, '', None, [], BrokenBool())
+        gguf = profiles.ADAPTERS['device-lab/gguf/1']
+        onnx = profiles.ADAPTERS['device-lab/onnx-classifier/1']
+        with patch.object(profiles.model, 'plan') as generated_plan, \
+                patch.object(profiles.model, 'private_plan') as private_plan, \
+                patch.object(gguf, 'plan') as gguf_plan, patch.object(onnx, 'plan') as onnx_plan:
+            for status in invalid:
+                stream = ProbeStream(b'', terminal=status)
+                with self.subTest(status=status), \
+                        self.assertRaisesRegex(ValueError, '^manifest_terminal_invalid$'):
+                    profile = profiles.read(stream, None)
+                    profiles.plan(profile, cuda=False)
+                self.assertEqual(stream.isatty_calls, 1)
+                self.assertEqual(stream.read_sizes, [])
+        for mock in (generated_plan, private_plan, gguf_plan, onnx_plan):
+            mock.assert_not_called()
+
+    def test_unpinned_terminal_check_failure_propagates_without_reading_or_retry(self):
+        class FailingTerminal(ProbeStream):
+            def isatty(self):
+                self.isatty_calls += 1
+                raise OSError('isatty failed')
+
+        stream = FailingTerminal(b'')
+        with self.assertRaisesRegex(OSError, 'isatty failed'):
+            profiles.read(stream, None)
+        self.assertEqual(stream.isatty_calls, 1)
+        self.assertEqual(stream.read_sizes, [])
 
     def test_unpinned_invalid_probe_rejects_without_reading_another_chunk_or_dispatching(self):
         invalid = (None, '', 0, False, bytearray(), b'xy')
