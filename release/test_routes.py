@@ -1,5 +1,6 @@
 """Fictional graph, receipts and operator pins. No deployment or authority."""
 import copy
+from datetime import timedelta
 import json
 import os
 import subprocess
@@ -10,10 +11,15 @@ from unittest.mock import patch
 from pathlib import Path
 
 from common import Hold, decode, encode, save, sha, utc
-from routes import Gate, Proofs, Routes, SIMPLE, SPECIAL
+from routes import Gate, Proofs, Routes, SIMPLE, SPECIAL, ordered
 
 WHEN = '2001-01-01T00:00:00Z'
 UNTIL = '2099-01-01T00:00:00Z'
+BASE_TIME = utc(WHEN)
+
+
+def ts(seconds):
+    return (BASE_TIME + timedelta(seconds=seconds)).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
 def h(tag):
@@ -114,6 +120,51 @@ class RouteConstruction(unittest.TestCase):
         self.assertEqual(routes.classes[routes.boot], 'cold')
         for name in ('sample', 'second'):
             self.assertEqual(routes.milestones[name]['gate'], 'portable-only')
+
+    def test_ordered_deep_chain_preserves_order_and_rejects_cycle_or_missing(self):
+        depth = sys.getrecursionlimit() + 200
+        mid = depth // 2
+        graph = {
+            'shared-root': [],
+            'shared-leaf': ['shared-root'],
+            'sib-first': [],
+            'sib-second': ['shared-leaf'],
+            'chain-0': [],
+            'chain-1': ['chain-0', 'shared-leaf'],
+        }
+        for i in range(2, depth):
+            graph[f'chain-{i}'] = [f'chain-{i - 1}', 'shared-leaf'] if i == mid else [f'chain-{i - 1}']
+        graph['top'] = ['sib-first', f'chain-{depth - 1}', 'sib-second']
+
+        expected = (
+            ['sib-first', 'chain-0', 'shared-root', 'shared-leaf']
+            + [f'chain-{i}' for i in range(1, depth)]
+            + ['sib-second', 'top']
+        )
+        result = ordered(graph, ['top'])
+        self.assertEqual(result, expected)
+        self.assertEqual(result.count('shared-root'), 1)
+        self.assertEqual(result.count('shared-leaf'), 1)
+
+        graph['top'] = ['sib-second', f'chain-{depth - 1}', 'sib-first']
+        reversed_expected = (
+            ['shared-root', 'shared-leaf', 'sib-second']
+            + [f'chain-{i}' for i in range(depth)]
+            + ['sib-first', 'top']
+        )
+        self.assertEqual(ordered(graph, ['top']), reversed_expected)
+
+        for target in (f'chain-{depth - 1}', f'chain-{mid}'):
+            with self.subTest(back_edge=target):
+                cyclic = dict(graph)
+                cyclic['chain-0'] = [target]
+                with self.assertRaisesRegex(Hold, 'missing route or cycle'):
+                    ordered(cyclic, [f'chain-{depth - 1}'])
+
+        missing = dict(graph)
+        missing['chain-0'] = ['missing-root']
+        with self.assertRaisesRegex(Hold, 'missing route or cycle'):
+            ordered(missing, [f'chain-{depth - 1}'])
 
 
 class Checker(unittest.TestCase):
@@ -2085,3 +2136,402 @@ class Checker(unittest.TestCase):
         first_check = 'check/' + promotion + '/' + devices[0] + '/actual-matching-source'
         self.add(first_check, issued='2001-02-09T23:59:59Z')
         self.held(reason='premature')
+
+    def test_deep_task_chain_chronology_shared_branch_and_recovery(self):
+        depth = sys.getrecursionlimit() + 200
+        mid = depth // 2
+        self.raw['dispatch'].extend((
+            dict(id='sib-root', requires=[]),
+            dict(id='sib-leaf', requires=['sib-root']),
+            dict(id='shared-root', requires=[]),
+            dict(id='shared-leaf', requires=['shared-root']),
+            dict(id='chain-0', requires=[]),
+            dict(id='chain-1', requires=['chain-0', 'shared-leaf']),
+        ))
+        self.raw['dispatch'].extend(
+            dict(id=f'chain-{i}',
+                 requires=[f'chain-{i - 1}', 'shared-leaf'] if i == mid else [f'chain-{i - 1}'])
+            for i in range(2, depth)
+        )
+        self.raw['dispatch'].append(dict(id='deep-top', requires=['sib-leaf', f'chain-{depth - 1}']))
+
+        self.select('task', 'deep-top')
+        issued_map = {
+            'task/sib-root': ts(1),
+            'task/sib-leaf': ts(2),
+            'task/shared-root': ts(3),
+            'task/shared-leaf': ts(4),
+            'task/deep-top': ts(10 + depth),
+        }
+        for i in range(depth):
+            issued_map[f'task/chain-{i}'] = ts(10 + i)
+        for key, when in issued_map.items():
+            self.add(key, issued=when)
+
+        expected_times = {k: utc(v) for k, v in issued_map.items()}
+        expected_done = {k.removeprefix('task/'): v for k, v in expected_times.items()}
+        routes = Routes(self.raw, self.bindings)
+
+        proofs = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        calls, order = {}, []
+        need = Proofs.need
+
+        def counted(instance, key, *args, **kwargs):
+            calls[key] = calls.get(key, 0) + 1
+            order.append(key)
+            return need(instance, key, *args, **kwargs)
+
+        with patch.object(Proofs, 'need', counted):
+            used = Gate(routes, self.s, proofs).check('pre')
+        self.assertEqual(used, expected_times)
+        self.assertEqual(calls, {k: 1 for k in expected_times})
+        self.assertLess(order.index('task/sib-leaf'), order.index('task/chain-0'))
+        self.assertLess(order.index('task/shared-leaf'), order.index('task/chain-1'))
+        self.assertLess(order.index('task/shared-leaf'), order.index(f'task/chain-{mid}'))
+        self.assertEqual(order[-1], 'task/deep-top')
+
+        # Chronology boundary near the root: 1 second premature holds, unwinds
+        # active traversal state, and keeps completed independent sibling work.
+        self.add('task/chain-1', issued=ts(9))
+        premature_proofs = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        premature_gate = Gate(routes, self.s, premature_proofs)
+        with self.assertRaisesRegex(Hold, 'premature'):
+            premature_gate.check('pre')
+        self.assertEqual(premature_gate.active, set())
+        expected_partial = {
+            'sib-root': utc(ts(1)),
+            'sib-leaf': utc(ts(2)),
+            'chain-0': utc(ts(10)),
+            'shared-root': utc(ts(3)),
+            'shared-leaf': utc(ts(4)),
+        }
+        self.assertEqual(premature_gate.done, expected_partial)
+        self.assertEqual(premature_proofs.used, {'task/' + k: v for k, v in expected_partial.items()})
+        self.assertNotIn('chain-1', premature_gate.done)
+        self.assertNotIn('deep-top', premature_gate.done)
+
+        # Repeating while still broken fails cleanly with empty active state.
+        with self.assertRaisesRegex(Hold, 'premature'):
+            premature_gate.check('pre')
+        self.assertEqual(premature_gate.active, set())
+        with self.assertRaisesRegex(Hold, 'premature'):
+            premature_gate.task('deep-top')
+        self.assertEqual(premature_gate.active, set())
+
+        # Restoring chronology succeeds on a fresh Gate and via direct retry on
+        # the same Gate with fresh proofs.
+        self.add('task/chain-1', issued=ts(11))
+        fresh_used = Gate(
+            routes, self.s, Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        ).check('pre')
+        self.assertEqual(fresh_used, expected_times)
+        premature_gate.p = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        self.assertEqual(premature_gate.task('deep-top'), utc(ts(10 + depth)))
+        self.assertEqual(premature_gate.active, set())
+        self.assertEqual(premature_gate.done, expected_done)
+        self.assertEqual(premature_gate.check('pre'), expected_times)
+
+        # Missing receipt near the root: omitting task/chain-0 holds, unwinds
+        # active state, preserves the independent sibling, and recovers on fix.
+        del self.data['task/chain-0']
+        missing_proofs = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        missing_gate = Gate(routes, self.s, missing_proofs)
+        with self.assertRaisesRegex(Hold, 'missing or unverified'):
+            missing_gate.check('pre')
+        self.assertEqual(missing_gate.active, set())
+        self.assertEqual(missing_gate.done, {'sib-root': utc(ts(1)), 'sib-leaf': utc(ts(2))})
+        self.assertEqual(missing_proofs.used, {'task/sib-root': utc(ts(1)), 'task/sib-leaf': utc(ts(2))})
+        self.assertNotIn('chain-0', missing_gate.done)
+        self.assertNotIn('deep-top', missing_gate.done)
+
+        with self.assertRaisesRegex(Hold, 'missing or unverified'):
+            missing_gate.check('pre')
+        self.assertEqual(missing_gate.active, set())
+        with self.assertRaisesRegex(Hold, 'missing or unverified'):
+            missing_gate.task('deep-top')
+        self.assertEqual(missing_gate.active, set())
+
+        self.add('task/chain-0', issued=ts(10))
+        recovered_used = Gate(
+            routes, self.s, Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        ).check('pre')
+        self.assertEqual(recovered_used, expected_times)
+        missing_gate.p = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        self.assertEqual(missing_gate.task('deep-top'), utc(ts(10 + depth)))
+        self.assertEqual(missing_gate.active, set())
+        self.assertEqual(missing_gate.done, expected_done)
+        self.assertEqual(missing_gate.check('pre'), expected_times)
+
+    def test_deep_task_chain_static_and_conditional_cycles_unwind(self):
+        depth = sys.getrecursionlimit() + 200
+
+        # Static deep cycle in dispatch is rejected at Routes construction.
+        raw_cycle, bindings_cycle = fixture()
+        raw_cycle['dispatch'].append(dict(id='cyc-0', requires=[f'cyc-{depth - 1}']))
+        raw_cycle['dispatch'].extend(
+            dict(id=f'cyc-{i}', requires=[f'cyc-{i - 1}']) for i in range(1, depth)
+        )
+        with self.assertRaisesRegex(Hold, 'cycle'):
+            Routes(raw_cycle, bindings_cycle)
+
+        # Conditional deep cycle through pluginTasks: statically acyclic, so
+        # Routes builds cleanly, then Gate holds and unwinds active state.
+        package = self.roles['package']
+        self.raw['dispatch'].extend((
+            dict(id='plugin-sib-root', requires=[]),
+            dict(id='plugin-sib', requires=['plugin-sib-root']),
+            dict(id='pchain-0', requires=[package]),
+        ))
+        self.raw['dispatch'].extend(
+            dict(id=f'pchain-{i}', requires=[f'pchain-{i - 1}']) for i in range(1, depth)
+        )
+        next(row for row in self.raw['dispatch'] if row['id'] == 'extra')[
+            'requires'] = ['plugin-sib', f'pchain-{depth - 1}']
+
+        routes = Routes(self.raw, self.bindings)
+        self.select('task', package, variant='plugin')
+        self.add('task/plugin-sib-root', issued=ts(1))
+        self.add('task/plugin-sib', issued=ts(2))
+        for i in range(depth):
+            self.add(f'task/pchain-{i}', issued=ts(10 + i))
+        self.add('task/extra', issued=ts(10 + depth))
+        self.add('check/' + package + '/plugin-specific', issued=ts(11 + depth))
+        self.add('check/' + package + '/package-scope', issued=ts(12 + depth))
+        self.add('task/' + package, issued=ts(13 + depth))
+
+        proofs = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        gate = Gate(routes, self.s, proofs)
+        with self.assertRaisesRegex(Hold, 'missing or cyclic task'):
+            gate.check('pre')
+        self.assertEqual(gate.active, set())
+        self.assertEqual(gate.done, {'plugin-sib-root': utc(ts(1)), 'plugin-sib': utc(ts(2))})
+        self.assertEqual(proofs.used, {'task/plugin-sib-root': utc(ts(1)),
+                                       'task/plugin-sib': utc(ts(2))})
+
+        with self.assertRaisesRegex(Hold, 'missing or cyclic task'):
+            gate.check('pre')
+        self.assertEqual(gate.active, set())
+
+        # Repeating with the base variant avoids the plugin edge and succeeds
+        # with the exact base receipt set.
+        self.select('task', package, variant='base')
+        self.add('check/' + package + '/package-scope', issued=ts(5))
+        self.add('task/' + package, issued=ts(6))
+        base_used = Gate(
+            routes, self.s, Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        ).check('pre')
+        self.assertEqual(base_used, {
+            'check/' + package + '/package-scope': utc(ts(5)),
+            'task/' + package: utc(ts(6)),
+        })
+
+    def test_deep_scope_chain_chronology_shared_branch_and_recovery(self):
+        depth = sys.getrecursionlimit() + 200
+        mid = depth // 2
+        self.raw['dispatch'].extend((
+            dict(id='sib-scope-task', requires=[]),
+            dict(id='shared-scope-task', requires=[]),
+            dict(id='scope-root-parent', requires=[]),
+            dict(id='scope-root-task', requires=['scope-root-parent']),
+            dict(id='scope-mid-task', requires=['scope-root-task']),
+            dict(id='scope-top-task', requires=['scope-mid-task']),
+        ))
+        scopes = {
+            'sib-scope-root': scope([], ['sib-root-ev']),
+            'sib-scope': scope(['sib-scope-task'], ['sib-ev'], ['sib-scope-root']),
+            'shared-scope-root': scope([], ['shared-root-ev']),
+            'shared-scope': scope(['shared-scope-task'], ['shared-ev'], ['shared-scope-root']),
+            's-chain-0': scope(['scope-root-task'], ['s-ev-0']),
+            's-chain-1': scope([], ['s-ev-1'], ['s-chain-0', 'shared-scope']),
+        }
+        for i in range(2, depth):
+            if i == mid:
+                scopes[f's-chain-{i}'] = scope(
+                    ['scope-mid-task'], [f's-ev-{i}'], [f's-chain-{i - 1}', 'shared-scope']
+                )
+            else:
+                scopes[f's-chain-{i}'] = scope([], [f's-ev-{i}'], [f's-chain-{i - 1}'])
+        scopes['s-top'] = scope(['scope-top-task'], ['s-top-ev'],
+                                ['sib-scope', f's-chain-{depth - 1}'])
+        self.raw['scopedGates'] = self.raw['scopedGates'] | scopes
+
+        self.select('scope', 's-top')
+        issued_map = {
+            'evidence/sib-root-ev': ts(1),
+            'task/sib-scope-task': ts(2),
+            'evidence/sib-ev': ts(3),
+            'evidence/shared-root-ev': ts(4),
+            'task/shared-scope-task': ts(5),
+            'evidence/shared-ev': ts(6),
+            'task/scope-root-parent': ts(10),
+            'task/scope-root-task': ts(11),
+            'task/scope-mid-task': ts(12 + mid),
+            'task/scope-top-task': ts(14 + depth),
+            'evidence/s-top-ev': ts(15 + depth),
+        }
+        for i in range(depth):
+            issued_map[f'evidence/s-ev-{i}'] = ts(12 + i)
+        for key, when in issued_map.items():
+            self.add(key, issued=when)
+
+        expected_times = {k: utc(v) for k, v in issued_map.items()}
+        expected_scopes = set(scopes)
+        sibling_scopes = {'sib-scope-root', 'sib-scope'}
+        sibling_receipts = {'evidence/sib-root-ev', 'task/sib-scope-task', 'evidence/sib-ev'}
+        routes = Routes(self.raw, self.bindings)
+
+        proofs = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        calls, order = {}, []
+        need = Proofs.need
+
+        def counted(instance, key, *args, **kwargs):
+            calls[key] = calls.get(key, 0) + 1
+            order.append(key)
+            return need(instance, key, *args, **kwargs)
+
+        with patch.object(Proofs, 'need', counted):
+            used = Gate(routes, self.s, proofs).check('pre')
+        self.assertEqual(used, expected_times)
+        self.assertEqual(calls, {k: 1 for k in expected_times})
+        self.assertLess(order.index('evidence/sib-ev'), order.index('task/scope-root-parent'))
+        self.assertLess(order.index('evidence/shared-ev'), order.index('evidence/s-ev-1'))
+        self.assertLess(order.index('evidence/shared-ev'), order.index(f'evidence/s-ev-{mid}'))
+        self.assertEqual(order[-1], 'evidence/s-top-ev')
+
+        # Missing receipt near the root of the deep scope chain holds, unwinds
+        # active scope/task state, preserves the earlier sibling scope, and
+        # excludes every failed chain ancestor from scopes_done.
+        del self.data['evidence/s-ev-0']
+        missing_proofs = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        missing_gate = Gate(routes, self.s, missing_proofs)
+        with self.assertRaisesRegex(Hold, 'missing or unverified'):
+            missing_gate.check('pre')
+        self.assertEqual(missing_gate.scopes_active, set())
+        self.assertEqual(missing_gate.active, set())
+        self.assertEqual(missing_gate.scopes_done, sibling_scopes)
+        self.assertTrue(sibling_receipts <= set(missing_proofs.used))
+        self.assertNotIn('evidence/s-ev-0', missing_proofs.used)
+
+        with self.assertRaisesRegex(Hold, 'missing or unverified'):
+            missing_gate.check('pre')
+        self.assertEqual(missing_gate.scopes_active, set())
+        self.assertEqual(missing_gate.active, set())
+
+        self.add('evidence/s-ev-0', issued=ts(12))
+        fresh_used = Gate(
+            routes, self.s, Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        ).check('pre')
+        self.assertEqual(fresh_used, expected_times)
+        missing_gate.p = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        missing_gate.scope('s-top')
+        self.assertEqual(missing_gate.scopes_active, set())
+        self.assertEqual(missing_gate.active, set())
+        self.assertEqual(missing_gate.scopes_done, expected_scopes)
+        self.assertEqual(missing_gate.check('pre'), expected_times)
+
+        # Premature task receipt near the root of the deep scope chain holds,
+        # unwinds both scopes_active and active, preserves completed sibling
+        # work, and recovers once chronology is fixed.
+        self.add('task/scope-root-task', issued=ts(9))
+        premature_proofs = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        premature_gate = Gate(routes, self.s, premature_proofs)
+        with self.assertRaisesRegex(Hold, 'premature'):
+            premature_gate.check('pre')
+        self.assertEqual(premature_gate.scopes_active, set())
+        self.assertEqual(premature_gate.active, set())
+        self.assertEqual(premature_gate.scopes_done, sibling_scopes)
+        self.assertNotIn('scope-root-task', premature_gate.done)
+        self.assertIn('sib-scope-task', premature_gate.done)
+        self.assertTrue(sibling_receipts <= set(premature_proofs.used))
+        self.assertNotIn('task/scope-root-task', premature_proofs.used)
+
+        with self.assertRaisesRegex(Hold, 'premature'):
+            premature_gate.check('pre')
+        self.assertEqual(premature_gate.scopes_active, set())
+        self.assertEqual(premature_gate.active, set())
+
+        self.add('task/scope-root-task', issued=ts(11))
+        recovered_used = Gate(
+            routes, self.s, Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        ).check('pre')
+        self.assertEqual(recovered_used, expected_times)
+        premature_gate.p = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        premature_gate.scope('s-top')
+        self.assertEqual(premature_gate.scopes_active, set())
+        self.assertEqual(premature_gate.active, set())
+        self.assertEqual(premature_gate.scopes_done, expected_scopes)
+        self.assertEqual(premature_gate.check('pre'), expected_times)
+
+    def test_deep_scope_chain_cycle_and_missing_parent_unwind(self):
+        depth = sys.getrecursionlimit() + 200
+
+        # Static deep scope cycle and missing parent near root are rejected by Routes.
+        raw_cycle, bindings_cycle = fixture()
+        raw_cycle['scopedGates']['sc-0'] = scope([], ['sc-ev-0'], [f'sc-{depth - 1}'])
+        for i in range(1, depth):
+            raw_cycle['scopedGates'][f'sc-{i}'] = scope([], [f'sc-ev-{i}'], [f'sc-{i - 1}'])
+        with self.assertRaisesRegex(Hold, 'missing route or cycle'):
+            Routes(raw_cycle, bindings_cycle)
+
+        raw_missing, bindings_missing = fixture()
+        raw_missing['scopedGates']['sc-0'] = scope([], ['sc-ev-0'], ['missing-parent-scope'])
+        for i in range(1, depth):
+            raw_missing['scopedGates'][f'sc-{i}'] = scope([], [f'sc-ev-{i}'], [f'sc-{i - 1}'])
+        with self.assertRaises(Hold):
+            Routes(raw_missing, bindings_missing)
+
+        # Build a valid deep scope chain with an earlier independent sibling
+        # scope and an extra clean scope, then mutate routes.scopes after
+        # construction to exercise Gate.scope cycle and missing-parent handling.
+        scopes = {
+            'sib-scope-root': scope([], ['sib-root-ev']),
+            'sib-scope': scope([], ['sib-ev'], ['sib-scope-root']),
+            'after-scope': scope([], ['after-ev']),
+            'sc-0': scope([], ['sc-ev-0']),
+        }
+        for i in range(1, depth):
+            scopes[f'sc-{i}'] = scope([], [f'sc-ev-{i}'], [f'sc-{i - 1}'])
+        scopes['sc-top'] = scope([], ['sc-top-ev'], ['sib-scope', f'sc-{depth - 1}'])
+        self.raw['scopedGates'] = self.raw['scopedGates'] | scopes
+        self.select('scope', 'sc-top')
+        self.add('evidence/sib-root-ev', 'evidence/sib-ev', 'evidence/after-ev', 'evidence/sc-top-ev')
+        for i in range(depth):
+            self.add(f'evidence/sc-ev-{i}')
+
+        routes = Routes(self.raw, self.bindings)
+        routes.scopes['sc-0']['parents'] = [f'sc-{depth - 1}']
+        proofs = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        gate = Gate(routes, self.s, proofs)
+        with self.assertRaisesRegex(Hold, 'missing route or cycle'):
+            gate.scope('sc-top')
+        self.assertEqual(gate.scopes_active, set())
+        self.assertEqual(gate.scopes_done, {'sib-scope-root', 'sib-scope'})
+        self.assertEqual(set(proofs.used), {'evidence/sib-root-ev', 'evidence/sib-ev'})
+
+        with self.assertRaisesRegex(Hold, 'missing route or cycle'):
+            gate.scope('sc-top')
+        self.assertEqual(gate.scopes_active, set())
+
+        # A subsequent Gate.scope call on the same Gate succeeds cleanly.
+        gate.scope('after-scope')
+        self.assertEqual(gate.scopes_active, set())
+        self.assertEqual(gate.scopes_done, {'sib-scope-root', 'sib-scope', 'after-scope'})
+        self.assertIn('evidence/after-ev', proofs.used)
+
+        routes.scopes['sc-0']['parents'] = []
+        gate.scope('sc-top')
+        self.assertEqual(gate.scopes_active, set())
+        self.assertEqual(gate.scopes_done, set(scopes))
+
+        # Direct Gate.scope against a deep chain with a missing parent near the
+        # root raises Hold('unknown scope') and unwinds scopes_active.
+        routes.scopes['sc-0']['parents'] = ['missing-parent-scope']
+        missing_proofs = Proofs(self.s, self.catalog, self.data, utc('2002-01-01T00:00:00Z'))
+        missing_gate = Gate(routes, self.s, missing_proofs)
+        with self.assertRaisesRegex(Hold, 'unknown scope'):
+            missing_gate.scope('sc-top')
+        self.assertEqual(missing_gate.scopes_active, set())
+        self.assertEqual(missing_gate.scopes_done, {'sib-scope-root', 'sib-scope'})
+        missing_gate.scope('after-scope')
+        self.assertEqual(missing_gate.scopes_active, set())
+        self.assertIn('after-scope', missing_gate.scopes_done)
