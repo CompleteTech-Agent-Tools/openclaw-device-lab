@@ -421,6 +421,147 @@ python3.13 -B -m doctest measurement/README.md && python3.13 -B -m unittest meas
 The fixture uses only in-memory state and synthetic observations. It starts no service,
 measures no recovery time and provides no automatic restart behavior.
 
+## Restricted memory-node headroom walkthrough (scripted fixture)
+
+When host free RAM is plentiful across two memory nodes but the serving process has a
+declared allocation restricted to one node, pooling inaccessible RAM overstates
+available headroom. This runnable doctest derives `available_headroom_bytes`
+separately for cold start and steady state from supplied synthetic node free-byte
+counts, declared node membership, and explicit allocation and reserve assumptions. It
+uses only `compare` and `ScriptedService`: no host inspection, wire schema changes,
+automatic retries, or performance conclusions apply.
+
+```pycon
+>>> from copy import deepcopy
+>>> from measurement.tests.server_record import compare
+>>> from measurement.tests.test_server_recovery import ScriptedService
+>>> node_free = {'node_0': 12_000_000_000, 'node_1': 64_000_000_000}
+>>> cold_alloc, cold_reserve = 8_500_000_000, 2_000_000_000
+>>> steady_alloc, steady_reserve = 7_250_000_000, 2_750_000_000
+>>> def node_headroom(free_by_node, allowed_nodes, alloc_bytes, reserve_bytes):
+...     if not allowed_nodes or any(node not in free_by_node for node in allowed_nodes):
+...         return None
+...     accessible = sum(free_by_node[node] for node in allowed_nodes)
+...     remaining = accessible - alloc_bytes - reserve_bytes
+...     return remaining if remaining >= 0 else 0
+>>> sum(node_free.values()) - cold_alloc - cold_reserve  # pooled host RAM misleads
+65500000000
+>>> node_headroom(node_free, ('node_0',), cold_alloc, cold_reserve)
+1500000000
+>>> node_headroom(node_free, ('node_0',), steady_alloc, steady_reserve)
+2000000000
+>>> node_limits = {
+...     'max_cold_start_ms': 2000,
+...     'max_cold_server_ram_bytes': 10_000_000_000,
+...     'max_cold_accelerator_memory_bytes': 0,
+...     'min_cold_headroom_bytes': 1_500_000_000,
+...     'max_cold_storage_read_bytes': 100_000_000,
+...     'max_cold_storage_write_bytes': 2_000_000,
+...     'max_steady_server_ram_bytes': 9_000_000_000,
+...     'max_steady_accelerator_memory_bytes': 0,
+...     'min_steady_headroom_bytes': 2_000_000_000,
+...     'max_steady_storage_read_bytes': 10_000_000,
+...     'max_steady_storage_write_bytes': 10_000_000,
+...     'allow_throttling': False,
+...     'required_placement': 'cpu',
+... }
+>>> def make_node_record(free_by_node, allowed_nodes, *, cold_used=cold_alloc, steady_used=steady_alloc):
+...     return {
+...         'schema': 'lab/server-record/1.0.0',
+...         'fixture_id': 'synthetic-candidate',
+...         'placement': {'configured': 'none', 'observed': 'cpu'},
+...         'cold_start': {
+...             'duration_ms': 1200, 'server_ram_bytes': cold_used,
+...             'accelerator_memory_bytes': 0,
+...             'available_headroom_bytes': node_headroom(
+...                 free_by_node, allowed_nodes, cold_used, cold_reserve),
+...             'storage_read_bytes': 80_000_000, 'storage_write_bytes': 0,
+...             'throttling': False,
+...         },
+...         'steady_state': {
+...             'server_ram_bytes': steady_used,
+...             'accelerator_memory_bytes': 0,
+...             'available_headroom_bytes': node_headroom(
+...                 free_by_node, allowed_nodes, steady_used, steady_reserve),
+...             'storage_read_bytes': 0, 'storage_write_bytes': 0,
+...             'throttling': False,
+...         },
+...     }
+
+```
+
+First compare exact fit, a one-byte shortage on `node_0`, and unknown node membership
+(`None`). All comparisons remain conditional on the supplied placement evidence; the
+inaccessible `node_1` RAM is never pooled:
+
+```pycon
+>>> exact_fit = make_node_record(node_free, ('node_0',))
+>>> exact_summary = compare(exact_fit, node_limits)
+>>> exact_summary['status'] == 'ready' and exact_summary['hold_reasons'] == []
+True
+>>> one_byte_short = make_node_record(
+...     dict(node_free, node_0=node_free['node_0'] - 1), ('node_0',))
+>>> short_summary = compare(one_byte_short, node_limits)
+>>> short_summary['hold_reasons'] == [
+...     'insufficient_cold_start_available_headroom_bytes',
+...     'insufficient_steady_state_available_headroom_bytes',
+... ]
+True
+>>> short_service = ScriptedService(record=one_byte_short, operator_limits=node_limits)
+>>> short_service.request()
+{'status': 'hold', 'reason': 'insufficient_cold_start_available_headroom_bytes'}
+>>> short_service.requests == 0 and short_service.history == []
+True
+>>> unknown_nodes = make_node_record(node_free, None)
+>>> unknown_summary = compare(unknown_nodes, node_limits)
+>>> unknown_summary['hold_reasons'] == [
+...     'missing_cold_start_available_headroom_bytes',
+...     'missing_steady_state_available_headroom_bytes',
+... ]
+True
+>>> unknown_service = ScriptedService(record=unknown_nodes, operator_limits=node_limits)
+>>> unknown_service.request()
+{'status': 'hold', 'reason': 'missing_cold_start_available_headroom_bytes'}
+>>> unknown_service.requests == 0 and unknown_service.history == []
+True
+
+```
+
+Finally, suppose preflight sees the exact fit on `node_0`, so one request is accepted,
+and a steady-state headroom drop on `node_0` is first observed at completion while
+`node_1` remains plentiful. The late resource hold records exactly one dispatch, and a
+later matching idle observation cannot erase the failed resource check or trigger a
+retry:
+
+```pycon
+>>> late_node_free = {'node_0': 11_000_000_000, 'node_1': 64_000_000_000}
+>>> late_drop = deepcopy(exact_fit)
+>>> late_drop['steady_state']['available_headroom_bytes'] = node_headroom(
+...     late_node_free, ('node_0',), steady_alloc, steady_reserve)
+>>> late_drop['steady_state']['available_headroom_bytes']
+1000000000
+>>> late_summary = compare(late_drop, node_limits)
+>>> late_summary['hold_reasons'] == ['insufficient_steady_state_available_headroom_bytes']
+True
+>>> late_service = ScriptedService(
+...     record=exact_fit, completion_record=late_drop,
+...     operator_limits=node_limits,
+...     operator_observation=dict(ScriptedService.EXPECTED),
+... )
+>>> late_attempt = late_service.request()
+>>> late_attempt
+{'status': 'held_completion_resources', 'reason': 'insufficient_steady_state_available_headroom_bytes'}
+>>> late_service.requests == 1 and late_service.history == ['dispatch']
+True
+>>> late_service.operator_recheck() is True  # idle original does not clear resource hold
+True
+>>> late_attempt
+{'status': 'held_completion_resources', 'reason': 'insufficient_steady_state_available_headroom_bytes'}
+>>> late_service.requests == 1 and late_service.history == ['dispatch']
+True
+
+```
+
 ## Offline inference comparison
 
 `measurement.inference.verify(packet, *, pins=None)` returns a verdict; malformed input
