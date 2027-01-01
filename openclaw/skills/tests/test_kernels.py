@@ -680,6 +680,109 @@ class CuPyAdapterTests(unittest.TestCase):
             self.assertEqual(fake.events.count('compile'), int(failing_check == 3))
             self.assertEqual(fake.events.count('memory'), failing_check + 2)
 
+    def test_total_memory_change_at_each_boundary_rejects_and_releases_pool(self):
+        weights = [[1, 0, 0, 0, 0], [0, 1, 0, 0, 0], [0, 0, 1, 0, 0]]
+        inputs = [[1, 2, 3, 4, 5], [5, 4, 3, 2, 1]]
+        rows, classes, features = 2, 3, 5
+        workspace = 4 * (rows * features + classes * features + rows * classes)
+        reserve = kernels.RESERVE_BYTES
+        initial_total = 3 * reserve
+        free = reserve + workspace
+        expected_by_index = {
+            1: ['memory', 'pool', 'enter_allocator', 'memory', 'exit_allocator', 'free_pool'],
+            2: ['memory', 'pool', 'enter_allocator', 'memory', 'asarray', 'memory',
+                'exit_allocator', 'free_pool'],
+            3: ['memory', 'pool', 'enter_allocator', 'memory', 'asarray', 'memory',
+                'asarray', 'memory', 'exit_allocator', 'free_pool'],
+            4: ['memory', 'pool', 'enter_allocator', 'memory', 'asarray', 'memory',
+                'asarray', 'memory', 'empty', 'compile', 'memory', 'exit_allocator', 'free_pool'],
+            5: ['memory', 'pool', 'enter_allocator', 'memory', 'asarray', 'memory',
+                'asarray', 'memory', 'empty', 'compile', 'memory', 'launch', 'sync',
+                'memory', 'exit_allocator', 'free_pool'],
+        }
+        for backend, hip in [('cuda', False), ('rocm', True)]:
+            for bad_index, expected_events in expected_by_index.items():
+                for changed_total in (initial_total + 4096, initial_total - 4096):
+                    readings = [(free, initial_total)] * bad_index + [(free, changed_total)]
+                    fake = FakeCuPy(hip=hip, memory_values=readings)
+                    with self.subTest(backend=backend, bad_index=bad_index,
+                                      delta=changed_total - initial_total), \
+                            patch.dict(sys.modules, {'cupy': fake}), \
+                            self.assertRaisesRegex(kernels.KernelError, '^invalid_memory_info$'):
+                        kernels.score(weights, inputs, backend + '-64')
+                    self.assertEqual(fake.events, expected_events)
+                    self.assertEqual(fake.events[-2:], ['exit_allocator', 'free_pool'])
+                    self.assertNotIn('get', fake.events)
+                    if bad_index < 5:
+                        self.assertIsNone(fake.launch)
+                        self.assertNotIn('launch', fake.events)
+                        self.assertEqual(fake.events.count('asarray'), min(bad_index - 1, 2))
+                        self.assertEqual(fake.events.count('empty'), int(bad_index == 4))
+                        self.assertEqual(fake.events.count('compile'), int(bad_index == 4))
+                    else:
+                        self.assertIsNotNone(fake.launch)
+                        self.assertIn('sync', fake.events)
+
+    def test_fluctuating_free_memory_with_constant_total_succeeds(self):
+        weights = [[1, 0, 0, 0, 0], [0, 1, 0, 0, 0], [0, 0, 1, 0, 0]]
+        inputs = [[1, 2, 3, 4, 5], [5, 4, 3, 2, 1]]
+        workspace = 4 * (2 * 5 + 3 * 5 + 2 * 3)
+        reserve = kernels.RESERVE_BYTES
+        total = 3 * reserve
+        free_values = [
+            reserve + workspace + 8192,
+            reserve + workspace + 1024,
+            reserve + 64 + 4096,
+            reserve + 24 + 512,
+            reserve + 2048,
+            reserve + 4096,
+        ]
+        for backend, hip in [('cuda', False), ('rocm', True)]:
+            readings = [(free, total) for free in free_values]
+            fake = FakeCuPy(hip=hip, memory_values=readings)
+            with self.subTest(backend=backend), patch.dict(sys.modules, {'cupy': fake}):
+                result, details = kernels.score(weights, inputs, backend + '-64')
+            self.assertEqual(result, [[1, 2, 3], [5, 4, 3]])
+            self.assertEqual(details['total_bytes'], total)
+            self.assertEqual(details['free_bytes_before'], free_values[0])
+            self.assertIs(details['parity_verified'], True)
+            self.assertEqual(fake.events.count('memory'), 6)
+
+    def test_separate_operations_allow_different_totals(self):
+        weights = [[1, 0, 0, 0, 0], [0, 1, 0, 0, 0], [0, 0, 1, 0, 0]]
+        inputs = [[1, 2, 3, 4, 5], [5, 4, 3, 2, 1]]
+        workspace = 4 * (2 * 5 + 3 * 5 + 2 * 3)
+        reserve = kernels.RESERVE_BYTES
+        free = reserve + workspace
+        total_a = 3 * reserve
+        total_b = 4 * reserve
+        for backend, hip in [('cuda', False), ('rocm', True)]:
+            fake = FakeCuPy(hip=hip, memory_values=[(free, total_a)] * 6 + [(free, total_b)] * 6)
+            with self.subTest(backend=backend, reused=False), \
+                    patch.dict(sys.modules, {'cupy': fake}):
+                result_a, details_a = kernels.score(weights, inputs, backend + '-64')
+                result_b, details_b = kernels.score(weights, inputs, backend + '-64')
+            self.assertEqual(result_a, [[1, 2, 3], [5, 4, 3]])
+            self.assertEqual(result_b, [[1, 2, 3], [5, 4, 3]])
+            self.assertEqual(details_a['total_bytes'], total_a)
+            self.assertEqual(details_b['total_bytes'], total_b)
+            self.assertEqual(fake.events.count('memory'), 12)
+
+            reused_fake = FakeCuPy(hip=hip,
+                                   memory_values=[(free, total_a)] * 6 + [(free, total_b)] * 6)
+            with self.subTest(backend=backend, reused=True), \
+                    patch.dict(sys.modules, {'cupy': reused_fake}):
+                adapter = kernels._CuPyBackend(backend)
+                result_a, details_a = kernels.score(weights, inputs, backend + '-64',
+                                                    backend=adapter)
+                result_b, details_b = kernels.score(weights, inputs, backend + '-64',
+                                                    backend=adapter)
+            self.assertEqual(result_a, [[1, 2, 3], [5, 4, 3]])
+            self.assertEqual(result_b, [[1, 2, 3], [5, 4, 3]])
+            self.assertEqual(details_a['total_bytes'], total_a)
+            self.assertEqual(details_b['total_bytes'], total_b)
+            self.assertEqual(reused_fake.events.count('memory'), 12)
+
     def test_failure_releases_pool_and_never_returns_result(self):
         for stage in ('asarray', 'empty', 'compile', 'launch', 'sync', 'get'):
             fake = FakeCuPy(fail_at=stage)
