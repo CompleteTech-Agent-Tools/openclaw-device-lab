@@ -39,6 +39,7 @@
 /openclaw/skills/device-lab -export-ignore
 /openclaw/skills/device-lab/HOST.md -export-ignore
 /openclaw/skills/device-lab/MODELS.md -export-ignore
+/openclaw/skills/device-lab/STRATA_TRANSFER.md -export-ignore
 /openclaw/skills/device-lab/SKILL.md -export-ignore
 /openclaw/skills/device-lab/device-lab-controls.service -export-ignore
 /openclaw/skills/device-lab/host-policy.template.json -export-ignore
@@ -84,6 +85,7 @@
 /openclaw/skills/tests/test_profiles.py -export-ignore
 /openclaw/skills/tests/test_routing.py -export-ignore
 /openclaw/skills/tests/test_search.py -export-ignore
+/openclaw/skills/tests/test_strata_transfer.py -export-ignore
 /openclaw/skills/tests/test_system_tuning.py -export-ignore
 /openclaw/skills/tests/test_tune.py -export-ignore
 /release -export-ignore
