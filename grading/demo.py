@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from measurement import Journal, canonical
 
 from . import Fixture, Span
+from .oracles import MAX_PROMPT
 
 
 _INPUT = {'synthetic.coding': 'a', 'synthetic.reasoning': 'edges',
@@ -17,6 +18,7 @@ _INPUT = {'synthetic.coding': 'a', 'synthetic.reasoning': 'edges',
           'synthetic.mock': 'bins', 'synthetic.raster': 'gray8', 'synthetic.audio': 'pcm16le'}
 
 _INVALID_LOOKUP = 'invalid synthetic lookup input'
+_INVALID_PACKET = 'invalid synthetic packet'
 
 
 def _lookup_data(data, selector):
@@ -133,7 +135,15 @@ def _solve(selector, data):
 
 def scripted(packet, start, *, faults=False):
     """One isolated invocation; explicit synthetic times in milliseconds, no clocks read."""
-    envelope = json.loads(packet, object_pairs_hook=_unique_members)
+    if type(packet) is not bytes or len(packet) > MAX_PROMPT:
+        raise ValueError(_INVALID_PACKET)
+    try:
+        envelope = json.loads(packet.decode('utf-8', errors='strict'),
+                              object_pairs_hook=_unique_members)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError(_INVALID_PACKET) from exc
+    if type(envelope) is not dict:
+        raise ValueError(_INVALID_PACKET)
     direct = 'tool' in envelope or 'arguments' in envelope
     if direct:
         selector = envelope.get('tool')
