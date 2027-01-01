@@ -3,8 +3,11 @@ from copy import deepcopy
 from hashlib import sha256
 import importlib.util
 from pathlib import Path
+import sys
 import unittest
 
+from grading.metrics import Row, Span, _latency as grading_latency, summarize
+from grading.oracles import Check
 from measurement import digest, schema
 from measurement.inference import _grade as repository_grade, verify
 from measurement.tests.support import h
@@ -22,6 +25,75 @@ def portable_core():
 
 portable_core_impl = portable_core()
 portable_grade_impl = portable_core_impl._grade
+portable_latency_impl = portable_core_impl._latency
+
+
+def portable_protocol():
+    scripts = Path(__file__).resolve().parents[2] / 'openclaw' / 'skills' / 'device-lab' / 'scripts'
+    names = ('core', 'retrieval')
+    saved = {name: sys.modules.get(name) for name in names}
+    try:
+        for name in names:
+            spec = importlib.util.spec_from_file_location(name, scripts / f'{name}.py')
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            spec.loader.exec_module(module)
+        spec = importlib.util.spec_from_file_location(
+            'device_lab_portable_protocol_for_test', scripts / 'protocol.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        for name, previous in saved.items():
+            if previous is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous
+
+
+portable_protocol_impl = portable_protocol()
+
+
+def independent_latency(values):
+    """Nearest-rank order statistics using integer arithmetic only."""
+    ordered = sorted(values)
+    count = len(ordered)
+    if count == 0:
+        return {'samples': 0, 'p50_ns': None, 'p95_ns': None}
+
+    def nearest_rank(percentile):
+        rank = (percentile * count) // 100
+        if rank * 100 < percentile * count:
+            rank += 1
+        return ordered[rank - 1]
+
+    return {'samples': count, 'p50_ns': nearest_rank(50), 'p95_ns': nearest_rank(95)}
+
+
+def grading_span(start_ns, duration_ns, *, visible_offset_ns=None, calls=1):
+    """Build a reconciled synthetic Span with exact occupied duration."""
+    if calls == 0:
+        visible_ns = None
+    elif visible_offset_ns is None:
+        visible_ns = None
+    else:
+        visible_ns = start_ns + visible_offset_ns
+    return Span(
+        start_ns=start_ns,
+        end_ns=start_ns + duration_ns,
+        queue_ns=0,
+        loading_ns=0,
+        deliberation_ns=duration_ns - 2,
+        retrieval_ns=0,
+        retries_ns=0,
+        verification_ns=1,
+        ssh_ns=0,
+        grading_ns=1,
+        recovery_ns=0,
+        calls=calls,
+        visible_ns=visible_ns,
+        turns=calls,
+    )
 
 
 def grading_input(*, max_latency=100, max_occupied=1_000, max_peak=1_000,
@@ -282,6 +354,155 @@ class PortableGradingTests(unittest.TestCase):
         verdict = self.compare_pair(packet, ('prefer_candidate', 'bounded_correct_work_gain'))
         self.assertEqual(verdict['metrics']['baseline']['occupied_ns'] -
                          verdict['metrics']['candidate']['occupied_ns'], 1)
+
+    def test_latency_empty_single_and_one_shot_iterators(self):
+        for values, expected in (
+            ([], {'samples': 0, 'p50_ns': None, 'p95_ns': None}),
+            ([42], {'samples': 1, 'p50_ns': 42, 'p95_ns': 42}),
+            ([90, 10, 50, 30, 70], {'samples': 5, 'p50_ns': 50, 'p95_ns': 90}),
+        ):
+            with self.subTest(values=values):
+                before = deepcopy(values)
+                self.assertEqual(independent_latency(values), expected)
+                for impl_name, fn in (('core', portable_latency_impl),
+                                      ('grading', grading_latency)):
+                    with self.subTest(implementation=impl_name):
+                        self.assertEqual(fn(values), expected)
+                        self.assertEqual(values, before)
+                        stream = (item for item in values)
+                        self.assertEqual(fn(stream), expected)
+                        self.assertEqual(list(stream), [])
+
+    def test_latency_ties_odd_even_and_around_multiples_of_twenty(self):
+        for size in (1, 2, 3, 4, 5, 19, 20, 21, 39, 40, 41):
+            with self.subTest(size=size, kind='distinct'):
+                values = list(range(size * 10, 0, -10))
+                before = deepcopy(values)
+                expected = independent_latency(values)
+                self.assertEqual(portable_latency_impl(values), expected)
+                self.assertEqual(grading_latency(values), expected)
+                self.assertEqual(values, before)
+            with self.subTest(size=size, kind='all_tied'):
+                tied = [77] * size
+                before = deepcopy(tied)
+                expected = {'samples': size, 'p50_ns': 77, 'p95_ns': 77}
+                self.assertEqual(portable_latency_impl(tied), expected)
+                self.assertEqual(grading_latency(tied), expected)
+                self.assertEqual(tied, before)
+        # Tied cluster straddling the p50 and p95 boundaries for n=20.
+        values = [10] * 9 + [20] * 9 + [30, 40]
+        values.reverse()
+        before = deepcopy(values)
+        expected = {'samples': 20, 'p50_ns': 20, 'p95_ns': 30}
+        self.assertEqual(independent_latency(values), expected)
+        self.assertEqual(portable_latency_impl(values), expected)
+        self.assertEqual(grading_latency(values), expected)
+        self.assertEqual(values, before)
+        # For n=20, p95 is rank 19 (not max); for n=21, p95 is rank 20 (not max).
+        self.assertEqual(portable_latency_impl(range(1, 20))['p95_ns'], 19)
+        self.assertEqual(portable_latency_impl(range(1, 21))['p95_ns'], 19)
+        self.assertEqual(portable_latency_impl(range(1, 22))['p95_ns'], 20)
+        self.assertEqual(portable_latency_impl(range(1, 40))['p95_ns'], 38)
+        self.assertEqual(portable_latency_impl(range(1, 41))['p95_ns'], 38)
+        self.assertEqual(portable_latency_impl(range(1, 42))['p95_ns'], 39)
+
+    def test_latency_large_adjacent_integer_ticks_avoid_float_rounding(self):
+        base = 2**54
+        for size in (19, 20, 21, 39, 40, 41):
+            with self.subTest(size=size):
+                values = [base + offset for offset in reversed(range(size))]
+                before = deepcopy(values)
+                expected = independent_latency(values)
+                # Adjacent ticks above 2**54 collide when rounded to IEEE 754 float.
+                self.assertLess(len({float(x) for x in values}), len(values))
+                self.assertTrue(any(int(float(expected[k])) != expected[k]
+                                    for k in ('p50_ns', 'p95_ns')))
+                self.assertEqual(portable_latency_impl(values), expected)
+                self.assertEqual(grading_latency(values), expected)
+                self.assertEqual(portable_latency_impl(x for x in values), expected)
+                self.assertEqual(grading_latency(x for x in values), expected)
+                self.assertEqual(values, before)
+
+    def test_protocol_grade_and_grading_latency_agree_with_wrong_and_negative_slowest(self):
+        base = 2**53
+        durations = [base + offset for offset in range(21)]
+        # Make the slowest two cases a wrong positive (at p95 rank 20) and a
+        # negative control (at max rank 21).
+        cases = []
+        samples = []
+        rows = []
+        cursor = 0
+        for idx, duration in enumerate(durations):
+            is_negative = idx == 20
+            is_wrong_positive = idx == 19
+            kind = 'negative' if is_negative else ('tie' if idx % 5 == 0 else 'regular')
+            expected_ans = h(f'expected {idx}')
+            actual_ans = h(f'wrong {idx}') if (is_wrong_positive or is_negative) else expected_ans
+            cases.append({
+                'kind': kind,
+                'positive': not is_negative,
+                'input_sha256': h(f'input {idx}'),
+                'expected_sha256': expected_ans,
+            })
+            samples.append({
+                'input_sha256': h(f'input {idx}'),
+                'answer_sha256': actual_ans,
+                'latency_ns': duration,
+            })
+            visible_offset = None if is_negative else (10 + idx)
+            span = grading_span(cursor, duration, visible_offset_ns=visible_offset, calls=1)
+            cursor += duration
+            rows.append(Row(
+                skill='retrieval',
+                variant='base' if idx % 2 == 0 else 'perturbed',
+                positive=not is_negative,
+                check=Check(correct=not (is_wrong_positive or is_negative),
+                            refused=False, false_actions=0, state='ok'),
+                span=span,
+                tool_calls=1,
+            ))
+
+        context = {
+            'cases': cases,
+            'limits': {
+                'max_occupied_ns': sum(durations) + 1000,
+                'max_latency_ns': max(durations) + 1000,
+                'max_peak_bytes': 1_000_000,
+            },
+        }
+        result = {
+            'samples': samples,
+            'occupied_ns': sum(durations) + 50,
+            'time_error_ns': 5,
+            'peak_bytes': 1024,
+        }
+        before_context, before_result = deepcopy((context, result))
+        graded = portable_protocol_impl.grade(context, result)
+        self.assertEqual((context, result), (before_context, before_result))
+
+        expected_latency = independent_latency(durations)
+        self.assertEqual(graded['latency'], expected_latency)
+        self.assertEqual(graded['latency']['p95_ns'], durations[19])
+        self.assertEqual(graded['max_latency_ns'], durations[20])
+        self.assertIn('quality_failed', graded['issues'])
+
+        expected_visible = independent_latency([10 + idx for idx in range(20)])
+        summary = summarize(row for row in rows)
+        self.assertEqual(summary['occupied_latency'], graded['latency'])
+        self.assertEqual(summary['occupied_latency'], expected_latency)
+        self.assertEqual(summary['visible_ttft'], expected_visible)
+        self.assertNotEqual(summary['visible_ttft'], summary['occupied_latency'])
+        self.assertEqual(summary['visible_ttft']['samples'], 20)
+        self.assertEqual(summary['occupied_latency']['samples'], 21)
+
+    def test_inference_verdict_has_no_percentile_fields(self):
+        packet = qualified_pair()
+        verdict = self.compare_pair(packet, ('prefer_candidate', 'bounded_correct_work_gain'))
+        for lane in ('baseline', 'candidate'):
+            metrics = verdict['metrics'][lane]
+            self.assertNotIn('p50_ns', metrics)
+            self.assertNotIn('p95_ns', metrics)
+            self.assertNotIn('latency', metrics)
 
 
 if __name__ == '__main__':
