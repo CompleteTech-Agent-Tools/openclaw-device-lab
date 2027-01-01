@@ -1407,3 +1407,98 @@ class MetricTests(unittest.TestCase):
         history['fresh_minus_direct_vu_per_min_ratio'] = [-2 * numerator, 2 * denominator]
         with self.assertRaises(ValueError):
             encode_report(report)
+
+    def test_report_occupied_latency_agrees_with_expired_count(self):
+        from copy import deepcopy
+        from measurement import canonical
+        from .metrics import budget_history, encode_report
+        from .oracles import LANES
+
+        direct, fresh = LANES
+        timely = DEADLINE_NS - 1
+        late = DEADLINE_NS
+
+        def make_lane(n, expired, *, visible=None):
+            # First n - expired observations are strictly below DEADLINE_NS;
+            # the rest are at DEADLINE_NS. Visible first-token ticks are either
+            # absent or well before completion, independent of expiry.
+            rows = [
+                sample(ns=timely if i < n - expired else late,
+                       visible=visible,
+                       correct=i < n - expired)
+                for i in range(n)
+            ]
+            return summarize(rows)
+
+        def make_reports(lane):
+            ordinary = comparison('development', lane, lane)
+            with_history = deepcopy(ordinary)
+            with_history['comparison_history'] = budget_history([
+                (direct, 80_000_000_000, None),
+                (direct, lane['occupied_ns'], lane['verified_positive']),
+                (fresh, lane['occupied_ns'], lane['verified_positive']),
+            ])
+            return (ordinary, with_history)
+
+        def assert_valid(reports):
+            for report in reports:
+                with self.subTest(history='comparison_history' in report):
+                    self.assertEqual(encode_report(report), canonical(report))
+
+        def assert_rejected(reports, lane_name, p50, p95):
+            self.assertLessEqual(p50, p95)
+            for report in reports:
+                altered = deepcopy(report)
+                altered[lane_name]['occupied_latency']['p50_ns'] = p50
+                altered[lane_name]['occupied_latency']['p95_ns'] = p95
+                with self.subTest(history='comparison_history' in report,
+                                  lane=lane_name, p50=p50, p95=p95), \
+                        self.assertRaises(ValueError):
+                    encode_report(altered)
+
+        # (cases, expired, invalid (p50, p95) pairs that preserve ordering)
+        scenarios = (
+            # Coincident ranks: n=1 has r50 = r95 = 1.
+            (1, 0, ((late, late),)),
+            (1, 1, ((timely, timely), (timely, late))),
+            # Around the p95 rank change: n=19 (r50=10, r95=19),
+            # n=20 (r50=10, r95=19), n=21 (r50=11, r95=20).
+            (19, 0, ((timely, late), (late, late))),
+            (19, 1, ((timely, timely), (late, late))),
+            (19, 19, ((timely, timely), (timely, late))),
+            (20, 0, ((timely, late), (late, late))),
+            (20, 1, ((timely, late), (late, late))),
+            (20, 2, ((timely, timely), (late, late))),
+            (20, 10, ((timely, timely), (late, late))),
+            (20, 11, ((timely, late), (timely, timely))),
+            (20, 20, ((timely, timely), (timely, late))),
+            (21, 1, ((timely, late), (late, late))),
+            (21, 2, ((timely, timely), (late, late))),
+            (21, 21, ((timely, timely), (timely, late))),
+        )
+
+        for n, expired, bad_pairs in scenarios:
+            for visible in (None, 10):
+                lane = make_lane(n, expired, visible=visible)
+                reports = make_reports(lane)
+                with self.subTest(n=n, expired=expired, visible=visible):
+                    assert_valid(reports)
+                    for lane_name in LANES:
+                        for p50, p95 in bad_pairs:
+                            assert_rejected(reports, lane_name, p50, p95)
+
+        # Zero visible samples when all cases expire, and early visible ticks
+        # before late completions, remain independent of occupied expiry.
+        early_visible = make_lane(20, 20, visible=1)
+        self.assertEqual(early_visible['visible_ttft'],
+                         {'samples': 20, 'p50_ns': 1, 'p95_ns': 1})
+        self.assertEqual(early_visible['occupied_latency'],
+                         {'samples': 20, 'p50_ns': late, 'p95_ns': late})
+        assert_valid(make_reports(early_visible))
+
+        absent_visible = make_lane(20, 2, visible=None)
+        self.assertEqual(absent_visible['visible_ttft'],
+                         {'samples': 0, 'p50_ns': None, 'p95_ns': None})
+        self.assertEqual(absent_visible['occupied_latency'],
+                         {'samples': 20, 'p50_ns': timely, 'p95_ns': late})
+        assert_valid(make_reports(absent_visible))
