@@ -2062,6 +2062,110 @@ class DurabilityTests(Synthetic):
                 with self.assertRaises(IntegrityError):
                     cold.project()
 
+    def test_exact_retry_acknowledges_event_without_certifying_missing_proof(self):
+        # Acknowledging an already-recorded event is distinct from certifying that
+        # its raw proof is still available. Exact retry returns the original digest
+        # without rewriting history, recreating bytes, or making verification pass.
+        f = self.new('live')
+        proof_bytes = b'synthetic:closed-history-proof'
+        proof_key = f.j.put_raw(proof_bytes)
+        f.begin()
+        f.send('decision', decision('measure_once', f.last))
+        proof_event = f.event('authority', {'status': 'granted', 'proof': proof_key})
+        proof_digest = f.j.append(proof_event)
+        f.last = proof_digest
+        f.n += 1
+        f.hashes['authority'] = proof_digest
+        f.lease()
+        f.arm_snapshot()
+        f.action()
+        f.send('after', f.result())
+        f.restore()
+        f.send('grade', grade())
+        f.confirm()
+        f.close('retain')
+
+        tip = f.j.verify()
+        review = f.review()
+        original_records = f.j.records()
+        baseline_projection = f.view(review)
+        self.assertFalse(baseline_projection['history'][0]['missing_raw'])
+        self.assertTrue(baseline_projection['history'][0]['eligible'])
+        self.assertEqual(baseline_projection['confirmed_frontier'], [1])
+
+        log_bytes = (f.path / 'events.jsonl').read_bytes()
+        tip_bytes = (f.path / 'tip.json').read_bytes()
+        (f.path / 'raw' / proof_key).unlink()
+        absent_snapshot = files(f.path)
+
+        reopened = Journal(f.base, f.realm)
+        self.assertEqual(reopened.append(proof_event), proof_digest)
+        self.assertEqual(files(f.path), absent_snapshot)
+        self.assertEqual((f.path / 'events.jsonl').read_bytes(), log_bytes)
+        self.assertEqual((f.path / 'tip.json').read_bytes(), tip_bytes)
+        self.assertFalse((f.path / 'raw' / proof_key).exists())
+        with self.assertRaises(IntegrityError):
+            reopened.verify()
+        with self.assertRaises(IntegrityError):
+            reopened.verify(expected_tip=tip)
+
+        # Contrast exact retry with a conflicting retry and a new event needing the proof.
+        conflict = {**proof_event, 'data': {'status': 'denied', 'proof': h('denial')}}
+        with self.assertRaisesRegex(Invalid, 'conflicting retry'):
+            reopened.append(conflict)
+        self.assertEqual(files(f.path), absent_snapshot)
+
+        new_event = f.event('revoke', {'reason': 'withdrawn', 'proof': proof_key})
+        with self.assertRaisesRegex(Invalid, 'missing raw evidence'):
+            reopened.append(new_event)
+        self.assertEqual(files(f.path), absent_snapshot)
+
+        # Check records, pinned verification, and sanitized projections independently.
+        self.assertEqual(reopened.records(), original_records)
+        self.assertEqual(sum(r['event'] == proof_event for r in reopened.records()), 1)
+        with self.assertRaises(IntegrityError):
+            reopened.verify(expected_tip=tip)
+        for view in (json.loads(reopened.project()), json.loads(reopened.project(review))):
+            self.assertTrue(view['history'][0]['missing_raw'])
+            self.assertFalse(view['history'][0]['eligible'])
+            self.assertEqual(view['confirmed_frontier'], [])
+        self.assertEqual(files(f.path), absent_snapshot)
+
+        # A directory sync failure on retry followed by a cold retry cannot duplicate a record.
+        root = f.path
+        fsync = os.fsync
+        root_syncs = 0
+
+        def fail_retry_dir_sync(fd):
+            nonlocal root_syncs
+            if os.path.samestat(os.fstat(fd), root.stat()):
+                root_syncs += 1
+                raise OSError(errno.EIO, 'synthetic retry directory sync failure')
+            fsync(fd)
+
+        with patch.object(os, 'fsync', fail_retry_dir_sync), self.assertRaisesRegex(
+                OSError, 'retry directory sync failure'):
+            reopened.append(proof_event)
+        self.assertEqual(root_syncs, 1)
+        self.assertEqual(files(f.path), absent_snapshot)
+
+        cold = Journal(f.base, f.realm)
+        self.assertEqual(cold.append(proof_event), proof_digest)
+        self.assertEqual(files(f.path), absent_snapshot)
+        self.assertEqual(cold.records(), original_records)
+        self.assertEqual(sum(r['event'] == proof_event for r in cold.records()), 1)
+        with self.assertRaises(IntegrityError):
+            cold.verify(expected_tip=tip)
+
+        # Restoring the exact proof bytes recovers verification at the unchanged tip.
+        self.assertEqual(cold.put_raw(proof_bytes), proof_key)
+        self.assertEqual((f.path / 'events.jsonl').read_bytes(), log_bytes)
+        self.assertEqual((f.path / 'tip.json').read_bytes(), tip_bytes)
+        recovered = Journal(f.base, f.realm)
+        self.assertEqual(recovered.verify(expected_tip=tip), tip)
+        self.assertEqual(recovered.records(), original_records)
+        self.assertEqual(json.loads(recovered.project(review)), baseline_projection)
+
     def test_interrupted_late_grant_revokes_on_cold_replay(self):
         f = self.new()
         f.complete()
