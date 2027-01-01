@@ -6,8 +6,177 @@ from pathlib import Path
 import re
 import unittest
 
-from measurement.schema import Invalid
+from measurement.schema import Invalid, require
 from measurement.tests.server_record import compare
+
+
+PHASES = ('cold_start', 'steady_state')
+MAX_SYNTHETIC_COUNTER = 2**64 - 1
+
+
+def _require_uint(value, reason='invalid_counter'):
+    require(type(value) is int and 0 <= value <= MAX_SYNTHETIC_COUNTER, reason)
+
+
+def _require_keys(value, expected_keys):
+    require(type(value) is dict and all(type(key) is str for key in value),
+            'invalid_fields')
+    require(value.keys() == expected_keys, 'invalid_fields')
+
+
+def _coverage_complete(start_tick, end_tick, intervals):
+    """Return a hold reason suffix if half-open [start_tick, end_tick) has gaps."""
+    if intervals is None:
+        return 'missing'
+    require(type(intervals) in (list, tuple), 'invalid_coverage')
+    normalized = []
+    for interval in intervals:
+        require(type(interval) is tuple and len(interval) == 2, 'invalid_coverage')
+        cov_start, cov_end = interval
+        _require_uint(cov_start, 'invalid_coverage')
+        _require_uint(cov_end, 'invalid_coverage')
+        require(cov_end >= cov_start, 'reversed_coverage_interval')
+        normalized.append((cov_start, cov_end))
+    if start_tick == end_tick:
+        return None
+    if not normalized:
+        return 'missing'
+    covered_until = start_tick
+    for cov_start, cov_end in sorted(normalized):
+        if cov_end <= covered_until:
+            continue
+        if cov_start > covered_until:
+            return 'incomplete'
+        covered_until = cov_end
+        if covered_until >= end_tick:
+            return None
+    return 'incomplete'
+
+
+def _peak_rolling_window_bytes(tick_totals, window_ticks):
+    """Compute max combined bytes over any half-open [t, t + window_ticks)."""
+    peak = 0
+    window_sum = 0
+    left = 0
+    for right, (tick, amount) in enumerate(tick_totals):
+        window_sum += amount
+        while tick - tick_totals[left][0] >= window_ticks:
+            window_sum -= tick_totals[left][1]
+            left += 1
+        if window_sum > peak:
+            peak = window_sum
+    return peak
+
+
+def compare_with_storage_bursts(record_data, limit_data, *, burst_limits=None,
+                                phase_bounds=None, events=None, coverage=None):
+    """Test-local helper combining compare() with optional rolling-window burst checks.
+
+    Uses only synthetic ticks and byte counts. All phase bounds, coverage intervals,
+    and rolling windows [t, t + window_ticks) are half-open. Record holds stay binding
+    even when burst checks pass.
+    """
+    summary = compare(record_data, limit_data)
+    if burst_limits is None:
+        return {**summary, 'burst': None}
+
+    _require_keys(burst_limits, frozenset((
+        'window_ticks', 'max_cold_burst_bytes', 'max_steady_burst_bytes')))
+    window_ticks = burst_limits['window_ticks']
+    require(type(window_ticks) is int and 1 <= window_ticks <= MAX_SYNTHETIC_COUNTER,
+            'invalid_window_ticks')
+    phase_caps = {
+        'cold_start': burst_limits['max_cold_burst_bytes'],
+        'steady_state': burst_limits['max_steady_burst_bytes'],
+    }
+    for cap in phase_caps.values():
+        require(cap is None or (type(cap) is int and 0 <= cap <= MAX_SYNTHETIC_COUNTER),
+                'invalid_burst_limit')
+
+    if record_data is None:
+        return {**summary, 'burst': None}
+
+    _require_keys(phase_bounds, frozenset(PHASES))
+    bounds = {}
+    for phase in PHASES:
+        pair = phase_bounds[phase]
+        require(type(pair) is tuple and len(pair) == 2, 'invalid_phase_bounds')
+        start_tick, end_tick = pair
+        _require_uint(start_tick, 'invalid_phase_bounds')
+        _require_uint(end_tick, 'invalid_phase_bounds')
+        require(end_tick >= start_tick, 'reversed_phase_bounds')
+        bounds[phase] = (start_tick, end_tick)
+    require(bounds['cold_start'][1] <= bounds['steady_state'][0],
+            'overlapping_phases')
+
+    _require_keys(coverage, frozenset(PHASES))
+    require(type(events) in (list, tuple), 'invalid_events')
+
+    prev_tick = None
+    phase_reads = {phase: 0 for phase in PHASES}
+    phase_writes = {phase: 0 for phase in PHASES}
+    combined_by_tick = {phase: {} for phase in PHASES}
+
+    for event in events:
+        _require_keys(event, frozenset(('tick', 'phase', 'read_bytes', 'write_bytes')))
+        tick = event['tick']
+        phase = event['phase']
+        read_bytes = event['read_bytes']
+        write_bytes = event['write_bytes']
+        _require_uint(tick, 'invalid_event_tick')
+        require(type(phase) is str and phase in PHASES, 'invalid_event_phase')
+        _require_uint(read_bytes, 'invalid_counter')
+        _require_uint(write_bytes, 'invalid_counter')
+        if prev_tick is not None:
+            require(tick >= prev_tick, 'reversed_event_tick')
+        prev_tick = tick
+        start_tick, end_tick = bounds[phase]
+        require(start_tick <= tick < end_tick, 'event_outside_phase')
+        phase_reads[phase] += read_bytes
+        phase_writes[phase] += write_bytes
+        combined_by_tick[phase][tick] = (
+            combined_by_tick[phase].get(tick, 0) + read_bytes + write_bytes)
+
+    burst_reasons = []
+    burst_summary = {}
+    for phase in PHASES:
+        start_tick, end_tick = bounds[phase]
+        cov_issue = _coverage_complete(start_tick, end_tick, coverage[phase])
+        if cov_issue == 'missing':
+            burst_reasons.append(f'missing_{phase}_storage_coverage')
+        elif cov_issue == 'incomplete':
+            burst_reasons.append(f'incomplete_{phase}_storage_coverage')
+
+        rec_read = record_data[phase]['storage_read_bytes']
+        rec_write = record_data[phase]['storage_write_bytes']
+        if rec_read is not None and phase_reads[phase] != rec_read:
+            burst_reasons.append(f'{phase}_storage_read_mismatch')
+        if rec_write is not None and phase_writes[phase] != rec_write:
+            burst_reasons.append(f'{phase}_storage_write_mismatch')
+
+        ordered_ticks = sorted(combined_by_tick[phase].items())
+        peak = _peak_rolling_window_bytes(ordered_ticks, window_ticks)
+        cap = phase_caps[phase]
+        if cap is not None and peak > cap:
+            burst_reasons.append(f'exceeded_{phase}_storage_burst_bytes')
+
+        burst_summary[phase] = {
+            'coverage_complete': cov_issue is None,
+            'read_bytes_sum': phase_reads[phase],
+            'write_bytes_sum': phase_writes[phase],
+            'peak_window_bytes': peak,
+        }
+
+    hold_reasons = [*summary['hold_reasons'], *burst_reasons]
+    return {
+        **summary,
+        'status': 'hold' if hold_reasons else 'ready',
+        'hold_reasons': hold_reasons,
+        'burst': {
+            'window_ticks': window_ticks,
+            'phases': burst_summary,
+        },
+    }
 
 
 class EqualString(str):
@@ -553,6 +722,272 @@ class ServerRecordTests(unittest.TestCase):
         self.assertEqual(sample, original_sample)
         self.assertEqual(cap, original_cap)
         self.assertEqual(compare(sample, cap), expected)
+
+
+class ServerStorageBurstTests(unittest.TestCase):
+    @staticmethod
+    def _base():
+        sample = record()
+        sample['cold_start']['storage_read_bytes'] = 100
+        sample['cold_start']['storage_write_bytes'] = 20
+        sample['steady_state']['storage_read_bytes'] = 0
+        sample['steady_state']['storage_write_bytes'] = 0
+        cap = limits()
+        cap['max_cold_storage_read_bytes'] = 200
+        cap['max_cold_storage_write_bytes'] = 100
+        bounds = {'cold_start': (0, 30), 'steady_state': (30, 60)}
+        cov = {'cold_start': [(0, 30)], 'steady_state': [(30, 60)]}
+        burst = {
+            'window_ticks': 10,
+            'max_cold_burst_bytes': 60,
+            'max_steady_burst_bytes': 10,
+        }
+        return sample, cap, bounds, cov, burst
+
+    def test_optional_burst_limit_omitted_preserves_record_comparison(self):
+        sample, cap, _, _, _ = self._base()
+        expected = compare(sample, cap)
+        result = compare_with_storage_bursts(sample, cap)
+        self.assertEqual(result['status'], expected['status'])
+        self.assertEqual(result['hold_reasons'], expected['hold_reasons'])
+        self.assertIsNone(result['burst'])
+
+    def test_identical_passing_totals_produce_different_burst_outcomes(self):
+        sample, cap, bounds, cov, burst = self._base()
+        # Both traces sum to cold_start read=100, write=20 (passing compare()).
+        spread = [
+            {'tick': 0, 'phase': 'cold_start', 'read_bytes': 50, 'write_bytes': 10},
+            {'tick': 10, 'phase': 'cold_start', 'read_bytes': 50, 'write_bytes': 10},
+        ]
+        bursty = [
+            {'tick': 9, 'phase': 'cold_start', 'read_bytes': 50, 'write_bytes': 10},
+            {'tick': 10, 'phase': 'cold_start', 'read_bytes': 50, 'write_bytes': 10},
+        ]
+        self.assertEqual(compare(sample, cap)['status'], 'ready')
+
+        spread_res = compare_with_storage_bursts(
+            sample, cap, burst_limits=burst, phase_bounds=bounds,
+            events=spread, coverage=cov)
+        bursty_res = compare_with_storage_bursts(
+            sample, cap, burst_limits=burst, phase_bounds=bounds,
+            events=bursty, coverage=cov)
+
+        self.assertEqual(spread_res['status'], 'ready')
+        self.assertEqual(spread_res['hold_reasons'], [])
+        self.assertEqual(spread_res['burst']['phases']['cold_start']['peak_window_bytes'], 60)
+
+        self.assertEqual(bursty_res['status'], 'hold')
+        self.assertEqual(bursty_res['hold_reasons'], ['exceeded_cold_start_storage_burst_bytes'])
+        self.assertEqual(bursty_res['burst']['phases']['cold_start']['peak_window_bytes'], 120)
+        self.assertEqual(
+            spread_res['burst']['phases']['cold_start']['read_bytes_sum'],
+            bursty_res['burst']['phases']['cold_start']['read_bytes_sum'])
+        self.assertEqual(
+            spread_res['burst']['phases']['cold_start']['write_bytes_sum'],
+            bursty_res['burst']['phases']['cold_start']['write_bytes_sum'])
+
+    def test_burst_straddling_adjacent_fixed_buckets_is_caught(self):
+        sample, cap, bounds, cov, burst = self._base()
+        # Fixed aligned buckets [0, 10) and [10, 20) each hold 60 bytes (<= 60),
+        # but the rolling window [9, 19) holds 120 bytes (> 60).
+        events = [
+            {'tick': 9, 'phase': 'cold_start', 'read_bytes': 50, 'write_bytes': 10},
+            {'tick': 10, 'phase': 'cold_start', 'read_bytes': 50, 'write_bytes': 10},
+        ]
+        result = compare_with_storage_bursts(
+            sample, cap, burst_limits=burst, phase_bounds=bounds,
+            events=events, coverage=cov)
+        self.assertEqual(result['status'], 'hold')
+        self.assertEqual(result['hold_reasons'], ['exceeded_cold_start_storage_burst_bytes'])
+        self.assertEqual(result['burst']['phases']['cold_start']['peak_window_bytes'], 120)
+
+    def test_half_open_window_boundary_exact_limit_and_one_byte_over(self):
+        sample, cap, bounds, cov, burst = self._base()
+        sample['cold_start']['storage_read_bytes'] = 100
+        sample['cold_start']['storage_write_bytes'] = 0
+
+        # Events at 0 and 10 are separated by exactly window_ticks=10: separate [0, 10) and [10, 20).
+        separated = [
+            {'tick': 0, 'phase': 'cold_start', 'read_bytes': 50, 'write_bytes': 0},
+            {'tick': 10, 'phase': 'cold_start', 'read_bytes': 50, 'write_bytes': 0},
+        ]
+        burst['max_cold_burst_bytes'] = 50
+        res_exact = compare_with_storage_bursts(
+            sample, cap, burst_limits=burst, phase_bounds=bounds,
+            events=separated, coverage=cov)
+        self.assertEqual(res_exact['status'], 'ready')
+        self.assertEqual(res_exact['burst']['phases']['cold_start']['peak_window_bytes'], 50)
+
+        # Events at 0 and 9 are 9 ticks apart (< 10): same half-open window [0, 10).
+        together = [
+            {'tick': 0, 'phase': 'cold_start', 'read_bytes': 50, 'write_bytes': 0},
+            {'tick': 9, 'phase': 'cold_start', 'read_bytes': 50, 'write_bytes': 0},
+        ]
+        burst['max_cold_burst_bytes'] = 100
+        res_together_exact = compare_with_storage_bursts(
+            sample, cap, burst_limits=burst, phase_bounds=bounds,
+            events=together, coverage=cov)
+        self.assertEqual(res_together_exact['status'], 'ready')
+        self.assertEqual(res_together_exact['burst']['phases']['cold_start']['peak_window_bytes'], 100)
+
+        burst['max_cold_burst_bytes'] = 99
+        res_over = compare_with_storage_bursts(
+            sample, cap, burst_limits=burst, phase_bounds=bounds,
+            events=together, coverage=cov)
+        self.assertEqual(res_over['status'], 'hold')
+        self.assertEqual(res_over['hold_reasons'], ['exceeded_cold_start_storage_burst_bytes'])
+
+    def test_simultaneous_transfers_are_combined(self):
+        sample, cap, bounds, cov, burst = self._base()
+        sample['cold_start']['storage_read_bytes'] = 40
+        sample['cold_start']['storage_write_bytes'] = 21
+        events = [
+            {'tick': 5, 'phase': 'cold_start', 'read_bytes': 20, 'write_bytes': 0},
+            {'tick': 5, 'phase': 'cold_start', 'read_bytes': 20, 'write_bytes': 0},
+            {'tick': 5, 'phase': 'cold_start', 'read_bytes': 0, 'write_bytes': 21},
+        ]
+        burst['max_cold_burst_bytes'] = 60
+        result = compare_with_storage_bursts(
+            sample, cap, burst_limits=burst, phase_bounds=bounds,
+            events=events, coverage=cov)
+        self.assertEqual(result['status'], 'hold')
+        self.assertEqual(result['hold_reasons'], ['exceeded_cold_start_storage_burst_bytes'])
+        self.assertEqual(result['burst']['phases']['cold_start']['peak_window_bytes'], 61)
+
+    def test_independent_read_and_write_reconciliation_catches_mismatch_and_swap(self):
+        sample, cap, bounds, cov, burst = self._base()
+        # Same combined total (120) as record (read=100, write=20), but swapped/mismatched.
+        swapped = [
+            {'tick': 0, 'phase': 'cold_start', 'read_bytes': 20, 'write_bytes': 100},
+        ]
+        burst['max_cold_burst_bytes'] = 200
+        result = compare_with_storage_bursts(
+            sample, cap, burst_limits=burst, phase_bounds=bounds,
+            events=swapped, coverage=cov)
+        self.assertEqual(result['status'], 'hold')
+        self.assertEqual(result['hold_reasons'], [
+            'cold_start_storage_read_mismatch',
+            'cold_start_storage_write_mismatch',
+        ])
+
+    def test_zero_activity_passes_with_complete_coverage_and_holds_when_missing(self):
+        sample, cap, bounds, cov, burst = self._base()
+        sample['cold_start']['storage_read_bytes'] = 0
+        sample['cold_start']['storage_write_bytes'] = 0
+        burst['max_cold_burst_bytes'] = 0
+        burst['max_steady_burst_bytes'] = 0
+
+        ok = compare_with_storage_bursts(
+            sample, cap, burst_limits=burst, phase_bounds=bounds,
+            events=[], coverage=cov)
+        self.assertEqual(ok['status'], 'ready')
+        self.assertEqual(ok['burst']['phases']['cold_start']['peak_window_bytes'], 0)
+        self.assertEqual(ok['burst']['phases']['steady_state']['peak_window_bytes'], 0)
+
+        missing_cov = {'cold_start': None, 'steady_state': [(30, 60)]}
+        missing = compare_with_storage_bursts(
+            sample, cap, burst_limits=burst, phase_bounds=bounds,
+            events=[], coverage=missing_cov)
+        self.assertEqual(missing['status'], 'hold')
+        self.assertEqual(missing['hold_reasons'], ['missing_cold_start_storage_coverage'])
+
+        gapped_cov = {'cold_start': [(0, 10), (11, 30)], 'steady_state': [(30, 60)]}
+        gapped = compare_with_storage_bursts(
+            sample, cap, burst_limits=burst, phase_bounds=bounds,
+            events=[], coverage=gapped_cov)
+        self.assertEqual(gapped['status'], 'hold')
+        self.assertEqual(gapped['hold_reasons'], ['incomplete_cold_start_storage_coverage'])
+
+    def test_reversed_times_and_overlapping_phases_fail_closed(self):
+        sample, cap, bounds, cov, burst = self._base()
+        sample['cold_start']['storage_read_bytes'] = 0
+        sample['cold_start']['storage_write_bytes'] = 0
+
+        with self.assertRaisesRegex(Invalid, 'reversed_phase_bounds'):
+            compare_with_storage_bursts(
+                sample, cap, burst_limits=burst,
+                phase_bounds={'cold_start': (10, 5), 'steady_state': (10, 20)},
+                events=[], coverage=cov)
+
+        with self.assertRaisesRegex(Invalid, 'overlapping_phases'):
+            compare_with_storage_bursts(
+                sample, cap, burst_limits=burst,
+                phase_bounds={'cold_start': (0, 31), 'steady_state': (30, 60)},
+                events=[], coverage=cov)
+
+        with self.assertRaisesRegex(Invalid, 'reversed_coverage_interval'):
+            compare_with_storage_bursts(
+                sample, cap, burst_limits=burst, phase_bounds=bounds,
+                events=[], coverage={'cold_start': [(20, 10)], 'steady_state': [(30, 60)]})
+
+        with self.assertRaisesRegex(Invalid, 'reversed_event_tick'):
+            compare_with_storage_bursts(
+                sample, cap, burst_limits=burst, phase_bounds=bounds,
+                events=[
+                    {'tick': 10, 'phase': 'cold_start', 'read_bytes': 0, 'write_bytes': 0},
+                    {'tick': 9, 'phase': 'cold_start', 'read_bytes': 0, 'write_bytes': 0},
+                ],
+                coverage=cov)
+
+    def test_cold_vs_steady_phase_attribution_and_half_open_boundary(self):
+        sample, cap, bounds, cov, burst = self._base()
+        sample['cold_start']['storage_read_bytes'] = 0
+        sample['cold_start']['storage_write_bytes'] = 0
+        sample['steady_state']['storage_read_bytes'] = 11
+        sample['steady_state']['storage_write_bytes'] = 0
+
+        # Tick 30 is cold_start's exclusive end and steady_state's inclusive start.
+        with self.assertRaisesRegex(Invalid, 'event_outside_phase'):
+            compare_with_storage_bursts(
+                sample, cap, burst_limits=burst, phase_bounds=bounds,
+                events=[{'tick': 30, 'phase': 'cold_start', 'read_bytes': 11, 'write_bytes': 0}],
+                coverage=cov)
+
+        res = compare_with_storage_bursts(
+            sample, cap, burst_limits=burst, phase_bounds=bounds,
+            events=[{'tick': 30, 'phase': 'steady_state', 'read_bytes': 11, 'write_bytes': 0}],
+            coverage=cov)
+        self.assertEqual(res['status'], 'hold')
+        self.assertEqual(res['hold_reasons'], ['exceeded_steady_state_storage_burst_bytes'])
+        self.assertEqual(res['burst']['phases']['cold_start']['peak_window_bytes'], 0)
+        self.assertEqual(res['burst']['phases']['steady_state']['peak_window_bytes'], 11)
+
+    def test_existing_record_hold_stays_binding_when_burst_passes(self):
+        sample, cap, bounds, cov, burst = self._base()
+        sample['placement']['observed'] = 'cpu'  # contradictory + required mismatch
+        events = [
+            {'tick': 0, 'phase': 'cold_start', 'read_bytes': 50, 'write_bytes': 10},
+            {'tick': 10, 'phase': 'cold_start', 'read_bytes': 50, 'write_bytes': 10},
+        ]
+        res = compare_with_storage_bursts(
+            sample, cap, burst_limits=burst, phase_bounds=bounds,
+            events=events, coverage=cov)
+        self.assertEqual(res['status'], 'hold')
+        self.assertEqual(res['hold_reasons'], [
+            'contradictory_placement',
+            'required_placement_mismatch',
+        ])
+        self.assertEqual(res['burst']['phases']['cold_start']['peak_window_bytes'], 60)
+
+        missing_res = compare_with_storage_bursts(
+            None, cap, burst_limits=burst, phase_bounds=bounds,
+            events=events, coverage=cov)
+        self.assertEqual(missing_res['status'], 'hold')
+        self.assertEqual(missing_res['hold_reasons'], ['server_record_missing'])
+        self.assertIsNone(missing_res['burst'])
+
+    def test_inputs_are_not_mutated_by_burst_check(self):
+        sample, cap, bounds, cov, burst = self._base()
+        events = [
+            {'tick': 0, 'phase': 'cold_start', 'read_bytes': 50, 'write_bytes': 10},
+            {'tick': 10, 'phase': 'cold_start', 'read_bytes': 50, 'write_bytes': 10},
+        ]
+        before = deepcopy((sample, cap, bounds, cov, burst, events))
+        res = compare_with_storage_bursts(
+            sample, cap, burst_limits=burst, phase_bounds=bounds,
+            events=events, coverage=cov)
+        self.assertEqual(res['status'], 'ready')
+        self.assertEqual((sample, cap, bounds, cov, burst, events), before)
 
 
 if __name__ == '__main__':
