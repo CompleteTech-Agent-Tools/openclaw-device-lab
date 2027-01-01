@@ -1418,6 +1418,184 @@ class FixtureTests(unittest.TestCase):
         self.journal = Journal(self.base, 'fixture')
         self.journal.verify(expected_tip=tip)
 
+    def test_prepared_close_append_lost_ack_recovers_exact_line(self):
+        """A prepared grade or disposition stays blocked until journal recovery."""
+        from unittest.mock import patch
+        from measurement import journal as journal_module
+
+        def new_journal(label):
+            root = self.base / label
+            root.mkdir()
+            return root, Journal.create(root, 'fixture')
+
+        for lane_index, lane in enumerate(LANES):
+            for target in ('grade', 'next_decision'):
+                with self.subTest(lane=lane, target=target):
+                    root, journal = new_journal(f'prepared-{lane}-{target}')
+                    host = Fixture(journal)
+                    tick = 0
+                    # Bring the direct lane to completion before testing fresh.
+                    if lane_index:
+                        for _ in range(16):
+                            data = scripted(host.prompt(), tick)
+                            host.record(**data)
+                            tick = data['span'].end_ns
+
+                    append_bytes = journal_module._append_bytes
+                    tripped = False
+
+                    def lose_ack(path, blob):
+                        nonlocal tripped
+                        record = json.loads(blob)
+                        if (not tripped and record['event']['measurement_id'].endswith('.' + lane)
+                                and record['event']['kind'] == target):
+                            # The complete record line is in the journal, while tip.json
+                            # still contains the prepared record. This is an inner-I/O
+                            # fault, after append preparation and before append returns.
+                            append_bytes(path, blob)
+                            tripped = True
+                            raise OSError('synthetic append acknowledgement lost')
+                        return append_bytes(path, blob)
+
+                    with patch.object(journal_module, '_append_bytes', side_effect=lose_ack):
+                        if not lane_index:
+                            for _ in range(15):
+                                data = scripted(host.prompt(), tick)
+                                host.record(**data)
+                                tick = data['span'].end_ns
+                        else:
+                            # The prior lane is complete; fresh starts immediately.
+                            pass
+                        slots_left = 1 if not lane_index else 16
+                        for slot in range(slots_left):
+                            packet = host.prompt()
+                            self.assertIsNotNone(packet)
+                            data = scripted(packet, tick)
+                            tick = data['span'].end_ns
+                            if target == 'grade' and slot == slots_left - 1:
+                                with self.assertRaisesRegex(OSError, 'acknowledgement lost'):
+                                    host.record(**data)
+                                break
+                            if target == 'next_decision' and slot == slots_left - 1:
+                                with self.assertRaisesRegex(OSError, 'acknowledgement lost'):
+                                    host.record(**data)
+                                break
+                            host.record(**data)
+
+                    self.assertTrue(tripped)
+                    for operation in (host.prompt, host.report):
+                        with self.assertRaises(RuntimeError):
+                            operation()
+                    with self.assertRaises(RuntimeError):
+                        host.record(**data)
+
+                    reopened = Journal(root, 'fixture')
+                    with self.assertRaises(IntegrityError):
+                        reopened.verify()
+                    recovered_tip = reopened.recover()
+                    self.assertEqual(reopened.recover(), recovered_tip)
+                    reopened.verify(expected_tip=recovered_tip)
+                    records = reopened.records()
+                    kinds = [record['event']['kind'] for record in records]
+                    mid = f'p18.dev.1.{lane}'
+                    lane_events = [r for r in records if r['event']['measurement_id'] == mid]
+                    lane_kinds = [r['event']['kind'] for r in lane_events]
+                    self.assertEqual(lane_kinds, ['before', 'decision', 'authority', 'lease',
+                                                  'snapshot', 'action', 'after', 'restoration',
+                                                  'grade'] + (['next_decision'] if target == 'next_decision' else []))
+                    complete_lane = ['before', 'decision', 'authority', 'lease', 'snapshot',
+                                     'action']
+                    recovered_tail = ['after', 'restoration', 'grade']
+                    if target == 'next_decision':
+                        recovered_tail.append('next_decision')
+                    expected_total = (complete_lane + recovered_tail if lane_index == 0 else
+                                      complete_lane + ['after', 'restoration', 'grade',
+                                                       'next_decision'] + complete_lane +
+                                      recovered_tail)
+                    self.assertEqual(kinds, expected_total)
+                    if lane_index == 0:
+                        self.assertEqual(kinds.count('before'), 1)
+                    self.assertEqual(kinds.count('grade'), lane_index + 1)
+                    grade = lane_events[-(2 if target == 'next_decision' else 1)]['event']
+                    self.assertEqual(grade['kind'], 'grade')
+                    self.assertEqual(grade['data']['verdict'], 'pass')
+                    self.assertEqual(grade['data']['verified_positive'], 14)
+                    proof = json.loads((root / 'fixture' / 'raw' /
+                                        grade['data']['proof']).read_bytes())
+                    self.assertEqual(digest(proof), grade['data']['proof'])
+                    self.assertEqual(proof['intent'], lane_events[0]['digest'])
+                    self.assertEqual(proof['after'], next(r['digest'] for r in lane_events
+                                                           if r['event']['kind'] == 'after'))
+                    self.assertEqual(proof['restoration'], next(r['event']['cause'] for r in lane_events
+                                                                 if r['event']['kind'] == 'grade'))
+                    self.assertEqual(proof['result']['verdict'], 'pass')
+                    observations = json.loads((root / 'fixture' / 'raw' /
+                                               proof['observations']).read_bytes())
+                    self.assertEqual(digest(observations), proof['observations'])
+                    captures = observations['captures']
+                    self.assertEqual(len(captures), 16)
+                    self.assertEqual([capture['ordinal'] for capture in captures], list(range(1, 17)))
+                    self.assertEqual(observations['intent'], lane_events[0]['digest'])
+                    after = next(r['event'] for r in lane_events if r['event']['kind'] == 'after')
+                    self.assertEqual(after['data']['basis'], proof['observations'])
+                    self.assertEqual(after['data']['result']['readback'], proof['observations'])
+                    self.assertEqual(proof['result']['verified_positive'], 14)
+                    view = json.loads(reopened.project())['history'][-1]
+                    self.assertEqual(view['stage'], 'closed' if target == 'next_decision' else 'graded')
+                    self.assertEqual(view['next_decision'], 'hold' if target == 'next_decision' else None)
+                    self.assertEqual(lane_kinds.count('grade'), 1)
+                    if target == 'next_decision':
+                        decision = lane_events[-1]['event']
+                        self.assertEqual(decision['data']['inputs'], [lane_events[-2]['digest']])
+                    with self.assertRaises(PermissionError):
+                        Fixture(reopened)
+
+        # Recovery of a durable confirmation disposition does not reopen its
+        # one-use family reservation.
+        root, journal = new_journal('prepared-confirmation-spent')
+        host = Fixture(journal, 'confirmation')
+        append_bytes = journal_module._append_bytes
+        tripped = False
+
+        def lose_confirmation_ack(path, blob):
+            nonlocal tripped
+            record = json.loads(blob)
+            if (not tripped and record['event']['measurement_id'].startswith('p18.confirmation.')
+                    and record['event']['kind'] == 'next_decision'):
+                append_bytes(path, blob)
+                tripped = True
+                raise OSError('synthetic confirmation acknowledgement lost')
+            return append_bytes(path, blob)
+
+        with patch.object(journal_module, '_append_bytes', side_effect=lose_confirmation_ack):
+            tick = 0
+            for _ in range(16):
+                data = scripted(host.prompt(), tick)
+                tick = data['span'].end_ns
+                if _ == 15:
+                    with self.assertRaisesRegex(OSError, 'confirmation acknowledgement lost'):
+                        host.record(**data)
+                else:
+                    host.record(**data)
+        self.assertTrue(tripped)
+        reopened = Journal(root, 'fixture')
+        recovered_tip = reopened.recover()
+        reopened.verify(expected_tip=recovered_tip)
+        self.assertEqual([r['event']['kind'] for r in reopened.records()].count('next_decision'), 1)
+        with self.assertRaises(PermissionError):
+            Fixture(reopened, 'confirmation', run=9)
+
+        # A complete pair remains the ordinary control for both lane closes.
+        root, journal = new_journal('prepared-close-control')
+        host = Fixture(journal)
+        tick = 0
+        for _ in range(32):
+            data = scripted(host.prompt(), tick)
+            host.record(**data)
+            tick = data['span'].end_ns
+        self.assertEqual([r['event']['kind'] for r in journal.records()].count('grade'), 2)
+        self.assertIsNotNone(host.report())
+
     def test_record_close_io_failures_leave_durable_unresolved_prefix(self):
         """A close failure consumes the slot and never releases the paired lease."""
         from unittest.mock import patch
