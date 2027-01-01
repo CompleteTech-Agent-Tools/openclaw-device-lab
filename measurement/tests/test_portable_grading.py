@@ -1,5 +1,6 @@
 """The repository grader and installable skill grader stay behaviorally aligned."""
 from copy import deepcopy
+from fractions import Fraction
 from hashlib import sha256
 import importlib.util
 from pathlib import Path
@@ -43,6 +44,20 @@ def grading_input(*, max_latency=100, max_occupied=1_000, max_peak=1_000,
     return contract, result
 
 
+def expected_rate_pair(positive, denominator):
+    """Independently compute the exact reduced rate [numerator, denominator]."""
+    rate = Fraction(60_000_000_000 * positive, denominator)
+    return [rate.numerator, rate.denominator]
+
+
+def unequal_latencies_totaling(total, count):
+    """Return count distinct positive integers summing exactly to total."""
+    base = total // count
+    prefix = [base + offset for offset in range(-(count // 2), count - (count // 2) - 1)]
+    tail = total - sum(prefix)
+    return [*prefix, tail]
+
+
 def qualified_pair(*, baseline_occupied=2_000_000_000, candidate_occupied=1_000_000_000,
                    baseline_error=0, candidate_error=0, baseline_latency=500_000_000,
                    candidate_latency=250_000_000, baseline_answers=None, candidate_answers=None,
@@ -56,11 +71,12 @@ def qualified_pair(*, baseline_occupied=2_000_000_000, candidate_occupied=1_000_
 
     def update(run, answers, occupied, error, latency):
         answers = expected if answers is None else answers
+        latencies = ([latency] * len(contract['cases']) if isinstance(latency, int) else latency)
         run['result'].update(occupied_ns=occupied, time_error_ns=error)
         run['result']['samples'] = [
             dict(input_sha256=case['input_sha256'], answer_sha256=answer,
-                 latency_ns=latency)
-            for case, answer in zip(contract['cases'], answers)]
+                 latency_ns=sample_latency)
+            for case, answer, sample_latency in zip(contract['cases'], answers, latencies)]
 
     update(packet['baseline'], baseline_answers, baseline_occupied, baseline_error, baseline_latency)
     update(packet['candidate']['run'], candidate_answers, candidate_occupied,
@@ -137,6 +153,30 @@ class PortableGradingTests(unittest.TestCase):
         self.assertEqual(verdict['confirmation'], 'not_verified')
         if verdict['metrics'] is not None:
             self.assertEqual(verdict['benchmark_admissibility'], 'fixture_only')
+        return verdict
+
+    def compare_unreconciled_pair(self, packet, bad_arm):
+        before = deepcopy(packet)
+        contract = packet['contract']
+        for lane, run in (('baseline', packet['baseline']),
+                          ('candidate', packet['candidate']['run'])):
+            repository = repository_grade(contract, run['result'])
+            portable = portable_grade_impl(contract, run['result'])
+            self.assertEqual(repository, portable)
+            if lane == bad_arm:
+                self.assertEqual(repository, (None, ['unreconciled_time']))
+            else:
+                self.assertIsNotNone(repository[0])
+        verdict = verify(packet)
+        self.assertEqual(verdict['decision'], 'hold')
+        self.assertEqual(verdict['reasons'], [f'{bad_arm}_unreconciled_time'])
+        self.assertIsNone(verdict['metrics'])
+        self.assertEqual(verdict['benchmark_admissibility'], 'inadmissible')
+        self.assertEqual(verdict['device_authority'], 'none')
+        self.assertEqual(verdict['action'], 'none')
+        self.assertEqual(verdict['restoration'], 'not_verified')
+        self.assertEqual(verdict['confirmation'], 'not_verified')
+        self.assertEqual(packet, before)
         return verdict
 
     def test_canonical_wire_bytes_and_digest_are_shared(self):
@@ -235,6 +275,131 @@ class PortableGradingTests(unittest.TestCase):
                    'rate_lower': [30_000_000_000, 2_251_799_813_685_283],
                    'rate_upper': [20_000_000_000, 1_501_199_875_790_183]}
         self.compare(contract, result, (metrics, []))
+
+    def test_consumed_interval_boundary_with_unequal_durations_and_one_tick_denominator(self):
+        occupied = 2**53 + 123
+        exact_latencies = unequal_latencies_totaling(occupied, 4)
+        self.assertEqual(sum(exact_latencies), occupied)
+        self.assertEqual(len(set(exact_latencies)), 4)
+        over_latencies = [*exact_latencies[:-1], exact_latencies[-1] + 1]
+        self.assertEqual(sum(over_latencies), occupied + 1)
+        passing_answers = [h('positive one answer'), h('negative one answer'),
+                           h('positive two answer'), h('negative two answer')]
+
+        # Valid boundary: sum(latencies) == occupied and error == occupied - 1 (1-tick upper denominator).
+        contract, result = grading_input(
+            max_latency=max(exact_latencies) + occupied - 1,
+            max_occupied=occupied + occupied - 1,
+            occupied=occupied, error=occupied - 1, latencies=exact_latencies,
+            answers=passing_answers)
+        expected_metrics = {
+            'samples': 4, 'verified_positive': 2, 'negative_failures': 0,
+            'max_latency_ns': max(exact_latencies), 'peak_bytes': 100,
+            'occupied_ns': occupied, 'time_error_ns': occupied - 1,
+            'vu_per_min_ratio': expected_rate_pair(2, occupied),
+            'rate_lower': expected_rate_pair(2, occupied + (occupied - 1)),
+            'rate_upper': expected_rate_pair(2, 1),
+        }
+        self.compare(contract, result, (expected_metrics, []))
+
+        # Cross sum in {occupied, occupied + 1} with error in {occupied - 1, occupied}
+        # alongside simultaneous quality and latency failures.
+        for label, latencies, error, expect_valid in (
+            ('exact_sum_one_tick_error', exact_latencies, occupied - 1, True),
+            ('over_sum_one_tick_error', over_latencies, occupied - 1, False),
+            ('exact_sum_full_error', exact_latencies, occupied, False),
+            ('over_sum_full_error', over_latencies, occupied, False),
+        ):
+            with self.subTest(case=label):
+                contract, result = grading_input(
+                    max_latency=max(latencies) + error - 1,
+                    max_occupied=occupied + error,
+                    occupied=occupied, error=error, latencies=latencies)
+                if expect_valid:
+                    metrics = {
+                        'samples': 4, 'verified_positive': 1, 'negative_failures': 1,
+                        'max_latency_ns': max(latencies), 'peak_bytes': 100,
+                        'occupied_ns': occupied, 'time_error_ns': error,
+                        'vu_per_min_ratio': expected_rate_pair(1, occupied),
+                        'rate_lower': expected_rate_pair(1, occupied + error),
+                        'rate_upper': expected_rate_pair(1, occupied - error),
+                    }
+                    self.compare(contract, result, (metrics, ['quality_failed', 'latency_limit']))
+                else:
+                    self.compare(contract, result, (None, ['unreconciled_time']))
+
+    def test_pair_consumed_interval_one_tick_denominator_in_both_arms(self):
+        occupied = 2**53 + 123
+        error = occupied - 1
+        exact_latencies = unequal_latencies_totaling(occupied, 2)
+        self.assertEqual(sum(exact_latencies), occupied)
+        self.assertEqual(len(set(exact_latencies)), 2)
+
+        # Baseline consumes the full occupied interval with a legal 1-tick upper denominator;
+        # candidate is nominally faster but cannot clear baseline's 1-tick upper bound.
+        baseline_packet = qualified_pair(
+            baseline_occupied=occupied, baseline_error=error,
+            baseline_latency=exact_latencies,
+            candidate_occupied=occupied // 2, candidate_error=0,
+            candidate_latency=unequal_latencies_totaling(occupied // 2, 2),
+            max_latency=max(exact_latencies) + error,
+            max_occupied=occupied + error)
+        verdict = self.compare_pair(baseline_packet, ('keep_incumbent', 'gain_within_uncertainty'))
+        self.assertEqual(verdict['metrics']['baseline']['vu_per_min_ratio'],
+                         expected_rate_pair(1, occupied))
+        self.assertEqual(verdict['metrics']['baseline']['rate_lower'],
+                         expected_rate_pair(1, occupied + error))
+        self.assertEqual(verdict['metrics']['baseline']['rate_upper'],
+                         expected_rate_pair(1, 1))
+
+        # Candidate consumes the full occupied interval with a legal 1-tick upper denominator;
+        # candidate is nominally faster than baseline, but lower bound falls under baseline.
+        candidate_packet = qualified_pair(
+            baseline_occupied=occupied + 10, baseline_error=0,
+            baseline_latency=unequal_latencies_totaling(occupied + 10, 2),
+            candidate_occupied=occupied, candidate_error=error,
+            candidate_latency=exact_latencies,
+            max_latency=max(exact_latencies) + error,
+            max_occupied=occupied + error)
+        verdict = self.compare_pair(candidate_packet, ('keep_incumbent', 'gain_within_uncertainty'))
+        self.assertEqual(verdict['metrics']['candidate']['vu_per_min_ratio'],
+                         expected_rate_pair(1, occupied))
+        self.assertEqual(verdict['metrics']['candidate']['rate_lower'],
+                         expected_rate_pair(1, occupied + error))
+        self.assertEqual(verdict['metrics']['candidate']['rate_upper'],
+                         expected_rate_pair(1, 1))
+
+    def test_pair_unreconciled_accounting_cannot_produce_winner_in_either_arm(self):
+        occupied = 2**53 + 123
+        exact_latencies = unequal_latencies_totaling(occupied, 2)
+        over_latencies = [exact_latencies[0], exact_latencies[1] + 1]
+        self.assertEqual(sum(over_latencies), occupied + 1)
+
+        cases = (
+            ('over_sum_one_tick_error', over_latencies, occupied - 1),
+            ('exact_sum_full_error', exact_latencies, occupied),
+            ('over_sum_full_error', over_latencies, occupied),
+        )
+        for bad_arm in ('baseline', 'candidate'):
+            for label, bad_latencies, bad_error in cases:
+                with self.subTest(bad_arm=bad_arm, case=label):
+                    if bad_arm == 'baseline':
+                        packet = qualified_pair(
+                            baseline_occupied=occupied, baseline_error=bad_error,
+                            baseline_latency=bad_latencies,
+                            candidate_occupied=occupied // 2, candidate_error=0,
+                            candidate_latency=unequal_latencies_totaling(occupied // 2, 2),
+                            max_latency=max(bad_latencies) + bad_error - 1,
+                            max_occupied=occupied + bad_error)
+                    else:
+                        packet = qualified_pair(
+                            baseline_occupied=occupied + 10, baseline_error=0,
+                            baseline_latency=unequal_latencies_totaling(occupied + 10, 2),
+                            candidate_occupied=occupied, candidate_error=bad_error,
+                            candidate_latency=bad_latencies,
+                            max_latency=max(bad_latencies) + bad_error - 1,
+                            max_occupied=occupied + bad_error)
+                    self.compare_unreconciled_pair(packet, bad_arm)
 
     def test_pair_both_arms_failing_holds_on_incumbent_issue(self):
         bad = [h('bad positive'), h('negative one answer')]
