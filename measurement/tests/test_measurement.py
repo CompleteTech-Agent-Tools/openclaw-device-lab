@@ -132,6 +132,235 @@ class ContractTests(Synthetic):
             with self.subTest(field=field), self.assertRaises(Invalid):
                 validate(f.event('before', data))
 
+    def test_p15_closed_payloads_and_late_failures(self):
+        # Validate closed payloads independently of PAYLOADS and journal proofs.
+        f = self.new(seed_proofs=False)
+
+        def at(obj, path):
+            for key in path:
+                obj = obj[key]
+            return obj
+
+        def check_closed(label, kind, data, levels, *, pairs=(), maps=()):
+            base = f.event(kind, data)
+            with self.subTest(case=label, check='intact'):
+                validate(base)
+
+            for path, nullable in levels:
+                target = at(data, path)
+                for key in list(target):
+                    # Omitting any key fails even when explicit null is allowed.
+                    omitted = deepcopy(data)
+                    del at(omitted, path)[key]
+                    with self.subTest(case=label, path=path, omit=key), \
+                            self.assertRaises(Invalid):
+                        validate(f.event(kind, omitted))
+
+                    if key in nullable:
+                        nulled = deepcopy(data)
+                        at(nulled, path)[key] = None
+                        with self.subTest(case=label, path=path, null=key):
+                            validate(f.event(kind, nulled))
+                    elif not any(path == p and key in ks for p, ks in pairs):
+                        nulled = deepcopy(data)
+                        at(nulled, path)[key] = None
+                        with self.subTest(case=label, path=path, null=key), \
+                                self.assertRaises(Invalid):
+                            validate(f.event(kind, nulled))
+
+                extra = deepcopy(data)
+                at(extra, path)['unexpected'] = 'extra'
+                with self.subTest(case=label, path=path, extra=True), \
+                        self.assertRaises(Invalid):
+                    validate(f.event(kind, extra))
+
+            for path, keys in pairs:
+                both_null = deepcopy(data)
+                for key in keys:
+                    at(both_null, path)[key] = None
+                with self.subTest(case=label, path=path, pair_null=keys):
+                    validate(f.event(kind, both_null))
+                for key in keys:
+                    one_null = deepcopy(data)
+                    at(one_null, path)[key] = None
+                    with self.subTest(case=label, path=path, half_null=key), \
+                            self.assertRaises(Invalid):
+                        validate(f.event(kind, one_null))
+
+            for path, entry_key, entry_val in maps:
+                extended = deepcopy(data)
+                at(extended, path)[entry_key] = entry_val
+                with self.subTest(case=label, path=path, map_entry=entry_key):
+                    validate(f.event(kind, extended))
+
+        full_after = {
+            'outcome': 'completed',
+            'origin': 'measured_here',
+            'reason': 'synthetic-note',
+            'basis': h('basis'),
+            'result': {
+                'observed': {**treatment(),
+                             'parameters': {'threads': 2, 'custom-param': 'val'}},
+                'readback': h('readback'),
+                'resources': {
+                    'engine_ns': 100,
+                    'occupied_ns': 2_000_000_000,
+                    'operator_ns': 200,
+                    'peak_bytes': 500,
+                    'energy_uj': 1234,
+                    'energy_domain': 'synthetic-domain',
+                    'temperature_mc': 42000,
+                    'tokens': 64,
+                },
+            },
+        }
+
+        cases = [
+            ('before-nested', 'before', context(),
+             [(('model',), ()), (('requested',), ()), (('budget',), ())],
+             (), [(('seeds',), 'extra-seed', 99),
+                  (('inputs',), 'extra-input', h('extra-input')),
+                  (('requested', 'parameters'), 'extra-setting', 'ok')]),
+            ('decision', 'decision', decision('measure_once', h('d0')),
+             [((), ())], (), ()),
+            ('authority-granted', 'authority', {'status': 'granted', 'proof': h('grant')},
+             [((), ())], (), ()),
+            ('authority-denied', 'authority', {'status': 'denied', 'proof': h('denial')},
+             [((), ())], (), ()),
+            ('lease', 'lease', {'lease_id': 'l1', 'target_id': 'synthetic-target',
+                                'boot_id': 'synthetic-boot', 'fence': 1,
+                                'proof': h('lease')},
+             [((), ())], (), ()),
+            ('snapshot', 'snapshot', {'entry': h('entry'), 'armed': h('armed')},
+             [((), ())], (), ()),
+            ('action', 'action', {'job_id': 'j1', 'binding': h('binding'),
+                                  'resolved': treatment()},
+             [((), ()), (('resolved',), ())],
+             (), [(('resolved', 'parameters'), 'arbitrary-setting', 'ok')]),
+            ('after-completed', 'after', full_after,
+             [((), ('reason', 'basis', 'result')),
+              (('result',), ()),
+              (('result', 'observed'), ()),
+              (('result', 'resources'), ('engine_ns', 'operator_ns', 'peak_bytes',
+                                         'temperature_mc', 'tokens'))],
+             [(('result',), ('observed', 'readback')),
+              (('result', 'resources'), ('energy_uj', 'energy_domain'))],
+             [(('result', 'observed', 'parameters'), 'extra-opt', 7)]),
+            ('after-denied', 'after', empty('denied'),
+             [((), ('reason', 'basis', 'result'))], (), ()),
+            ('restoration', 'restoration', {'status': 'match', 'readback': h('entry'),
+                                            'proof': h('restore')},
+             [((), ('readback', 'proof'))], (), ()),
+            ('recovery', 'recovery', {'clearance': h('clearance'),
+                                      'readback': h('entry'), 'proof': h('restore')},
+             [((), ('readback',))], (), ()),
+            ('grade', 'grade', grade(),
+             [((), ('verified_positive', 'negative_failures', 'uncertainty')),
+              (('uncertainty',), ())], (), ()),
+            ('correction', 'correction', {'supersedes': h('grade'),
+                                          'reason': 'synthetic-correction',
+                                          'grade': grade(proof=h('corrected'))},
+             [((), ()),
+              (('grade',), ('verified_positive', 'negative_failures', 'uncertainty')),
+              (('grade', 'uncertainty'), ())], (), ()),
+            ('confirmation', 'confirmation', {'grade': h('corrected'),
+                                              'status': 'confirmed',
+                                              'long_run': h('long_run'),
+                                              'proof': h('confirm')},
+             [((), ('long_run', 'proof'))], (), ()),
+            ('next_decision', 'next_decision', decision('retain', h('confirm')),
+             [((), ())], (), ()),
+            ('revoke', 'revoke', {'reason': 'synthetic-revoked', 'proof': h('revoked')},
+             [((), ())], (), ()),
+        ]
+
+        for label, kind, data, levels, pairs, maps in cases:
+            check_closed(label, kind, data, levels, pairs=pairs, maps=maps)
+
+        # authority.status == 'missing' explicitly permits proof=None, not omission.
+        missing_auth = {'status': 'missing', 'proof': None}
+        validate(f.event('authority', missing_auth))
+        with self.assertRaises(Invalid):
+            validate(f.event('authority', {'status': 'missing'}))
+        with self.assertRaises(Invalid):
+            validate(f.event('authority', {**missing_auth, 'extra': True}))
+        with self.assertRaises(Invalid):
+            validate(f.event('authority', {'status': None, 'proof': None}))
+
+        def reject_then_accept_at_stage(flow, kind, valid_data, bad_payloads):
+            original_tip = flow.j.verify()
+            original_records = flow.j.records()
+            for label, bad_data in bad_payloads:
+                with self.subTest(stage=kind, bad=label), self.assertRaises(Invalid):
+                    flow.j.append(flow.event(kind, bad_data))
+                self.assertEqual(flow.j.verify(), original_tip)
+                self.assertEqual(flow.j.records(), original_records)
+            reopened = Journal(flow.base, flow.realm)
+            self.assertEqual(reopened.verify(), original_tip)
+            self.assertEqual(reopened.records(), original_records)
+            flow.send(kind, valid_data)
+            self.assertEqual(len(Journal(flow.base, flow.realm).records()),
+                             len(original_records) + 1)
+            self.assertNotEqual(Journal(flow.base, flow.realm).verify(), original_tip)
+
+        # Late failure at quarantined stage: recovery.
+        rec = self.new()
+        rec.dispatch()
+        rec.send('after', rec.result())
+        rec.restore('mismatch')
+        valid_recovery = {'clearance': h('clearance'), 'readback': h('entry'),
+                          'proof': h('restore')}
+        missing_readback = dict(valid_recovery)
+        del missing_readback['readback']
+        reject_then_accept_at_stage(rec, 'recovery', valid_recovery, [
+            ('missing-readback', missing_readback),
+            ('extra-member', {**valid_recovery, 'extra': 1}),
+        ])
+
+        # Late failures at graded/reviewed/closed stages: correction, confirmation,
+        # revoke, and next_decision.
+        late = self.new()
+        late.dispatch()
+        late.send('after', late.result())
+        late.restore()
+        grade_hash = late.send('grade', grade())
+
+        valid_correction = {'supersedes': grade_hash, 'reason': 'synthetic-correction',
+                            'grade': grade(proof=h('corrected'))}
+        bad_uncertainty = deepcopy(valid_correction)
+        del bad_uncertainty['grade']['uncertainty']['samples']
+        bad_nested_extra = deepcopy(valid_correction)
+        bad_nested_extra['grade']['unexpected'] = 'extra'
+        reject_then_accept_at_stage(late, 'correction', valid_correction, [
+            ('missing-uncertainty-samples', bad_uncertainty),
+            ('extra-on-replacement-grade', bad_nested_extra),
+        ])
+
+        valid_confirmation = {'grade': late.last, 'status': 'confirmed',
+                              'long_run': h('long_run'), 'proof': h('confirm')}
+        missing_long_run = dict(valid_confirmation)
+        del missing_long_run['long_run']
+        reject_then_accept_at_stage(late, 'confirmation', valid_confirmation, [
+            ('omitted-long-run', missing_long_run),
+            ('extra-member', {**valid_confirmation, 'extra': True}),
+        ])
+
+        valid_revoke = {'reason': 'synthetic-revoked', 'proof': h('revoked')}
+        missing_proof = dict(valid_revoke)
+        del missing_proof['proof']
+        reject_then_accept_at_stage(late, 'revoke', valid_revoke, [
+            ('missing-proof', missing_proof),
+            ('extra-member', {**valid_revoke, 'extra': True}),
+        ])
+
+        valid_next = decision('stop', late.last)
+        missing_inputs = dict(valid_next)
+        del missing_inputs['inputs']
+        reject_then_accept_at_stage(late, 'next_decision', valid_next, [
+            ('missing-inputs', missing_inputs),
+            ('extra-member', {**valid_next, 'extra': True}),
+        ])
+
     def test_decision_is_one_type_and_cannot_grant(self):
         f = self.new()
         f.begin()
