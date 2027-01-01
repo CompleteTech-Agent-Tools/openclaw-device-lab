@@ -132,3 +132,103 @@ def compare(record, limits):
         'hold_reasons': reasons,
     }
     return result
+
+
+def _summary(summary):
+    """Validate the closed, sanitized result returned by ``compare``."""
+    _fields(summary, {'status', 'fixture_id', 'placement', 'cold_start',
+                      'steady_state', 'hold_reasons'})
+    require(type(summary['status']) is str and summary['status'] in ('ready', 'hold'),
+            'invalid_comparison_status')
+    fixture_id = summary['fixture_id']
+    require(fixture_id is None or
+            (type(fixture_id) is str and fixture_id in FIXTURES),
+            'invalid_comparison_fixture_id')
+    placement = summary['placement']
+    if placement is None:
+        require(fixture_id is None, 'invalid_comparison_placement')
+    else:
+        _fields(placement, {'configured', 'observed'})
+        require(type(placement['configured']) is str and
+                placement['configured'] in CONFIGURED, 'invalid_comparison_placement')
+        require(placement['observed'] is None or
+                (type(placement['observed']) is str and
+                 placement['observed'] in OBSERVED), 'invalid_comparison_placement')
+    for name, fields in (('cold_start', PHASE_FIELDS), ('steady_state', STEADY_FIELDS)):
+        phase = summary[name]
+        if phase is None:
+            require(fixture_id is None, 'invalid_comparison_phase')
+            continue
+        _fields(phase, fields)
+        for field in fields - {'throttling'}:
+            _counter(phase[field])
+        require(phase['throttling'] is None or type(phase['throttling']) is bool,
+                'invalid_comparison_throttling')
+    reasons = summary['hold_reasons']
+    require(type(reasons) is list and all(type(reason) is str for reason in reasons),
+            'invalid_comparison_reasons')
+    allowed_reasons = {'server_record_missing', 'missing_observed_placement',
+                       'contradictory_placement', 'required_placement_mismatch'}
+    for phase, fields in (('cold_start', PHASE_FIELDS), ('steady_state', STEADY_FIELDS)):
+        allowed_reasons.update(f'missing_{phase}_{field}' for field in fields)
+        allowed_reasons.update(f'insufficient_{phase}_{field}' for field in fields
+                               if field != 'throttling')
+        allowed_reasons.add(f'{phase}_throttled')
+    require(all(reason in allowed_reasons for reason in reasons),
+            'invalid_comparison_reasons')
+    require((summary['status'] == 'ready') == (not reasons),
+            'invalid_comparison_status')
+
+
+def compare_shared_pool(comparison, pool_budget_bytes, overlap_bytes):
+    """Compare a validated server summary against one synthetic memory pool.
+
+    ``overlap_bytes`` independently supplies the verified RAM/accelerator overlap
+    for ``cold_start`` and ``steady_state``. Unknown overlap or memory evidence
+    holds that phase. The returned summary retains all original fields and reasons
+    and adds a ``shared_pool`` object with per-phase overlap, use, and fit.
+    """
+    _summary(comparison)
+    _counter(pool_budget_bytes, nullable=False)
+    _fields(overlap_bytes, {'cold_start', 'steady_state'})
+    for overlap in overlap_bytes.values():
+        _counter(overlap)
+
+    shared = {}
+    new_reasons = []
+    for name in ('cold_start', 'steady_state'):
+        phase_reasons = []
+        phase = comparison[name]
+        overlap = overlap_bytes[name]
+        use = None
+        fits = None
+        if phase is None:
+            phase_reasons.append(f'missing_{name}_shared_pool_evidence')
+        else:
+            ram = phase['server_ram_bytes']
+            accelerator = phase['accelerator_memory_bytes']
+            if ram is None or accelerator is None:
+                phase_reasons.append(f'missing_{name}_shared_pool_memory')
+            if overlap is None:
+                phase_reasons.append(f'missing_{name}_shared_pool_overlap')
+            if (ram is not None and accelerator is not None and overlap is not None):
+                if overlap > min(ram, accelerator):
+                    phase_reasons.append(f'impossible_{name}_shared_pool_overlap')
+                else:
+                    use = ram + accelerator - overlap
+                    fits = use <= pool_budget_bytes
+                    if not fits:
+                        phase_reasons.append(f'insufficient_{name}_shared_pool_bytes')
+        shared[name] = {'overlap_bytes': overlap, 'use_bytes': use, 'fits': fits}
+        new_reasons.extend(phase_reasons)
+
+    reasons = list(comparison['hold_reasons']) + new_reasons
+    result = dict(comparison)
+    result['status'] = 'ready' if not reasons else 'hold'
+    result['hold_reasons'] = reasons
+    result['shared_pool'] = {
+        'pool_budget_bytes': pool_budget_bytes,
+        'cold_start': shared['cold_start'],
+        'steady_state': shared['steady_state'],
+    }
+    return result

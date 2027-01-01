@@ -7,7 +7,7 @@ import re
 import unittest
 
 from measurement.schema import Invalid
-from measurement.tests.server_record import compare
+from measurement.tests.server_record import compare, compare_shared_pool
 
 
 class EqualString(str):
@@ -58,6 +58,147 @@ def limits():
 
 
 class ServerRecordTests(unittest.TestCase):
+    def test_shared_pool_disjoint_overlap_and_naive_double_counting(self):
+        summary = compare(record(), limits())
+
+        disjoint = compare_shared_pool(
+            summary, 14_000_000_000,
+            {'cold_start': 0, 'steady_state': 0})
+        self.assertEqual(disjoint['status'], 'ready')
+        self.assertEqual(disjoint['shared_pool']['cold_start'], {
+            'overlap_bytes': 0, 'use_bytes': 14_000_000_000, 'fits': True})
+        self.assertEqual(disjoint['shared_pool']['steady_state']['use_bytes'],
+                         13_000_000_000)
+
+        exact = compare_shared_pool(
+            summary, 8_000_000_000,
+            {'cold_start': 6_000_000_000, 'steady_state': 5_500_000_000})
+        self.assertEqual(exact['status'], 'ready')
+        self.assertEqual(exact['shared_pool']['cold_start']['use_bytes'],
+                         8_000_000_000)
+        self.assertTrue(exact['shared_pool']['cold_start']['fits'])
+        # Naively adding the same two counters double counts their 6 GB overlap.
+        self.assertGreater(record()['cold_start']['server_ram_bytes'] +
+                           record()['cold_start']['accelerator_memory_bytes'],
+                           8_000_000_000)
+
+        partial = compare_shared_pool(
+            summary, 12_000_000_000,
+            {'cold_start': 2_000_000_000, 'steady_state': 1_000_000_000})
+        self.assertEqual(partial['shared_pool']['cold_start']['use_bytes'],
+                         12_000_000_000)
+        self.assertEqual(partial['shared_pool']['steady_state']['use_bytes'],
+                         12_000_000_000)
+        self.assertEqual(partial['status'], 'ready')
+
+    def test_shared_pool_rejects_false_fit_and_one_byte_over(self):
+        sample, cap = record(), limits()
+        # Both standalone ceilings pass, while the combined physical pool does not.
+        summary = compare(sample, cap)
+        self.assertEqual(summary['status'], 'ready')
+        false_fit = compare_shared_pool(
+            summary, 13_999_999_999,
+            {'cold_start': 0, 'steady_state': 0})
+        self.assertEqual(false_fit['status'], 'hold')
+        self.assertFalse(false_fit['shared_pool']['cold_start']['fits'])
+        self.assertIn('insufficient_cold_start_shared_pool_bytes',
+                      false_fit['hold_reasons'])
+
+        boundary = compare_shared_pool(
+            summary, 14_000_000_000,
+            {'cold_start': 0, 'steady_state': 0})
+        self.assertTrue(boundary['shared_pool']['cold_start']['fits'])
+        one_over = compare_shared_pool(
+            summary, 13_999_999_999,
+            {'cold_start': 0, 'steady_state': 0})
+        self.assertEqual(one_over['shared_pool']['cold_start']['use_bytes'] -
+                         one_over['shared_pool']['pool_budget_bytes'], 1)
+
+    def test_shared_pool_overlap_is_independent_per_phase_and_unknown_holds(self):
+        summary = compare(record(), limits())
+        different = compare_shared_pool(
+            summary, 12_000_000_000,
+            {'cold_start': 2_000_000_000, 'steady_state': 1_000_000_000})
+        self.assertEqual(different['shared_pool']['cold_start']['overlap_bytes'],
+                         2_000_000_000)
+        self.assertEqual(different['shared_pool']['steady_state']['overlap_bytes'],
+                         1_000_000_000)
+
+        unknown = compare_shared_pool(
+            summary, 2**64 - 1,
+            {'cold_start': None, 'steady_state': 0})
+        self.assertEqual(unknown['status'], 'hold')
+        self.assertIsNone(unknown['shared_pool']['cold_start']['use_bytes'])
+        self.assertIsNone(unknown['shared_pool']['cold_start']['fits'])
+        self.assertIn('missing_cold_start_shared_pool_overlap', unknown['hold_reasons'])
+
+        missing = record()
+        missing['steady_state']['server_ram_bytes'] = None
+        held = compare_shared_pool(
+            compare(missing, limits()), 2**64 - 1,
+            {'cold_start': 0, 'steady_state': 0})
+        self.assertIsNone(held['shared_pool']['steady_state']['use_bytes'])
+        self.assertIn('missing_steady_state_shared_pool_memory', held['hold_reasons'])
+
+    def test_shared_pool_impossible_overlap_and_existing_hold_reasons_are_kept(self):
+        summary = compare(record(), limits())
+        impossible = compare_shared_pool(
+            summary, 2**64 - 1,
+            {'cold_start': 6_000_000_001, 'steady_state': 0})
+        self.assertEqual(impossible['status'], 'hold')
+        self.assertIsNone(impossible['shared_pool']['cold_start']['use_bytes'])
+        self.assertIsNone(impossible['shared_pool']['cold_start']['fits'])
+        self.assertIn('impossible_cold_start_shared_pool_overlap', impossible['hold_reasons'])
+
+        held_summary = compare(None, limits())
+        held = compare_shared_pool(
+            held_summary, 2**64 - 1,
+            {'cold_start': 0, 'steady_state': 0})
+        self.assertEqual(held['hold_reasons'][0], 'server_record_missing')
+        self.assertEqual(held['status'], 'hold')
+
+    def test_shared_pool_uses_exact_integers_and_validates_sanitized_inputs(self):
+        sample, cap = record(), limits()
+        maximum = 2**64 - 1
+        sample['cold_start']['server_ram_bytes'] = maximum
+        sample['cold_start']['accelerator_memory_bytes'] = maximum
+        sample['steady_state']['server_ram_bytes'] = maximum
+        sample['steady_state']['accelerator_memory_bytes'] = maximum
+        summary = compare(sample, cap)
+        result = compare_shared_pool(
+            summary, maximum, {'cold_start': maximum, 'steady_state': maximum})
+        self.assertEqual(result['shared_pool']['cold_start']['use_bytes'], maximum)
+        self.assertEqual(result['shared_pool']['steady_state']['use_bytes'], maximum)
+
+        original_summary = deepcopy(summary)
+        overlaps = {'cold_start': maximum, 'steady_state': maximum}
+        original_overlaps = deepcopy(overlaps)
+        checked = compare_shared_pool(summary, maximum, overlaps)
+        checked['shared_pool']['cold_start']['use_bytes'] = 0
+        checked['hold_reasons'].append('sentinel')
+        self.assertEqual(summary, original_summary)
+        self.assertEqual(overlaps, original_overlaps)
+
+        for bad_budget in (True, -1, maximum + 1, None):
+            with self.subTest(budget=bad_budget), self.assertRaises(Invalid):
+                compare_shared_pool(summary, bad_budget, overlaps)
+        for bad_overlap in (True, -1, maximum + 1, '0'):
+            with self.subTest(overlap=bad_overlap), self.assertRaises(Invalid):
+                compare_shared_pool(
+                    summary, maximum,
+                    {'cold_start': bad_overlap, 'steady_state': 0})
+        with self.assertRaises(Invalid):
+            compare_shared_pool(summary, maximum, {'cold_start': 0})
+        malformed = deepcopy(summary)
+        malformed['private'] = 'sentinel'
+        with self.assertRaises(Invalid):
+            compare_shared_pool(malformed, maximum, overlaps)
+        malformed = deepcopy(summary)
+        malformed['hold_reasons'] = ['sentinel-private-reason']
+        malformed['status'] = 'hold'
+        with self.assertRaises(Invalid):
+            compare_shared_pool(malformed, maximum, overlaps)
+
     def test_documented_server_record_example_matches_comparator(self):
         readme = Path(__file__).resolve().parents[1] / 'README.md'
         text = readme.read_text(encoding='utf-8')
