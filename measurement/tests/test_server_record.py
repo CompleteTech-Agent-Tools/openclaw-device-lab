@@ -7,7 +7,71 @@ import re
 import unittest
 
 from measurement.schema import Invalid
-from measurement.tests.server_record import compare
+from measurement.tests.server_record import MAX_COUNTER, compare
+
+
+MEMORY_UNITS = {
+    'B': 1,
+    'KB': 1000,
+    'MB': 1000**2,
+    'GB': 1000**3,
+    'KiB': 1024,
+    'MiB': 1024**2,
+    'GiB': 1024**3,
+}
+
+MEMORY_FIELD_CHECKS = (
+    ('cold_start', 'server_ram_bytes', 'max_cold_server_ram_bytes', 'upper'),
+    ('cold_start', 'accelerator_memory_bytes', 'max_cold_accelerator_memory_bytes', 'upper'),
+    ('cold_start', 'available_headroom_bytes', 'min_cold_headroom_bytes', 'lower'),
+    ('steady_state', 'server_ram_bytes', 'max_steady_server_ram_bytes', 'upper'),
+    ('steady_state', 'accelerator_memory_bytes', 'max_steady_accelerator_memory_bytes', 'upper'),
+    ('steady_state', 'available_headroom_bytes', 'min_steady_headroom_bytes', 'lower'),
+)
+
+
+def whole_unit_bounds(value, unit, rounding):
+    """Return exact (lower, upper) byte bounds for one whole-unit reading.
+
+    Supports explicitly defined decimal and binary units with 'exact' or
+    'truncated' rounding. Missing values, missing or unknown units, unknown
+    rounding conventions, or non-integer/negative readings return None.
+    """
+    if (type(value) is not int or value < 0 or
+            type(unit) is not str or unit not in MEMORY_UNITS or
+            type(rounding) is not str or rounding not in ('exact', 'truncated')):
+        return None
+    scale = MEMORY_UNITS[unit]
+    lower = value * scale
+    upper = lower if rounding == 'exact' else (value + 1) * scale - 1
+    return (lower, upper)
+
+
+def conservative_bound(value, unit, rounding, side):
+    """Select the conservative representable byte bound, or None if unknown."""
+    if side not in ('lower', 'upper'):
+        return None
+    bounds = whole_unit_bounds(value, unit, rounding)
+    if bounds is None:
+        return None
+    chosen = bounds[0] if side == 'lower' else bounds[1]
+    if not (0 <= chosen <= MAX_COUNTER):
+        return None
+    return chosen
+
+
+def apply_whole_unit_readings(base_record, readings):
+    """Return a copy of base_record with whole-unit memory readings converted."""
+    converted = deepcopy(base_record)
+    sides = {
+        (phase, field): side
+        for phase, field, _, side in MEMORY_FIELD_CHECKS
+    }
+    for phase, fields in readings.items():
+        for field, (value, unit, rounding) in fields.items():
+            converted[phase][field] = conservative_bound(
+                value, unit, rounding, sides[(phase, field)])
+    return converted
 
 
 class EqualString(str):
@@ -553,6 +617,234 @@ class ServerRecordTests(unittest.TestCase):
         self.assertEqual(sample, original_sample)
         self.assertEqual(cap, original_cap)
         self.assertEqual(compare(sample, cap), expected)
+
+
+class ServerRecordWholeUnitTests(unittest.TestCase):
+    def test_limit_inside_truncated_interval_holds_conservatively_and_rejects_optimistic_ready(self):
+        for phase, field, limit_name, side in MEMORY_FIELD_CHECKS:
+            with self.subTest(phase=phase, field=field):
+                lower, upper = whole_unit_bounds(10, 'MiB', 'truncated')
+                self.assertEqual((lower, upper), (10 * 1024**2, 11 * 1024**2 - 1))
+                midpoint = (lower + upper) // 2
+                self.assertTrue(lower < midpoint < upper)
+
+                cap = limits()
+                cap[limit_name] = midpoint
+                base = record()
+                readings = {phase: {field: (10, 'MiB', 'truncated')}}
+                conservative = apply_whole_unit_readings(base, readings)
+                self.assertEqual(conservative[phase][field], upper if side == 'upper' else lower)
+                held = compare(conservative, cap)
+                self.assertEqual(held['status'], 'hold')
+                self.assertEqual(held['hold_reasons'], [f'insufficient_{phase}_{field}'])
+
+                optimistic = deepcopy(base)
+                optimistic[phase][field] = lower if side == 'upper' else upper
+                self.assertEqual(compare(optimistic, cap)['status'], 'ready')
+
+    def test_exact_inclusive_endpoints_for_peak_use_and_headroom(self):
+        for phase, field, limit_name, side in MEMORY_FIELD_CHECKS:
+            with self.subTest(phase=phase, field=field, rounding='truncated'):
+                lower, upper = whole_unit_bounds(4, 'GiB', 'truncated')
+                endpoint = upper if side == 'upper' else lower
+                breach = endpoint - 1 if side == 'upper' else endpoint + 1
+                readings = {phase: {field: (4, 'GiB', 'truncated')}}
+                sample = apply_whole_unit_readings(record(), readings)
+
+                cap = limits()
+                cap[limit_name] = endpoint
+                self.assertEqual(compare(sample, cap)['status'], 'ready')
+                self.assertEqual(compare(sample, cap)['hold_reasons'], [])
+
+                cap[limit_name] = breach
+                result = compare(sample, cap)
+                self.assertEqual(result['status'], 'hold')
+                self.assertEqual(result['hold_reasons'], [f'insufficient_{phase}_{field}'])
+
+            with self.subTest(phase=phase, field=field, rounding='exact'):
+                exact = 4 * 1024**3
+                self.assertEqual(whole_unit_bounds(4, 'GiB', 'exact'), (exact, exact))
+                sample = apply_whole_unit_readings(record(), {phase: {field: (4, 'GiB', 'exact')}})
+                cap = limits()
+                cap[limit_name] = exact
+                self.assertEqual(compare(sample, cap)['status'], 'ready')
+                cap[limit_name] = exact - 1 if side == 'upper' else exact + 1
+                self.assertEqual(compare(sample, cap)['hold_reasons'], [f'insufficient_{phase}_{field}'])
+
+    def test_truncated_zero_is_conservative_for_peak_use_and_headroom(self):
+        self.assertEqual(whole_unit_bounds(0, 'MiB', 'truncated'), (0, 1024**2 - 1))
+        for phase, field, limit_name, side in MEMORY_FIELD_CHECKS:
+            with self.subTest(phase=phase, field=field):
+                sample = apply_whole_unit_readings(record(), {phase: {field: (0, 'MiB', 'truncated')}})
+                cap = limits()
+                if side == 'upper':
+                    self.assertEqual(sample[phase][field], 1024**2 - 1)
+                    cap[limit_name] = 0
+                    held = compare(sample, cap)
+                    self.assertEqual(held['status'], 'hold')
+                    self.assertEqual(held['hold_reasons'], [f'insufficient_{phase}_{field}'])
+                    cap[limit_name] = 1024**2 - 2
+                    self.assertEqual(compare(sample, cap)['hold_reasons'], [f'insufficient_{phase}_{field}'])
+                    cap[limit_name] = 1024**2 - 1
+                    self.assertEqual(compare(sample, cap)['status'], 'ready')
+
+                    optimistic = deepcopy(record())
+                    optimistic[phase][field] = 0
+                    cap[limit_name] = 0
+                    self.assertEqual(compare(optimistic, cap)['status'], 'ready')
+                else:
+                    self.assertEqual(sample[phase][field], 0)
+                    cap[limit_name] = 0
+                    self.assertEqual(compare(sample, cap)['status'], 'ready')
+                    cap[limit_name] = 1
+                    held = compare(sample, cap)
+                    self.assertEqual(held['status'], 'hold')
+                    self.assertEqual(held['hold_reasons'], [f'insufficient_{phase}_{field}'])
+
+                    optimistic = deepcopy(record())
+                    optimistic[phase][field] = 1024**2 - 1
+                    cap[limit_name] = 1
+                    self.assertEqual(compare(optimistic, cap)['status'], 'ready')
+
+    def test_decimal_and_binary_units_are_distinguished_exactly(self):
+        unit_pairs = (
+            ('KB', 'KiB', 1000, 1024),
+            ('MB', 'MiB', 1000**2, 1024**2),
+            ('GB', 'GiB', 1000**3, 1024**3),
+        )
+        for decimal_unit, binary_unit, decimal_bytes, binary_bytes in unit_pairs:
+            with self.subTest(decimal=decimal_unit, binary=binary_unit):
+                self.assertLess(decimal_bytes, binary_bytes)
+                self.assertEqual(whole_unit_bounds(1, decimal_unit, 'exact'), (decimal_bytes, decimal_bytes))
+                self.assertEqual(whole_unit_bounds(1, binary_unit, 'exact'), (binary_bytes, binary_bytes))
+                self.assertEqual(whole_unit_bounds(1, decimal_unit, 'truncated'), (decimal_bytes, 2 * decimal_bytes - 1))
+                self.assertEqual(whole_unit_bounds(1, binary_unit, 'truncated'), (binary_bytes, 2 * binary_bytes - 1))
+
+                cap = limits()
+                cap['max_cold_server_ram_bytes'] = decimal_bytes
+                dec_peak = apply_whole_unit_readings(record(), {'cold_start': {'server_ram_bytes': (1, decimal_unit, 'exact')}})
+                bin_peak = apply_whole_unit_readings(record(), {'cold_start': {'server_ram_bytes': (1, binary_unit, 'exact')}})
+                self.assertEqual(compare(dec_peak, cap)['status'], 'ready')
+                self.assertEqual(compare(bin_peak, cap)['hold_reasons'], ['insufficient_cold_start_server_ram_bytes'])
+
+                cap = limits()
+                cap['min_steady_headroom_bytes'] = binary_bytes
+                dec_headroom = apply_whole_unit_readings(record(), {'steady_state': {'available_headroom_bytes': (1, decimal_unit, 'exact')}})
+                bin_headroom = apply_whole_unit_readings(record(), {'steady_state': {'available_headroom_bytes': (1, binary_unit, 'exact')}})
+                self.assertEqual(compare(dec_headroom, cap)['hold_reasons'], ['insufficient_steady_state_available_headroom_bytes'])
+                self.assertEqual(compare(bin_headroom, cap)['status'], 'ready')
+
+    def test_values_above_floating_point_precision_stay_exact(self):
+        above_fp = 2**53 + 1
+        self.assertEqual(float(above_fp), float(2**53))
+        cap = limits()
+        cap['max_cold_server_ram_bytes'] = 2**53
+        sample = apply_whole_unit_readings(record(), {'cold_start': {'server_ram_bytes': (above_fp, 'B', 'exact')}})
+        self.assertEqual(sample['cold_start']['server_ram_bytes'], above_fp)
+        self.assertEqual(compare(sample, cap)['hold_reasons'], ['insufficient_cold_start_server_ram_bytes'])
+        cap['max_cold_server_ram_bytes'] = above_fp
+        self.assertEqual(compare(sample, cap)['status'], 'ready')
+
+        # Truncated MiB reading above 2**63 where float64 loses the bottom bits.
+        mib_value = 2**43
+        lower, upper = whole_unit_bounds(mib_value, 'MiB', 'truncated')
+        self.assertEqual(lower, 2**63)
+        self.assertEqual(upper, 2**63 + 2**20 - 1)
+        self.assertLessEqual(upper, MAX_COUNTER)
+        self.assertEqual(float(upper), float(upper - 1))
+
+        peak = apply_whole_unit_readings(record(), {'steady_state': {'accelerator_memory_bytes': (mib_value, 'MiB', 'truncated')}})
+        cap = limits()
+        cap['max_steady_accelerator_memory_bytes'] = upper - 1
+        self.assertEqual(compare(peak, cap)['hold_reasons'], ['insufficient_steady_state_accelerator_memory_bytes'])
+        cap['max_steady_accelerator_memory_bytes'] = upper
+        self.assertEqual(compare(peak, cap)['status'], 'ready')
+
+        headroom = apply_whole_unit_readings(record(), {'steady_state': {'available_headroom_bytes': (mib_value, 'MiB', 'truncated')}})
+        cap = limits()
+        cap['min_steady_headroom_bytes'] = lower + 1
+        self.assertEqual(compare(headroom, cap)['hold_reasons'], ['insufficient_steady_state_available_headroom_bytes'])
+        cap['min_steady_headroom_bytes'] = lower
+        self.assertEqual(compare(headroom, cap)['status'], 'ready')
+
+    def test_missing_unit_unknown_rounding_and_unrepresentable_bounds_stay_unknown(self):
+        # For MAX_COUNTER // 1000 in truncated KB, lower is representable while upper overflows.
+        edge_kb = MAX_COUNTER // 1000
+        edge_lower, edge_upper = whole_unit_bounds(edge_kb, 'KB', 'truncated')
+        self.assertLessEqual(edge_lower, MAX_COUNTER)
+        self.assertGreater(edge_upper, MAX_COUNTER)
+
+        cases = (
+            ('missing_unit_none', (10, None, 'exact'), 'upper'),
+            ('missing_unit_empty', (10, '', 'truncated'), 'lower'),
+            ('unknown_unit', (10, 'TB', 'exact'), 'upper'),
+            ('subclass_unit', (10, EqualString('MiB'), 'exact'), 'upper'),
+            ('missing_rounding', (10, 'MiB', None), 'upper'),
+            ('unknown_rounding', (10, 'MiB', 'nearest'), 'lower'),
+            ('subclass_rounding', (10, 'MiB', EqualString('truncated')), 'upper'),
+            ('bool_value', (True, 'MiB', 'exact'), 'upper'),
+            ('negative_value', (-1, 'MiB', 'exact'), 'lower'),
+            ('overflow_exact_gib', ((MAX_COUNTER // 1024**3) + 1, 'GiB', 'exact'), 'lower'),
+            ('overflow_truncated_upper_kb', (edge_kb, 'KB', 'truncated'), 'upper'),
+        )
+        for label, reading, side in cases:
+            with self.subTest(case=label):
+                phase, field = ('cold_start', 'server_ram_bytes') if side == 'upper' else ('steady_state', 'available_headroom_bytes')
+                sample = apply_whole_unit_readings(record(), {phase: {field: reading}})
+                self.assertIsNone(sample[phase][field])
+                result = compare(sample, limits())
+                self.assertEqual(result['status'], 'hold')
+                self.assertEqual(result['hold_reasons'], [f'missing_{phase}_{field}'])
+
+        # The same truncated KB reading still yields a valid lower bound for headroom.
+        sample = apply_whole_unit_readings(record(), {'cold_start': {'available_headroom_bytes': (edge_kb, 'KB', 'truncated')}})
+        self.assertEqual(sample['cold_start']['available_headroom_bytes'], edge_lower)
+        self.assertEqual(compare(sample, limits())['status'], 'ready')
+
+    def test_independent_hold_reasons_survive_together_and_inputs_stay_unchanged(self):
+        edge_kb = MAX_COUNTER // 1000
+        base = record()
+        base['placement']['observed'] = 'cpu'
+        readings = {
+            'cold_start': {
+                'server_ram_bytes': (10, 'GiB', 'truncated'),
+                'accelerator_memory_bytes': (4, None, 'truncated'),
+                'available_headroom_bytes': (2, 'GiB', 'nearest'),
+            },
+            'steady_state': {
+                'server_ram_bytes': (0, 'MiB', 'truncated'),
+                'accelerator_memory_bytes': (edge_kb, 'KB', 'truncated'),
+                'available_headroom_bytes': (500, 'MiB', 'truncated'),
+            },
+        }
+        cap = limits()
+        cap['max_cold_server_ram_bytes'] = 10 * 1024**3 + 1
+        cap['max_steady_server_ram_bytes'] = 0
+        cap['min_steady_headroom_bytes'] = 500 * 1024**2 + 1
+
+        base_before = deepcopy(base)
+        readings_before = deepcopy(readings)
+        cap_before = deepcopy(cap)
+
+        converted = apply_whole_unit_readings(base, readings)
+        converted_before = deepcopy(converted)
+        result = compare(converted, cap)
+
+        self.assertEqual(result['status'], 'hold')
+        self.assertEqual(result['hold_reasons'], [
+            'insufficient_cold_start_server_ram_bytes',
+            'missing_cold_start_accelerator_memory_bytes',
+            'missing_cold_start_available_headroom_bytes',
+            'insufficient_steady_state_server_ram_bytes',
+            'missing_steady_state_accelerator_memory_bytes',
+            'insufficient_steady_state_available_headroom_bytes',
+            'contradictory_placement',
+            'required_placement_mismatch',
+        ])
+        self.assertEqual(base, base_before)
+        self.assertEqual(readings, readings_before)
+        self.assertEqual(cap, cap_before)
+        self.assertEqual(converted, converted_before)
 
 
 if __name__ == '__main__':
