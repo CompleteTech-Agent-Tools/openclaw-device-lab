@@ -338,6 +338,150 @@ True
 
 ```
 
+## Reconciling multi-device throttling observations
+
+This runnable fixture reconciles explicit throttling observations (`True`, `False`,
+or `None`) across a fixed set of expected contributors per phase: a host and two
+executing devices. Cold startup and steady state are reconciled separately. No flag is
+derived from temperatures, clocks or counter deltas, and this example makes no wire
+schema change, hardware claim or performance claim.
+
+- Any explicit `True` from an expected contributor yields `True`, even if the host
+  reports `False` or another device is `None` or absent.
+- Every expected contributor must be present with explicit `False` to yield `False`.
+  An absent device (omitted key) means missing coverage, whereas a known unused
+  device explicitly recorded as `False` satisfies coverage.
+- Otherwise, the phase flag is `None` (missing evidence), which still holds even when
+  `allow_throttling` is `True`.
+
+```pycon
+>>> from copy import deepcopy
+>>> from measurement.tests.server_record import compare
+>>> from measurement.tests.test_server_recovery import ScriptedService
+>>> expected_contributors = ('host', 'device-0', 'device-1')
+>>> def reconcile_throttling(expected, observations):
+...     if any(value is not None and type(value) is not bool
+...            for value in observations.values()):
+...         raise ValueError('expected explicit bool or None')
+...     if any(observations.get(name) is True for name in expected):
+...         return True
+...     if all(name in observations and observations[name] is False
+...            for name in expected):
+...         return False
+...     return None
+>>> def make_record(cold_flag, steady_flag):
+...     return {
+...         'schema': 'lab/server-record/1.0.0',
+...         'fixture_id': 'synthetic-candidate',
+...         'placement': {'configured': 'full', 'observed': 'accelerator'},
+...         'cold_start': {
+...             'duration_ms': 1500, 'server_ram_bytes': 8000000000,
+...             'accelerator_memory_bytes': 6000000000,
+...             'available_headroom_bytes': 2000000000,
+...             'storage_read_bytes': 90000000, 'storage_write_bytes': 0,
+...             'throttling': cold_flag,
+...         },
+...         'steady_state': {
+...             'server_ram_bytes': 7500000000,
+...             'accelerator_memory_bytes': 5500000000,
+...             'available_headroom_bytes': 2500000000,
+...             'storage_read_bytes': 0, 'storage_write_bytes': 0,
+...             'throttling': steady_flag,
+...         },
+...     }
+>>> base_limits = {
+...     'max_cold_start_ms': 2000,
+...     'max_cold_server_ram_bytes': 10000000000,
+...     'max_cold_accelerator_memory_bytes': 8000000000,
+...     'min_cold_headroom_bytes': 1000000000,
+...     'max_cold_storage_read_bytes': 100000000,
+...     'max_cold_storage_write_bytes': 2000000,
+...     'max_steady_server_ram_bytes': 9000000000,
+...     'max_steady_accelerator_memory_bytes': 7000000000,
+...     'min_steady_headroom_bytes': 1000000000,
+...     'max_steady_storage_read_bytes': 10000000,
+...     'max_steady_storage_write_bytes': 10000000,
+...     'allow_throttling': False,
+...     'required_placement': 'accelerator',
+... }
+>>> forbid_limits = deepcopy(base_limits)
+>>> permit_limits = dict(base_limits, allow_throttling=True)
+>>> all_clear_unused = {'host': False, 'device-0': False, 'device-1': False}
+>>> absent_device = {'host': False, 'device-0': False}
+>>> unknown_device = {'host': False, 'device-0': False, 'device-1': None}
+>>> host_clear_dev_throttled = {'host': False, 'device-0': True, 'device-1': False}
+>>> throttled_with_unknown = {'host': False, 'device-0': True, 'device-1': None}
+>>> throttled_with_absent = {'host': False, 'device-0': True}
+>>> assert 'device-1' not in absent_device
+>>> assert all_clear_unused['device-1'] is False
+>>> assert unknown_device['device-1'] is None
+>>> assert reconcile_throttling(expected_contributors, all_clear_unused) is False
+>>> assert reconcile_throttling(expected_contributors, absent_device) is None
+>>> assert reconcile_throttling(expected_contributors, unknown_device) is None
+>>> assert reconcile_throttling(expected_contributors, host_clear_dev_throttled) is True
+>>> assert reconcile_throttling(expected_contributors, throttled_with_unknown) is True
+>>> assert reconcile_throttling(expected_contributors, throttled_with_absent) is True
+>>> scenarios = [
+...     (
+...         'host_clear_device_throttled_and_absent_steady',
+...         host_clear_dev_throttled, absent_device,
+...         ['cold_start_throttled', 'missing_steady_state_throttling'],
+...         ['missing_steady_state_throttling'],
+...         0, 0,
+...     ),
+...     (
+...         'positive_alongside_unknown_and_known_unused',
+...         throttled_with_unknown, all_clear_unused,
+...         ['cold_start_throttled'],
+...         [],
+...         0, 1,
+...     ),
+...     (
+...         'cold_clear_and_steady_absent',
+...         all_clear_unused, absent_device,
+...         ['missing_steady_state_throttling'],
+...         ['missing_steady_state_throttling'],
+...         0, 0,
+...     ),
+...     (
+...         'cold_clear_and_steady_positive_alongside_absent',
+...         all_clear_unused, throttled_with_absent,
+...         ['steady_state_throttled'],
+...         [],
+...         0, 1,
+...     ),
+...     (
+...         'all_present_and_clear_including_unused',
+...         all_clear_unused, all_clear_unused,
+...         [],
+...         [],
+...         1, 1,
+...     ),
+... ]
+>>> for name, cold_obs, steady_obs, forbid_reasons, permit_reasons, forbid_reqs, permit_reqs in scenarios:
+...     rec = make_record(
+...         reconcile_throttling(expected_contributors, cold_obs),
+...         reconcile_throttling(expected_contributors, steady_obs),
+...     )
+...     for policy, reasons, expected_reqs in (
+...         (forbid_limits, forbid_reasons, forbid_reqs),
+...         (permit_limits, permit_reasons, permit_reqs),
+...     ):
+...         summary = compare(rec, policy)
+...         assert summary['hold_reasons'] == reasons, (name, policy['allow_throttling'], summary['hold_reasons'])
+...         assert summary['status'] == ('hold' if reasons else 'ready')
+...         svc = ScriptedService(record=rec, operator_limits=policy)
+...         outcome = svc.request()
+...         assert svc.requests == expected_reqs, (name, policy['allow_throttling'], svc.requests)
+...         if reasons:
+...             assert outcome == {'status': 'hold', 'reason': reasons[0]}
+...             assert svc.history == []
+...         else:
+...             assert outcome == {'status': 'complete'}
+...             assert svc.history == ['dispatch']
+
+```
+
 ## Complete synthetic server record and limits
 
 This closed fixture has distinct cold and steady readings, an unknown cold storage
