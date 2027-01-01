@@ -102,7 +102,12 @@ def experiment(plan, stream, state):
         tracemalloc.start(1)
         t = clock()
         if plan == 'scan':
-            require(stream.isatty() or not stream.read(1), 'baseline_takes_no_input')
+            # Interactive terminals must stay prompt-free. A redirected stream
+            # must positively report EOF; None, False, and other false values
+            # do not establish that no baseline input was supplied.
+            if not stream.isatty():
+                first = stream.read(1)
+                require(type(first) is bytes and first == b'', 'baseline_takes_no_input')
         else:
             raw = read_evidence(stream)
             baseline = open_wire(raw)
