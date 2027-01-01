@@ -761,6 +761,115 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertIn("shutdown", section.lower())
         self.assertIn("cleanup", section.lower())
 
+    def test_worked_service_control_deltas_stop_on_single_change(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Worked offline service comparison"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0], object_pairs_hook=_unique_object)
+        intended = example["intended"]
+        matching = example["observations"]["matching"]
+
+        header = "| Case | Field | Observed value | Outcome | Reason |"
+        self.assertEqual(section.count(header), 1)
+        after_header = section.split(header, 1)[1].splitlines()
+        self.assertGreaterEqual(len(after_header), 8)
+        self.assertEqual(after_header[1].strip(), "| --- | --- | --- | --- | --- |")
+
+        rows = []
+        for line in after_header[2:]:
+            stripped = line.strip()
+            if not stripped.startswith("|"):
+                break
+            cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+            self.assertEqual(len(cells), 5, stripped)
+            rows.append(cells)
+
+        expected_cases = {
+            "matching",
+            "wider_bind_scope",
+            "two_text_slots",
+            "drafting_enabled",
+            "offline_disabled",
+            "strict_model_disabled",
+        }
+        parsed = {}
+        for case_cell, field_cell, value_cell, outcome, reason in rows:
+            case_name = case_cell.strip("`")
+            self.assertNotIn(case_name, parsed)
+            parsed[case_name] = (field_cell, value_cell, outcome, reason)
+        self.assertEqual(set(parsed), expected_cases)
+
+        bool_fields = ("offline", "strict_model", "reject_overlong_input", "drafting", "busy")
+        int_fields = ("text_slots", "context_tokens")
+        invariant_fields = (
+            "model", "identity", "started_at", "instance_evidence", "start_evidence",
+            "version", "context_tokens", "reject_overlong_input", "busy",
+            "available_service_memory_gib",
+        )
+
+        def assert_exact_types(record, case_name):
+            for key in bool_fields:
+                self.assertIs(type(record[key]), bool, f"{case_name}.{key}")
+            for key in int_fields:
+                self.assertIs(type(record[key]), int, f"{case_name}.{key}")
+
+        def conflicts_with_intended(record):
+            return {
+                key for key, expected in intended.items()
+                if type(record[key]) is not type(expected) or record[key] != expected
+            }
+
+        # Positive control: unchanged copy of the matching observation.
+        field_cell, value_cell, outcome, reason = parsed["matching"]
+        self.assertEqual(field_cell, "none")
+        self.assertEqual(value_cell, "unchanged `matching`")
+        self.assertEqual(outcome, "allow")
+        self.assertIn("control", reason.lower())
+        control = copy.deepcopy(matching)
+        assert_exact_types(control, "matching")
+        self.assertEqual(conflicts_with_intended(control), set())
+        self.assertIs(control["busy"], False)
+        self.assertEqual(control["available_service_memory_gib"], 6.0)
+
+        expected_changes = {
+            "wider_bind_scope": ("bind_scope", str, lambda v: re.fullmatch(r"<synthetic-[^>]+>", v) is not None),
+            "two_text_slots": ("text_slots", int, lambda v: v == 2),
+            "drafting_enabled": ("drafting", bool, lambda v: v is True),
+            "offline_disabled": ("offline", bool, lambda v: v is False),
+            "strict_model_disabled": ("strict_model", bool, lambda v: v is False),
+        }
+        for case_name, (expected_field, expected_type, value_check) in expected_changes.items():
+            with self.subTest(case=case_name):
+                field_cell, value_cell, outcome, reason = parsed[case_name]
+                self.assertEqual(field_cell, f"`{expected_field}`")
+                self.assertTrue(value_cell.startswith("`") and value_cell.endswith("`"), value_cell)
+                observed_value = json.loads(value_cell.strip("`"))
+                self.assertIs(type(observed_value), expected_type)
+                self.assertTrue(value_check(observed_value), observed_value)
+                self.assertEqual(outcome, "stop")
+                self.assertIn("intended model", reason.lower())
+                self.assertIn("6.0 gib", reason.lower())
+
+                candidate = copy.deepcopy(matching)
+                candidate[expected_field] = observed_value
+                assert_exact_types(candidate, case_name)
+                self.assertEqual(
+                    {key for key in matching if candidate[key] != matching[key]},
+                    {expected_field},
+                )
+                self.assertEqual(conflicts_with_intended(candidate), {expected_field})
+                for key in invariant_fields:
+                    self.assertEqual(candidate[key], matching[key], key)
+
+        # Ensure the table stays placeholder-only and relative to the existing example.
+        table_text = "\n".join(after_header[:2 + len(rows)])
+        self.assertNotIn("0.0.0.0", table_text)
+        self.assertNotIn("127.0.0.1", table_text)
+        self.assertNotIn("localhost", table_text.lower())
+
     def test_strata_pointer_targets_worksheet_heading(self):
         skill = (SKILL_DIR / "SKILL.md").read_text()
         models = (SKILL_DIR / "MODELS.md").read_text()
