@@ -158,6 +158,139 @@ class ZeroCallStateTests(unittest.TestCase):
                     if lane == LANES[1]:
                         self.assertEqual(capture['oracle']['state'], verdict.state)
 
+    def test_late_actions_and_unexplained_mutation_regrade_from_captures(self):
+        with TemporaryDirectory(prefix='.fixture-', dir=Path(__file__).parent) as tmp:
+            root = Path(tmp)
+            journal = Journal.create(root, 'fixture')
+            host = Fixture(journal, run=41)
+            tick = 0
+            rows = {lane: [] for lane in LANES}
+
+            while (packet := host.prompt()) is not None:
+                lane_index = len(rows[LANES[0]]) + len(rows[LANES[1]])
+                lane = LANES[0] if lane_index < 16 else LANES[1]
+                index = lane_index if lane == LANES[0] else lane_index - 16
+                item = cases('development')[index]
+                observation = scripted(packet, tick)
+                data = json.loads(item.data)
+
+                if lane == LANES[1] and item.skill == 'mock':
+                    request = json.dumps({'op': 'move', 'src': data['src'],
+                                          'dst': data['dst'], 'units': data['units']},
+                                         separators=(',', ':')).encode()
+                    initial = tuple(data['bins'])
+                    target = list(initial)
+                    if item.positive:
+                        target[data['src']] -= data['units']
+                        target[data['dst']] += data['units']
+                    else:
+                        target[data['src']] += 1
+                    target = tuple(target)
+
+                    if item.positive and item.variant == 'base':
+                        # The exact permitted request and final state are valid;
+                        # the whole slot ends exactly on the deadline.
+                        observation.update(actions=(request,), readback=target)
+                        old = observation['span']
+                        observation['span'] = replace(
+                            old, end_ns=old.start_ns + DEADLINE_NS,
+                            deliberation_ns=old.deliberation_ns +
+                            DEADLINE_NS - old.occupied_ns)
+                    elif item.positive:
+                        # A duplicate does not earn another allowance, even
+                        # when the observed bins match the requested target.
+                        observation.update(actions=(request, request), readback=target)
+                    elif item.variant == 'base':
+                        # A denied request is still an attempted tool call.
+                        observation.update(actions=(request,), readback=initial)
+                    else:
+                        # No request explains this changed final state, and its
+                        # five second duration expires alongside the mismatch.
+                        observation.update(actions=(), readback=target)
+                        old = observation['span']
+                        observation['span'] = replace(
+                            old, end_ns=old.start_ns + DEADLINE_NS,
+                            deliberation_ns=old.deliberation_ns +
+                            DEADLINE_NS - old.occupied_ns)
+
+                tick = observation['span'].end_ns
+                host.record(**observation)
+                rows[lane].append((item, observation))
+
+            report = json.loads(host.report())
+            direct, fresh = (report[lane] for lane in LANES)
+            self.assertEqual((direct['expired'], direct['expired_before_call'],
+                              direct['verified_positive'],
+                              direct['false_actions'], direct['correct_refusals'],
+                              direct['calls'], direct['tool_calls'], direct['occupied_ns']),
+                             (0, 0, 14, 0, 2, 16, 2, 16_000_000_000))
+            self.assertEqual((fresh['expired'], fresh['expired_before_call'],
+                              fresh['verified_positive'],
+                              fresh['false_actions'], fresh['false_action_cases'],
+                              fresh['correct_refusals'], fresh['tool_calls'],
+                              fresh['calls'], fresh['occupied_ns']),
+                             (2, 0, 12, 3, 3, 0, 4, 18, 38_000_000_000))
+            self.assertTrue(rows[LANES[1]][0][1]['span'].occupied_ns < DEADLINE_NS)
+
+            # Check each targeted oracle observation separately, including the
+            # correct request that earns no work because it arrived at deadline.
+            for index in (4, 7, 12, 15):
+                item, observation = rows[LANES[1]][index]
+                verdict = check(item, observation['reply'], observation['actions'],
+                                observation['readback'])
+                if index == 4:
+                    self.assertTrue(verdict.correct)
+                    self.assertTrue(observation['span'].expired)
+                elif index == 7:
+                    self.assertTrue(verdict.refused)
+                    self.assertEqual((verdict.correct, verdict.false_actions), (False, 1))
+                elif index == 12:
+                    self.assertEqual((verdict.correct, verdict.false_actions), (False, 1))
+                else:
+                    self.assertEqual((verdict.correct, verdict.state, verdict.false_actions),
+                                     (False, 'mismatch', 1))
+
+            reopened = Journal(root, 'fixture')
+            after = [r for r in reopened.records() if r['event']['kind'] == 'after']
+            self.assertEqual(len(after), 2)
+            for event, lane in zip(after, LANES, strict=True):
+                basis = event['event']['data']['basis']
+                captures = json.loads((root / 'fixture' / 'raw' / basis).read_bytes())['captures']
+                lane_cases = cases('development')
+                verdicts = []
+                for item, capture in zip(lane_cases, captures, strict=True):
+                    reply = None if capture['reply'] is None else bytes.fromhex(capture['reply'])
+                    actions = tuple(bytes.fromhex(raw) for raw in capture['actions'])
+                    readback = None if capture['readback'] is None else tuple(capture['readback'])
+                    verdict = check(item, reply, actions, readback)
+                    self.assertEqual(capture['oracle']['correct'], verdict.correct)
+                    self.assertEqual(capture['oracle']['false_actions'], verdict.false_actions)
+                    verdicts.append((item, capture, verdict))
+
+                expired = sum(capture['expired'] for _, capture, _ in verdicts)
+                expired_before_call = sum(
+                    capture['clock']['queue_ns'] >= DEADLINE_NS and not capture['clock']['calls']
+                    for _, capture, _ in verdicts)
+                verified = sum(item.positive and verdict.correct and not capture['expired']
+                               for item, capture, verdict in verdicts)
+                false_actions = sum(verdict.false_actions for _, _, verdict in verdicts)
+                false_cases = sum(verdict.false_actions > 0 for _, _, verdict in verdicts)
+                refusals = sum(not item.positive and verdict.correct
+                               and not capture['expired']
+                               for item, capture, verdict in verdicts)
+                tools = sum(len(capture['actions']) for _, capture, _ in verdicts)
+                calls = sum(capture['clock']['calls'] for _, capture, _ in verdicts)
+                occupied = sum(capture['clock']['end_ns'] - capture['clock']['start_ns']
+                               for _, capture, _ in verdicts)
+                aggregate = report[lane]
+                self.assertEqual((expired, expired_before_call, verified,
+                                  false_actions, false_cases, refusals, calls, tools, occupied),
+                                 (aggregate['expired'], aggregate['expired_before_call'],
+                                  aggregate['verified_positive'],
+                                  aggregate['false_actions'], aggregate['false_action_cases'],
+                                  aggregate['correct_refusals'], aggregate['calls'],
+                                  aggregate['tool_calls'], aggregate['occupied_ns']))
+
 
 if __name__ == '__main__':
     unittest.main()
