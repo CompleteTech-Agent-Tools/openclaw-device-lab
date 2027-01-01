@@ -8,7 +8,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'device-lab' / 'scripts'))
 import routing
-from search import search, verify_report
+import profiles
+from search import search, validate_plan, verify_report
 
 
 R = 768 * 1024 * 1024
@@ -352,6 +353,154 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(report['plan']['base'], base)
         self.assertEqual(report['plan']['space'], space)
         self.assert_replayable_roundtrip(report)
+
+
+def synthetic_linear():
+    weights = [[int(row == label) for row in range(4)] + [0] * 1020
+               for label in range(4)]
+    cases = {split: [{'tokens': [label, 8 + offset], 'label': label}
+                     for label in range(4)]
+             for offset, split in enumerate(('baseline', 'dev', 'confirm-1'))}
+    return {'schema': profiles.LINEAR, 'weights': weights, 'cases': cases}
+
+
+def synthetic_onnx():
+    return {
+        'schema': 'device-lab/onnx-classifier/1', 'pad_id': 0,
+        'models': {'full': {'path': '/synthetic/reference.onnx', 'sha256': '0' * 64,
+                            'family': 'example', 'precision': 'fp32'}},
+        'baseline': {'engine': 'onnxruntime', 'model': 'full', 'context': 8,
+                     'padding': 'context', 'memory': 'default'},
+        'space': {'engine': ['onnxruntime', 'onnxruntime-cuda'], 'model': ['full'],
+                  'context': [8, 16], 'padding': ['context'], 'memory': ['default']},
+        'cases': {split: [{'input_ids': [1, token], 'expected': token}
+                          for token in (2 + offset,)]
+                  for offset, split in enumerate(('baseline', 'dev', 'confirm-1'))},
+    }
+
+
+def synthetic_gguf():
+    return {
+        'schema': 'device-lab/gguf/1',
+        'model': {'family': 'example', 'revision': 'v1', 'tokenizer': 'test',
+                  'variants': [{'id': 'control', 'path': '/synthetic/control.gguf',
+                                'sha256': '0' * 64, 'file_type': 1}]},
+        'base': {'variant': 'control', 'n_ctx': 32, 'n_batch': 8,
+                 'n_threads': 1, 'use_mmap': True},
+        'space': {'n_ctx': [32, 64], 'use_mmap': [True, False]},
+        'cases': {split: [{'prompt': 'synthetic ' + split, 'expected_token': 2}]
+                  for split in ('baseline', 'dev', 'confirm-1')},
+    }
+
+
+class BuiltPlanRoutingTests(unittest.TestCase):
+    """Route actual offline profile plans without importing native runtimes."""
+
+    def assert_valid_filtered(self, base, space):
+        validate_plan(base, space, 1, 30, 1, 5, 1024)
+
+    def test_generated_and_private_linear_plan_flags_route_independently(self):
+        generated = profiles.plan(None, cuda=True, rocm=True)
+        private = synthetic_linear()
+        plans = {
+            'generated': generated,
+            'private_cuda': profiles.plan(private, cuda=True, rocm=False),
+            'private_rocm': profiles.plan(private, cuda=False, rocm=True),
+            'private_cpu': profiles.plan(private, cuda=False, rocm=False),
+        }
+        self.assertEqual(plans['private_cuda'][1]['engine'], ['dense', 'sparse', 'cuda-64', 'cuda-128'])
+        self.assertEqual(plans['private_rocm'][1]['engine'], ['dense', 'sparse', 'rocm-64', 'rocm-128'])
+        self.assertEqual(plans['private_cpu'][1]['engine'], ['dense', 'sparse'])
+        for name, (base, space) in plans.items():
+            with self.subTest(plan=name):
+                cpu_base, cpu_space, cpu = routing.choose(base, space, 'cpu')
+                self.assertEqual(cpu['probe_backends'], [])
+                self.assertEqual(cpu_base['engine'], base['engine'])
+                self.assertEqual(cpu_space['engine'], [
+                    engine for engine in space['engine'] if routing.backend(engine) == 'cpu'])
+                self.assert_valid_filtered(cpu_base, cpu_space)
+
+                routed_base, routed_space, decision = routing.choose(base, space, 'auto')
+                expected = [b for b in ('cuda', 'rocm')
+                            if any(routing.backend(engine) == b for engine in space['engine'])]
+                self.assertEqual(decision['probe_backends'], expected)
+                self.assertEqual(routed_base['engine'], base['engine'])
+                self.assertEqual(routed_space['engine'][0], base['engine'])
+                self.assert_valid_filtered(routed_base, routed_space)
+                probe_map = {backend: probe(backend) for backend in expected}
+                admitted_base, admitted_space, admitted = routing.choose(
+                    base, space, 'auto', probe_map)
+                self.assertEqual(admitted['probe_backends'], expected)
+                self.assertEqual(admitted['reasons'], {b: 'eligible' for b in expected})
+                self.assert_valid_filtered(admitted_base, admitted_space)
+                for backend in expected:
+                    with self.subTest(plan=name, strict=backend):
+                        strict_base, strict_space, strict = routing.choose(
+                            base, space, backend,
+                            {backend: probe(backend)})
+                        self.assertEqual(strict['probe_backends'], [backend])
+                        self.assertEqual(strict['permitted_backends'], [backend])
+                        self.assertEqual(strict_space['engine'], [
+                            engine for engine in space['engine']
+                            if routing.backend(engine) == backend])
+                        self.assert_valid_filtered(strict_base, strict_space)
+
+    def test_onnx_cuda_only_offer_has_no_rocm_probe_and_unavailable_pin_stops(self):
+        base, space = profiles.plan(synthetic_onnx(), cuda=False, rocm=False)
+        self.assertEqual(base['engine'], 'onnxruntime')
+        automatic_base, automatic_space, decision = routing.choose(base, space, 'auto')
+        self.assertEqual(decision['probe_backends'], ['cuda'])
+        self.assertEqual(decision['selected_baseline_backend'], 'cpu')
+        rejected_base, rejected_space, rejected = routing.choose(
+            base, space, 'auto', {'cuda': {'error': 'device_busy'}})
+        self.assertEqual(rejected['reasons'], {'cuda': 'device_busy'})
+        self.assertEqual(rejected['permitted_backends'], ['cpu'])
+        self.assertEqual(rejected_space['engine'], ['onnxruntime'])
+        self.assertEqual(rejected_base, base)
+        self.assert_valid_filtered(automatic_base, automatic_space)
+        self.assert_valid_filtered(rejected_base, rejected_space)
+        with self.assertRaisesRegex(routing.RoutingError, '^device_busy$'):
+            routing.choose(base, space, 'cuda', {'cuda': {'error': 'device_busy'}})
+        pinned, pinned_space, pinned_selection = routing.choose(
+            base, space, 'cuda', {'cuda': probe('cuda')})
+        self.assertEqual(pinned['engine'], 'onnxruntime-cuda')
+        self.assertEqual(pinned_space['engine'], ['onnxruntime-cuda'])
+        self.assertEqual(pinned_selection['probe_backends'], ['cuda'])
+        self.assert_valid_filtered(pinned, pinned_space)
+
+    def test_cpu_only_gguf_plan_survives_cpu_and_automatic_modes(self):
+        base, space = profiles.plan(synthetic_gguf(), cuda=False, rocm=False)
+        for mode, probes in (('cpu', None), ('auto', {}), ('auto-cuda', {}), ('auto', None)):
+            with self.subTest(mode=mode, probes=probes):
+                selected, filtered, decision = routing.choose(base, space, mode, probes)
+                self.assertEqual(selected, base)
+                self.assertEqual(filtered, space)
+                self.assertEqual(decision['probe_backends'], [])
+                self.assertEqual(decision['selected_baseline_backend'], 'cpu')
+                self.assert_valid_filtered(selected, filtered)
+        with self.assertRaisesRegex(routing.RoutingError, '^backend_unsupported$'):
+            routing.choose(base, space, 'cuda')
+
+    def test_every_non_engine_axis_is_preserved_and_selections_are_independent(self):
+        manifest = synthetic_onnx()
+        base, space = profiles.plan(manifest, cuda=False, rocm=False)
+        original = copy.deepcopy((manifest, base, space))
+        first = routing.choose(base, space, 'auto-cuda', {'cuda': probe('cuda')})
+        second = routing.choose(base, space, 'auto-cuda', {'cuda': probe('cuda')})
+        self.assertEqual(first[0]['model'], base['model'])
+        self.assertEqual(first[0]['context'], base['context'])
+        for axis in ('model', 'context', 'padding', 'memory'):
+            self.assertEqual(first[1][axis], space[axis])
+        first[0]['model'] = 'mutated'
+        first[1]['context'].append(32)
+        first[1]['engine'].append('openvino')
+        first[2]['reasons']['cuda'] = 'mutated'
+        self.assertEqual(second[0], base)
+        self.assertEqual(second[2]['reasons'], {'cuda': 'eligible'})
+        self.assertEqual(second[1], routing.choose(base, space, 'auto-cuda',
+                                                     {'cuda': probe('cuda')})[1])
+        self.assertEqual((manifest, base, space), original)
+        self.assert_valid_filtered(second[0], second[1])
 
 
 if __name__ == '__main__':
