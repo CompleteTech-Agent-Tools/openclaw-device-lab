@@ -418,7 +418,7 @@ class FakeCuPy:
             return self.data
 
     def __init__(self, *, low_after_sync=False, fail_at=None, hip=False, arch=b'gfx90a:sramecc+:xnack-',
-                 ordinal=0, memory_values=None):
+                 ordinal=0, memory_values=None, shortened_threads=0):
         self.events = []
         self.launch = None
         self.low_after_sync = low_after_sync
@@ -426,6 +426,8 @@ class FakeCuPy:
         self.synced = False
         self.ordinal = ordinal
         self.memory_values = list(memory_values) if memory_values is not None else None
+        self.shortened_threads = shortened_threads
+        self.covered = []
         self.int32 = self.Int32
         runtime = SimpleNamespace(is_hip=hip, getDeviceCount=lambda: 1, getDevice=lambda: self.ordinal,
                                   getDeviceProperties=lambda device: {'major': 8, 'minor': 0,
@@ -482,8 +484,14 @@ class FakeCuPy:
             weights, inputs, out, rows, classes, features = args
             if not all(type(x) is self.Int32 for x in (rows, classes, features)):
                 raise AssertionError('kernel scalar ABI mismatch')
-            out.data = [[sum(a*b for a, b in zip(row, weight)) for weight in weights.data]
-                        for row in inputs.data]
+            cells = rows * classes
+            launched = max(0, grid[0] * block[0] - self.shortened_threads)
+            for index in range(min(cells, launched)):
+                row_index, class_index = divmod(index, classes)
+                out.data[row_index][class_index] = sum(
+                    inputs.data[row_index][feature] * weights.data[class_index][feature]
+                    for feature in range(features))
+                self.covered.append(index)
         return launch
 
     def synchronize(self):
@@ -492,6 +500,51 @@ class FakeCuPy:
 
 
 class CuPyAdapterTests(unittest.TestCase):
+    def test_flattened_grid_coverage_at_block_boundaries(self):
+        for name, hip in [('cuda', False), ('rocm', True)]:
+            for block in (64, 128):
+                for cells in (block - 1, block, block + 1,
+                              2 * block - 1, 2 * block, 2 * block + 1):
+                    # Rectangular, signed, non-repeating values make a
+                    # row/class transpose produce a visibly different score.
+                    rows = 3 if cells % 3 == 0 else 1
+                    classes, features = cells // rows, 2
+                    weights = [[-7 + cls * 3, 11 - cls * 2] for cls in range(classes)]
+                    inputs = [[5 - row * 4, -3 + row * 7] for row in range(rows)]
+                    expected = [[sum(a * b for a, b in zip(input_row, weight))
+                                 for weight in weights] for input_row in inputs]
+                    fake = FakeCuPy(hip=hip)
+                    variant = name + '-' + str(block)
+                    with self.subTest(backend=name, block=block, cells=cells), \
+                            patch.dict(sys.modules, {'cupy': fake}):
+                        result, details = kernels.score(weights, inputs, variant)
+                    actual_cells = cells
+                    self.assertEqual(result, expected)
+                    self.assertEqual(fake.launch[0], ((actual_cells + block - 1) // block,))
+                    self.assertEqual(fake.launch[1], (block,))
+                    args = fake.launch[2]
+                    self.assertEqual(tuple(args[3:]), (fake.Int32(rows), fake.Int32(classes),
+                                                        fake.Int32(features)))
+                    self.assertEqual(fake.covered, list(range(actual_cells)))
+                    self.assertEqual(details['parity_verified'], True)
+                    self.assertLess(fake.events.index('sync'), fake.events.index('get'))
+                    self.assertEqual(details['synchronized'], True)
+
+    def test_shortened_grid_is_rejected_and_pool_is_freed(self):
+        for name, hip in [('cuda', False), ('rocm', True)]:
+            fake = FakeCuPy(hip=hip, shortened_threads=1)
+            with self.subTest(backend=name), patch.dict(sys.modules, {'cupy': fake}), \
+                    self.assertRaisesRegex(kernels.KernelError, '^parity_failed$'):
+                # Exactly one block means the shortened fake leaves one cell unwritten.
+                weights = [[cls - 9, 2 * cls + 1] for cls in range(16)]
+                inputs = [[row * 3 - 4, 5 - row * 2] for row in range(4)]
+                kernels.score(weights, inputs, name + '-64')
+            self.assertEqual(fake.covered, list(range(63)))
+            self.assertIn('sync', fake.events)
+            self.assertIn('get', fake.events)
+            self.assertIn('free_pool', fake.events)
+            self.assertLess(fake.events.index('get'), fake.events.index('free_pool'))
+
     def test_default_adapter_rejects_malformed_runtime_memory_shapes(self):
         malformed = [
             {2 * kernels.RESERVE_BYTES: 3 * kernels.RESERVE_BYTES,
