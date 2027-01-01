@@ -415,6 +415,73 @@ or substituting inputs. Hardware-derived unknowns remain unknown for either
 output, including effective memory availability, GPU placement, and backend
 readiness; this record comparison supplies none of those observations.
 
+### Worked native instruction requirements
+
+A native compiler can select instructions from the build machine even when
+the operator names no CPU extension. Suppose the builder supports `avx512f`
+and the compiler enables it by default. If the selected binary uses it
+unconditionally, the process can hit an illegal instruction when it moves to
+an allowed CPU without that feature.
+
+Obtain the **minimum required features** from an independent build record
+tied to the selected output digest, pinned toolchain and effective options.
+Include implicit compiler defaults and linked code. Exclude an optional
+optimized path only with evidence that runtime dispatch guards it and a
+fallback works without it. Keep switches as `<build-options>` and upstream
+support as `<upstream-support-unknown>`. Neither the builder's flags nor a
+matching digest establishes the minimum.
+
+Use the two inventories in the [offline dry run](#offline-synthetic-hardware-dry-run).
+For each architecture, hold the output SHA-256 and execution inventory fixed.
+The digest covers the ASCII fixture `synthetic-native-` followed by the
+architecture name, without a newline. Each row under `records` represents
+an alternative independent account of that same output's minimum. If actual
+records conflict, hold until the operator reconciles them.
+
+Compare the minimum with `cpu.features`, the intersection across **all CPUs
+allowed to the intended process**. Use processor IDs regardless of record
+order. Ignore CPUs outside that affinity. For complete evidence in the
+probe's vocabulary, compute `missing = minimum − intersection`.
+
+```json
+{
+  "x86_64": {
+    "output_sha256": "9181b06484a9ab43cd93384783ba1c1b7caea6d4c5c3fe903509a55607955032",
+    "intersection": ["avx2", "sse4_2"],
+    "records": {
+      "baseline": {"minimum": ["avx2"], "missing": [], "decision": "cpu-check-only"},
+      "implicit_default": {"minimum": ["avx2", "avx512f"], "missing": ["avx512f"], "decision": "incompatible"},
+      "unknown": {"minimum": null, "missing": null, "decision": "hold"}
+    }
+  },
+  "aarch64": {
+    "output_sha256": "ca65ba452017af769b3866cf1f395cef9675e2d3f6200297d72ce2c076d9e913",
+    "intersection": ["asimd", "neon"],
+    "records": {
+      "baseline": {"minimum": ["asimd"], "missing": [], "decision": "cpu-check-only"},
+      "unobserved": {"minimum": ["asimd", "sve"], "missing": null, "decision": "hold"},
+      "unknown": {"minimum": null, "missing": null, "decision": "hold"}
+    }
+  }
+}
+```
+
+- **Incompatible.** In the x86 example, add `avx512f` to the records for
+  CPUs 0, 1 and 3. CPU 2 still reports only `sse4_2 avx2`. The scheduler may
+  choose any of the four CPUs, so the intersection stays unchanged. The
+  implicit default requires `avx512f` and fails this check. Seeing it
+  only on excluded CPU 7 would also fail. Reject this output for that CPU set.
+- **Hold for evidence.** A null minimum means the required instructions are
+  unknown. A missing record for CPU 2 makes the intersection unknown too.
+  On Arm the probe does not report `sve`, so its absence from the list
+  cannot establish incompatibility. In each case leave the difference
+  unknown and obtain independent evidence before proceeding.
+- **CPU check only.** Both baseline minima are subsets of the corresponding
+  intersection. Recheck if the output or allowed CPUs change. Upstream
+  support, memory and context fit, accelerator placement, and service
+  identity still need separate review. No result authorizes a service start
+  or prompt.
+
 ### Synthetic artifact byte comparison
 
 This example checks comparison mechanics only. It is not a Strata binary or
