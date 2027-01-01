@@ -342,14 +342,33 @@ def _output_failure():
         pass
 
 
+def _read_packet(stream):
+    """Read one bounded byte stream through EOF, tolerating short reads."""
+    require(stream is not None and callable(getattr(stream, 'read', None)),
+            'invalid_input_stream')
+    chunks = []
+    total = 0
+    while True:
+        # The extra byte distinguishes an exact-limit document from overflow.
+        # Each request is bounded, and once that byte arrives we stop reading.
+        size = min(64 * 1024, LIMIT + 1 - total)
+        chunk = stream.read(size)
+        require(type(chunk) is bytes and len(chunk) <= size, 'invalid_input_stream')
+        if not chunk:
+            return b''.join(chunks)
+        total += len(chunk)
+        if total > LIMIT:
+            raise Invalid('packet_too_large')
+        chunks.append(chunk)
+
+
 def main():
     """One bounded JSON document on stdin, one JSON verdict/error on stdout."""
     try:
         require(not sys.argv[1:], 'usage_read_json_from_stdin')
-        raw = sys.stdin.buffer.read(LIMIT + 1)
-        require(len(raw) <= LIMIT, 'packet_too_large')
+        raw = _read_packet(sys.stdin.buffer)
         result = verify(json.loads(raw.decode('utf-8'), object_pairs_hook=_pairs))
-    except (ValueError, RecursionError, OSError) as exc:
+    except (ValueError, RecursionError, OSError, AttributeError, TypeError) as exc:
         code = str(exc) if type(exc) is Invalid else 'invalid_json_or_input'
         payload = canonical({'schema': VERDICT, 'error': code}) + b'\n'
         if _deliver(payload):

@@ -1259,6 +1259,102 @@ class PairTests(unittest.TestCase):
 
 
 class CliTests(Synthetic):
+    def test_stdin_reads_fragments_to_eof_and_rejects_bad_stream_progress(self):
+        class FragmentStream:
+            def __init__(self, fragments):
+                self.fragments = list(fragments)
+                self.requests = []
+
+            def read(self, size):
+                self.requests.append(size)
+                item = self.fragments.pop(0)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+        def invoke(stream):
+            sink = type('Sink', (), {'data': bytearray(), 'flush': lambda self: None})()
+
+            def write(self, data):
+                self.data.extend(data)
+                return len(data)
+
+            sink.write = write.__get__(sink)
+            fake_stdin = type('Input', (), {'buffer': stream})()
+            fake_stdout = type('Output', (), {'buffer': sink})()
+            with patch('measurement.inference.sys.stdin', fake_stdin), \
+                 patch('measurement.inference.sys.stdout', fake_stdout), \
+                 patch('measurement.inference.sys.argv', ['inference']), \
+                 patch('measurement.inference.verify', wraps=verify) as verifier:
+                code = main()
+            return code, bytes(sink.data), verifier.call_count
+
+        packet = fixture()
+        raw = canonical(packet)
+        split = len(raw) // 3
+        stream = FragmentStream([raw[:split], raw[split:split + 1], raw[split + 1:], b''])
+        code, output, calls = invoke(stream)
+        self.assertEqual((code, output, calls), (0, canonical(verify(packet)) + b'\n', 1))
+        self.assertEqual(len(stream.requests), 4)
+        self.assertTrue(all(type(size) is int and size > 0 for size in stream.requests))
+        self.assertTrue(all(size <= LIMIT + 1 for size in stream.requests))
+        expected_sizes = []
+        consumed = 0
+        for fragment in (raw[:split], raw[split:split + 1], raw[split + 1:]):
+            expected_sizes.append(min(65536, LIMIT + 1 - consumed))
+            consumed += len(fragment)
+        expected_sizes.append(min(65536, LIMIT + 1 - consumed))  # definite EOF read
+        self.assertEqual(stream.requests, expected_sizes)
+
+        # Delayed trailing whitespace and a second value both arrive only after
+        # the first complete JSON value; neither may be mistaken for EOF.
+        stream = FragmentStream([raw, b' \n\t', b''])
+        code, output, calls = invoke(stream)
+        self.assertEqual((code, output, calls), (0, canonical(verify(packet)) + b'\n', 1))
+        self.assertEqual(len(stream.requests), 3)  # trailing whitespace, then EOF
+
+        stream = FragmentStream([raw, b' {}', b''])
+        code, output, calls = invoke(stream)
+        self.assertEqual((code, output, calls), (
+            2, canonical({'schema': VERDICT, 'error': 'invalid_json_or_input'}) + b'\n', 0))
+        self.assertEqual(len(stream.requests), 3)
+
+        # A multibyte sequence split between reads is assembled before UTF-8
+        # decoding, then rejected by the closed wire schema without leaking it.
+        marker = 'é'.encode()
+        stream = FragmentStream([b'{"x":"' + marker[:1], marker[1:] + b'"}', b''])
+        code, output, calls = invoke(stream)
+        self.assertEqual((code, output, calls), (
+            2, canonical({'schema': VERDICT, 'error': 'invalid_fields'}) + b'\n', 1))
+
+        # A stream error after an otherwise complete prefix must prevent verify.
+        stream = FragmentStream([raw, OSError('private stream diagnostic')])
+        code, output, calls = invoke(stream)
+        self.assertEqual((code, output, calls), (
+            2, canonical({'schema': VERDICT, 'error': 'invalid_json_or_input'}) + b'\n', 0))
+        self.assertNotIn(b'private stream diagnostic', output)
+
+        # Unsupported read results and a stream that violates its requested
+        # bound use the same sanitized input error path.
+        for label, fragments in (
+                ('missing progress', [None]),
+                ('invalid return type', ['not bytes']),
+                ('read exceeded request', [b'x' * (LIMIT + 2)])):
+            with self.subTest(stream_failure=label):
+                stream = FragmentStream(fragments)
+                code, output, calls = invoke(stream)
+                self.assertEqual((code, output, calls), (
+                    2, canonical({'schema': VERDICT, 'error': 'invalid_input_stream'}) + b'\n', 0))
+                self.assertEqual(len(stream.requests), 1)
+
+        # Overflow is detected with the single permitted lookahead byte; no
+        # extra read follows the fragment that crosses the raw limit.
+        stream = FragmentStream([b'x' * 65536] * 8 + [b'x', b'ignored'])
+        code, output, calls = invoke(stream)
+        self.assertEqual((code, output, calls), (
+            2, canonical({'schema': VERDICT, 'error': 'packet_too_large'}) + b'\n', 0))
+        self.assertEqual(stream.requests, [65536] * 8 + [1])
+
     def test_output_delivery_handles_short_writes_and_flushes_each_document(self):
         class ShortSink:
             def __init__(self, width):
@@ -1282,8 +1378,9 @@ class CliTests(Synthetic):
             with self.subTest(width=width):
                 for raw, document, status in zip(raw_inputs, documents, (0, 0, 2)):
                     sink = ShortSink(width)
+                    parts = iter((raw, b''))
                     fake_stdin = type('Input', (), {'buffer': type('Buffer', (), {
-                        'read': lambda self, size, data=raw: data})()})()
+                        'read': lambda self, size: next(parts)})()})()
                     fake_stdout = type('Output', (), {'buffer': sink})()
                     with patch('measurement.inference.sys.stdin', fake_stdin), \
                          patch('measurement.inference.sys.stdout', fake_stdout), \
@@ -1324,8 +1421,9 @@ class CliTests(Synthetic):
             with self.subTest(behavior=behavior):
                 raw = canonical(packet) if type(packet) is dict else packet
                 sink = BadSink(behavior)
+                parts = iter((raw, b''))
                 fake_stdin = type('Input', (), {'buffer': type('Buffer', (), {
-                    'read': lambda self, size, data=raw: data})()})()
+                    'read': lambda self, size: next(parts)})()})()
                 fake_stdout = type('Output', (), {'buffer': sink})()
                 with patch('measurement.inference.sys.stdin', fake_stdin), \
                      patch('measurement.inference.sys.stdout', fake_stdout), \
