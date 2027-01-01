@@ -45,8 +45,8 @@ def _single_ort_output(result):
 def _single_openvino_output(result, port):
     """Accept one mapping-style OpenVINO result for the declared output port."""
     try:
-        keys = list(result.keys())
-        _need(len(keys) == 1 and any(key == port for key in keys), 'invalid_output')
+        keys = tuple(islice(iter(result.keys()), 2))
+        _need(len(keys) == 1 and keys[0] == port, 'invalid_output')
         return result[port]
     except EngineError:
         raise
