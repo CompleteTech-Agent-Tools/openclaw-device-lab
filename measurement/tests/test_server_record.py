@@ -7,7 +7,7 @@ import re
 import unittest
 
 from measurement.schema import Invalid
-from measurement.tests.server_record import compare
+from measurement.tests.server_record import check_swap_residency, compare
 
 
 class EqualString(str):
@@ -54,6 +54,20 @@ def limits():
         'max_steady_storage_write_bytes': 10_000_000,
         'allow_throttling': False,
         'required_placement': 'accelerator',
+    }
+
+
+def swap_residency(cold_bytes=0, steady_bytes=0):
+    return {
+        'cold_start': {'peak_swap_bytes': cold_bytes},
+        'steady_state': {'peak_swap_bytes': steady_bytes},
+    }
+
+
+def swap_limits(max_cold=0, max_steady=0):
+    return {
+        'max_cold_peak_swap_bytes': max_cold,
+        'max_steady_peak_swap_bytes': max_steady,
     }
 
 
@@ -553,6 +567,243 @@ class ServerRecordTests(unittest.TestCase):
         self.assertEqual(sample, original_sample)
         self.assertEqual(cap, original_cap)
         self.assertEqual(compare(sample, cap), expected)
+
+
+class SwapResidencyTests(unittest.TestCase):
+    def test_callers_without_swap_policy_remain_unchanged(self):
+        result = compare(record(), limits())
+        self.assertEqual(set(result), {'status', 'fixture_id', 'placement',
+                                       'cold_start', 'steady_state', 'hold_reasons'})
+        self.assertEqual(result['status'], 'ready')
+
+        sample = record()
+        sample['swap_residency'] = swap_residency()
+        with self.assertRaises(Invalid) as raised:
+            compare(sample, limits())
+        self.assertEqual(str(raised.exception), 'invalid_fields')
+
+        cap = limits()
+        cap['max_cold_peak_swap_bytes'] = 0
+        with self.assertRaises(Invalid) as raised:
+            compare(record(), cap)
+        self.assertEqual(str(raised.exception), 'invalid_fields')
+
+    def test_swap_zero_tolerance_exact_fit_and_one_byte_over(self):
+        cases = (
+            ('zero_tolerance_pass', 0, 0, 0, 0, 'ready', []),
+            ('zero_tolerance_cold_over', 1, 0, 0, 0, 'hold',
+             ['insufficient_cold_start_peak_swap_bytes']),
+            ('zero_tolerance_steady_over', 0, 1, 0, 0, 'hold',
+             ['insufficient_steady_state_peak_swap_bytes']),
+            ('exact_fit_separate_ceilings', 4096, 8192, 4096, 8192, 'ready', []),
+            ('cold_one_byte_over', 4097, 8192, 4096, 8192, 'hold',
+             ['insufficient_cold_start_peak_swap_bytes']),
+            ('steady_one_byte_over', 4096, 8193, 4096, 8192, 'hold',
+             ['insufficient_steady_state_peak_swap_bytes']),
+            ('both_one_byte_over', 4097, 8193, 4096, 8192, 'hold',
+             ['insufficient_cold_start_peak_swap_bytes',
+              'insufficient_steady_state_peak_swap_bytes']),
+        )
+        for name, cold, steady, max_cold, max_steady, status, reasons in cases:
+            with self.subTest(case=name):
+                swap = swap_residency(cold, steady)
+                caps = swap_limits(max_cold, max_steady)
+                standalone = check_swap_residency(swap, caps)
+                self.assertEqual(standalone['status'], status)
+                self.assertEqual(standalone['hold_reasons'], reasons)
+                self.assertEqual(standalone['cold_start']['peak_swap_bytes'], cold)
+                self.assertEqual(standalone['steady_state']['peak_swap_bytes'], steady)
+
+                combined = compare(record(), limits(), swap_residency=swap, swap_limits=caps)
+                self.assertEqual(combined['status'], status)
+                self.assertEqual(combined['hold_reasons'], reasons)
+                self.assertEqual(combined['swap_residency'], standalone)
+
+    def test_swap_missing_evidence_preserves_unknowns(self):
+        caps = swap_limits(0, 0)
+        missing = check_swap_residency(None, caps)
+        self.assertEqual(missing, {
+            'status': 'hold',
+            'cold_start': None,
+            'steady_state': None,
+            'hold_reasons': ['swap_residency_missing'],
+        })
+
+        cold_missing = compare(record(), limits(),
+                               swap_residency=swap_residency(None, 0),
+                               swap_limits=caps)
+        self.assertEqual(cold_missing['status'], 'hold')
+        self.assertEqual(cold_missing['hold_reasons'], ['missing_cold_start_peak_swap_bytes'])
+        self.assertIsNone(cold_missing['swap_residency']['cold_start']['peak_swap_bytes'])
+        self.assertEqual(cold_missing['swap_residency']['steady_state']['peak_swap_bytes'], 0)
+
+        steady_missing = compare(record(), limits(),
+                                 swap_residency=swap_residency(0, None),
+                                 swap_limits=caps)
+        self.assertEqual(steady_missing['status'], 'hold')
+        self.assertEqual(steady_missing['hold_reasons'], ['missing_steady_state_peak_swap_bytes'])
+        self.assertEqual(steady_missing['swap_residency']['cold_start']['peak_swap_bytes'], 0)
+        self.assertIsNone(steady_missing['swap_residency']['steady_state']['peak_swap_bytes'])
+
+        both_missing = compare(record(), limits(),
+                               swap_residency=swap_residency(None, None),
+                               swap_limits=caps)
+        self.assertEqual(both_missing['status'], 'hold')
+        self.assertEqual(both_missing['hold_reasons'], [
+            'missing_cold_start_peak_swap_bytes',
+            'missing_steady_state_peak_swap_bytes',
+        ])
+        self.assertIsNone(both_missing['swap_residency']['cold_start']['peak_swap_bytes'])
+        self.assertIsNone(both_missing['swap_residency']['steady_state']['peak_swap_bytes'])
+
+        with self.assertRaises(Invalid) as raised:
+            compare(record(), limits(), swap_residency=swap_residency(0, 0))
+        self.assertEqual(str(raised.exception), 'missing_swap_limits')
+
+    def test_identical_zero_io_records_differ_only_by_swap_occupancy(self):
+        base = record()
+        base['cold_start']['storage_read_bytes'] = 0
+        base['cold_start']['storage_write_bytes'] = 0
+        base['steady_state']['storage_read_bytes'] = 0
+        base['steady_state']['storage_write_bytes'] = 0
+        twin = deepcopy(base)
+        self.assertEqual(base, twin)
+
+        caps = swap_limits(0, 0)
+        clean = compare(base, limits(), swap_residency=swap_residency(0, 0), swap_limits=caps)
+        swapped = compare(twin, limits(), swap_residency=swap_residency(0, 4096), swap_limits=caps)
+
+        self.assertEqual(clean['status'], 'ready')
+        self.assertEqual(clean['hold_reasons'], [])
+        self.assertEqual(swapped['status'], 'hold')
+        self.assertEqual(swapped['hold_reasons'], ['insufficient_steady_state_peak_swap_bytes'])
+        self.assertEqual(clean['cold_start'], swapped['cold_start'])
+        self.assertEqual(clean['steady_state'], swapped['steady_state'])
+        self.assertEqual(swapped['steady_state']['storage_read_bytes'], 0)
+        self.assertEqual(swapped['steady_state']['storage_write_bytes'], 0)
+        self.assertEqual(swapped['swap_residency']['steady_state']['peak_swap_bytes'], 4096)
+
+    def test_passing_swap_never_clears_existing_hold(self):
+        held = record()
+        held['cold_start']['storage_write_bytes'] = None
+        held['placement']['observed'] = 'cpu'
+        caps = swap_limits(0, 0)
+        combined = compare(held, limits(), swap_residency=swap_residency(0, 0), swap_limits=caps)
+        self.assertEqual(combined['status'], 'hold')
+        self.assertEqual(combined['hold_reasons'], [
+            'missing_cold_start_storage_write_bytes',
+            'contradictory_placement',
+            'required_placement_mismatch',
+        ])
+        self.assertEqual(combined['swap_residency']['status'], 'ready')
+        self.assertEqual(combined['swap_residency']['hold_reasons'], [])
+
+        missing_record_pass_swap = compare(None, limits(),
+                                           swap_residency=swap_residency(0, 0),
+                                           swap_limits=caps)
+        self.assertEqual(missing_record_pass_swap['status'], 'hold')
+        self.assertEqual(missing_record_pass_swap['hold_reasons'], ['server_record_missing'])
+        self.assertEqual(missing_record_pass_swap['swap_residency']['status'], 'ready')
+
+        missing_both = compare(None, limits(), swap_residency=None, swap_limits=caps)
+        self.assertEqual(missing_both['status'], 'hold')
+        self.assertEqual(missing_both['hold_reasons'], [
+            'server_record_missing',
+            'swap_residency_missing',
+        ])
+        self.assertEqual(missing_both['swap_residency']['status'], 'hold')
+
+    def test_simultaneous_ram_and_swap_breaches_preserve_observations(self):
+        sample, cap = record(), limits()
+        sample['cold_start']['server_ram_bytes'] = cap['max_cold_server_ram_bytes'] + 1
+        sample['steady_state']['server_ram_bytes'] = cap['max_steady_server_ram_bytes'] + 1
+        swap = swap_residency(1025, 2049)
+        swap_cap = swap_limits(1024, 2048)
+        before_sample, before_swap = deepcopy(sample), deepcopy(swap)
+
+        result = compare(sample, cap, swap_residency=swap, swap_limits=swap_cap)
+        self.assertEqual(result['status'], 'hold')
+        self.assertEqual(result['hold_reasons'], [
+            'insufficient_cold_start_server_ram_bytes',
+            'insufficient_steady_state_server_ram_bytes',
+            'insufficient_cold_start_peak_swap_bytes',
+            'insufficient_steady_state_peak_swap_bytes',
+        ])
+        self.assertEqual(result['cold_start']['server_ram_bytes'],
+                         before_sample['cold_start']['server_ram_bytes'])
+        self.assertEqual(result['steady_state']['server_ram_bytes'],
+                         before_sample['steady_state']['server_ram_bytes'])
+        self.assertEqual(result['swap_residency']['cold_start']['peak_swap_bytes'], 1025)
+        self.assertEqual(result['swap_residency']['steady_state']['peak_swap_bytes'], 2049)
+        self.assertEqual(sample, before_sample)
+        self.assertEqual(swap, before_swap)
+
+    def test_swap_malformed_counters_and_closed_fields_fail_closed(self):
+        maximum = 2**64 - 1
+        self.assertEqual(
+            check_swap_residency(swap_residency(maximum, maximum),
+                                 swap_limits(maximum, maximum))['status'],
+            'ready')
+
+        for bad_value in (True, False, -1, 1.5, '0', maximum + 1):
+            with self.subTest(kind='reading', value=bad_value), self.assertRaises(Invalid) as raised:
+                check_swap_residency(swap_residency(bad_value, 0), swap_limits())
+            self.assertEqual(str(raised.exception), 'invalid_counter')
+
+            with self.subTest(kind='limit', value=bad_value), self.assertRaises(Invalid) as raised:
+                check_swap_residency(swap_residency(0, 0), swap_limits(bad_value, 0))
+            self.assertEqual(str(raised.exception), 'invalid_counter')
+
+        with self.assertRaises(Invalid) as raised:
+            check_swap_residency(swap_residency(0, 0), swap_limits(None, 0))
+        self.assertEqual(str(raised.exception), 'invalid_counter')
+
+        extra_top = {**swap_residency(), 'private': 'sentinel-swap'}
+        extra_phase = {'cold_start': {'peak_swap_bytes': 0, 'private': 'sentinel-phase'},
+                       'steady_state': {'peak_swap_bytes': 0}}
+        extra_limit = {**swap_limits(), 'private': 'sentinel-limit'}
+        for swap, caps in ((extra_top, swap_limits()),
+                           (extra_phase, swap_limits()),
+                           (swap_residency(), extra_limit)):
+            with self.subTest(swap=swap, caps=caps), self.assertRaises(Invalid) as raised:
+                check_swap_residency(swap, caps)
+            self.assertEqual(str(raised.exception), 'invalid_fields')
+            self.assertNotIn('sentinel-', str(raised.exception))
+
+        eq_top = {EqualString('cold_start'): {'peak_swap_bytes': 0},
+                  'steady_state': {'peak_swap_bytes': 0}}
+        eq_phase = {'cold_start': {EqualString('peak_swap_bytes'): 0},
+                    'steady_state': {'peak_swap_bytes': 0}}
+        eq_limit = {EqualString('max_cold_peak_swap_bytes'): 0,
+                    'max_steady_peak_swap_bytes': 0}
+        for swap, caps in ((eq_top, swap_limits()),
+                           (eq_phase, swap_limits()),
+                           (swap_residency(), eq_limit),
+                           (list(swap_residency().items()), swap_limits()),
+                           (swap_residency(), list(swap_limits().items()))):
+            with self.subTest(swap=swap, caps=caps), self.assertRaises(Invalid) as raised:
+                check_swap_residency(swap, caps)
+            self.assertEqual(str(raised.exception), 'invalid_fields')
+
+        with self.assertRaises(Invalid) as raised:
+            check_swap_residency({'cold_start': {'peak_swap_bytes': 0}}, swap_limits())
+        self.assertEqual(str(raised.exception), 'invalid_fields')
+
+    def test_swap_summary_is_sanitized_roundtrippable_and_isolated(self):
+        swap = swap_residency(None, 0)
+        caps = swap_limits(0, 0)
+        summary = compare(record(), limits(), swap_residency=swap, swap_limits=caps)
+        restored = json.loads(json.dumps(summary))
+        self.assertEqual(restored, summary)
+        self.assertEqual(set(summary['swap_residency']), {
+            'status', 'cold_start', 'steady_state', 'hold_reasons'})
+        self.assertNotIn('worker_rss_bytes', str(summary))
+        expected = deepcopy(summary)
+        summary['swap_residency']['cold_start']['peak_swap_bytes'] = 999
+        summary['swap_residency']['hold_reasons'].append('sentinel')
+        self.assertEqual(swap, swap_residency(None, 0))
+        self.assertEqual(compare(record(), limits(), swap_residency=swap, swap_limits=caps),
+                         expected)
 
 
 if __name__ == '__main__':
