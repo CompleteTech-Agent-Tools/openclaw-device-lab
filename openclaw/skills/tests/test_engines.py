@@ -65,6 +65,128 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(m['baseline']['context'], 4)
         self.assertEqual(len(m['space']['engine']), 2)
 
+    def test_plan_and_measure_require_plain_string_keys_and_values(self):
+        class StringSubclass(str):
+            pass
+
+        def rebuild_key(mapping, target):
+            return {StringSubclass(k) if k == target else k: v for k, v in mapping.items()}
+
+        def rich_manifest():
+            m = manifest()
+            m['cases']['confirm-2'] = [
+                {'input_ids': [9, 10], 'expected': 0},
+                {'input_ids': [11, 12], 'expected': 1},
+            ]
+            return m
+
+        plan_cases = []
+        for key in ('schema', 'models', 'cases', 'space', 'baseline', 'pad_id'):
+            def mutate(m, k=key):
+                return rebuild_key(m, k)
+            plan_cases.append((f'manifest key {key}', mutate, 'invalid_manifest'))
+
+        plan_cases.append((
+            'schema value',
+            lambda m: {**m, 'schema': StringSubclass(m['schema'])},
+            'invalid_schema',
+        ))
+
+        for name in ('fp32', 'int8'):
+            plan_cases.append((
+                f'model name key {name}',
+                lambda m, n=name: {**m, 'models': rebuild_key(m['models'], n)},
+                'invalid_models',
+            ))
+            for key in ('path', 'sha256', 'family', 'precision'):
+                plan_cases.append((
+                    f'model {name} key {key}',
+                    lambda m, n=name, k=key: {
+                        **m,
+                        'models': {**m['models'], n: rebuild_key(m['models'][n], k)},
+                    },
+                    'invalid_models',
+                ))
+            plan_cases.append((
+                f'model {name} precision value',
+                lambda m, n=name: {
+                    **m,
+                    'models': {
+                        **m['models'],
+                        n: {**m['models'][n], 'precision': StringSubclass(n)},
+                    },
+                },
+                'invalid_models',
+            ))
+
+        for split in ('baseline', 'dev', 'confirm-1', 'confirm-2'):
+            plan_cases.append((
+                f'split key {split}',
+                lambda m, s=split: {**m, 'cases': rebuild_key(m['cases'], s)},
+                'invalid_split',
+            ))
+
+        for split, index in (('baseline', 0), ('dev', 0), ('confirm-1', 0), ('confirm-2', 1)):
+            for key in ('input_ids', 'expected'):
+                def mutate_row(m, s=split, i=index, k=key):
+                    rows = list(m['cases'][s])
+                    rows[i] = rebuild_key(rows[i], k)
+                    return {**m, 'cases': {**m['cases'], s: rows}}
+                plan_cases.append((f'row key {split}[{index}].{key}', mutate_row, 'invalid_cases'))
+
+        for key in ('engine', 'model', 'context', 'padding', 'memory'):
+            plan_cases.append((
+                f'space key {key}',
+                lambda m, k=key: {**m, 'space': rebuild_key(m['space'], k)},
+                'invalid_config',
+            ))
+            plan_cases.append((
+                f'baseline key {key}',
+                lambda m, k=key: {**m, 'baseline': rebuild_key(m['baseline'], k)},
+                'invalid_config',
+            ))
+
+        for label, mutate, expected_code in plan_cases:
+            bad = mutate(rich_manifest())
+            cfg = dict(rich_manifest()['baseline'])
+            with self.subTest(case=label, call='plan'), \
+                    patch.object(engines, '_artifact', side_effect=AssertionError), \
+                    patch.object(engines, '_open', side_effect=AssertionError), \
+                    self.assertRaisesRegex(engines.EngineError, f'^{expected_code}$') as caught:
+                engines.plan(bad)
+            self.assertEqual(caught.exception.args, (expected_code,))
+
+            with self.subTest(case=label, call='measure'), \
+                    patch.object(engines, '_artifact', side_effect=AssertionError), \
+                    patch.object(engines, '_open', side_effect=AssertionError), \
+                    self.assertRaisesRegex(engines.EngineError, f'^{expected_code}$') as caught:
+                engines.measure(bad, cfg, 'baseline', 1)
+            self.assertEqual(caught.exception.args, (expected_code,))
+
+        ordinary = rich_manifest()
+        for key in ('engine', 'model', 'context', 'padding', 'memory'):
+            bad_cfg = rebuild_key(ordinary['baseline'], key)
+            with self.subTest(case=f'config key {key}', call='measure'), \
+                    patch.object(engines, '_artifact', side_effect=AssertionError), \
+                    patch.object(engines, '_open', side_effect=AssertionError), \
+                    self.assertRaisesRegex(engines.EngineError, '^invalid_config$') as caught:
+                engines.measure(ordinary, bad_cfg, 'baseline', 1)
+            self.assertEqual(caught.exception.args, ('invalid_config',))
+
+        round_tripped = json.loads(json.dumps(ordinary))
+        with patch.object(engines, '_artifact', side_effect=AssertionError), \
+                patch.object(engines, '_open', side_effect=AssertionError):
+            base, space = engines.plan(round_tripped)
+        self.assertEqual(base, ordinary['baseline'])
+        self.assertEqual(space, ordinary['space'])
+
+        with patch.object(engines, '_artifact', return_value=b'model'), \
+                patch.object(engines, '_open', return_value=lambda *_: Logits([[0.0, 1.0]])):
+            baseline_result = engines.measure(round_tripped, base, 'baseline', 1)
+            confirm_result = engines.measure(round_tripped, base, 'confirm-2', 2)
+        self.assertEqual((baseline_result['correct'], baseline_result['total']), (1, 1))
+        self.assertEqual((confirm_result['correct'], confirm_result['total']), (1, 2))
+
     def test_structure_refuses_duplicate_cases_and_bad_shapes(self):
         for mutation, code in [
             (lambda m: m['cases']['dev'].append(m['cases']['baseline'][0]), 'duplicate_case'),
