@@ -400,6 +400,176 @@ class KernelTests(unittest.TestCase):
                     self.assertEqual(details['dispatches'], 1)
                     self.assertIs(details['parity_verified'], True)
 
+    def test_eligibility_reads_each_field_once_and_rejects_changing_or_lookalike_values(self):
+        class IntSubclass(int):
+            pass
+
+        class StrSubclass(str):
+            pass
+
+        class EqualTo:
+            def __init__(self, target):
+                self.target = target
+
+            def __eq__(self, other):
+                return other == self.target
+
+        class SequenceFake:
+            def __init__(self, *, verified, visible_devices, name):
+                self._values = {
+                    'verified': list(verified),
+                    'visible_devices': list(visible_devices),
+                    'name': list(name),
+                }
+                self.reads = {'verified': 0, 'visible_devices': 0, 'name': 0}
+                self.memory_queries = 0
+                self.calls = []
+                self.secret_note = 'private-adapter-sentinel'
+
+            def _read(self, field):
+                idx = self.reads[field]
+                self.reads[field] = idx + 1
+                values = self._values[field]
+                return values[idx] if idx < len(values) else values[-1]
+
+            @property
+            def verified(self):
+                return self._read('verified')
+
+            @property
+            def visible_devices(self):
+                return self._read('visible_devices')
+
+            @property
+            def name(self):
+                return self._read('name')
+
+            def memory_info(self):
+                self.memory_queries += 1
+                return 2 * kernels.RESERVE_BYTES, 2 * kernels.RESERVE_BYTES
+
+            def execute(self, weights, inputs, block_size, workspace):
+                self.calls.append((weights, inputs, block_size, workspace))
+                result = [[sum(a * b for a, b in zip(row, weight)) for weight in weights]
+                          for row in inputs]
+                return result, {'dispatches': 1, 'synchronized': True, 'block_size': block_size}
+
+        weights, inputs = [[2]], [[3]]
+        for name in ('cuda', 'rocm'):
+            variant = name + '-64'
+            # Valid first read dispatches exactly once even if a later read would change.
+            with self.subTest(backend=name, case='valid single reading'):
+                adapter = SequenceFake(
+                    verified=[True, False],
+                    visible_devices=[1, 2],
+                    name=[name, 'private-adapter-sentinel'],
+                )
+                result, details = kernels.score(weights, inputs, variant, backend=adapter)
+                self.assertEqual(result, [[6]])
+                self.assertEqual(adapter.reads, {'verified': 1, 'visible_devices': 1, 'name': 1})
+                self.assertEqual(adapter.memory_queries, 1)
+                self.assertEqual(len(adapter.calls), 1)
+                self.assertEqual(details['backend'], name)
+                self.assertEqual(details['dispatches'], 1)
+                self.assertNotIn('private-adapter-sentinel', json.dumps(details))
+
+            invalid_cases = [
+                ('visible 2 then True', [True], [2, True], [name]),
+                ('visible 0 then 1', [True], [0, 1], [name]),
+                ('visible bool True', [True], [True], [name]),
+                ('visible float 1.0', [True], [1.0], [name]),
+                ('visible int subclass', [True], [IntSubclass(1)], [name]),
+                ('visible equality lookalike', [True], [EqualTo(1)], [name]),
+                ('verified False then True', [False, True], [1], [name]),
+                ('verified int 1', [1], [1], [name]),
+                ('verified equality lookalike', [EqualTo(True)], [1], [name]),
+                ('name sentinel then valid', [True], [1], ['private-adapter-sentinel', name]),
+                ('name str subclass', [True], [1], [StrSubclass(name)]),
+                ('name equality lookalike', [True], [1], [EqualTo(name)]),
+            ]
+            for label, verified_vals, visible_vals, name_vals in invalid_cases:
+                with self.subTest(backend=name, case=label):
+                    adapter = SequenceFake(
+                        verified=verified_vals,
+                        visible_devices=visible_vals,
+                        name=name_vals,
+                    )
+                    with self.assertRaises(kernels.KernelError) as cm:
+                        kernels.score(weights, inputs, variant, backend=adapter)
+                    self.assertEqual(str(cm.exception), 'unverified_device')
+                    self.assertNotIn('private-adapter-sentinel', str(cm.exception))
+                    self.assertEqual(adapter.reads['verified'], 1)
+                    self.assertEqual(adapter.reads['visible_devices'], 1)
+                    self.assertEqual(adapter.reads['name'], 1)
+                    self.assertEqual(adapter.memory_queries, 0)
+                    self.assertEqual(adapter.calls, [])
+
+            # Property exception must not leak private adapter text.
+            class RaisingFake(Fake):
+                def __init__(self, backend_name):
+                    super().__init__()
+                    self._name = backend_name
+                    self.memory_queries = 0
+
+                @property
+                def visible_devices(self):
+                    raise RuntimeError('private-adapter-sentinel')
+
+                @property
+                def name(self):
+                    return self._name
+
+                def memory_info(self):
+                    self.memory_queries += 1
+                    return super().memory_info()
+
+            with self.subTest(backend=name, case='raising eligibility property'):
+                adapter = RaisingFake(name)
+                with self.assertRaises(kernels.KernelError) as cm:
+                    kernels.score(weights, inputs, variant, backend=adapter)
+                self.assertEqual(str(cm.exception), name + '_execution_failed')
+                self.assertNotIn('private-adapter-sentinel', str(cm.exception))
+                self.assertEqual(adapter.memory_queries, 0)
+                self.assertEqual(adapter.calls, [])
+
+    def test_variant_requires_plain_supported_str_before_split_or_backend_lookup(self):
+        class VariantSubclass(str):
+            def split(self, *args, **kwargs):
+                raise AssertionError('variant split called on subclass')
+
+        class VariantLookalike:
+            def __init__(self, target):
+                self.target = target
+
+            def __eq__(self, other):
+                return other == self.target
+
+            def split(self, *args, **kwargs):
+                raise AssertionError('variant split called on lookalike')
+
+        class CountingFake(Fake):
+            def __init__(self, name):
+                super().__init__()
+                self.name = name
+                self.memory_queries = 0
+
+            def memory_info(self):
+                self.memory_queries += 1
+                return super().memory_info()
+
+        with patch.object(kernels, '_CuPyBackend', side_effect=AssertionError('backend lookup')):
+            for name in ('cuda', 'rocm'):
+                for width in ('64', '128'):
+                    target = name + '-' + width
+                    for bad_variant in (VariantSubclass(target), VariantLookalike(target)):
+                        backend = CountingFake(name)
+                        with self.subTest(variant=target, kind=type(bad_variant).__name__):
+                            with self.assertRaises(kernels.KernelError) as cm:
+                                kernels.score([[1]], [[1]], bad_variant, backend=backend)
+                            self.assertEqual(str(cm.exception), 'unsupported_variant')
+                            self.assertEqual(backend.memory_queries, 0)
+                            self.assertEqual(backend.calls, [])
+
 
 class FakeCuPy:
     """A CuPy-shaped recorder; never imports CuPy or communicates with a device."""
