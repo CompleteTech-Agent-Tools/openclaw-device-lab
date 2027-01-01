@@ -62,6 +62,18 @@ def _unbound(value, limit):
     raise IntegrityError('invalid fixture capture')
 
 
+def _validate_observer(reply, actions, readback, span, start):
+    if (type(span) is not Span or span.start_ns != start
+            or (reply is not None and type(reply) is not bytes)
+            or type(actions) is not tuple or len(actions) > MAX_ACTIONS
+            or any(type(raw) is not bytes for raw in actions)
+            or (not span.calls and (actions or reply is not None))
+            or (readback is not None and not (
+                type(readback) is tuple and len(readback) == 3
+                and all(type(n) is int and -(2**63) <= n < 2**63 for n in readback)))):
+        raise ValueError('invalid observer evidence')
+
+
 def _rubric():
     # Bind the scripted candidate and the actual P15 package, not just its wire schema.
     # Package-relative names distinguish both initializers without pinning a checkout path.
@@ -248,15 +260,7 @@ class Fixture:
         if self._blocked or self._pending is None:
             raise RuntimeError('no open slot')
         self._blocked = True  # malformed trusted metadata or failed I/O seals this run
-        if (type(span) is not Span or span.start_ns != self._now
-                or (reply is not None and type(reply) is not bytes)
-                or type(actions) is not tuple or len(actions) > MAX_ACTIONS
-                or any(type(raw) is not bytes for raw in actions)
-                or (not span.calls and (actions or reply is not None))
-                or (readback is not None and not (
-                    type(readback) is tuple and len(readback) == 3
-                    and all(type(n) is int and -(2**63) <= n < 2**63 for n in readback)))):
-            raise ValueError('invalid observer evidence')
+        _validate_observer(reply, actions, readback, span, self._now)
         closes_lane = (len(self._rows) + 1 == len(self._cases)
                        or span.end_ns - self._lane_start >= self._budget_ns)
         if closes_lane:
@@ -315,6 +319,59 @@ class Fixture:
         self._summaries.append(result)
         self._captures.clear()
         self._rows.clear()
+
+    def _replay_observations(self, intent, basis, start, lane_end):
+        """Replay the ordered slots that could have been issued for this intent."""
+        before = intent['event']
+        lane = before['data']['lane']
+        raw = self._journal._read_raw(basis)
+        observations = json.loads(raw)
+        if (canonical(observations) != raw or type(observations) is not dict
+                or observations.keys() != {'synthetic', 'lane', 'intent', 'captures'}
+                or observations['synthetic'] != 'observations'
+                or observations['lane'] != before['measurement_id']
+                or observations['intent'] != intent['digest']
+                or type(observations['captures']) is not list
+                or not 1 <= len(observations['captures']) <= len(self._cases)):
+            raise IntegrityError('fixture observations mismatch')
+
+        rows = []
+        tick = start
+        for index, capture in enumerate(observations['captures'], 1):
+            if tick - start >= self._budget_ns:
+                raise IntegrityError('fixture observation after budget exhaustion')
+            case = self._cases[index - 1]
+            if (type(capture) is not dict
+                    or capture.keys() != {'ordinal', 'prompt_sha256', 'reply', 'actions',
+                                         'readback', 'clock', 'oracle', 'expired'}
+                    or type(capture['ordinal']) is not int or capture['ordinal'] != index
+                    or capture['prompt_sha256'] != _hash(case.prompt(lane))
+                    or type(capture['actions']) is not list
+                    or len(capture['actions']) > MAX_ACTIONS
+                    or type(capture['expired']) is not bool):
+                raise IntegrityError('fixture capture identity mismatch')
+            reply = None if capture['reply'] is None else _unbound(capture['reply'], MAX_REPLY)
+            actions = tuple(_unbound(raw, MAX_ACTION) for raw in capture['actions'])
+            readback = capture['readback']
+            if readback is not None:
+                if type(readback) is not list:
+                    raise IntegrityError('invalid fixture readback')
+                readback = tuple(readback)
+            clock = capture['clock']
+            try:
+                span = Span(**clock)
+                _validate_observer(reply, actions, readback, span, tick)
+            except (TypeError, ValueError) as exc:
+                raise IntegrityError('invalid fixture observation') from exc
+            verdict = check(case, reply, actions, readback)
+            if (clock != asdict(span) or capture['expired'] != span.expired
+                    or canonical(capture['oracle']) != canonical(asdict(verdict))):
+                raise IntegrityError('fixture observation replay mismatch')
+            rows.append(Row(case.skill, case.variant, case.positive, verdict, span, len(actions)))
+            tick = span.end_ns
+        if tick != lane_end:
+            raise IntegrityError('inconsistent fixture observation end')
+        return rows
 
     def _check_attempt(self, events, row, ordinal, start, summary):
         """Reconcile one durable lane with its ordinal, not a run-number offset."""
@@ -409,16 +466,20 @@ class Fixture:
                     'choice': 'hold', 'reason': reason or 'synthetic', 'inputs': [last]}):
             raise IntegrityError('unreconciled fixture attempt')
 
+        replayed_rows = self._replay_observations(intent, data['basis'], start, lane_end)
+        complete = len(replayed_rows) == len(self._cases)
         if failed:
-            # Equality is possible when the cap was spent before the last slot.
-            if occupied < self._budget_ns or summary is not None:
+            # Spending exactly the cap stops only an incomplete lane.
+            if (summary is not None or occupied < self._budget_ns
+                    or (complete and occupied == self._budget_ns)):
                 raise IntegrityError('invalid budget failure')
             verdict = count = negatives = rate = None
         else:
             grade = events['grade']['event']['data']
             count, negatives = grade['verified_positive'], grade['negative_failures']
             positives = sum(case.positive for case in self._cases)
-            if (occupied > self._budget_ns or grade['rubric'] != self._rubric
+            if (not complete or occupied > self._budget_ns
+                    or grade['rubric'] != self._rubric
                     or grade['uncertainty'] is not None
                     or type(count) is not int or not 0 <= count <= positives
                     or type(negatives) is not int or not 0 <= negatives <= len(self._cases) - positives):
@@ -433,47 +494,6 @@ class Fixture:
             # bind a grade to this lane's intent and lifecycle.
             proof_bytes = self._journal._read_raw(grade['proof'])
             proof_data = json.loads(proof_bytes)
-            observations_bytes = self._journal._read_raw(data['basis'])
-            observations = json.loads(observations_bytes)
-            if (canonical(observations) != observations_bytes or type(observations) is not dict
-                    or observations.keys() != {'synthetic', 'lane', 'intent', 'captures'}
-                    or observations['synthetic'] != 'observations'
-                    or observations['lane'] != mid or observations['intent'] != intent['digest']
-                    or type(observations['captures']) is not list
-                    or len(observations['captures']) != len(self._cases)):
-                raise IntegrityError('fixture observations mismatch')
-            replayed_rows = []
-            for index, (case, capture) in enumerate(zip(self._cases, observations['captures'], strict=True), 1):
-                if (type(capture) is not dict
-                        or capture.keys() != {'ordinal', 'prompt_sha256', 'reply', 'actions',
-                                             'readback', 'clock', 'oracle', 'expired'}
-                        or capture['ordinal'] != index
-                        or capture['prompt_sha256'] != _hash(case.prompt(lane))
-                        or type(capture['actions']) is not list
-                        or len(capture['actions']) > MAX_ACTIONS
-                        or type(capture['expired']) is not bool):
-                    raise IntegrityError('fixture capture identity mismatch')
-                reply = None if capture['reply'] is None else _unbound(capture['reply'], MAX_REPLY)
-                actions = tuple(_unbound(raw, MAX_ACTION) for raw in capture['actions'])
-                readback = capture['readback']
-                if readback is not None:
-                    if (type(readback) is not list or len(readback) != 3
-                            or any(type(n) is not int for n in readback)):
-                        raise IntegrityError('invalid fixture readback')
-                    readback = tuple(readback)
-                clock = capture['clock']
-                if type(clock) is not dict:
-                    raise IntegrityError('invalid fixture clock')
-                try:
-                    span = Span(**clock)
-                except (TypeError, ValueError) as exc:
-                    raise IntegrityError('invalid fixture clock') from exc
-                verdict_row = check(case, reply, actions, readback)
-                if (capture['expired'] != span.expired
-                        or canonical(capture['oracle']) != canonical(asdict(verdict_row))):
-                    raise IntegrityError('fixture observation replay mismatch')
-                replayed_rows.append(Row(case.skill, case.variant, case.positive,
-                                         verdict_row, span, len(actions)))
             replayed_result = summarize(replayed_rows)
             if (canonical(proof_data) != proof_bytes or type(proof_data) is not dict
                     or proof_data.keys() != {'synthetic', 'lane', 'intent', 'observations',
@@ -575,7 +595,7 @@ class Fixture:
         self._ensure_sources()
         try:
             history = self._check_pair(json.loads(self._journal.project()), self._journal.records())
-        except (KeyError, TypeError, ValueError, IndexError) as exc:
+        except (KeyError, TypeError, ValueError, IndexError, RecursionError) as exc:
             raise IntegrityError('invalid fixture projection') from exc
         self._journal.verify(expected_tip=self._tip)
         report = comparison(self._split, *self._summaries)

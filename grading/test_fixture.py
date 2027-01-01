@@ -1884,6 +1884,127 @@ class FixtureTests(unittest.TestCase):
             'occupied_ns': 96_000_000_000, 'verified_positive': 14, 'vu_per_min_ratio': [35, 4]})
         self.assertEqual((history[LANES[1]]['attempts'], history[LANES[1]]['budget_failures']), (1, 0))
 
+    def test_partial_overrun_charges_all_time_without_credit_after_reopen(self):
+        host = Fixture(self.journal)
+        tick = self._record_duration(host, 0, 1_000_000_000)
+        with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+            self._record_duration(host, tick, 83_000_000_000)
+        self._reopen()
+        self.assertFalse(self.events('grade'))
+        row = json.loads(self.journal.project())['history'][0]
+        self.assertIsNone(row['verified_positive'])
+        history = json.loads(self._complete(2).report())['comparison_history']
+        self.assertEqual(history[LANES[0]], {
+            'attempts': 2, 'budget_failures': 1, 'failed_occupied_ns': 84_000_000_000,
+            'occupied_ns': 100_000_000_000, 'verified_positive': 14,
+            'vu_per_min_ratio': [42, 5]})
+
+    def _reject_stop_after_reopen(self):
+        self._reopen()
+        later = self._complete(3)
+        tip = self.journal.verify()
+        with self.assertRaises(IntegrityError):
+            later.report()
+        self.journal.verify(expected_tip=tip)
+
+    def test_failed_lane_rejects_another_attempts_observations(self):
+        from unittest.mock import patch
+
+        self._budget_stop_for_lane(1, LANES[0])
+        foreign = self.events('after')[0]['event']['data']['basis']
+        host = Fixture(self.journal, run=2)
+        original = host._proof
+
+        def swapped(label, **data):
+            return foreign if label == 'observations' else original(label, **data)
+
+        with patch.object(host, '_proof', side_effect=swapped):
+            with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+                self._record_duration(host, 0, 80_000_000_000)
+        self._reject_stop_after_reopen()
+
+    def _write_changed_stop(self, change, *, slots=2, fresh=False):
+        """Store a changed observation object with a valid P15 digest."""
+        from unittest.mock import patch
+
+        host = Fixture(self.journal)
+        tick = self._finish_lane(host) if fresh else 0
+        for _ in range(slots - 1):
+            tick = self._record_duration(host, tick, 2_000_000_000)
+        put = self.journal.put_raw
+
+        def changed(blob):
+            obj = json.loads(blob)
+            if obj['synthetic'] == 'observations':
+                change(obj, obj['captures'])
+                blob = canonical(obj)
+            return put(blob)
+
+        with patch.object(self.journal, 'put_raw', side_effect=changed):
+            with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+                self._record_duration(host, tick, 84_000_000_000 - (slots - 1) * 2_000_000_000)
+        self._reject_stop_after_reopen()
+
+    def test_failed_lane_requires_its_exact_observation_prefix(self):
+        for fault, change in (
+                ('lane', lambda obj, rows: obj.update(lane='p18.dev.2.direct_tool')),
+                ('intent', lambda obj, rows: obj.update(intent=digest('other'))),
+                ('empty', lambda obj, rows: rows.clear()),
+                ('skipped', lambda obj, rows: rows[1].update(ordinal=3)),
+                ('boolean', lambda obj, rows: rows[0].update(ordinal=True)),
+                ('prompt', lambda obj, rows: rows[1].update(prompt_sha256=rows[0]['prompt_sha256'])),
+                ('reply', lambda obj, rows: rows[0].update(reply=None)),
+                ('actions', lambda obj, rows: rows[0].update(actions=['ff'])),
+                ('readback', lambda obj, rows: rows[0].update(readback=[False, 0, 0])),
+                ('zero calls', lambda obj, rows: rows[0]['clock'].update(
+                    calls=0, turns=0, visible_ns=None)),
+                ('expiry', lambda obj, rows: rows[-1].update(expired=False)),
+                ('oracle', lambda obj, rows: rows[-1]['oracle'].update(correct=False))):
+            with self.subTest(fault=fault):
+                self.setUp()
+                self._write_changed_stop(change)
+
+    def test_failed_lane_reconciles_contiguous_spans_with_both_endpoints(self):
+        def shift(clock, edge, delta):
+            # Keep each span internally valid, including its phase sum.
+            clock[edge] += delta
+            clock['recovery_ns'] += delta if edge == 'end_ns' else -delta
+
+        for slot, edge, delta in ((0, 'start_ns', 1), (1, 'start_ns', 1),
+                                  (1, 'start_ns', -1), (-1, 'end_ns', -1)):
+            with self.subTest(slot=slot, edge=edge, delta=delta):
+                self.setUp()
+                self._write_changed_stop(
+                    lambda obj, rows: shift(rows[slot]['clock'], edge, delta),
+                    slots=16 if slot == -1 else 2, fresh=slot == 0)
+
+    def test_failed_lane_must_stop_on_first_exhaustion(self):
+        from unittest.mock import patch
+
+        # Change only the writer's stopping threshold after the intent, keeping
+        # the captured spans, receipts and occupied totals mutually consistent.
+        for first in (80_000_000_000, 80_000_000_001):
+            with self.subTest(first=first):
+                self.setUp()
+                host = Fixture(self.journal)
+                with patch.object(host, '_budget_ns', 85_000_000_000):
+                    tick = self._record_duration(host, 0, first)
+                    with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+                        self._record_duration(host, tick, 5_000_000_000)
+                self._reject_stop_after_reopen()
+
+    def test_full_lane_at_cap_cannot_be_reported_as_failed(self):
+        from unittest.mock import patch
+
+        host = Fixture(self.journal)
+        tick = 0
+        for _ in range(15):
+            tick = self._record_duration(host, tick, 5_000_000_000)
+        with patch.object(host, '_budget_ns', 79_999_999_999):
+            with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+                self._record_duration(host, tick, 5_000_000_000)
+        self._reject_stop_after_reopen()
+
     def test_closed_direct_without_fresh_partner_prevents_later_comparison(self):
         from unittest.mock import patch
         host = Fixture(self.journal)
