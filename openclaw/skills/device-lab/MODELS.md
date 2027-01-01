@@ -986,6 +986,311 @@ calculation with the separately supplied budget; it does not authorize a
 smaller context. If support is absent or unknown, or the new observation
 still reports 8192, stop without prompts.
 
+### Worked prompt processing batch check
+
+The slot and context examples above leave open how much of a prompt a runtime
+processes in one step. This synthetic worksheet adds a reproducible, strictly
+**hypothetical** check of prompt processing batch settings. It does not claim
+that upstream Strata exposes these settings, uses any listed rule, or supports
+any listed build. All names below are worksheet concepts and placeholder build
+documentation references, not upstream flags, service commands, memory
+estimates, or performance claims.
+
+Keep four concepts separate:
+
+- `concurrent_requests`: how many requests share the service simultaneously.
+- `total_context_tokens`: the allocated context capacity.
+- `logical_prompt_batch_tokens`: the hypothetical number of prompt tokens
+  grouped into one logical processing step.
+- `physical_chunk_tokens`: any smaller hypothetical step used to split a
+  logical batch during execution (or `null` when documented inapplicable,
+  unavailable, or unknown).
+
+Compare intended values, documented defaults or rounding rules from the pinned
+build's placeholder documentation, and effective readbacks observed from that
+exact build. The examples reuse the two published synthetic inventories
+(`x86_64` and `aarch64`); neither inventory establishes support, capacity, or
+effective limits.
+
+```json
+{
+  "hypothetical": true,
+  "concepts": {
+    "concurrent_requests": "maximum simultaneous requests sharing the service",
+    "total_context_tokens": "allocated context capacity across the configured scope",
+    "logical_prompt_batch_tokens": "hypothetical prompt tokens submitted per logical step",
+    "physical_chunk_tokens": "hypothetical smaller execution chunk within each logical batch, or null"
+  },
+  "cases": {
+    "matching_control": {
+      "inventory": "x86_64",
+      "build_doc": "<synthetic-build-doc-a>",
+      "setting_status": "supported",
+      "intended": {
+        "concurrent_requests": 1,
+        "total_context_tokens": 8192,
+        "logical_prompt_batch_tokens": 512,
+        "physical_chunk_tokens": 256
+      },
+      "documented_rules": {
+        "default_logical_batch_tokens": 512,
+        "default_physical_chunk_tokens": 256,
+        "logical_batch_rounding_multiple": 64,
+        "physical_chunk_rounding_multiple": 64,
+        "max_logical_batch_tokens": 1024,
+        "max_physical_chunk_tokens": 512,
+        "rounding_mode": "down_to_multiple"
+      },
+      "readback": {
+        "concurrent_requests": 1,
+        "total_context_tokens": 8192,
+        "logical_prompt_batch_tokens": 512,
+        "physical_chunk_tokens": 256
+      },
+      "prompt_tokens": 512,
+      "expected_logical_steps": 1,
+      "expected_physical_chunk_sizes": [256, 256],
+      "prior_capacity_assessment": "unchanged",
+      "recheck_before_proceeding": [],
+      "decision": "match"
+    },
+    "multi_batch_final_partial": {
+      "inventory": "aarch64",
+      "build_doc": "<synthetic-build-doc-a>",
+      "setting_status": "supported",
+      "intended": {
+        "concurrent_requests": 1,
+        "total_context_tokens": 8192,
+        "logical_prompt_batch_tokens": 512,
+        "physical_chunk_tokens": 256
+      },
+      "documented_rules": {
+        "default_logical_batch_tokens": 512,
+        "default_physical_chunk_tokens": 256,
+        "logical_batch_rounding_multiple": 64,
+        "physical_chunk_rounding_multiple": 64,
+        "max_logical_batch_tokens": 1024,
+        "max_physical_chunk_tokens": 512,
+        "rounding_mode": "down_to_multiple"
+      },
+      "readback": {
+        "concurrent_requests": 1,
+        "total_context_tokens": 8192,
+        "logical_prompt_batch_tokens": 512,
+        "physical_chunk_tokens": 256
+      },
+      "prompt_tokens": 1200,
+      "expected_logical_steps": 3,
+      "expected_physical_chunk_sizes": [256, 256, 256, 256, 176],
+      "prior_capacity_assessment": "unchanged",
+      "recheck_before_proceeding": [],
+      "decision": "match"
+    },
+    "rounding_default_divergence": {
+      "inventory": "x86_64",
+      "build_doc": "<synthetic-build-doc-b>",
+      "setting_status": "supported",
+      "intended": {
+        "concurrent_requests": 1,
+        "total_context_tokens": 8192,
+        "logical_prompt_batch_tokens": 300,
+        "physical_chunk_tokens": 150
+      },
+      "documented_rules": {
+        "default_logical_batch_tokens": 512,
+        "default_physical_chunk_tokens": 256,
+        "logical_batch_rounding_multiple": 64,
+        "physical_chunk_rounding_multiple": 64,
+        "max_logical_batch_tokens": 1024,
+        "max_physical_chunk_tokens": 512,
+        "rounding_mode": "down_to_multiple"
+      },
+      "readback": {
+        "concurrent_requests": 1,
+        "total_context_tokens": 8192,
+        "logical_prompt_batch_tokens": 256,
+        "physical_chunk_tokens": 128
+      },
+      "prompt_tokens": 300,
+      "expected_logical_steps": 2,
+      "expected_physical_chunk_sizes": [128, 128, 44],
+      "prior_capacity_assessment": "invalidated",
+      "recheck_before_proceeding": [
+        "intended_batch_values",
+        "effective_readback",
+        "capacity_assessment"
+      ],
+      "decision": "hold"
+    },
+    "silent_clamp": {
+      "inventory": "x86_64",
+      "build_doc": "<synthetic-build-doc-c>",
+      "setting_status": "supported",
+      "intended": {
+        "concurrent_requests": 1,
+        "total_context_tokens": 8192,
+        "logical_prompt_batch_tokens": 1024,
+        "physical_chunk_tokens": 512
+      },
+      "documented_rules": {
+        "default_logical_batch_tokens": 512,
+        "default_physical_chunk_tokens": 256,
+        "logical_batch_rounding_multiple": 64,
+        "physical_chunk_rounding_multiple": 64,
+        "max_logical_batch_tokens": 1024,
+        "max_physical_chunk_tokens": 512,
+        "rounding_mode": "down_to_multiple"
+      },
+      "readback": {
+        "concurrent_requests": 1,
+        "total_context_tokens": 8192,
+        "logical_prompt_batch_tokens": 512,
+        "physical_chunk_tokens": 256
+      },
+      "prompt_tokens": 1024,
+      "expected_logical_steps": 2,
+      "expected_physical_chunk_sizes": [256, 256, 256, 256],
+      "prior_capacity_assessment": "invalidated",
+      "recheck_before_proceeding": [
+        "capacity_assessment",
+        "effective_readback",
+        "build_documentation",
+        "service_pre_prompt_gate"
+      ],
+      "decision": "hold_invalidated"
+    },
+    "unavailable_setting": {
+      "inventory": "aarch64",
+      "build_doc": "<synthetic-build-doc-d>",
+      "setting_status": "unavailable",
+      "intended": {
+        "concurrent_requests": 1,
+        "total_context_tokens": 8192,
+        "logical_prompt_batch_tokens": 512,
+        "physical_chunk_tokens": 256
+      },
+      "documented_rules": {
+        "default_logical_batch_tokens": null,
+        "default_physical_chunk_tokens": null,
+        "logical_batch_rounding_multiple": null,
+        "physical_chunk_rounding_multiple": null,
+        "max_logical_batch_tokens": null,
+        "max_physical_chunk_tokens": null,
+        "rounding_mode": null
+      },
+      "readback": {
+        "concurrent_requests": 1,
+        "total_context_tokens": 8192,
+        "logical_prompt_batch_tokens": null,
+        "physical_chunk_tokens": null
+      },
+      "prompt_tokens": 1200,
+      "expected_logical_steps": null,
+      "expected_physical_chunk_sizes": null,
+      "prior_capacity_assessment": "invalidated",
+      "recheck_before_proceeding": [
+        "build_capabilities",
+        "capacity_assessment",
+        "service_pre_prompt_gate"
+      ],
+      "decision": "hold_unavailable"
+    },
+    "documented_inapplicable": {
+      "inventory": "x86_64",
+      "build_doc": "<synthetic-build-doc-e>",
+      "setting_status": "inapplicable",
+      "intended": {
+        "concurrent_requests": 1,
+        "total_context_tokens": 8192,
+        "logical_prompt_batch_tokens": 512,
+        "physical_chunk_tokens": null
+      },
+      "documented_rules": {
+        "default_logical_batch_tokens": 512,
+        "default_physical_chunk_tokens": null,
+        "logical_batch_rounding_multiple": 64,
+        "physical_chunk_rounding_multiple": null,
+        "max_logical_batch_tokens": 1024,
+        "max_physical_chunk_tokens": null,
+        "rounding_mode": "down_to_multiple"
+      },
+      "readback": {
+        "concurrent_requests": 1,
+        "total_context_tokens": 8192,
+        "logical_prompt_batch_tokens": 512,
+        "physical_chunk_tokens": null
+      },
+      "prompt_tokens": 1200,
+      "expected_logical_steps": 3,
+      "expected_physical_chunk_sizes": [512, 512, 176],
+      "prior_capacity_assessment": "unchanged",
+      "recheck_before_proceeding": [],
+      "decision": "inapplicable_documented"
+    },
+    "unknown_setting": {
+      "inventory": "aarch64",
+      "build_doc": "<synthetic-build-doc-f>",
+      "setting_status": "unknown",
+      "intended": {
+        "concurrent_requests": 1,
+        "total_context_tokens": 8192,
+        "logical_prompt_batch_tokens": 512,
+        "physical_chunk_tokens": 256
+      },
+      "documented_rules": null,
+      "readback": {
+        "concurrent_requests": 1,
+        "total_context_tokens": 8192,
+        "logical_prompt_batch_tokens": 512,
+        "physical_chunk_tokens": null
+      },
+      "prompt_tokens": 1200,
+      "expected_logical_steps": null,
+      "expected_physical_chunk_sizes": null,
+      "prior_capacity_assessment": "unknown",
+      "recheck_before_proceeding": [
+        "build_documentation",
+        "effective_readback",
+        "capacity_assessment",
+        "service_pre_prompt_gate"
+      ],
+      "decision": "hold_unknown"
+    }
+  }
+}
+```
+
+How to read the hypothetical decisions:
+
+- `matching_control` and `multi_batch_final_partial` match intended values and
+  effective readbacks. In `multi_batch_final_partial`, a 1200-token prompt is
+  longer than one 512-token logical batch yet still fits the 8192-token total
+  context. It splits into three logical batches (`512`, `512`, `176`) and five
+  physical chunks (`256`, `256`, `256`, `256`, `176`), ending with a final
+  partial chunk of `176` tokens. A `match` here clears only this worksheet's
+  batch-settings comparison; hardware, capacity, pin, and service-identity
+  checks remain separate gates.
+- `rounding_default_divergence` follows the documented hypothetical
+  `down_to_multiple` rule (`300` -> `256`, `150` -> `128`), so the readback
+  differs from the intended values. Hold, invalidate the prior capacity
+  assessment, and recheck the listed items before proceeding.
+- `silent_clamp` reads back `512` and `256` even though the intended values
+  (`1024` and `512`) are within the documented maximums. Treat that silent
+  clamp as invalidating the prior capacity assessment. Hold until the
+  operator rechecks capacity, effective readback, build documentation, and the
+  service pre-prompt gate.
+- `unavailable_setting` represents a build that does not expose or support
+  prompt batch configuration. It invalidates the prior capacity assessment and
+  holds until build capabilities, capacity, and the service pre-prompt gate are
+  rechecked.
+- `documented_inapplicable` is distinct from `unknown_setting`: the placeholder
+  build documentation explicitly records that separate physical chunk splitting
+  does not apply (`null` is documented and expected), so each logical batch
+  executes as one step (`[512, 512, 176]`). By contrast, `unknown_setting`
+  lacks documentation (`documented_rules` is `null`), so it cannot be treated
+  as inapplicable and must hold until documentation, readback, capacity, and the
+  service pre-prompt gate are rechecked.
+
 ### Worked service closeout
 
 Closeout applies only to the instance admitted by the pre-prompt check. Keep

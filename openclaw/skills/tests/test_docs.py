@@ -830,6 +830,190 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertEqual(lower_model["expected_decision"], "hold")
         self.assertIn("even though the service", section.lower())
 
+    def test_worked_prompt_processing_batch_check_verifies_decisions(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Worked prompt processing batch check"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0], object_pairs_hook=_unique_object)
+        self.assertEqual(set(example), {"hypothetical", "concepts", "cases"})
+        self.assertIs(example["hypothetical"], True)
+
+        # Verify the four concepts are explicitly distinguished.
+        concepts = example["concepts"]
+        self.assertEqual(set(concepts), {
+            "concurrent_requests",
+            "total_context_tokens",
+            "logical_prompt_batch_tokens",
+            "physical_chunk_tokens",
+        })
+        self.assertTrue(all(isinstance(v, str) and v for v in concepts.values()))
+
+        # Confirm the published synthetic inventories exist and match the references.
+        dry_run = models.split("### Offline synthetic hardware dry run", 1)[1]
+        dry_run = dry_run.split("\n### ", 1)[0]
+        inv_blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", dry_run)
+        published_archs = {
+            json.loads(b, object_pairs_hook=_unique_object)["platform"]["architecture"]
+            for b in inv_blocks
+        }
+        self.assertEqual(published_archs, {"x86_64", "aarch64"})
+
+        cases = example["cases"]
+        expected_names = {
+            "matching_control",
+            "multi_batch_final_partial",
+            "rounding_default_divergence",
+            "silent_clamp",
+            "unavailable_setting",
+            "documented_inapplicable",
+            "unknown_setting",
+        }
+        self.assertEqual(set(cases), expected_names)
+
+        def _split_chunks(total, size):
+            full, rem = divmod(total, size)
+            chunks = [size] * full
+            if rem:
+                chunks.append(rem)
+            return chunks
+
+        def _evaluate_case(case):
+            status = case["setting_status"]
+            intended = case["intended"]
+            rules = case["documented_rules"]
+            readback = case["readback"]
+            prompt_tokens = case["prompt_tokens"]
+
+            if status == "unknown":
+                return "hold_unknown", "unknown", None, None
+            if status == "unavailable":
+                return "hold_unavailable", "invalidated", None, None
+
+            logical = readback["logical_prompt_batch_tokens"]
+            physical = readback["physical_chunk_tokens"]
+            total_ctx = readback["total_context_tokens"]
+            self.assertIs(type(logical), int)
+            self.assertGreater(logical, 0)
+            self.assertLessEqual(prompt_tokens, total_ctx)
+
+            logical_batches = _split_chunks(prompt_tokens, logical)
+            if status == "inapplicable":
+                self.assertIsNone(intended["physical_chunk_tokens"])
+                self.assertIsNone(physical)
+                self.assertIsNone(rules["default_physical_chunk_tokens"])
+                if (
+                    readback["concurrent_requests"] == intended["concurrent_requests"]
+                    and readback["total_context_tokens"] == intended["total_context_tokens"]
+                    and logical == intended["logical_prompt_batch_tokens"]
+                ):
+                    return (
+                        "inapplicable_documented",
+                        "unchanged",
+                        len(logical_batches),
+                        logical_batches,
+                    )
+                return "hold_invalidated", "invalidated", len(logical_batches), logical_batches
+
+            # status == "supported"
+            self.assertIs(type(physical), int)
+            self.assertGreater(physical, 0)
+            self.assertLessEqual(physical, logical)
+            physical_chunks = []
+            for batch in logical_batches:
+                physical_chunks.extend(_split_chunks(batch, physical))
+
+            expected_logical = intended["logical_prompt_batch_tokens"]
+            expected_physical = intended["physical_chunk_tokens"]
+            if (
+                readback["concurrent_requests"] == intended["concurrent_requests"]
+                and readback["total_context_tokens"] == intended["total_context_tokens"]
+                and logical == expected_logical
+                and physical == expected_physical
+            ):
+                return "match", "unchanged", len(logical_batches), physical_chunks
+
+            # Check if rounding rule explains the difference; still hold and invalidate prior capacity.
+            if rules.get("rounding_mode") == "down_to_multiple":
+                l_mult = rules["logical_batch_rounding_multiple"]
+                p_mult = rules["physical_chunk_rounding_multiple"]
+                rounded_l = (expected_logical // l_mult) * l_mult
+                rounded_p = (expected_physical // p_mult) * p_mult
+                if logical == rounded_l and physical == rounded_p and (
+                    rounded_l != expected_logical or rounded_p != expected_physical
+                ):
+                    return "hold", "invalidated", len(logical_batches), physical_chunks
+
+            return "hold_invalidated", "invalidated", len(logical_batches), physical_chunks
+
+        used_archs = set()
+        for name, case in cases.items():
+            with self.subTest(case=name):
+                self.assertIn(case["inventory"], published_archs)
+                used_archs.add(case["inventory"])
+                self.assertRegex(case["build_doc"], r"^<synthetic-build-doc-[^>]+>$")
+                self.assertEqual(set(case["intended"]), set(concepts))
+                self.assertEqual(set(case["readback"]), set(concepts))
+
+                decision, cap_status, logical_steps, chunk_sizes = _evaluate_case(case)
+                self.assertEqual(case["decision"], decision, name)
+                self.assertEqual(case["prior_capacity_assessment"], cap_status, name)
+                self.assertEqual(case["expected_logical_steps"], logical_steps, name)
+                self.assertEqual(case["expected_physical_chunk_sizes"], chunk_sizes, name)
+
+                if decision in {"match", "inapplicable_documented"}:
+                    self.assertEqual(case["recheck_before_proceeding"], [])
+                else:
+                    self.assertTrue(len(case["recheck_before_proceeding"]) > 0)
+                    self.assertIn("capacity_assessment", case["recheck_before_proceeding"])
+
+        # Both published synthetic inventories are used.
+        self.assertEqual(used_archs, {"x86_64", "aarch64"})
+
+        # Verify multi-batch prompt longer than one batch that still fits context,
+        # and verify the final partial chunk.
+        mb = cases["multi_batch_final_partial"]
+        self.assertGreater(mb["prompt_tokens"], mb["readback"]["logical_prompt_batch_tokens"])
+        self.assertLessEqual(mb["prompt_tokens"], mb["readback"]["total_context_tokens"])
+        self.assertGreater(mb["expected_logical_steps"], 1)
+        self.assertLess(
+            mb["expected_physical_chunk_sizes"][-1],
+            mb["readback"]["physical_chunk_tokens"],
+        )
+        self.assertEqual(sum(mb["expected_physical_chunk_sizes"]), mb["prompt_tokens"])
+
+        # Verify silent clamp differs below documented max and invalidates prior capacity.
+        sc = cases["silent_clamp"]
+        self.assertLess(
+            sc["readback"]["logical_prompt_batch_tokens"],
+            sc["intended"]["logical_prompt_batch_tokens"],
+        )
+        self.assertLess(
+            sc["readback"]["logical_prompt_batch_tokens"],
+            sc["documented_rules"]["max_logical_batch_tokens"],
+        )
+        self.assertEqual(sc["prior_capacity_assessment"], "invalidated")
+
+        # Verify documented inapplicable is distinct from unknown.
+        inapp = cases["documented_inapplicable"]
+        unk = cases["unknown_setting"]
+        self.assertEqual(inapp["setting_status"], "inapplicable")
+        self.assertIsNotNone(inapp["documented_rules"])
+        self.assertEqual(inapp["decision"], "inapplicable_documented")
+        self.assertEqual(unk["setting_status"], "unknown")
+        self.assertIsNone(unk["documented_rules"])
+        self.assertEqual(unk["decision"], "hold_unknown")
+
+        # Guardrails: hypothetical semantics, no upstream flags, memory estimates,
+        # service commands, or performance claims in this section.
+        normalized = " ".join(section.split()).lower()
+        self.assertIn("hypothetical", normalized)
+        self.assertNotRegex(section, r"(?i)\b(?:mib|gib|mb|gb|bytes)\b")
+        self.assertNotRegex(section, r"(?<!\S)--(?:n[-_]?batch|ubatch|batch[-_]?size|ctx[-_]?size)")
+        self.assertNotRegex(section, r"(?i)\b(?:curl|systemctl|tokens/s|tok/s|throughput|faster|slower)\b")
+
     def test_published_strata_inventories_match_synthetic_probe(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
         dry_run = models.split("### Offline synthetic hardware dry run", 1)[1]
