@@ -9,6 +9,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 from common import Hold, decode, encode, fields, load, save, sha
 from ledger import journal, number
@@ -353,6 +354,100 @@ class LedgerTests(unittest.TestCase):
                                          log.seq)
                     log.compare(self.data, self.pin)
                     self.assertEqual(log.imported, self.data)
+
+    def test_immediate_lock_refuses_competing_writer_without_consuming_allocation(self):
+        checkpoint = self.head
+        pinned = sqlite3.connect(self.db, timeout=0, isolation_level=None)
+        self.addCleanup(pinned.close)
+        pinned.execute('PRAGMA busy_timeout=0')
+
+        with journal(self.db, head=checkpoint, write=True) as blocker:
+            pinned.execute('BEGIN')
+            self.assertEqual(pinned.execute('SELECT COUNT(*) FROM events').fetchone()[0], 7)
+            allocated = blocker.append('reserve', request('lock-owner'))
+            self.assertEqual(allocated, number(4))
+
+            # A competing ledger writer cannot enter or consume the next slot.
+            real_connect = sqlite3.connect
+
+            def short_connect(*args, **kwargs):
+                kwargs['timeout'] = 0
+                return real_connect(*args, **kwargs)
+
+            with patch('ledger.sqlite3.connect', side_effect=short_connect):
+                with self.assertRaisesRegex(sqlite3.OperationalError, 'locked'):
+                    with journal(self.db, head=checkpoint, write=True) as contender:
+                        contender.append('reserve', request('lock-contender'))
+            self.assertEqual(blocker.db.execute('SELECT COUNT(*) FROM events').fetchone()[0], 8)
+
+            # The pinned reader still sees the old committed checkpoint.
+            self.assertEqual(pinned.execute('SELECT COUNT(*) FROM events').fetchone()[0], 7)
+            pinned.rollback()
+
+        committed_head = blocker.head
+        with self.assertRaises(Hold), journal(self.db, head=checkpoint, write=True):
+            pass
+        with journal(self.db, head=committed_head) as log:
+            self.assertEqual(log.records[allocated]['privateReference'], 'sample-lock-owner')
+            self.assertEqual(log.seq, 8)
+            self.assertEqual(log.index()['entries'][-1]['position'], 4)
+
+    def test_rollback_journal_busy_commit_rolls_back_and_retry_allocates_once(self):
+        db = self.root / 'busy-commit'
+        with journal(db, create=True) as log:
+            log.migrate(self.data, self.pin)
+            checkpoint = log.head
+            original_index = log.index()
+
+        reader = sqlite3.connect(db, timeout=0, isolation_level=None)
+        self.addCleanup(reader.close)
+        reader.execute('PRAGMA busy_timeout=0')
+        reader.execute('PRAGMA journal_mode=DELETE')
+        self.assertEqual(reader.execute('PRAGMA journal_mode').fetchone()[0], 'delete')
+        reader.execute('BEGIN')
+        self.assertEqual(reader.execute('SELECT COUNT(*) FROM events').fetchone()[0], 7)
+
+        real_connect = sqlite3.connect
+        writer_connections = []
+
+        def remember_writer(*args, **kwargs):
+            connection = real_connect(*args, **kwargs)
+            writer_connections.append(connection)
+            return connection
+
+        with patch('ledger.sqlite3.connect', side_effect=remember_writer):
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'locked'):
+                with journal(db, head=checkpoint, write=True) as log:
+                    log.db.execute('PRAGMA busy_timeout=0')
+                    self.assertEqual(log.append('reserve', request('busy-append')), number(4))
+                    pending_head = log.head
+                    with self.assertRaises(Hold):
+                        with journal(db, head=pending_head):
+                            pass
+        self.assertEqual(len(writer_connections), 2)  # writer plus rejected pending-head reader
+        for connection in writer_connections:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connection.execute('SELECT 1')
+        reader.rollback()
+        reader.close()
+
+        with journal(db, head=checkpoint) as log:
+            self.assertEqual(log.head, checkpoint)
+            self.assertEqual(log.seq, 7)
+            self.assertEqual(log.index(), original_index)
+            self.assertEqual(list(log.records), [number(1), number(2), number(3)])
+
+        with journal(db, head=checkpoint, write=True) as log:
+            allocated = log.append('reserve', request('busy-retry'))
+            committed_head = log.head
+        self.assertEqual(allocated, number(4))
+        with self.assertRaises(Hold), journal(db, head=checkpoint, write=True):
+            pass
+        with journal(db, head=committed_head) as log:
+            self.assertEqual(log.records[allocated]['privateReference'], 'sample-busy-retry')
+            self.assertEqual(log.seq, 8)
+            self.assertEqual(log.index()['entries'][-1],
+                             dict(position=4, kind='turn', state='reserved', prompt='unknown'))
 
     def test_process_death_after_reservation_does_not_recycle(self):
         script = '''import os, sys
