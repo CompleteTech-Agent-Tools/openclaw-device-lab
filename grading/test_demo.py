@@ -15,7 +15,7 @@ from unittest.mock import patch
 from measurement import canonical
 
 from . import demo
-from .oracles import LANES, VARIANTS, cases
+from .oracles import LANES, MAX_PROMPT, VARIANTS, cases
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -179,6 +179,84 @@ class DemoTests(unittest.TestCase):
                             demo.scripted(packet, 0, faults=faults)
                         self.assertEqual(str(raised.exception), 'invalid synthetic lookup input')
 
+    def test_scripted_prompt_byte_boundary_encoding_and_type_checks(self):
+        case = next(case for case in cases('development') if case.skill == 'coding')
+
+        def padded(packet, size, text='x'):
+            envelope = json.loads(packet)
+            body = envelope['arguments'] if 'tool' in envelope else envelope
+            data = body['data']
+            # This ignored field lets the wire representation reach the byte
+            # boundary without changing the synthetic task being solved.
+            data['memo'] = ''
+            def wire(value):
+                return json.dumps(value, ensure_ascii=False, separators=(',', ':'),
+                                  sort_keys=True).encode('utf-8')
+            base = wire(envelope)
+            gap = size - len(base)
+            self.assertGreaterEqual(gap, 0)
+            if len(text.encode('utf-8')) == 1:
+                value = text * gap
+            else:
+                width = len(text.encode('utf-8'))
+                value = text * (gap // width) + 'x' * (gap % width)
+            data['memo'] = value
+            result = wire(envelope)
+            self.assertEqual(len(result), size)
+            return result
+
+        for lane in LANES:
+            original = case.prompt(lane)
+            exact = padded(original, MAX_PROMPT)
+            one_over = exact + b' '
+            with self.subTest(lane=lane, size='exact'):
+                self.assertIsNotNone(demo.scripted(exact, 0, faults=False)['reply'])
+            with self.subTest(lane=lane, size='over'):
+                with patch.object(demo, '_solve', wraps=demo._solve) as solve:
+                    with self.assertRaises(ValueError) as raised:
+                        demo.scripted(one_over, 0, faults=True)
+                    solve.assert_not_called()
+                self.assertEqual(str(raised.exception), 'invalid synthetic packet')
+
+            # Two-byte UTF-8 values count as two prompt bytes each.
+            multibyte = padded(original, MAX_PROMPT, 'é')
+            self.assertEqual(len(multibyte), MAX_PROMPT)
+            demo.scripted(multibyte, 0)
+
+            for encoding in ('utf-16', 'utf-32'):
+                encoded = json.loads(original).copy()
+                packet = canonical(encoded).decode('utf-8').encode(encoding)
+                with self.subTest(lane=lane, encoding=encoding):
+                    with patch.object(demo, '_solve', wraps=demo._solve) as solve:
+                        with self.assertRaises(ValueError):
+                            demo.scripted(packet, 0, faults=True)
+                        solve.assert_not_called()
+
+        for invalid in ('{}', bytearray(b'{}'), memoryview(b'{}'), None, 3):
+            with self.subTest(type=type(invalid).__name__):
+                with self.assertRaises(ValueError):
+                    demo.scripted(invalid, 0)
+
+    def test_scripted_malformed_wire_rejected_before_solving_or_mock_transition(self):
+        mock = next(case for case in cases('development') if case.skill == 'mock')
+        valid = mock.prompt('fresh_openclaw')
+        deep = (b'[' * 10_000) + b'0' + (b']' * 10_000)
+        malformed = (b'\xffSECRET_PACKET_BYTES', deep, b'[]')
+        for packet in malformed:
+            with self.subTest(packet_kind=('deep' if packet is deep else 'other')):
+                with patch.object(demo, '_solve', wraps=demo._solve) as solve:
+                    with self.assertRaises(ValueError) as raised:
+                        demo.scripted(packet, 0, faults=True)
+                    solve.assert_not_called()
+                self.assertEqual(str(raised.exception), 'invalid synthetic packet')
+                self.assertNotIn('SECRET_PACKET_BYTES', str(raised.exception))
+        # A refused malformed request must not enter the mock transition path.
+        over_limit_mock = valid + b' ' * (MAX_PROMPT - len(valid) + 1)
+        with patch.object(demo, '_solve', wraps=demo._solve) as solve:
+            with self.assertRaises(ValueError):
+                demo.scripted(over_limit_mock, 0, faults=True)
+            solve.assert_not_called()
+
     @staticmethod
     def _packet_with_data(packet, **changes):
         envelope = json.loads(packet)
@@ -187,7 +265,7 @@ class DemoTests(unittest.TestCase):
         else:
             data = envelope['data']
         data.update(changes)
-        return json.dumps(envelope, separators=(',', ':'))
+        return json.dumps(envelope, separators=(',', ':')).encode('utf-8')
 
     def test_raster_and_audio_packets_are_validated_before_reply(self):
         raster = next(case for case in cases('development') if case.skill == 'raster')
