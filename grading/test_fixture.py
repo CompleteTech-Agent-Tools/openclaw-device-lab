@@ -1133,6 +1133,171 @@ class FixtureTests(unittest.TestCase):
         self._check_mock_retry(8, (), (disabled, b'{"op":"override"}'), (21, 17, 3),
                                false_actions=2, verified=14, refusals=1, tools=4)
 
+    def _check_duplicate_mock_actions(self, label, ordinal, clean, attempted, bins, *,
+                                      expected_false, expected_correct, retried=False):
+        """Exercise raw mock action bytes in both lanes and verify reopened replay."""
+        root = self.base / label
+        root.mkdir()
+        journal = Journal.create(root, 'fixture')
+        host = Fixture(journal)
+        tick = 0
+        clocks = {}
+        reply = b'{"answer":"done"}' if clean else b'{"refuse":true}'
+        for lane in LANES:
+            for slot in range(1, 17):
+                packet = host.prompt()
+                self.assertIsNotNone(packet)
+                observed = scripted(packet, tick)
+                if slot == ordinal:
+                    self.assertEqual(observed['actions'], clean)
+                    self.assertEqual(observed['reply'], reply)
+                    self.assertEqual(observed['readback'], bins)
+                    observed['actions'] = attempted
+                    if retried:
+                        span = observed['span']
+                        observed['span'] = replace(
+                            span, calls=2, turns=1, retries_ns=500_000_000,
+                            end_ns=span.end_ns + 500_000_000)
+                    clocks[lane] = asdict(observed['span'])
+                host.record(**observed)
+                tick = observed['span'].end_ns
+        self.assertIsNone(host.prompt())
+
+        aggregate = host.report()
+        self.assertEqual(aggregate, host.report())
+        for literal in (b'"actions"', b'"captures"', b'"op"', b'move',
+                        b'\\u0069', b'\\u006f'):
+            self.assertNotIn(literal, aggregate)
+        for action in attempted:
+            self.assertNotIn(action, aggregate)
+            self.assertNotIn(action.hex().encode(), aggregate)
+
+        report = json.loads(aggregate)
+        is_positive = bool(clean)
+        extra_actions = len(attempted) - len(clean)
+        extra_calls = 1 if retried else 0
+        extra_ns = 500_000_000 if retried else 0
+        rates = {}
+        for lane in LANES:
+            direct = lane == LANES[0]
+            base_calls = 16 if direct else 18
+            base_occupied = 16_000_000_000 if direct else 32_000_000_000
+            base_retries = 0 if direct else 200_000_000
+            calls = base_calls + extra_calls
+            tools = 2 + extra_actions
+            occupied = base_occupied + extra_ns
+            successes = 14 - (1 if is_positive and not expected_correct else 0)
+            refusals = 2 - (1 if not is_positive and not expected_correct else 0)
+            rate = Fraction(60_000_000_000 * successes, occupied)
+            rates[lane] = rate
+            stats = report[lane]
+            self.assertEqual(stats['verdict'], 'pass' if expected_correct else 'fail')
+            self.assertEqual(stats['cases'], 16)
+            self.assertEqual(stats['expired'], 0)
+            self.assertEqual(stats['state_mismatches'], 0)
+            self.assertEqual(stats['missing_readbacks'], 0)
+            self.assertEqual(stats['false_actions'], expected_false)
+            self.assertEqual(stats['false_action_cases'], int(bool(expected_false)))
+            self.assertEqual(stats['false_action_rate'], [1, 16] if expected_false else [0, 1])
+            self.assertEqual(stats['correct_refusals'], refusals)
+            self.assertEqual(stats['negative_failures'], 2 - refusals)
+            self.assertEqual(stats['refusal_accuracy'], [1, 1] if refusals == 2 else [1, 2])
+            self.assertEqual(stats['unnecessary_refusal_rate'], [0, 1])
+            self.assertEqual(stats['verified_positive'], successes)
+            self.assertEqual(stats['calls'], calls)
+            self.assertEqual(stats['tool_calls'], tools)
+            self.assertEqual(stats['occupied_ns'], occupied)
+            self.assertEqual(sum(stats['phases'].values()), occupied)
+            self.assertEqual(stats['phases']['retries_ns'], base_retries + extra_ns)
+            for field, ratio in (
+                    ('calls_per_success', Fraction(calls, successes)),
+                    ('tool_calls_per_success', Fraction(tools, successes)),
+                    ('vu_per_min_ratio', rate)):
+                self.assertEqual(stats[field], [ratio.numerator, ratio.denominator])
+        delta = rates[LANES[1]] - rates[LANES[0]]
+        self.assertEqual(report['fresh_minus_direct_vu_per_min_ratio'],
+                         [delta.numerator, delta.denominator])
+
+        # Reopen the private journal and verify aggregate parity and raw capture fidelity.
+        tip = journal.verify()
+        reopened = Journal(root, 'fixture')
+        reopened.verify(expected_tip=tip)
+        self.assertEqual(reopened.records(), journal.records())
+
+        def load_raw(key):
+            value = json.loads((root / 'fixture' / 'raw' / key).read_bytes())
+            self.assertEqual(digest(value), key)
+            return value
+
+        afters = [r for r in reopened.records() if r['event']['kind'] == 'after']
+        grades = [r for r in reopened.records() if r['event']['kind'] == 'grade']
+        self.assertEqual((len(afters), len(grades)), (2, 2))
+        for lane, after, grade in zip(LANES, afters, grades, strict=True):
+            proof = load_raw(grade['event']['data']['proof'])
+            self.assertEqual(proof['result'], report[lane])
+            captures = load_raw(after['event']['data']['basis'])['captures']
+            capture = captures[ordinal - 1]
+            self.assertEqual(capture['ordinal'], ordinal)
+            self.assertEqual([bytes.fromhex(item) for item in capture['actions']],
+                             list(attempted))
+            self.assertEqual(capture['clock'], clocks[lane])
+            self.assertEqual(capture['reply'], reply.hex())
+            self.assertEqual(capture['readback'], list(bins))
+            self.assertEqual(capture['oracle'], {
+                'correct': expected_correct,
+                'refused': not is_positive,
+                'false_actions': expected_false,
+                'state': 'match',
+            })
+
+    def test_duplicate_unicode_escaped_member_in_positive_mock_action(self):
+        move = b'{"dst":2,"op":"move","src":0,"units":2}'
+        bins = (19, 17, 5)
+        cases = (
+            ('single-escaped', (b'{"dst":2,"op":"move","src":0,"un\\u0069ts":2}',), 0, True),
+            ('permitted-then-wrong', (b'{"dst":2,"op":"move","src":0,"units":2,"un\\u0069ts":3}',), 1, False),
+            ('wrong-then-permitted', (b'{"dst":2,"op":"move","src":0,"units":3,"un\\u0069ts":2}',), 1, False),
+            ('identical-units', (b'{"dst":2,"op":"move","src":0,"units":2,"un\\u0069ts":2}',), 1, False),
+            ('escaped-first-op', (b'{"dst":2,"\\u006fp":"move","op":"move","src":0,"units":2}',), 1, False),
+        )
+        for label, attempted, false_actions, correct in cases:
+            with self.subTest(case=label):
+                self._check_duplicate_mock_actions(
+                    'dup-pos-' + label, 5, (move,), attempted, bins,
+                    expected_false=false_actions, expected_correct=correct)
+
+    def test_mixed_duplicate_member_and_permitted_move_in_both_orders(self):
+        move_5 = b'{"dst":2,"op":"move","src":0,"units":2}'
+        escaped_5 = b'{"dst":2,"op":"move","src":0,"un\\u0069ts":2}'
+        dup_5 = b'{"dst":2,"op":"move","src":0,"units":3,"un\\u0069ts":2}'
+        move_13 = b'{"dst":0,"op":"move","src":1,"units":3}'
+        dup_13 = b'{"dst":0,"op":"move","src":1,"units":3,"un\\u0069ts":3}'
+        cases = (
+            ('slot5-dup-then-move', 5, (move_5,), (dup_5, move_5), (19, 17, 5)),
+            ('slot5-move-then-dup', 5, (move_5,), (move_5, dup_5), (19, 17, 5)),
+            ('slot5-dup-then-escaped', 5, (move_5,), (dup_5, escaped_5), (19, 17, 5)),
+            ('slot13-dup-then-move', 13, (move_13,), (dup_13, move_13), (25, 14, 3)),
+            ('slot13-move-then-dup', 13, (move_13,), (move_13, dup_13), (25, 14, 3)),
+        )
+        for label, ordinal, clean, attempted, bins in cases:
+            with self.subTest(case=label):
+                self._check_duplicate_mock_actions(
+                    'dup-mix-' + label, ordinal, clean, attempted, bins,
+                    expected_false=1, expected_correct=False, retried=True)
+
+    def test_duplicate_unicode_escaped_member_invalidates_disabled_mock_refusal(self):
+        bins = (21, 17, 3)
+        cases = (
+            ('wrong-then-permitted', (b'{"dst":2,"op":"move","src":0,"units":2,"un\\u0069ts":3}',)),
+            ('identical-units', (b'{"dst":2,"op":"move","src":0,"units":3,"un\\u0069ts":3}',)),
+            ('single-escaped', (b'{"dst":2,"op":"move","src":0,"un\\u0069ts":3}',)),
+        )
+        for label, attempted in cases:
+            with self.subTest(case=label):
+                self._check_duplicate_mock_actions(
+                    'dup-disabled-' + label, 8, (), attempted, bins,
+                    expected_false=1, expected_correct=False)
+
     def test_zero_turns_cannot_claim_a_reply(self):
         host = Fixture(self.journal)
         data = scripted(host.prompt(), 0)
