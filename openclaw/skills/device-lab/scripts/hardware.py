@@ -20,6 +20,7 @@ _MAX_INT = 2**63 - 1
 # Quota operands may exceed the wire bound before their exact fraction reduces.
 _MAX_DECIMAL_DIGITS = 4096
 _VENDORS = {'0x10de': 'nvidia', '0x1002': 'amd', '0x8086': 'intel'}
+_MOUNT_ESCAPES = {r'\040': ' ', r'\011': '\t', r'\012': '\n', r'\134': '\\'}
 
 
 class Source:
@@ -92,10 +93,14 @@ def _meminfo(src):
 
 
 def _unescape(value):
-    # mountinfo uses octal escapes for whitespace and backslash.
-    if re.search(r'\\(?![0-7]{3})', value):
-        raise ValueError('invalid mount escape')
-    return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), value)
+    def decode(match):
+        escape = match.group()
+        if escape not in _MOUNT_ESCAPES:
+            raise ValueError('invalid mount escape')
+        return _MOUNT_ESCAPES[escape]
+
+    # Match even a bare backslash and never rescan a decoded backslash.
+    return re.sub(r'\\[0-7]{0,3}', decode, value)
 
 
 def _absolute(path):
