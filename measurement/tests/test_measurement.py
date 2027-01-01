@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import asdict, replace
+from fractions import Fraction
 import json
 from math import gcd
 
@@ -2614,3 +2615,149 @@ class ProjectionTests(Synthetic):
         self.assertEqual(reopened.records(), records)
         self.assertEqual(json.loads(reopened.project(review))['confirmed_frontier'], [1, 5])
         self.assertEqual((f.path / 'events.jsonl').read_bytes(), original_bytes)
+
+    def test_grade_correction_moves_point_between_cohorts(self):
+        f = self.new('live')
+        for tag in ('rubric-correction', 'rubric-long-run', 'rubric-confirm'):
+            f.j.put_raw(('synthetic:' + tag).encode())
+
+        rubric_one, rubric_two = h('rubric-one'), h('rubric-two')
+
+        def expected_frontier(points):
+            by_rubric = {}
+            for ordinal, rubric, positive, occupied_ns, peak_bytes in points:
+                rate = Fraction(60_000_000_000 * positive, occupied_ns)
+                by_rubric.setdefault(rubric, []).append((ordinal, rate, peak_bytes))
+            keep = []
+            for group in by_rubric.values():
+                for ordinal, rate, peak in group:
+                    if not any(other_rate >= rate and other_peak <= peak
+                               and (other_rate > rate or other_peak < peak)
+                               for _, other_rate, other_peak in group):
+                        keep.append(ordinal)
+            return sorted(keep)
+
+        def complete(rubric, positive, occupied_ns, peak_bytes):
+            f.complete(result=f.result(occupied_ns=occupied_ns, peak_bytes=peak_bytes),
+                       grading=grade(rubric=rubric, verified_positive=positive))
+            return f.hashes['grade'], f.hashes['confirmation']
+
+        # Under rubric_one, attempt 1 (240 vu/min, 400 B) strictly dominates
+        # attempt 2 (120 vu/min, 500 B). Under rubric_two, attempt 3 (90 vu/min,
+        # 300 B) and attempt 4 (150 vu/min, 600 B) trade off rate for memory.
+        specs = {
+            1: (rubric_one, 8, 2_000_000_000, 400),
+            2: (rubric_one, 4, 2_000_000_000, 500),
+            3: (rubric_two, 3, 2_000_000_000, 300),
+            4: (rubric_two, 5, 2_000_000_000, 600),
+        }
+        moved_grade, moved_old_confirmation = complete(*specs[1])
+        moved_last = f.hashes['next_decision']
+        _, peer_confirmation = complete(*specs[2])
+        _, tradeoff_confirmation = complete(*specs[3])
+        _, dominated_confirmation = complete(*specs[4])
+        other_confirmations = frozenset(
+            (peer_confirmation, tradeoff_confirmation, dominated_confirmation))
+
+        initial_tip = f.j.verify()
+        initial_review = f.review()
+        initial_bytes = f.j.project(initial_review)
+        initial_view = json.loads(initial_bytes)
+        initial_expected = expected_frontier(
+            [(ordinal, *values) for ordinal, values in specs.items()])
+        self.assertEqual(initial_expected, [1, 3, 4])
+        self.assertEqual(initial_view['confirmed_frontier'], initial_expected)
+        self.assertEqual([row['ordinal'] for row in initial_view['history']], [1, 2, 3, 4])
+
+        # Correct attempt 1 to rubric_two with 5 verified units (150 vu/min, 400 B):
+        # it would still dominate attempt 2 (120 vu/min, 500 B) under rubric_one,
+        # but in rubric_two it ties attempt 4's rate at lower memory and trades off
+        # with attempt 3.
+        corrected_positive = 5
+        corrected_rate = Fraction(60_000_000_000 * corrected_positive, specs[1][2])
+        corrected_grade = f.send('correction', {
+            'reason': 'rubric-regrade',
+            'supersedes': moved_grade,
+            'grade': grade(rubric=rubric_two, verified_positive=corrected_positive,
+                           proof=h('rubric-correction')),
+        }, measurement_id='m1', cause=moved_last)
+        corrected_tip = f.j.verify()
+        corrected_log = (f.path / 'events.jsonl').read_bytes()
+        corrected_review = f.review()
+        corrected_bytes = f.j.project(corrected_review)
+        corrected_view = json.loads(corrected_bytes)
+        corrected_expected = expected_frontier(
+            [(ordinal, *values) for ordinal, values in specs.items() if ordinal != 1])
+        self.assertEqual(corrected_expected, [2, 3, 4])
+        self.assertEqual(corrected_view['confirmed_frontier'], corrected_expected)
+        self.assertEqual([row['ordinal'] for row in corrected_view['history']], [1, 2, 3, 4])
+        moved_row = corrected_view['history'][0]
+        self.assertEqual(moved_row['corrections'], 1)
+        self.assertEqual(moved_row['verified_positive'], corrected_positive)
+        self.assertEqual(moved_row['vu_per_min_ratio'],
+                         [corrected_rate.numerator, corrected_rate.denominator])
+        self.assertIsNone(moved_row['reported_confirmation'])
+        self.assertIsNone(moved_row['next_decision'])
+        self.assertFalse(moved_row['eligible'])
+        self.assertTrue(corrected_view['history'][1]['eligible'])
+
+        reopened = Journal(f.base, 'live')
+        self.assertEqual(reopened.verify(), corrected_tip)
+        self.assertEqual(reopened.project(corrected_review), corrected_bytes)
+        self.assertEqual((f.path / 'events.jsonl').read_bytes(), corrected_log)
+
+        # Reconfirm the replacement grade independently and retain the attempt.
+        replacement_confirmation = f.send('confirmation', {
+            'grade': corrected_grade,
+            'status': 'confirmed',
+            'long_run': h('rubric-long-run'),
+            'proof': h('rubric-confirm'),
+        }, measurement_id='m1', cause=corrected_grade)
+        f.confirmations.add(replacement_confirmation)
+        f.send('next_decision', decision('retain', replacement_confirmation),
+               measurement_id='m1', cause=replacement_confirmation)
+
+        final_tip = f.j.verify()
+        final_log = (f.path / 'events.jsonl').read_bytes()
+        self.assertNotEqual(final_tip, initial_tip)
+        self.assertNotEqual(final_tip, corrected_tip)
+        self.assertNotEqual(replacement_confirmation, moved_old_confirmation)
+
+        # A fresh Review approving only the original confirmation cannot restore it.
+        stale_approval_review = replace(
+            f.review(),
+            confirmations=other_confirmations | {moved_old_confirmation},
+        )
+        stale_approval_bytes = f.j.project(stale_approval_review)
+        stale_approval_view = json.loads(stale_approval_bytes)
+        self.assertFalse(stale_approval_view['history'][0]['eligible'])
+        self.assertEqual(stale_approval_view['confirmed_frontier'], corrected_expected)
+
+        # A fresh Review approving the replacement confirmation places attempt 1
+        # only in rubric_two: attempt 2 stays exposed in rubric_one, attempt 3
+        # stays as a memory tradeoff, and attempt 4 is dominated at equal rate.
+        moved_specs = {**specs, 1: (rubric_two, corrected_positive, specs[1][2], specs[1][3])}
+        final_expected = expected_frontier(
+            [(ordinal, *values) for ordinal, values in moved_specs.items()])
+        self.assertEqual(final_expected, [1, 2, 3])
+        final_review = replace(
+            f.review(),
+            confirmations=other_confirmations | {replacement_confirmation},
+        )
+        final_bytes = f.j.project(final_review)
+        final_view = json.loads(final_bytes)
+        self.assertEqual([row['ordinal'] for row in final_view['history']], [1, 2, 3, 4])
+        self.assertEqual([row['eligible'] for row in final_view['history']], [True] * 4)
+        self.assertEqual(final_view['history'][0]['corrections'], 1)
+        self.assertEqual(final_view['history'][0]['reported_confirmation'], 'confirmed')
+        self.assertEqual(final_view['history'][0]['next_decision'], 'retain')
+        self.assertEqual(final_view['history'][0]['vu_per_min_ratio'],
+                         [corrected_rate.numerator, corrected_rate.denominator])
+        self.assertEqual(final_view['confirmed_frontier'], final_expected)
+
+        # Reopening the temporary journal yields identical canonical bytes and tip.
+        reopened = Journal(f.base, 'live')
+        self.assertEqual(reopened.verify(), final_tip)
+        self.assertEqual(reopened.project(final_review), final_bytes)
+        self.assertEqual(reopened.project(stale_approval_review), stale_approval_bytes)
+        self.assertEqual((f.path / 'events.jsonl').read_bytes(), final_log)
