@@ -555,5 +555,623 @@ class ServerRecordTests(unittest.TestCase):
         self.assertEqual(compare(sample, cap), expected)
 
 
+_MAX_COUNTER = 2**64 - 1
+_DEVICE_ID_RE = re.compile(r'^synthetic-accel-[0-9]+$')
+_GENERATION_RE = re.compile(r'^gen-[0-9]+$')
+_MEMORY_POLICY_FIELDS = frozenset(('participating_devices', 'require_evidence'))
+_MEMORY_EVIDENCE_FIELDS = frozenset(('before_load', 'after_load', 'after_steady'))
+_MEMORY_READING_FIELDS = frozenset(('device_id', 'generation', 'uncorrectable_errors'))
+_IDLE_SNAPSHOT_FIELDS = frozenset(('service_state', 'readings'))
+_SERVICE_STATES = frozenset(('idle', 'busy', 'unknown'))
+
+
+def _exact_fields(value, fields):
+    if type(value) is not dict or not all(type(name) is str for name in value):
+        raise Invalid('invalid_fields')
+    if value.keys() != fields:
+        raise Invalid('invalid_fields')
+
+
+def _synthetic_token(value, pattern, reason):
+    if type(value) is not str or pattern.fullmatch(value) is None:
+        raise Invalid(reason)
+
+
+def _optional_counter(value):
+    if value is not None and not (type(value) is int and 0 <= value <= _MAX_COUNTER):
+        raise Invalid('invalid_counter')
+
+
+def _validate_memory_policy(policy):
+    _exact_fields(policy, _MEMORY_POLICY_FIELDS)
+    if type(policy['require_evidence']) is not bool:
+        raise Invalid('invalid_memory_policy')
+    devices = policy['participating_devices']
+    if type(devices) not in (tuple, list):
+        raise Invalid('invalid_memory_policy')
+    seen = set()
+    validated = []
+    for device_id in devices:
+        _synthetic_token(device_id, _DEVICE_ID_RE, 'invalid_device_id')
+        if device_id in seen:
+            raise Invalid('duplicate_device_id')
+        seen.add(device_id)
+        validated.append(device_id)
+    if policy['require_evidence'] and not validated:
+        raise Invalid('invalid_memory_policy')
+    return tuple(sorted(validated)), policy['require_evidence']
+
+
+def _validate_snapshot(snapshot):
+    if snapshot is None:
+        return None
+    if type(snapshot) not in (tuple, list):
+        raise Invalid('invalid_memory_snapshot')
+    by_device = {}
+    for entry in snapshot:
+        _exact_fields(entry, _MEMORY_READING_FIELDS)
+        _synthetic_token(entry['device_id'], _DEVICE_ID_RE, 'invalid_device_id')
+        _synthetic_token(entry['generation'], _GENERATION_RE, 'invalid_counter_generation')
+        _optional_counter(entry['uncorrectable_errors'])
+        device_id = entry['device_id']
+        if device_id in by_device:
+            raise Invalid('duplicate_device_id')
+        by_device[device_id] = {
+            'device_id': device_id,
+            'generation': entry['generation'],
+            'uncorrectable_errors': entry['uncorrectable_errors'],
+        }
+    return by_device
+
+
+def _validate_idle_snapshot(snapshot):
+    if snapshot is None:
+        return None
+    _exact_fields(snapshot, _IDLE_SNAPSHOT_FIELDS)
+    if type(snapshot['service_state']) is not str or snapshot['service_state'] not in _SERVICE_STATES:
+        raise Invalid('invalid_service_state')
+    return {
+        'service_state': snapshot['service_state'],
+        'readings': _validate_snapshot(snapshot['readings']),
+    }
+
+
+def _classify_transition(start, end):
+    if start is None or end is None:
+        return 'missing_coverage', None
+    if start['generation'] != end['generation']:
+        return 'reset', None
+    start_count = start['uncorrectable_errors']
+    end_count = end['uncorrectable_errors']
+    if start_count is None or end_count is None:
+        return 'missing_coverage', None
+    if end_count > start_count:
+        return 'new_error', end_count - start_count
+    if end_count < start_count:
+        return 'decreasing', None
+    return 'unchanged', 0
+
+
+def _evaluate_memory_health(policy, evidence, idle_snapshot=None):
+    devices, require_evidence = _validate_memory_policy(policy)
+    idle = _validate_idle_snapshot(idle_snapshot)
+    if not require_evidence:
+        if evidence is not None:
+            _exact_fields(evidence, _MEMORY_EVIDENCE_FIELDS)
+            for phase in ('before_load', 'after_load', 'after_steady'):
+                _validate_snapshot(evidence[phase])
+        return None
+    if evidence is None:
+        snapshots = {'before_load': None, 'after_load': None, 'after_steady': None}
+    else:
+        _exact_fields(evidence, _MEMORY_EVIDENCE_FIELDS)
+        snapshots = {
+            phase: _validate_snapshot(evidence[phase])
+            for phase in ('before_load', 'after_load', 'after_steady')
+        }
+    reason_prefix = {
+        'new_error': 'memory_uncorrectable_error',
+        'missing_coverage': 'memory_coverage_missing',
+        'decreasing': 'memory_counter_decreased',
+        'reset': 'memory_counter_reset',
+    }
+    reasons = []
+    transitions = []
+    for phase, start_key, end_key in (
+            ('load', 'before_load', 'after_load'),
+            ('steady', 'after_load', 'after_steady')):
+        start_map = snapshots[start_key]
+        end_map = snapshots[end_key]
+        for device_id in devices:
+            start = None if start_map is None else start_map.get(device_id)
+            end = None if end_map is None else end_map.get(device_id)
+            outcome, delta = _classify_transition(start, end)
+            transitions.append({
+                'phase': phase,
+                'device_id': device_id,
+                'outcome': outcome,
+                'delta': delta,
+                'start_generation': None if start is None else start['generation'],
+                'end_generation': None if end is None else end['generation'],
+                'start_count': None if start is None else start['uncorrectable_errors'],
+                'end_count': None if end is None else end['uncorrectable_errors'],
+            })
+            if outcome != 'unchanged':
+                reasons.append(f'{reason_prefix[outcome]}_{phase}_{device_id}')
+    return {
+        'status': 'hold' if reasons else 'ready',
+        'devices': list(devices),
+        'transitions': transitions,
+        'hold_reasons': reasons,
+        'later_idle_observed': bool(idle is not None and idle['service_state'] == 'idle'),
+    }
+
+
+def _compare_with_memory_health(record, limits, memory_policy=None,
+                                memory_evidence=None, idle_snapshot=None):
+    base = compare(record, limits)
+    if memory_policy is None:
+        if memory_evidence is not None or idle_snapshot is not None:
+            raise Invalid('missing_memory_policy')
+        return base
+    health = _evaluate_memory_health(memory_policy, memory_evidence, idle_snapshot=idle_snapshot)
+    if health is None:
+        return base
+    hold_reasons = list(base['hold_reasons']) + list(health['hold_reasons'])
+    status = 'hold' if hold_reasons else 'ready'
+    result = deepcopy(base)
+    result['status'] = status
+    result['hold_reasons'] = hold_reasons
+    result['memory_health'] = health
+    result['retry_allowed'] = (status == 'ready')
+    return result
+
+
+def _memory_policy(devices=('synthetic-accel-0',), require_evidence=True):
+    return {'participating_devices': list(devices), 'require_evidence': require_evidence}
+
+
+def _memory_reading(device_id, count, generation='gen-1'):
+    return {
+        'device_id': device_id,
+        'generation': generation,
+        'uncorrectable_errors': count,
+    }
+
+
+def _memory_evidence(before_load, after_load, after_steady):
+    return {
+        'before_load': before_load,
+        'after_load': after_load,
+        'after_steady': after_steady,
+    }
+
+
+class AcceleratorMemoryHealthTests(unittest.TestCase):
+    def test_adequate_capacity_and_idle_coexist_with_load_error(self):
+        evidence = _memory_evidence(
+            before_load=[_memory_reading('synthetic-accel-0', 0)],
+            after_load=[_memory_reading('synthetic-accel-0', 1)],
+            after_steady=[_memory_reading('synthetic-accel-0', 1)],
+        )
+        idle = {
+            'service_state': 'idle',
+            'readings': [_memory_reading('synthetic-accel-0', 1)],
+        }
+        base = compare(record(), limits())
+        self.assertEqual(base['status'], 'ready')
+        self.assertEqual(base['hold_reasons'], [])
+
+        result = _compare_with_memory_health(
+            record(), limits(), _memory_policy(), evidence, idle_snapshot=idle)
+        self.assertEqual(result['status'], 'hold')
+        self.assertFalse(result['retry_allowed'])
+        self.assertTrue(result['memory_health']['later_idle_observed'])
+        self.assertEqual(result['hold_reasons'], [
+            'memory_uncorrectable_error_load_synthetic-accel-0',
+        ])
+        by_phase = {item['phase']: item for item in result['memory_health']['transitions']}
+        self.assertEqual(by_phase['load']['outcome'], 'new_error')
+        self.assertEqual(by_phase['load']['delta'], 1)
+        self.assertEqual(by_phase['steady']['outcome'], 'unchanged')
+        self.assertEqual(by_phase['steady']['delta'], 0)
+
+    def test_adequate_capacity_and_idle_coexist_with_steady_error(self):
+        evidence = _memory_evidence(
+            before_load=[_memory_reading('synthetic-accel-0', 0)],
+            after_load=[_memory_reading('synthetic-accel-0', 0)],
+            after_steady=[_memory_reading('synthetic-accel-0', 2)],
+        )
+        idle = {
+            'service_state': 'idle',
+            'readings': [_memory_reading('synthetic-accel-0', 2)],
+        }
+        result = _compare_with_memory_health(
+            record(), limits(), _memory_policy(), evidence, idle_snapshot=idle)
+        self.assertEqual(result['status'], 'hold')
+        self.assertFalse(result['retry_allowed'])
+        self.assertTrue(result['memory_health']['later_idle_observed'])
+        self.assertEqual(result['hold_reasons'], [
+            'memory_uncorrectable_error_steady_synthetic-accel-0',
+        ])
+        by_phase = {item['phase']: item for item in result['memory_health']['transitions']}
+        self.assertEqual(by_phase['load']['outcome'], 'unchanged')
+        self.assertEqual(by_phase['load']['delta'], 0)
+        self.assertEqual(by_phase['steady']['outcome'], 'new_error')
+        self.assertEqual(by_phase['steady']['delta'], 2)
+
+    def test_unchanged_historical_count_is_distinct_from_new_error(self):
+        historical = _memory_evidence(
+            before_load=[_memory_reading('synthetic-accel-0', 5)],
+            after_load=[_memory_reading('synthetic-accel-0', 5)],
+            after_steady=[_memory_reading('synthetic-accel-0', 5)],
+        )
+        ready = _compare_with_memory_health(
+            record(), limits(), _memory_policy(), historical)
+        self.assertEqual(ready['status'], 'ready')
+        self.assertTrue(ready['retry_allowed'])
+        self.assertEqual(ready['hold_reasons'], [])
+        self.assertEqual(
+            [t['outcome'] for t in ready['memory_health']['transitions']],
+            ['unchanged', 'unchanged'],
+        )
+        self.assertEqual(
+            [t['delta'] for t in ready['memory_health']['transitions']],
+            [0, 0],
+        )
+
+        new_error = _memory_evidence(
+            before_load=[_memory_reading('synthetic-accel-0', 5)],
+            after_load=[_memory_reading('synthetic-accel-0', 6)],
+            after_steady=[_memory_reading('synthetic-accel-0', 6)],
+        )
+        held = _compare_with_memory_health(
+            record(), limits(), _memory_policy(), new_error)
+        self.assertEqual(held['status'], 'hold')
+        self.assertFalse(held['retry_allowed'])
+        self.assertEqual(held['hold_reasons'], [
+            'memory_uncorrectable_error_load_synthetic-accel-0',
+        ])
+        self.assertEqual(
+            [(t['phase'], t['outcome'], t['delta']) for t in held['memory_health']['transitions']],
+            [('load', 'new_error', 1), ('steady', 'unchanged', 0)],
+        )
+
+    def test_zero_and_maximum_counters_and_overflow(self):
+        zero_ev = _memory_evidence(
+            before_load=[_memory_reading('synthetic-accel-0', 0)],
+            after_load=[_memory_reading('synthetic-accel-0', 0)],
+            after_steady=[_memory_reading('synthetic-accel-0', 0)],
+        )
+        self.assertEqual(
+            _compare_with_memory_health(record(), limits(), _memory_policy(), zero_ev)['status'],
+            'ready',
+        )
+
+        max_ev = _memory_evidence(
+            before_load=[_memory_reading('synthetic-accel-0', _MAX_COUNTER)],
+            after_load=[_memory_reading('synthetic-accel-0', _MAX_COUNTER)],
+            after_steady=[_memory_reading('synthetic-accel-0', _MAX_COUNTER)],
+        )
+        max_ready = _compare_with_memory_health(record(), limits(), _memory_policy(), max_ev)
+        self.assertEqual(max_ready['status'], 'ready')
+        self.assertTrue(max_ready['retry_allowed'])
+
+        hit_max = _memory_evidence(
+            before_load=[_memory_reading('synthetic-accel-0', _MAX_COUNTER - 1)],
+            after_load=[_memory_reading('synthetic-accel-0', _MAX_COUNTER)],
+            after_steady=[_memory_reading('synthetic-accel-0', _MAX_COUNTER)],
+        )
+        held = _compare_with_memory_health(record(), limits(), _memory_policy(), hit_max)
+        self.assertEqual(held['status'], 'hold')
+        self.assertFalse(held['retry_allowed'])
+        self.assertEqual(held['memory_health']['transitions'][0]['delta'], 1)
+
+        for bad_count in (-1, _MAX_COUNTER + 1):
+            with self.subTest(bad_count=bad_count):
+                bad_ev = _memory_evidence(
+                    before_load=[_memory_reading('synthetic-accel-0', bad_count)],
+                    after_load=[_memory_reading('synthetic-accel-0', 0)],
+                    after_steady=[_memory_reading('synthetic-accel-0', 0)],
+                )
+                with self.assertRaises(Invalid) as raised:
+                    _compare_with_memory_health(record(), limits(), _memory_policy(), bad_ev)
+                self.assertEqual(str(raised.exception), 'invalid_counter')
+
+    def test_missing_coverage_decreasing_counts_and_reset_are_distinct(self):
+        cases = (
+            (
+                'missing_evidence_object',
+                None,
+                ['memory_coverage_missing_load_synthetic-accel-0',
+                 'memory_coverage_missing_steady_synthetic-accel-0'],
+                ['missing_coverage', 'missing_coverage'],
+            ),
+            (
+                'missing_device_after_load',
+                _memory_evidence(
+                    before_load=[_memory_reading('synthetic-accel-0', 0)],
+                    after_load=[],
+                    after_steady=[_memory_reading('synthetic-accel-0', 0)],
+                ),
+                ['memory_coverage_missing_load_synthetic-accel-0',
+                 'memory_coverage_missing_steady_synthetic-accel-0'],
+                ['missing_coverage', 'missing_coverage'],
+            ),
+            (
+                'null_count_after_steady',
+                _memory_evidence(
+                    before_load=[_memory_reading('synthetic-accel-0', 0)],
+                    after_load=[_memory_reading('synthetic-accel-0', 0)],
+                    after_steady=[_memory_reading('synthetic-accel-0', None)],
+                ),
+                ['memory_coverage_missing_steady_synthetic-accel-0'],
+                ['unchanged', 'missing_coverage'],
+            ),
+            (
+                'decreasing_count_same_generation',
+                _memory_evidence(
+                    before_load=[_memory_reading('synthetic-accel-0', 4)],
+                    after_load=[_memory_reading('synthetic-accel-0', 3)],
+                    after_steady=[_memory_reading('synthetic-accel-0', 3)],
+                ),
+                ['memory_counter_decreased_load_synthetic-accel-0'],
+                ['decreasing', 'unchanged'],
+            ),
+            (
+                'reset_with_equal_zero_counts',
+                _memory_evidence(
+                    before_load=[_memory_reading('synthetic-accel-0', 0, generation='gen-1')],
+                    after_load=[_memory_reading('synthetic-accel-0', 0, generation='gen-2')],
+                    after_steady=[_memory_reading('synthetic-accel-0', 0, generation='gen-2')],
+                ),
+                ['memory_counter_reset_load_synthetic-accel-0'],
+                ['reset', 'unchanged'],
+            ),
+            (
+                'reset_with_equal_historical_counts',
+                _memory_evidence(
+                    before_load=[_memory_reading('synthetic-accel-0', 5, generation='gen-1')],
+                    after_load=[_memory_reading('synthetic-accel-0', 5, generation='gen-2')],
+                    after_steady=[_memory_reading('synthetic-accel-0', 5, generation='gen-2')],
+                ),
+                ['memory_counter_reset_load_synthetic-accel-0'],
+                ['reset', 'unchanged'],
+            ),
+            (
+                'reset_with_lower_count_not_confused_with_decrease',
+                _memory_evidence(
+                    before_load=[_memory_reading('synthetic-accel-0', 7, generation='gen-1')],
+                    after_load=[_memory_reading('synthetic-accel-0', 0, generation='gen-2')],
+                    after_steady=[_memory_reading('synthetic-accel-0', 0, generation='gen-2')],
+                ),
+                ['memory_counter_reset_load_synthetic-accel-0'],
+                ['reset', 'unchanged'],
+            ),
+            (
+                'reset_with_higher_count_not_subtracted_across_generations',
+                _memory_evidence(
+                    before_load=[_memory_reading('synthetic-accel-0', 1, generation='gen-1')],
+                    after_load=[_memory_reading('synthetic-accel-0', 9, generation='gen-2')],
+                    after_steady=[_memory_reading('synthetic-accel-0', 9, generation='gen-2')],
+                ),
+                ['memory_counter_reset_load_synthetic-accel-0'],
+                ['reset', 'unchanged'],
+            ),
+        )
+        for name, evidence, expected_reasons, expected_outcomes in cases:
+            with self.subTest(case=name):
+                result = _compare_with_memory_health(
+                    record(), limits(), _memory_policy(), evidence)
+                self.assertEqual(result['status'], 'hold')
+                self.assertFalse(result['retry_allowed'])
+                self.assertEqual(result['hold_reasons'], expected_reasons)
+                self.assertEqual(
+                    [t['outcome'] for t in result['memory_health']['transitions']],
+                    expected_outcomes,
+                )
+                for transition in result['memory_health']['transitions']:
+                    if transition['outcome'] == 'reset':
+                        self.assertIsNone(transition['delta'])
+
+    def test_device_reordering_is_deterministic_and_non_mutating(self):
+        policy = _memory_policy(('synthetic-accel-1', 'synthetic-accel-0'))
+        ordered = _memory_evidence(
+            before_load=[
+                _memory_reading('synthetic-accel-0', 1),
+                _memory_reading('synthetic-accel-1', 0),
+            ],
+            after_load=[
+                _memory_reading('synthetic-accel-0', 1),
+                _memory_reading('synthetic-accel-1', 0),
+            ],
+            after_steady=[
+                _memory_reading('synthetic-accel-0', 1),
+                _memory_reading('synthetic-accel-1', 0),
+            ],
+        )
+        reordered = _memory_evidence(
+            before_load=[
+                _memory_reading('synthetic-accel-1', 0),
+                _memory_reading('synthetic-accel-0', 1),
+            ],
+            after_load=[
+                _memory_reading('synthetic-accel-0', 1),
+                _memory_reading('synthetic-accel-1', 0),
+            ],
+            after_steady=[
+                _memory_reading('synthetic-accel-1', 0),
+                _memory_reading('synthetic-accel-0', 1),
+            ],
+        )
+        before_policy, before_reordered = deepcopy(policy), deepcopy(reordered)
+        first = _compare_with_memory_health(record(), limits(), policy, ordered)
+        second = _compare_with_memory_health(record(), limits(), policy, reordered)
+        self.assertEqual(first, second)
+        self.assertEqual(first['status'], 'ready')
+        self.assertEqual(policy, before_policy)
+        self.assertEqual(reordered, before_reordered)
+
+    def test_one_affected_device_among_two(self):
+        policy = _memory_policy(('synthetic-accel-0', 'synthetic-accel-1'))
+        evidence = _memory_evidence(
+            before_load=[
+                _memory_reading('synthetic-accel-0', 0),
+                _memory_reading('synthetic-accel-1', 0),
+            ],
+            after_load=[
+                _memory_reading('synthetic-accel-1', 0),
+                _memory_reading('synthetic-accel-0', 0),
+            ],
+            after_steady=[
+                _memory_reading('synthetic-accel-0', 0),
+                _memory_reading('synthetic-accel-1', 2),
+            ],
+        )
+        result = _compare_with_memory_health(record(), limits(), policy, evidence)
+        self.assertEqual(result['status'], 'hold')
+        self.assertFalse(result['retry_allowed'])
+        self.assertEqual(result['hold_reasons'], [
+            'memory_uncorrectable_error_steady_synthetic-accel-1',
+        ])
+        by_key = {
+            (t['phase'], t['device_id']): (t['outcome'], t['delta'])
+            for t in result['memory_health']['transitions']
+        }
+        self.assertEqual(by_key[('load', 'synthetic-accel-0')], ('unchanged', 0))
+        self.assertEqual(by_key[('load', 'synthetic-accel-1')], ('unchanged', 0))
+        self.assertEqual(by_key[('steady', 'synthetic-accel-0')], ('unchanged', 0))
+        self.assertEqual(by_key[('steady', 'synthetic-accel-1')], ('new_error', 2))
+
+    def test_clean_readings_and_later_idle_cannot_clear_fault_or_trigger_retry(self):
+        evidence = _memory_evidence(
+            before_load=[_memory_reading('synthetic-accel-0', 0, generation='gen-1')],
+            after_load=[_memory_reading('synthetic-accel-0', 1, generation='gen-1')],
+            after_steady=[_memory_reading('synthetic-accel-0', 1, generation='gen-1')],
+        )
+        for label, idle in (
+                ('same_gen_clean', {'service_state': 'idle', 'readings': [_memory_reading('synthetic-accel-0', 1, generation='gen-1')]}),
+                ('new_gen_zero', {'service_state': 'idle', 'readings': [_memory_reading('synthetic-accel-0', 0, generation='gen-2')]}),
+                ('missing_idle_readings', {'service_state': 'idle', 'readings': None}),
+        ):
+            with self.subTest(idle_case=label):
+                result = _compare_with_memory_health(
+                    record(), limits(), _memory_policy(), evidence, idle_snapshot=idle)
+                self.assertEqual(result['status'], 'hold')
+                self.assertFalse(result['retry_allowed'])
+                self.assertTrue(result['memory_health']['later_idle_observed'])
+                self.assertEqual(result['hold_reasons'], [
+                    'memory_uncorrectable_error_load_synthetic-accel-0',
+                ])
+
+    def test_resource_holds_survive_with_clean_and_faulted_memory_health(self):
+        held_record = record()
+        held_record['steady_state']['available_headroom_bytes'] = limits()['min_steady_headroom_bytes'] - 1
+        clean_ev = _memory_evidence(
+            before_load=[_memory_reading('synthetic-accel-0', 0)],
+            after_load=[_memory_reading('synthetic-accel-0', 0)],
+            after_steady=[_memory_reading('synthetic-accel-0', 0)],
+        )
+        result = _compare_with_memory_health(
+            held_record, limits(), _memory_policy(), clean_ev)
+        self.assertEqual(result['status'], 'hold')
+        self.assertFalse(result['retry_allowed'])
+        self.assertEqual(result['memory_health']['status'], 'ready')
+        self.assertEqual(result['hold_reasons'], [
+            'insufficient_steady_state_available_headroom_bytes',
+        ])
+
+        fault_ev = _memory_evidence(
+            before_load=[_memory_reading('synthetic-accel-0', 0)],
+            after_load=[_memory_reading('synthetic-accel-0', 1)],
+            after_steady=[_memory_reading('synthetic-accel-0', 1)],
+        )
+        combined = _compare_with_memory_health(
+            held_record, limits(), _memory_policy(), fault_ev)
+        self.assertEqual(combined['status'], 'hold')
+        self.assertFalse(combined['retry_allowed'])
+        self.assertEqual(combined['hold_reasons'], [
+            'insufficient_steady_state_available_headroom_bytes',
+            'memory_uncorrectable_error_load_synthetic-accel-0',
+        ])
+
+        missing_rec = _compare_with_memory_health(
+            None, limits(), _memory_policy(), clean_ev)
+        self.assertEqual(missing_rec['status'], 'hold')
+        self.assertFalse(missing_rec['retry_allowed'])
+        self.assertEqual(missing_rec['hold_reasons'], ['server_record_missing'])
+
+    def test_ordinary_cpu_case_remains_unchanged(self):
+        cpu_record = record()
+        cpu_record['placement'] = {'configured': 'none', 'observed': 'cpu'}
+        cpu_limits = limits()
+        cpu_limits['required_placement'] = 'cpu'
+        expected = compare(cpu_record, cpu_limits)
+        self.assertEqual(expected['status'], 'ready')
+        self.assertEqual(_compare_with_memory_health(cpu_record, cpu_limits), expected)
+        self.assertEqual(
+            _compare_with_memory_health(
+                cpu_record, cpu_limits,
+                memory_policy=_memory_policy(devices=(), require_evidence=False),
+            ),
+            expected,
+        )
+
+    def test_malformed_values_and_types_fail_closed(self):
+        good_ev = _memory_evidence(
+            before_load=[_memory_reading('synthetic-accel-0', 0)],
+            after_load=[_memory_reading('synthetic-accel-0', 0)],
+            after_steady=[_memory_reading('synthetic-accel-0', 0)],
+        )
+        bad_cases = (
+            ('bool_count', _memory_policy(), _memory_evidence([_memory_reading('synthetic-accel-0', True)], [], []), None, 'invalid_counter'),
+            ('float_count', _memory_policy(), _memory_evidence([_memory_reading('synthetic-accel-0', 0.0)], [], []), None, 'invalid_counter'),
+            ('str_count', _memory_policy(), _memory_evidence([_memory_reading('synthetic-accel-0', '0')], [], []), None, 'invalid_counter'),
+            ('bad_device_id', _memory_policy(), _memory_evidence([_memory_reading('real-gpu-host', 0)], [], []), None, 'invalid_device_id'),
+            ('equal_str_device', _memory_policy(), _memory_evidence([_memory_reading(EqualString('synthetic-accel-0'), 0)], [], []), None, 'invalid_device_id'),
+            ('bad_generation', _memory_policy(), _memory_evidence([_memory_reading('synthetic-accel-0', 0, generation='boot-uuid')], [], []), None, 'invalid_counter_generation'),
+            ('equal_str_generation', _memory_policy(), _memory_evidence([_memory_reading('synthetic-accel-0', 0, generation=EqualString('gen-1'))], [], []), None, 'invalid_counter_generation'),
+            ('duplicate_device_in_snapshot', _memory_policy(), _memory_evidence([_memory_reading('synthetic-accel-0', 0), _memory_reading('synthetic-accel-0', 0)], [], []), None, 'duplicate_device_id'),
+            ('extra_reading_field', _memory_policy(), _memory_evidence([{**_memory_reading('synthetic-accel-0', 0), 'private': 'sentinel'}], [], []), None, 'invalid_fields'),
+            ('equal_str_reading_key', _memory_policy(), _memory_evidence([{EqualString('device_id'): 'synthetic-accel-0', 'generation': 'gen-1', 'uncorrectable_errors': 0}], [], []), None, 'invalid_fields'),
+            ('snapshot_dict_not_list', _memory_policy(), _memory_evidence({'synthetic-accel-0': 0}, [], []), None, 'invalid_memory_snapshot'),
+            ('empty_devices_required', _memory_policy(devices=(), require_evidence=True), good_ev, None, 'invalid_memory_policy'),
+            ('duplicate_policy_device', _memory_policy(devices=('synthetic-accel-0', 'synthetic-accel-0')), good_ev, None, 'duplicate_device_id'),
+            ('non_bool_require_evidence', _memory_policy(require_evidence=1), good_ev, None, 'invalid_memory_policy'),
+            ('bad_idle_state', _memory_policy(), good_ev, {'service_state': 'restarting', 'readings': []}, 'invalid_service_state'),
+            ('evidence_without_policy', None, good_ev, None, 'missing_memory_policy'),
+            ('idle_without_policy', None, None, {'service_state': 'idle', 'readings': []}, 'missing_memory_policy'),
+        )
+        for name, policy, evidence, idle, expected_reason in bad_cases:
+            with self.subTest(case=name):
+                with self.assertRaises(Invalid) as raised:
+                    _compare_with_memory_health(
+                        record(), limits(), policy, evidence, idle_snapshot=idle)
+                self.assertEqual(str(raised.exception), expected_reason)
+                self.assertNotIn('sentinel', str(raised.exception))
+                self.assertNotIn('real-gpu-host', str(raised.exception))
+                self.assertNotIn('boot-uuid', str(raised.exception))
+
+    def test_json_roundtrip_and_summary_mutation_isolation(self):
+        sample, cap = record(), limits()
+        policy = _memory_policy(('synthetic-accel-0', 'synthetic-accel-1'))
+        evidence = _memory_evidence(
+            before_load=[_memory_reading('synthetic-accel-0', 0), _memory_reading('synthetic-accel-1', 0)],
+            after_load=[_memory_reading('synthetic-accel-0', 0), _memory_reading('synthetic-accel-1', 1)],
+            after_steady=[_memory_reading('synthetic-accel-0', 0), _memory_reading('synthetic-accel-1', 1)],
+        )
+        original_inputs = deepcopy((sample, cap, policy, evidence))
+        summary = _compare_with_memory_health(sample, cap, policy, evidence)
+        expected = deepcopy(summary)
+        restored = json.loads(json.dumps(summary))
+        self.assertEqual(restored, expected)
+
+        summary['hold_reasons'].append('sentinel')
+        summary['memory_health']['devices'].append('synthetic-accel-99')
+        summary['memory_health']['transitions'][0]['delta'] = 999
+        self.assertEqual((sample, cap, policy, evidence), original_inputs)
+        self.assertEqual(_compare_with_memory_health(sample, cap, policy, evidence), expected)
+
+
 if __name__ == '__main__':
     unittest.main()
