@@ -51,6 +51,7 @@
 !/measurement/tests/test_measurement.py
 !/measurement/tests/test_portable_grading.py
 !/measurement/tests/test_projection_privacy.py
+!/measurement/tests/test_review_scope_switch.py
 !/measurement/tests/test_server_recovery.py
 !/measurement/tests/test_server_record.py
 !/openclaw/
