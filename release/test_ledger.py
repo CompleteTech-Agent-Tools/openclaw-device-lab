@@ -827,6 +827,195 @@ os._exit(73)'''
         with journal(self.db, head=self.head) as log:
             self.assertEqual(log.records[later_fix]['parentOC'], review2)
 
+    def test_correction_eligibility_follows_parent_review_verdict(self):
+        def at(tag, timestamp, **overrides):
+            return request(tag) | {'utc': timestamp} | overrides
+
+        def result_at(tag, timestamp, *, reviewer=False):
+            body = outcome(tag, reviewer=reviewer)
+            body['native']['start'] = body['native']['end'] = timestamp
+            return body
+
+        def verdict_for(tag, target_id, target_tag, review_id, review_tag, value, plan, when):
+            return dict(
+                target=target_id, digest=h(target_tag + ':response'),
+                review=review_id, reviewDigest=h(review_tag + ':response'),
+                verdict=value, appliesTo=plan,
+                operatorChecks='synthetic ' + tag, time=when)
+
+        orderings = (
+            ('changes-first', ('CHANGES REQUIRED', 'HOLD', 'REJECT', 'ACCEPT')),
+            ('changes-middle', ('HOLD', 'REJECT', 'CHANGES REQUIRED', 'ACCEPT')),
+            ('changes-last', ('HOLD', 'REJECT', 'ACCEPT', 'CHANGES REQUIRED')),
+        )
+        for idx, (label, verdict_order) in enumerate(orderings, 1):
+            with self.subTest(order=label):
+                db = self.root / f'verdict-eligibility-{idx}'
+                with journal(db, create=True) as log:
+                    log.migrate(self.data, self.pin)
+                    head = log.head
+
+                def append(op, body):
+                    nonlocal head
+                    with journal(db, head=head, write=True) as log:
+                        result = log.append(op, body)
+                        head = log.head
+                    return result
+
+                target_tag = f'elig-{idx}-target'
+                target = append('reserve', at(target_tag, '2001-01-01T00:00:01Z', plan='Z90'))
+                append('outcome', dict(id=target, value=result_at(target_tag, '2001-01-01T00:00:02Z')))
+
+                other_tag = f'elig-{idx}-other-target'
+                other_target = append('reserve', at(other_tag, '2001-01-01T00:00:03Z', plan='Z92'))
+                append('outcome', dict(id=other_target, value=result_at(other_tag, '2001-01-01T00:00:04Z')))
+
+                review_specs = (
+                    ('HOLD', '2001-01-01T00:00:05Z', '2001-01-01T00:00:06Z'),
+                    ('REJECT', '2001-01-01T00:00:07Z', '2001-01-01T00:00:08Z'),
+                    ('ACCEPT', '2001-01-01T00:00:09Z', '2001-01-01T00:00:10Z'),
+                    ('CHANGES REQUIRED', '2001-01-01T00:00:11Z', '2001-01-01T00:00:12Z'),
+                )
+                reviews = {}
+                for verdict_name, reserved_at, ended_at in review_specs:
+                    slug = verdict_name.lower().replace(' ', '-')
+                    tag = f'elig-{idx}-rev-{slug}'
+                    rev_id = append('reserve', at(tag, reserved_at, kind='review', parentOC=target,
+                                                  actor='reviewer', model='other', plan='Z91'))
+                    append('outcome', dict(id=rev_id, value=result_at(tag, ended_at, reviewer=True)))
+                    reviews[verdict_name] = (rev_id, tag)
+
+                undecided_tag = f'elig-{idx}-rev-undecided'
+                undecided = append('reserve', at(undecided_tag, '2001-01-01T00:00:13Z',
+                                                 kind='review', parentOC=target,
+                                                 actor='reviewer', model='other', plan='Z91'))
+                append('outcome', dict(id=undecided,
+                                       value=result_at(undecided_tag, '2001-01-01T00:00:14Z',
+                                                       reviewer=True)))
+
+                other_rev_tag = f'elig-{idx}-other-review'
+                other_review = append('reserve', at(other_rev_tag, '2001-01-01T00:00:15Z',
+                                                    kind='review', parentOC=other_target,
+                                                    actor='reviewer', model='other', plan='Z93'))
+                append('outcome', dict(id=other_review,
+                                       value=result_at(other_rev_tag, '2001-01-01T00:00:16Z',
+                                                       reviewer=True)))
+
+                # Bind the four verdicts in the requested order with increasing timestamps.
+                # Verify all recorded native response digests are distinct.
+                response_digests = {
+                    h(target_tag + ':response'),
+                    h(other_tag + ':response'),
+                    h(undecided_tag + ':response'),
+                    h(other_rev_tag + ':response'),
+                    *(h(tag + ':response') for _, tag in reviews.values()),
+                }
+                self.assertEqual(len(response_digests), 8)
+
+                for step, verdict_name in enumerate(verdict_order, 20):
+                    rev_id, rev_tag = reviews[verdict_name]
+                    when = f'2001-01-01T00:00:{step:02d}Z'
+                    decision_body = verdict_for(
+                        rev_tag, target, target_tag, rev_id, rev_tag, verdict_name, 'Z90', when)
+                    append('decision', dict(id=rev_id, value=decision_body))
+
+                # Bind CHANGES REQUIRED on the independent second target to catch
+                # any cross-target lookup when evaluating correction eligibility.
+                other_decision = verdict_for(
+                    other_rev_tag, other_target, other_tag, other_review, other_rev_tag,
+                    'CHANGES REQUIRED', 'Z92', '2001-01-01T00:00:24Z')
+                append('decision', dict(id=other_review, value=other_decision))
+
+                expected_entries = [
+                    dict(position=1, kind='turn', state='completed', prompt='recorded'),
+                    dict(position=2, kind='turn', state='abandoned', prompt='no-gateway-event'),
+                    dict(position=3, kind='turn', state='reserved', prompt='unknown'),
+                    dict(position=4, kind='turn', state='completed', prompt='recorded'),
+                    dict(position=5, kind='turn', state='completed', prompt='recorded'),
+                    dict(position=6, kind='review', state='completed', prompt='recorded'),
+                    dict(position=7, kind='review', state='completed', prompt='recorded'),
+                    dict(position=8, kind='review', state='completed', prompt='recorded'),
+                    dict(position=9, kind='review', state='completed', prompt='recorded'),
+                    dict(position=10, kind='review', state='completed', prompt='recorded'),
+                    dict(position=11, kind='review', state='completed', prompt='recorded'),
+                ]
+                expected_index = dict(publication='PENDING INDEPENDENT REVIEW',
+                                      entries=expected_entries)
+                checkpoint = head
+                shared_ref = f'elig-{idx}-correction-ref'
+                expected_next = number(12)
+
+                # Reopen before any correction attempts and confirm the import and index.
+                with journal(db, head=checkpoint) as log:
+                    prior_seq = log.seq
+                    prior_count = len(log.records)
+                    self.assertEqual(prior_count, 11)
+                    self.assertEqual(number(prior_count + 1), expected_next)
+                    self.assertNotIn(shared_ref, log.refs)
+                    self.assertEqual(log.index(), expected_index)
+                    self.assertEqual(log.imported, self.data)
+                    log.compare(self.data, self.pin)
+
+                refused_parents = (
+                    ('target-turn', target),
+                    ('other-target-turn', other_target),
+                    ('undecided-review', undecided),
+                    ('hold-review', reviews['HOLD'][0]),
+                    ('reject-review', reviews['REJECT'][0]),
+                    ('accept-review', reviews['ACCEPT'][0]),
+                )
+                for parent_label, parent_id in refused_parents:
+                    with self.subTest(order=label, parent=parent_label):
+                        attempt = at(f'elig-{idx}-refused-{parent_label}',
+                                     '2001-01-01T00:00:30Z',
+                                     kind='correction', parentOC=parent_id,
+                                     privateReference=shared_ref)
+                        with self.assertRaises(Hold):
+                            append('reserve', attempt)
+                        self.assertEqual(head, checkpoint)
+                        with journal(db, head=checkpoint) as log:
+                            self.assertEqual(log.head, checkpoint)
+                            self.assertEqual(log.seq, prior_seq)
+                            self.assertEqual(len(log.records), prior_count)
+                            self.assertEqual(number(len(log.records) + 1), expected_next)
+                            self.assertNotIn(shared_ref, log.refs)
+                            self.assertEqual(log.index(), expected_index)
+                            log.compare(self.data, self.pin)
+
+                # Retry with the exact same private reference against the single
+                # sibling review carrying CHANGES REQUIRED on the first target.
+                changes_review, _ = reviews['CHANGES REQUIRED']
+                correction = at(f'elig-{idx}-valid-correction', '2001-01-01T00:00:30Z',
+                                kind='correction', parentOC=changes_review,
+                                privateReference=shared_ref)
+                allocated = append('reserve', correction)
+                self.assertEqual(allocated, expected_next)
+
+                # Reopen after reservation and verify ancestry, import, and pending index.
+                expected_after = dict(
+                    publication='PENDING INDEPENDENT REVIEW',
+                    entries=expected_entries + [
+                        dict(position=12, kind='correction', state='reserved', prompt='unknown'),
+                    ])
+                with journal(db, head=head) as log:
+                    self.assertEqual(log.seq, prior_seq + 1)
+                    self.assertEqual(len(log.records), prior_count + 1)
+                    self.assertEqual(log.records[allocated]['parentOC'], changes_review)
+                    self.assertEqual(log.records[allocated]['privateReference'], shared_ref)
+                    self.assertIn(shared_ref, log.refs)
+                    self.assertEqual(log.records[changes_review]['verdict']['verdict'],
+                                     'CHANGES REQUIRED')
+                    self.assertEqual(log.records[other_review]['verdict']['verdict'],
+                                     'CHANGES REQUIRED')
+                    self.assertEqual(log.records[other_review]['parentOC'], other_target)
+                    self.assertNotIn('verdict', log.records[undecided])
+                    self.assertEqual(log.index(), expected_after)
+                    self.assertEqual(log.imported, self.data)
+                    log.compare(self.data, self.pin)
+                    public = encode(log.index())
+                    for secret in (b'elig-', b'OC-', b'privateReference', b'sessionId', b'runId'):
+                        self.assertNotIn(secret, public)
+
     def test_legacy_inferred_correction_import_checks_decision_time(self):
         child = request('legacy-child') | {'id': number(1), 'utc': '2001-01-01T00:00:01Z'}
         child.update(outcome('legacy-child'))
