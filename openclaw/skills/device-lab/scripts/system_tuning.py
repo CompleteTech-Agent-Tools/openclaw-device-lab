@@ -278,6 +278,7 @@ def run_worker(payload, timeout_s):
     try:
         if (type(timeout_s) not in (int, float) or not 0 < timeout_s <= 300):
             raise ValueError('invalid_timeout')
+        deadline = start / 1_000_000_000 + timeout_s
         raw = json.dumps(payload, allow_nan=False, separators=(',', ':')).encode('utf-8')
         if len(raw) > _MAX_INPUT:
             raise ValueError('input_too_large')
@@ -290,86 +291,90 @@ def run_worker(payload, timeout_s):
                'DEVICE_LAB_PARENT': str(os.getpid())}
         env.update(masks)
         env['TMPDIR'] = scratch.name
-        proc = subprocess.Popen([sys.executable, '-I', '-B', str(script)], cwd=scratch.name,
-                                env=env,
-                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                start_new_session=True, close_fds=True)
-        deadline = start / 1_000_000_000 + timeout_s
-        with selectors.DefaultSelector() as sel:
-            for stream, event, label in ((proc.stdin, selectors.EVENT_WRITE, 'in'),
-                                          (proc.stdout, selectors.EVENT_READ, 'out'),
-                                          (proc.stderr, selectors.EVENT_READ, 'err')):
-                os.set_blocking(stream.fileno(), False)
-                sel.register(stream, event, label)
-            sent = 0
-            while sel.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    error = 'timeout'
-                    break
-                for key, _ in sel.select(min(remaining, 0.1)):
-                    stream, label = key.fileobj, key.data
-                    if label == 'in':
-                        try:
-                            n = os.write(stream.fileno(), raw[sent:]) if sent < len(raw) else 0
-                        except BlockingIOError:
-                            # Retry the same suffix after writable readiness. The
-                            # selector loop keeps using the original deadline.
-                            continue
-                        except BrokenPipeError:
-                            n = 0
-                        if n > 0:
-                            sent += n
-                        elif sent < len(raw):
-                            error = 'input_incomplete'
-                        if sent == len(raw) or error == 'input_incomplete':
-                            sel.unregister(stream)
-                            stream.close()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            error = 'timeout'
+            group_clean = True
+        else:
+            proc = subprocess.Popen([sys.executable, '-I', '-B', str(script)], cwd=scratch.name,
+                                    env=env,
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    start_new_session=True, close_fds=True)
+            with selectors.DefaultSelector() as sel:
+                for stream, event, label in ((proc.stdin, selectors.EVENT_WRITE, 'in'),
+                                              (proc.stdout, selectors.EVENT_READ, 'out'),
+                                              (proc.stderr, selectors.EVENT_READ, 'err')):
+                    os.set_blocking(stream.fileno(), False)
+                    sel.register(stream, event, label)
+                sent = 0
+                while sel.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        error = 'timeout'
+                        break
+                    for key, _ in sel.select(min(remaining, 0.1)):
+                        stream, label = key.fileobj, key.data
+                        if label == 'in':
+                            try:
+                                n = os.write(stream.fileno(), raw[sent:]) if sent < len(raw) else 0
+                            except BlockingIOError:
+                                # Retry the same suffix after writable readiness. The
+                                # selector loop keeps using the original deadline.
+                                continue
+                            except BrokenPipeError:
+                                n = 0
+                            if n > 0:
+                                sent += n
+                            elif sent < len(raw):
+                                error = 'input_incomplete'
+                            if sent == len(raw) or error == 'input_incomplete':
+                                sel.unregister(stream)
+                                stream.close()
+                        else:
+                            try:
+                                chunk = os.read(stream.fileno(), 65536)
+                            except BlockingIOError:
+                                continue
+                            if not chunk:
+                                sel.unregister(stream)
+                                stream.close()
+                            else:
+                                target = output if label == 'out' else stderr
+                                target.extend(chunk)
+                                if len(target) > _MAX_OUTPUT:
+                                    error = 'output_limit'
+                                    break
+                    if error == 'output_limit':
+                        break
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        error = 'timeout'
                     else:
                         try:
-                            chunk = os.read(stream.fileno(), 65536)
-                        except BlockingIOError:
-                            continue
-                        if not chunk:
-                            sel.unregister(stream)
-                            stream.close()
-                        else:
-                            target = output if label == 'out' else stderr
-                            target.extend(chunk)
-                            if len(target) > _MAX_OUTPUT:
-                                error = 'output_limit'
-                                break
-                if error == 'output_limit':
-                    break
-            else:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    error = 'timeout'
-                else:
-                    try:
-                        end = time.monotonic() + remaining
-                        while True:
-                            info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-                            if info is not None:
-                                break
-                            if time.monotonic() >= end:
-                                raise subprocess.TimeoutExpired(proc.args, timeout_s)
-                            time.sleep(min(0.01, max(0, end - time.monotonic())))
-                        code = info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
-                        if sent != len(raw):
-                            error = 'input_incomplete'
-                        elif code == 0 and not stderr:
-                            decoded = _worker_json(bytes(output))
-                            if type(decoded) is dict and 'restored' not in decoded and 'elapsed_ns' not in decoded:
-                                result = decoded
-                            else:
-                                error = 'invalid_response'
-                        elif code == 0:
-                            error = 'unexpected_stderr'
-                    except subprocess.TimeoutExpired:
-                        error = 'timeout'
-                    except (UnicodeError, ValueError, RecursionError):
-                        error = 'invalid_response'
+                            end = time.monotonic() + remaining
+                            while True:
+                                info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                                if info is not None:
+                                    break
+                                if time.monotonic() >= end:
+                                    raise subprocess.TimeoutExpired(proc.args, timeout_s)
+                                time.sleep(min(0.01, max(0, end - time.monotonic())))
+                            code = info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
+                            if sent != len(raw):
+                                error = 'input_incomplete'
+                            elif code == 0 and not stderr:
+                                decoded = _worker_json(bytes(output))
+                                if type(decoded) is dict and 'restored' not in decoded and 'elapsed_ns' not in decoded:
+                                    result = decoded
+                                else:
+                                    error = 'invalid_response'
+                            elif code == 0:
+                                error = 'unexpected_stderr'
+                        except subprocess.TimeoutExpired:
+                            error = 'timeout'
+                        except (UnicodeError, ValueError, RecursionError):
+                            error = 'invalid_response'
     except (OSError, ValueError, TypeError, OverflowError):
         error = 'worker_unavailable' if state is not None else 'invalid_request'
     finally:
