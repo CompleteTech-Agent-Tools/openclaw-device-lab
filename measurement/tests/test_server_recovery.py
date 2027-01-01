@@ -2305,5 +2305,445 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertEqual((control.history, candidate.history), (['dispatch'], ['dispatch']))
 
 
+CONTEXT_RETENTION_KEYS = frozenset({'accepted_units', 'retained_units', 'truncated'})
+
+
+def context_retention_observation(accepted_units, retained_units, *, truncated=False):
+    """Build a synthetic, prompt-free context-retention observation."""
+    return {
+        'accepted_units': accepted_units,
+        'retained_units': retained_units,
+        'truncated': truncated,
+    }
+
+
+def _is_unit_count(value):
+    return type(value) is int and 0 <= value <= MAX_COUNTER
+
+
+def context_retention_reason(observation):
+    """Return a hold reason for a synthetic context-retention observation, or None."""
+    if observation is None:
+        return 'missing_context_retention'
+    if type(observation) is not dict:
+        return 'invalid_context_retention'
+    if any(type(key) is not str for key in observation):
+        return 'invalid_context_retention'
+    if observation.keys() != CONTEXT_RETENTION_KEYS:
+        return 'invalid_context_retention'
+    accepted = observation['accepted_units']
+    retained = observation['retained_units']
+    truncated = observation['truncated']
+    if truncated is None or accepted is None or retained is None:
+        return 'unknown_context_retention'
+    if type(truncated) is not bool:
+        return 'invalid_context_retention'
+    if not (_is_unit_count(accepted) and _is_unit_count(retained)):
+        return 'invalid_context_retention'
+    if retained > accepted:
+        return 'contradictory_context_counts'
+    if truncated:
+        return 'context_window_shifted'
+    if retained < accepted:
+        return 'context_units_lost'
+    return None
+
+
+class ContextRetentionAdapter:
+    """Fixture-local adapter around ScriptedService with no upstream field assumptions."""
+
+    def __init__(self, service, *, retention_observations=()):
+        self._service = service
+        self._retention_queue = list(retention_observations)
+        self.retention_reads = 0
+        self.last_retention = None
+
+    @property
+    def EXPECTED(self):
+        return self._service.EXPECTED
+
+    @property
+    def state(self):
+        return self._service.state
+
+    @property
+    def observations(self):
+        return self._service.observations
+
+    @property
+    def record(self):
+        return self._service.record
+
+    @record.setter
+    def record(self, value):
+        self._service.record = value
+
+    @property
+    def completion_record(self):
+        return self._service.completion_record
+
+    @completion_record.setter
+    def completion_record(self, value):
+        self._service.completion_record = value
+
+    @property
+    def operator_limits(self):
+        return self._service.operator_limits
+
+    @property
+    def requests(self):
+        return self._service.requests
+
+    @property
+    def history(self):
+        return self._service.history
+
+    @property
+    def original_lost(self):
+        return self._service.original_lost
+
+    @property
+    def clock(self):
+        return self._service.clock
+
+    @clock.setter
+    def clock(self, value):
+        self._service.clock = value
+
+    def observe(self, point):
+        return self._service.observe(point)
+
+    def preflight(self):
+        return self._service.preflight()
+
+    def current_role_binding(self):
+        return self._service.current_role_binding()
+
+    def operator_recheck(self):
+        return self._service.operator_recheck()
+
+    def _read_retention(self):
+        self.retention_reads += 1
+        if not self._retention_queue:
+            self.last_retention = None
+            return None
+        value = self._retention_queue.pop(0)
+        self.last_retention = dict(value) if type(value) is dict else value
+        return self.last_retention
+
+    def request(self, *, interrupt=False, restart_during=False, change_during=None):
+        result = self._service.request(
+            interrupt=interrupt,
+            restart_during=restart_during,
+            change_during=change_during,
+        )
+        if result['status'] != 'complete':
+            return result
+        retention = self._read_retention()
+        reason = context_retention_reason(retention)
+        if reason is not None:
+            return {'status': 'held_completion_context_loss', 'reason': reason}
+        return result
+
+
+class ContextRetentionTests(unittest.TestCase):
+    @staticmethod
+    def retained_pair(*, control_retention=None, candidate_retention=None):
+        full = context_retention_observation(16, 16, truncated=False)
+        control_service = ScriptedService(record=server_record(
+            memory=1_000_000_000, fixture_id='synthetic-control'))
+        candidate_service = ScriptedService(record=server_record(
+            memory=1_000_000_000, fixture_id='synthetic-candidate'))
+        control = ContextRetentionAdapter(
+            control_service,
+            retention_observations=(
+                [full] if control_retention is None else control_retention),
+        )
+        candidate = ContextRetentionAdapter(
+            candidate_service,
+            retention_observations=(
+                [full] if candidate_retention is None else candidate_retention),
+        )
+        return control, candidate
+
+    def test_fully_retained_request_completes_with_unchanged_status_schema(self):
+        service = ScriptedService()
+        adapter = ContextRetentionAdapter(
+            service,
+            retention_observations=[context_retention_observation(16, 16, truncated=False)],
+        )
+        result = adapter.request()
+        self.assertEqual(result, {'status': 'complete'})
+        self.assertEqual(adapter.observe('completion'), ScriptedService.EXPECTED)
+        self.assertEqual(adapter.requests, 1)
+        self.assertEqual(adapter.history, ['dispatch'])
+        self.assertEqual(adapter.retention_reads, 1)
+        self.assertEqual(
+            adapter.last_retention,
+            {'accepted_units': 16, 'retained_units': 16, 'truncated': False},
+        )
+        self.assertTrue(adapter.operator_recheck())
+
+    def test_silent_context_loss_holds_despite_clean_service_state(self):
+        cases = (
+            ('loss_of_one_unit',
+             context_retention_observation(16, 15, truncated=False),
+             'context_units_lost'),
+            ('contradictory_counts',
+             context_retention_observation(16, 17, truncated=False),
+             'contradictory_context_counts'),
+            ('contradictory_counts_with_shift',
+             context_retention_observation(16, 17, truncated=True),
+             'contradictory_context_counts'),
+            ('unknown_retained_units',
+             context_retention_observation(16, None, truncated=False),
+             'unknown_context_retention'),
+            ('unknown_accepted_units',
+             context_retention_observation(None, 16, truncated=False),
+             'unknown_context_retention'),
+            ('unknown_shift_signal',
+             context_retention_observation(16, 16, truncated=None),
+             'unknown_context_retention'),
+            ('missing_observation', None, 'missing_context_retention'),
+            ('shift_reported_with_equal_counts',
+             context_retention_observation(16, 16, truncated=True),
+             'context_window_shifted'),
+        )
+        for label, observation, expected_reason in cases:
+            with self.subTest(case=label):
+                service = ScriptedService(
+                    completion_observation=dict(ScriptedService.EXPECTED),
+                    operator_observation=dict(ScriptedService.EXPECTED),
+                )
+                adapter = ContextRetentionAdapter(
+                    service,
+                    retention_observations=[
+                        observation,
+                        context_retention_observation(16, 16, truncated=False),
+                    ],
+                )
+                result = adapter.request()
+                self.assertEqual(result, {
+                    'status': 'held_completion_context_loss',
+                    'reason': expected_reason,
+                })
+                # Service status still reports expected model, context label,
+                # generation and idle state; only the retention signal holds it.
+                self.assertEqual(adapter.observe('completion'), ScriptedService.EXPECTED)
+                self.assertEqual(adapter.requests, 1)
+                self.assertEqual(adapter.history, ['dispatch'])
+                self.assertEqual(adapter.retention_reads, 1)
+                self.assertNotIn('promote', adapter.history)
+                # Operator recheck still independently confirms the original idle state
+                # without changing the held outcome or retrying.
+                self.assertTrue(adapter.operator_recheck())
+                self.assertEqual(adapter.requests, 1)
+                self.assertEqual(adapter.history, ['dispatch'])
+
+    def test_malformed_retention_observations_fail_closed(self):
+        equal_key = {'accepted_units': 16, 'retained_units': 16, 'truncated': False}
+        equal_key[EqualString('retained_units')] = equal_key.pop('retained_units')
+        malformed = (
+            {'accepted_units': True, 'retained_units': 1, 'truncated': False},
+            {'accepted_units': 16, 'retained_units': 16.0, 'truncated': False},
+            {'accepted_units': 16, 'retained_units': 16, 'truncated': 0},
+            {'accepted_units': -1, 'retained_units': 0, 'truncated': False},
+            {'accepted_units': MAX_COUNTER + 1, 'retained_units': 0, 'truncated': False},
+            {'accepted_units': 16, 'retained_units': 16, 'truncated': False, 'extra': 1},
+            {'accepted_units': 16, 'retained_units': 16},
+            equal_key,
+            'not a dict',
+        )
+        for observation in malformed:
+            with self.subTest(observation=observation):
+                service = ScriptedService()
+                adapter = ContextRetentionAdapter(
+                    service, retention_observations=[observation])
+                result = adapter.request()
+                self.assertEqual(result, {
+                    'status': 'held_completion_context_loss',
+                    'reason': 'invalid_context_retention',
+                })
+                self.assertEqual(adapter.requests, 1)
+                self.assertEqual(adapter.history, ['dispatch'])
+
+    def test_stale_full_retention_after_restart_still_holds(self):
+        stale_status = dict(ScriptedService.EXPECTED)
+        stale_retention = context_retention_observation(16, 16, truncated=False)
+        service = ScriptedService(
+            completion_observation=stale_status,
+            operator_observation=stale_status,
+        )
+        adapter = ContextRetentionAdapter(
+            service, retention_observations=[stale_retention])
+        result = adapter.request(restart_during=True)
+        self.assertEqual(result, {'status': 'held_completion_state'})
+        self.assertEqual(adapter.state['start_generation'], 2)
+        self.assertEqual(adapter.requests, 1)
+        self.assertEqual(adapter.history, ['dispatch'])
+        self.assertEqual(adapter.retention_reads, 0)
+        self.assertFalse(adapter.operator_recheck())
+
+    def test_context_retention_faults_hold_both_resident_pair_positions(self):
+        faults = (
+            ('loss_of_one_unit',
+             context_retention_observation(16, 15, truncated=False),
+             'context_units_lost'),
+            ('contradictory_counts',
+             context_retention_observation(16, 17, truncated=False),
+             'contradictory_context_counts'),
+            ('unknown_retention',
+             context_retention_observation(16, None, truncated=False),
+             'unknown_context_retention'),
+            ('shift_with_equal_counts',
+             context_retention_observation(16, 16, truncated=True),
+             'context_window_shifted'),
+            ('missing_observation', None, 'missing_context_retention'),
+        )
+        for side in ('control', 'candidate'):
+            for label, observation, expected_reason in faults:
+                with self.subTest(side=side, case=label):
+                    kwargs = {f'{side}_retention': [observation]}
+                    control, candidate = self.retained_pair(**kwargs)
+                    choice = choose_baseline_only(control, candidate, 20_000_000_000)
+                    self.assertEqual(choice['decision'], 'hold')
+                    self.assertIsNone(choice['paired_result'])
+                    self.assertEqual(
+                        choice['reason'],
+                        f'{side}_request_held:held_completion_context_loss',
+                    )
+                    if side == 'control':
+                        self.assertEqual(choice['history'], [
+                            ('control', {
+                                'status': 'held_completion_context_loss',
+                                'reason': expected_reason,
+                            }),
+                        ])
+                        self.assertEqual((control.requests, candidate.requests), (1, 0))
+                        self.assertEqual((control.history, candidate.history),
+                                         (['dispatch'], []))
+                        self.assertEqual(
+                            (control.retention_reads, candidate.retention_reads), (1, 0))
+                    else:
+                        self.assertEqual(choice['history'], [
+                            ('control', {'status': 'complete'}),
+                            ('candidate', {
+                                'status': 'held_completion_context_loss',
+                                'reason': expected_reason,
+                            }),
+                        ])
+                        self.assertEqual((control.requests, candidate.requests), (1, 1))
+                        self.assertEqual((control.history, candidate.history),
+                                         (['dispatch'], ['dispatch']))
+                        self.assertEqual(
+                            (control.retention_reads, candidate.retention_reads), (1, 1))
+
+    def test_stale_full_retention_after_restart_holds_both_pair_positions(self):
+        stale_status = dict(ScriptedService.EXPECTED)
+        stale_retention = context_retention_observation(16, 16, truncated=False)
+        for side in ('control', 'candidate'):
+            with self.subTest(side=side):
+                control, candidate = self.retained_pair(
+                    control_retention=[stale_retention],
+                    candidate_retention=[stale_retention],
+                )
+                target = control if side == 'control' else candidate
+                target.observations['completion'] = stale_status
+                target.observations['operator'] = stale_status
+                target.request = lambda **kwargs: ContextRetentionAdapter.request(
+                    target, restart_during=True, **kwargs)
+                choice = choose_baseline_only(control, candidate, 20_000_000_000)
+                self.assertEqual(choice['decision'], 'hold')
+                self.assertIsNone(choice['paired_result'])
+                self.assertEqual(
+                    choice['reason'],
+                    f'{side}_request_held:held_completion_state',
+                )
+                self.assertEqual(target.state['start_generation'], 2)
+                self.assertFalse(target.operator_recheck())
+                self.assertEqual(target.retention_reads, 0)
+                if side == 'control':
+                    self.assertEqual((control.requests, candidate.requests), (1, 0))
+                    self.assertEqual((control.history, candidate.history),
+                                     (['dispatch'], []))
+                else:
+                    self.assertEqual((control.requests, candidate.requests), (1, 1))
+                    self.assertEqual((control.history, candidate.history),
+                                     (['dispatch'], ['dispatch']))
+
+    def test_fully_retained_resident_pair_completes_without_retry(self):
+        control, candidate = self.retained_pair()
+        choice = choose_baseline_only(control, candidate, 20_000_000_000)
+        self.assertEqual(choice, {
+            'history': [('control', {'status': 'complete'}),
+                        ('candidate', {'status': 'complete'})],
+            'decision': 'paired',
+            'reason': None,
+            'paired_result': ('complete', 'complete'),
+        })
+        self.assertEqual((control.requests, candidate.requests), (1, 1))
+        self.assertEqual((control.history, candidate.history), (['dispatch'], ['dispatch']))
+        self.assertEqual((control.retention_reads, candidate.retention_reads), (1, 1))
+
+    def test_control_first_holds_on_context_loss_without_retry(self):
+        control, candidate = self.retained_pair(
+            candidate_retention=[context_retention_observation(16, 15, truncated=False)])
+        choice = choose_control_first(control, candidate, 20_000_000_000)
+        self.assertEqual(choice, {
+            'history': [
+                ('control', {'status': 'complete'}),
+                ('candidate', {
+                    'status': 'held_completion_context_loss',
+                    'reason': 'context_units_lost',
+                }),
+            ],
+            'decision': 'hold',
+            'reason': 'candidate_request_held:held_completion_context_loss',
+            'paired_result': None,
+        })
+        self.assertEqual((control.requests, candidate.requests), (1, 1))
+        self.assertEqual((control.history, candidate.history), (['dispatch'], ['dispatch']))
+
+    def test_operator_idle_confirmation_after_interruption_preserves_outcome(self):
+        still_busy = dict(ScriptedService.EXPECTED, idle=False)
+        idle_replacement = dict(ScriptedService.EXPECTED, identity='replacement-service')
+        service = ScriptedService(operator_observation=still_busy)
+        adapter = ContextRetentionAdapter(
+            service,
+            retention_observations=[context_retention_observation(16, 16, truncated=False)],
+        )
+        attempt = adapter.request(interrupt=True)
+        self.assertEqual(attempt, {'status': 'held_interrupted'})
+        self.assertEqual(adapter.requests, 1)
+        self.assertEqual(adapter.history, ['dispatch'])
+        self.assertEqual(adapter.retention_reads, 0)
+        self.assertFalse(adapter.operator_recheck())
+        adapter.observations['operator'] = idle_replacement
+        self.assertFalse(adapter.operator_recheck())
+        adapter.observations['operator'] = dict(ScriptedService.EXPECTED)
+        self.assertTrue(adapter.operator_recheck())
+        self.assertEqual(attempt, {'status': 'held_interrupted'})
+        self.assertEqual(adapter.requests, 1)
+        self.assertEqual(adapter.history, ['dispatch'])
+
+    def test_existing_status_schema_and_resource_comparison_remain_intact(self):
+        self.assertEqual(
+            set(ScriptedService.EXPECTED),
+            {'identity', 'version', 'model', 'context', 'start_generation',
+             'loaded', 'idle'},
+        )
+        summary = compare(server_record(), limits())
+        self.assertEqual(summary['status'], 'ready')
+        self.assertEqual(summary['hold_reasons'], [])
+        # Zero retained/accepted units is distinct from unknown (None).
+        self.assertIsNone(context_retention_reason(
+            context_retention_observation(0, 0, truncated=False)))
+        self.assertEqual(
+            context_retention_reason(
+                context_retention_observation(0, None, truncated=False)),
+            'unknown_context_retention',
+        )
+
+
 if __name__ == '__main__':
     unittest.main()
