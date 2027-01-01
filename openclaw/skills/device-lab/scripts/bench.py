@@ -220,14 +220,35 @@ def main(args):
             plan = args[2]
         else:
             raise Invalid('use_baseline_or_compare_--candidate_cached_or_index')
-        handler = signal.signal(signal.SIGALRM, deadline)
+        handler_installed = False
+        timer_armed = False
+        handler = None
+        primary = None
+        cleanup_error = None
         try:
+            handler = signal.signal(signal.SIGALRM, deadline)
+            handler_installed = True
             signal.setitimer(signal.ITIMER_REAL, LIMITS['wall_seconds'])
+            timer_armed = True
             record = experiment(plan, sys.stdin.buffer, state)
             write_all(sys.stdout.buffer, seal(record))
+        except BaseException as exc:
+            primary = exc
+            raise
         finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, handler)
+            if timer_armed:
+                try:
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+                except (Exception, KeyboardInterrupt) as exc:
+                    cleanup_error = exc
+            if handler_installed:
+                try:
+                    signal.signal(signal.SIGALRM, handler)
+                except (Exception, KeyboardInterrupt) as exc:
+                    if cleanup_error is None:
+                        cleanup_error = exc
+            if primary is None and cleanup_error is not None:
+                raise cleanup_error
         return 0
     except (Exception, KeyboardInterrupt) as e:
         interrupted = isinstance(e, (TimeoutError, KeyboardInterrupt))

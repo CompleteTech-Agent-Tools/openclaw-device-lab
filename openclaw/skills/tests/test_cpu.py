@@ -868,15 +868,26 @@ class InstalledSourceCommitmentTests(unittest.TestCase):
 
 class MainWatchdogTests(unittest.TestCase):
     """Exercise main's watchdog and error envelope without process alarms."""
-    def run_main(self, args, stdin, stdout, *, prediction=False, prediction_exception=None):
+    def run_main(self, args, stdin, stdout, *, prediction=False, prediction_exception=None,
+                 signal_failures=None, timer_failures=None):
         stderr = BytesIO()
         old_handler = object()
         calls = []
+        signal_count = 0
+        timer_count = 0
         def signal_call(which, handler):
+            nonlocal signal_count
+            signal_count += 1
             calls.append(('signal', which, handler))
+            if signal_failures and signal_count in signal_failures:
+                raise signal_failures[signal_count]
             return old_handler
         def timer_call(which, seconds):
+            nonlocal timer_count
+            timer_count += 1
             calls.append(('timer', which, seconds))
+            if timer_failures and timer_count in timer_failures:
+                raise timer_failures[timer_count]
             return (0, 0)
         flags = type('Flags', (), {'isolated': 1, 'dont_write_bytecode': 1, 'optimize': 0})()
         with patch.object(bench.sys, 'platform', 'linux'), patch.object(bench.sys, 'flags', flags), \
@@ -1072,6 +1083,136 @@ class MainWatchdogTests(unittest.TestCase):
         self.assertEqual((e['authority'], e['decision'], e['cleanup'], e['restoration']['status']),
                          ('none', 'stop', 'released_no_persistence', 'not_activated'))
         self.assert_watchdog_restored(calls, old)
+
+    def assert_bounded_redacted_error(self, err, forbidden=(b'private', b'invocation_deadline')):
+        self.assertTrue(err.endswith(b'\n'))
+        self.assertEqual(err.count(b'\n'), 1)
+        self.assertLessEqual(len(err), bench.LIMITS['max_wire_bytes'])
+        for token in forbidden:
+            self.assertNotIn(token, err)
+        return json.loads(err)
+
+    def test_watchdog_install_failure_skips_trial_and_cleanup(self):
+        out = BytesIO()
+        with patch.object(bench, 'experiment') as experiment:
+            code, raw, err, calls, _ = self.run_main(
+                ['compare', '--candidate', 'index'], BytesIO(CLITests.raw), out,
+                signal_failures={1: OSError('private install error')})
+        self.assertEqual((code, raw, out.getvalue()), (2, b'', b''))
+        self.assertEqual(experiment.call_count, 0)
+        self.assertEqual(calls, [('signal', bench.signal.SIGALRM, bench.deadline)])
+        e = self.assert_bounded_redacted_error(err)
+        self.assertEqual((e['outcome'], e['reason'], e['action'], e['result'], e['grading']),
+                         ('denied', 'local_check_failed', 'none', None, None))
+        self.assertEqual((e['decision'], e['authority'], e['cleanup'], e['restoration']['status']),
+                         ('stop', 'none', 'no_state_created', 'not_activated'))
+        self.assertFalse(tracemalloc.is_tracing())
+
+    def test_watchdog_arm_failure_restores_handler_without_disarming_caller_timer(self):
+        cases = (
+            ('arm_only', {1: OSError('private arm error')}, None, 2, 'denied', 'local_check_failed'),
+            ('arm_and_restore', {1: OSError('private arm error')}, {2: RuntimeError('private restore error')},
+             2, 'denied', 'local_check_failed'),
+            ('arm_interrupt', {1: KeyboardInterrupt('private arm stop')}, None,
+             130, 'interrupted', 'budget_or_stop'),
+        )
+        for name, timer_failures, signal_failures, expected_code, outcome, reason in cases:
+            with self.subTest(case=name):
+                out = BytesIO()
+                with patch.object(bench, 'experiment') as experiment:
+                    code, raw, err, calls, old = self.run_main(
+                        ['compare', '--candidate', 'index'], BytesIO(CLITests.raw), out,
+                        timer_failures=timer_failures, signal_failures=signal_failures)
+                self.assertEqual((code, raw, out.getvalue()), (expected_code, b'', b''))
+                self.assertEqual(experiment.call_count, 0)
+                self.assertEqual(calls, [('signal', bench.signal.SIGALRM, bench.deadline),
+                                         ('timer', bench.signal.ITIMER_REAL, bench.LIMITS['wall_seconds']),
+                                         ('signal', bench.signal.SIGALRM, old)])
+                e = self.assert_bounded_redacted_error(err)
+                self.assertEqual((e['outcome'], e['reason'], e['action'], e['result'], e['grading']),
+                                 (outcome, reason, 'none', None, None))
+                self.assertEqual((e['decision'], e['authority'], e['cleanup'], e['restoration']['status']),
+                                 ('stop', 'none', 'no_state_created', 'not_activated'))
+                self.assertFalse(tracemalloc.is_tracing())
+
+    def test_watchdog_teardown_failures_after_interrupted_prediction(self):
+        teardowns = (
+            ('disarm_only', {2: OSError('private disarm error')}, None),
+            ('restore_only', None, {2: RuntimeError('private restore error')}),
+            ('disarm_and_restore', {2: OSError('private disarm error')},
+             {2: RuntimeError('private restore error')}),
+        )
+        interruptions = (
+            ('timeout', TimeoutError('private timeout'), 1),
+            ('keyboard', KeyboardInterrupt('private interrupt'), 130),
+        )
+        original_init = nn.Index.__init__
+        for tname, timer_failures, signal_failures in teardowns:
+            for iname, pred_exc, expected_code in interruptions:
+                with self.subTest(teardown=tname, interruption=iname):
+                    counts = {'builds': 0, 'predictions': 0}
+                    def build(engine, docs):
+                        counts['builds'] += 1
+                        return original_init(engine, docs)
+                    def fail_predict(engine, query):
+                        counts['predictions'] += 1
+                        raise pred_exc
+                    out = BytesIO()
+                    with patch.object(nn.Index, '__init__', build), \
+                         patch.object(nn.Index, 'predict', fail_predict):
+                        code, raw, err, calls, old = self.run_main(
+                            ['compare', '--candidate', 'index'], BytesIO(CLITests.raw), out,
+                            timer_failures=timer_failures, signal_failures=signal_failures)
+                    self.assertEqual((code, raw, out.getvalue()), (expected_code, b'', b''))
+                    self.assertEqual(counts, {'builds': 1, 'predictions': 1})
+                    self.assert_watchdog_restored(calls, old)
+                    e = self.assert_bounded_redacted_error(err)
+                    self.assertEqual((e['outcome'], e['reason'], e['action'], e['result'], e['grading']),
+                                     ('interrupted', 'budget_or_stop', 'local_index', None, None))
+                    self.assertEqual((e['decision'], e['authority'], e['cleanup'], e['restoration']['status']),
+                                     ('stop', 'none', 'released_no_persistence', 'match'))
+                    self.assertEqual(e['restoration']['entry_sha256'], e['restoration']['readback_sha256'])
+                    self.assertIsNotNone(e['restoration']['entry_sha256'])
+                    self.assertFalse(tracemalloc.is_tracing())
+
+    def test_watchdog_teardown_failures_after_completed_output_write(self):
+        teardowns = (
+            ('disarm_only', {2: OSError('private disarm error')}, None),
+            ('restore_only', None, {2: RuntimeError('private restore error')}),
+            ('disarm_and_restore', {2: OSError('private disarm error')},
+             {2: RuntimeError('private restore error')}),
+        )
+        original_init = nn.Index.__init__
+        for tname, timer_failures, signal_failures in teardowns:
+            with self.subTest(teardown=tname):
+                counts = {'builds': 0, 'flushes': 0}
+                def build(engine, docs):
+                    counts['builds'] += 1
+                    return original_init(engine, docs)
+                class CountingOutput(BytesIO):
+                    def flush(self):
+                        counts['flushes'] += 1
+                        super().flush()
+                out = CountingOutput()
+                with patch.object(nn.Index, '__init__', build):
+                    code, raw, err, calls, old = self.run_main(
+                        ['compare', '--candidate', 'index'], BytesIO(CLITests.raw), out,
+                        timer_failures=timer_failures, signal_failures=signal_failures)
+                self.assertEqual(code, 1)
+                self.assertEqual(counts, {'builds': 1, 'flushes': 1})
+                self.assertEqual(raw.count(b'\n'), 1)
+                record = wire.open_wire(raw)
+                self.assertEqual(record['restoration']['status'], 'match')
+                self.assertEqual(record['cleanup'], 'released_no_persistence')
+                self.assert_watchdog_restored(calls, old)
+                e = self.assert_bounded_redacted_error(err)
+                self.assertEqual((e['outcome'], e['reason'], e['action'], e['result'], e['grading']),
+                                 ('failed', 'local_check_failed', 'local_index', None, None))
+                self.assertEqual((e['decision'], e['authority'], e['cleanup'], e['restoration']['status']),
+                                 ('stop', 'none', 'released_no_persistence', 'match'))
+                self.assertEqual(e['restoration']['entry_sha256'], e['restoration']['readback_sha256'])
+                self.assertIsNotNone(e['restoration']['entry_sha256'])
+                self.assertFalse(tracemalloc.is_tracing())
 
 
 class ScriptedEvidenceStreamTests(MainWatchdogTests):
