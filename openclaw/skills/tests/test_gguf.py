@@ -1025,6 +1025,73 @@ class GGUFTests(unittest.TestCase):
         self.assertEqual(FakeLlama.evaluated, [(0, 1, 2)])
         self.assertEqual(FakeLlama.instances[0].close_count, 1)
 
+    def use_mixed_length_cases(self):
+        self.manifest['cases']['baseline'] = [
+            {'prompt': 'pair', 'expected_token': 2},
+            {'prompt': 'single', 'expected_token': 2},
+            {'prompt': 'triple', 'expected_token': 2},
+        ]
+        tokens = {b'pair': (0, 1), b'single': (0,), b'triple': (0, 1, 2)}
+
+        class MixedLengthLlama(FakeLlama):
+            def tokenize(self, prompt, add_bos, special):
+                if prompt in tokens:
+                    return list(tokens[prompt])
+                return super().tokenize(prompt, add_bos, special)
+
+        self.fake.Llama = MixedLengthLlama
+        return list(tokens.values())
+
+    def test_stable_token_counts_keep_mixed_length_digest_and_totals(self):
+        expected = self.use_mixed_length_cases()
+        result = self.measure()
+        digest = hashlib.sha256(b'[[[0,1],2],[[0],2],[[0,1,2],2]]').hexdigest()
+        self.assertEqual(result['case_digest'], digest)
+        self.assertEqual((result['correct'], result['total']), (3, 3))
+        self.assertEqual(FakeLlama.evaluated, expected)
+        self.assertEqual(FakeLlama.instances[0].close_count, 1)
+
+    def test_token_count_drift_during_score_reads_rejects_entire_split(self):
+        expected = self.use_mixed_length_cases()
+
+        def install_scores(model, count):
+            if count != target_case:
+                return
+
+            # Keep the original finite logits with a unique winner at token 2.
+            class MutatingScores(list):
+                def __getitem__(self, index):
+                    value = super().__getitem__(index)
+                    if index == target_index:
+                        if readback is None:
+                            del model.n_tokens
+                        else:
+                            model.n_tokens = readback
+                    return value
+
+            row_index = model.n_tokens - 1
+            if access == 'matrix':
+                target_index = row_index
+                model.scores = MutatingScores(model.scores)
+            else:
+                target_index = model.n_vocab() - 1
+                model.scores[row_index] = MutatingScores(model.scores[row_index])
+
+        for access in ('matrix', 'last score'):
+            for target_case, readback in ((1, 1), (1, 3), (2, True), (1, None), (3, 2)):
+                with self.subTest(access=access, case=target_case, readback=readback):
+                    FakeLlama.evaluated = []
+                    FakeLlama.instances = []
+                    reset = mock.Mock()
+                    FakeLlama.phase_mutations = {'reset': reset, 'eval': install_scores}
+                    code = 'inference_failed' if readback is None else 'unsupported_options'
+                    with self.assertRaisesRegex(gguf.GGUFError, '^' + code + '$'):
+                        self.measure()
+                    self.assertEqual(FakeLlama.evaluated, expected[:target_case])
+                    self.assertEqual(reset.call_count, target_case)
+                    self.assertEqual(len(FakeLlama.instances), 1)
+                    self.assertEqual(FakeLlama.instances[0].close_count, 1)
+
     def test_later_outer_score_failure_closes_once_and_is_sanitized(self):
         original = self.manifest['cases']
         self.manifest['cases'] = {
