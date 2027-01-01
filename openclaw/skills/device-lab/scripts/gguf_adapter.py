@@ -325,6 +325,8 @@ def measure(manifest, config, split, seed):
                 _check_vocabulary(model, vocab)
             _check_metadata(model, expected_metadata)
             _need(len(numeric_scores) == vocab, 'unsupported_options')
+            # A score read can change the count, and the next reset would hide it.
+            _need(_readback_integer(model.n_tokens, len(tokens)), 'unsupported_options')
             best = max(numeric_scores)
             winners = [i for i, score in enumerate(numeric_scores) if score == best]
             correct += len(winners) == 1 and winners[0] == expected_token
