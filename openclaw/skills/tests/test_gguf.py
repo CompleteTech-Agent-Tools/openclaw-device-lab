@@ -292,6 +292,167 @@ class GGUFTests(unittest.TestCase):
         finally:
             self.manifest['cases'] = original_cases
 
+    def test_vocabulary_accessor_mutating_returned_buffer_preserves_snapshot(self):
+        original_cases = self.manifest['cases']
+        self.manifest['cases'] = {
+            'baseline': [{'prompt': 'a first', 'expected_token': 2},
+                         {'prompt': 'a second', 'expected_token': 3}],
+            'dev': [{'prompt': 'dev first', 'expected_token': 1}],
+            'confirm-1': [{'prompt': 'confirm first', 'expected_token': 2}],
+        }
+        ids = {
+            b'a first': (0, 1),
+            b'a second': (0, 2),
+            b'dev first': (0, 3),
+            b'confirm first': (1, 2),
+        }
+        try:
+            stable = {}
+            for split in ('baseline', 'dev', 'confirm-1'):
+                FakeLlama.instances = []
+                FakeLlama.evaluated = []
+                with mock.patch.object(FakeLlama, 'tokenize', autospec=True,
+                                       side_effect=lambda model, raw, **kw: list(ids[raw])):
+                    result = self.measure(split=split)
+                stable[split] = (result['case_digest'], list(FakeLlama.evaluated))
+
+            for mode in ('edit', 'clear'):
+                for split in ('baseline', 'dev', 'confirm-1'):
+                    with self.subTest(mode=mode, split=split):
+                        state = {'buffer': None, 'mutations': 0}
+
+                        def tokenize(model, raw, **kw):
+                            buf = list(ids[raw])
+                            state['buffer'] = buf
+                            return buf
+
+                        def n_vocab(model):
+                            buf = state['buffer']
+                            if buf is not None:
+                                if mode == 'edit':
+                                    buf[:] = [3, 3]
+                                else:
+                                    buf.clear()
+                                state['buffer'] = None
+                                state['mutations'] += 1
+                            return 4
+
+                        FakeLlama.instances = []
+                        FakeLlama.evaluated = []
+                        with mock.patch.object(FakeLlama, 'tokenize', autospec=True, side_effect=tokenize), \
+                                mock.patch.object(FakeLlama, 'n_vocab', autospec=True, side_effect=n_vocab):
+                            result = self.measure(split=split)
+                        self.assertEqual(state['mutations'], len(ids))
+                        self.assertEqual((result['case_digest'], FakeLlama.evaluated), stable[split])
+                        self.assertEqual(len(FakeLlama.instances), 1)
+                        self.assertTrue(FakeLlama.instances[0].closed)
+                        self.assertEqual(FakeLlama.instances[0].close_count, 1)
+        finally:
+            self.manifest['cases'] = original_cases
+
+    def test_vocabulary_accessor_cannot_hide_duplicate_token_sequence(self):
+        original_cases = self.manifest['cases']
+        try:
+            for duplicate_split in ('baseline', 'dev', 'confirm-1'):
+                with self.subTest(duplicate_split=duplicate_split):
+                    self.manifest['cases'] = {
+                        'baseline': [{'prompt': 'a first', 'expected_token': 2}],
+                        'dev': [{'prompt': 'dev first', 'expected_token': 1}],
+                        'confirm-1': [{'prompt': 'confirm first', 'expected_token': 2}],
+                    }
+                    if duplicate_split == 'baseline':
+                        self.manifest['cases']['baseline'].append(
+                            {'prompt': 'a duplicate', 'expected_token': 3})
+                    else:
+                        self.manifest['cases'][duplicate_split][0]['prompt'] = 'dup prompt'
+                    tokens = {
+                        b'a first': (0, 1),
+                        b'a duplicate': (0, 1),
+                        b'dup prompt': (0, 1),
+                        b'dev first': (0, 2),
+                        b'confirm first': (0, 3),
+                    }
+                    state = {'buffer': None, 'rewrites': 0}
+
+                    def tokenize(model, raw, **kw):
+                        buf = list(tokens[raw])
+                        state['buffer'] = buf
+                        return buf
+
+                    def n_vocab(model):
+                        buf = state['buffer']
+                        if buf is not None:
+                            buf[:] = [1, state['rewrites'] % 4]
+                            state['buffer'] = None
+                            state['rewrites'] += 1
+                        return 4
+
+                    FakeLlama.instances = []
+                    FakeLlama.evaluated = []
+                    with mock.patch.object(FakeLlama, 'tokenize', autospec=True, side_effect=tokenize), \
+                            mock.patch.object(FakeLlama, 'n_vocab', autospec=True, side_effect=n_vocab):
+                        with self.assertRaisesRegex(gguf.GGUFError, '^duplicate_token_sequence$'):
+                            self.measure(split='baseline')
+                    self.assertGreaterEqual(state['rewrites'], 2)
+                    self.assertEqual(FakeLlama.evaluated, [])
+                    self.assertEqual(len(FakeLlama.instances), 1)
+                    self.assertTrue(FakeLlama.instances[0].closed)
+                    self.assertEqual(FakeLlama.instances[0].close_count, 1)
+        finally:
+            self.manifest['cases'] = original_cases
+
+    def test_vocabulary_accessor_cannot_repair_initially_invalid_tokens(self):
+        invalid_tokens = (
+            ('out_of_range', [0, 4], 'invalid_case', True),
+            ('negative', [0, -1], 'invalid_case', True),
+            ('boolean', [0, True], 'invalid_case', True),
+            ('empty', [], 'context_exceeded', False),
+            ('context_full', [0] * 16, 'context_exceeded', False),
+            ('tuple', (0, 1), 'context_exceeded', False),
+        )
+        for target_split in ('baseline', 'dev', 'confirm-1'):
+            prefix = {'baseline': b'a ', 'dev': b'dev ', 'confirm-1': b'confirm '}[target_split]
+            for label, bad_value, code, calls_vocab in invalid_tokens:
+                with self.subTest(split=target_split, case=label):
+                    state = {'buffer': None, 'repairs': 0, 'vocab_calls': 0}
+
+                    def tokenize(model, raw, **kw):
+                        if raw.startswith(prefix):
+                            value = list(bad_value) if type(bad_value) is list else bad_value
+                            state['buffer'] = value
+                            return value
+                        if raw.startswith(b'a '):
+                            return [0, 1]
+                        if raw.startswith(b'dev '):
+                            return [0, 2]
+                        return [0, 3]
+
+                    def n_vocab(model):
+                        state['vocab_calls'] += 1
+                        buf = state['buffer']
+                        if type(buf) is list:
+                            buf[:] = [1, 3]
+                            state['buffer'] = None
+                            state['repairs'] += 1
+                        return 4
+
+                    FakeLlama.instances = []
+                    FakeLlama.evaluated = []
+                    with mock.patch.object(FakeLlama, 'tokenize', autospec=True, side_effect=tokenize), \
+                            mock.patch.object(FakeLlama, 'n_vocab', autospec=True, side_effect=n_vocab):
+                        with self.assertRaisesRegex(gguf.GGUFError, '^' + code + '$'):
+                            self.measure(split='baseline')
+                    if calls_vocab:
+                        self.assertEqual(state['repairs'], 1)
+                    else:
+                        self.assertEqual(state['repairs'], 0)
+                        expected_calls = {'baseline': 1, 'dev': 2, 'confirm-1': 3}[target_split]
+                        self.assertEqual(state['vocab_calls'], expected_calls)
+                    self.assertEqual(FakeLlama.evaluated, [])
+                    self.assertEqual(len(FakeLlama.instances), 1)
+                    self.assertTrue(FakeLlama.instances[0].closed)
+                    self.assertEqual(FakeLlama.instances[0].close_count, 1)
+
     def test_case_binding_uses_effective_tokens(self):
         before = self.measure()['case_digest']
         self.manifest['cases']['baseline'][0]['prompt'] = 'a different string'
