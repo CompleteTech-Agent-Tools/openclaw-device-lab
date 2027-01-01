@@ -146,11 +146,18 @@ class Repo:
         dest = intent['recheck']['destination']
         fields(dest, 'id owner full_name private verifiedByNameAndId default_branch clone_url '
                      'intendedFetch intendedPush')
+        full_name = dest['full_name']
+        require(type(full_name) is str and full_name.isprintable() and full_name == full_name.strip() and
+                '\\' not in full_name and not any(c in full_name for c in '?#'),
+                'unverified destination')
+        components = full_name.split('/')
+        require(len(components) == 2 and all(part and part == part.strip() and
+                part not in ('.', '..') for part in components), 'unverified destination')
         require(all(type(dest[k]) is int and dest[k] > 0 for k in ('id', 'owner')) and
                 dest['verifiedByNameAndId'] is dest['private'] is True and
                 dest['default_branch'] == 'main' and intent['recheck']['remoteRefs'] == [] and
                 dest['intendedFetch'] == dest['intendedPush'] == dest['clone_url'] ==
-                'https://github.com/' + dest['full_name'] + '.git', 'unverified destination')
+                'https://github.com/' + full_name + '.git', 'unverified destination')
         fields(proof, 'intent parent tree signer signature verdict issued expires')
         require(digest(pin) and proof['intent'] == pin and proof['parent'] == parent and
                 digest(intent['signer']) and proof['signer'] == intent['signer'] and

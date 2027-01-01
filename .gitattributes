@@ -100,3 +100,4 @@
 /release/test_control.py -export-ignore
 /release/test_ledger.py -export-ignore
 /release/test_routes.py -export-ignore
+/release/test_successor_destination.py -export-ignore
