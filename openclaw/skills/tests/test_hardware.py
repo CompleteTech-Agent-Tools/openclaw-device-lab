@@ -74,6 +74,26 @@ class ScriptedCgroupSnapshots(Fake):
         return super().read(path)
 
 
+class ScriptedReads(Fake):
+    """Return successive scripted values for selected paths."""
+    def __init__(self, sequences):
+        super().__init__()
+        self.sequences = {path: list(values) for path, values in sequences.items()}
+        self.path_counts = {}
+
+    def read(self, path):
+        if path in self.sequences:
+            index = self.path_counts.get(path, 0)
+            self.path_counts[path] = index + 1
+            values = self.sequences[path]
+            value = values[min(index, len(values) - 1)]
+            self.reads.append(path)
+            if isinstance(value, Exception):
+                raise value
+            return value
+        return super().read(path)
+
+
 class HardwareTests(unittest.TestCase):
     def test_wire_integer_boundaries_keep_observation_groups_safe(self):
         maximum = 2**63 - 1
@@ -1643,6 +1663,180 @@ class HardwareTests(unittest.TestCase):
         changed['cpu']['affinity_count'] = 3
         self.assertIsNone(hardware.validate_inventory(changed))
         self.assertEqual(hardware.identity(baseline), hardware.identity(changed))
+
+    def test_memory_cgroup_brackets_limit_reads_for_v1_and_v2(self):
+        sentinel_4k = str(((1 << 63) - 1) // 4096 * 4096)
+
+        def base_source(version):
+            f = ScriptedReads({})
+            if version == 2:
+                f.files['/proc/self/cgroup'] = '0::/tenant/job\n'
+                f.files['/proc/self/mountinfo'] = '1 0 0:1 / /cg rw - cgroup2 cgroup rw\n'
+                f.files.update({
+                    '/cg/tenant/job/memory.max': '3000000',
+                    '/cg/tenant/job/memory.current': '1000000',
+                    '/cg/tenant/memory.max': '2500000',
+                    '/cg/tenant/memory.current': '1500000',
+                    '/cg/memory.max': 'max',
+                    '/cg/memory.current': '2000000',
+                    '/cg/tenant/job/cpu.max': '250000 100000',
+                    '/cg/tenant/cpu.max': '150000 100000',
+                    '/cg/cpu.max': 'max 100000',
+                })
+                return f, '/cg/tenant/job/memory.max', '/cg/tenant/memory.max', '/cg/tenant/job/memory.current', 'max'
+            f.files['/proc/self/cgroup'] = '5:memory:/tenant/job\n4:cpu,cpuacct:/tenant/job\n'
+            f.files['/proc/self/mountinfo'] = (
+                '1 0 0:1 /tenant /mem rw - cgroup cgroup rw,memory\n'
+                '2 0 0:2 /tenant /cpu rw - cgroup cgroup rw,cpu,cpuacct\n')
+            f.files.update({
+                '/mem/job/memory.limit_in_bytes': '3000000',
+                '/mem/job/memory.usage_in_bytes': '1000000',
+                '/mem/memory.limit_in_bytes': '2500000',
+                '/mem/memory.usage_in_bytes': '1500000',
+                '/cpu/job/cpu.cfs_quota_us': '200000',
+                '/cpu/job/cpu.cfs_period_us': '100000',
+                '/cpu/cpu.cfs_quota_us': '150000',
+                '/cpu/cpu.cfs_period_us': '100000',
+            })
+            return f, '/mem/job/memory.limit_in_bytes', '/mem/memory.limit_in_bytes', '/mem/job/memory.usage_in_bytes', sentinel_4k
+
+        for version in (1, 2):
+            # Stable control: bounded read counts, exact visible limits, CPU preserved.
+            f, leaf_lim, anc_lim, leaf_cur, unlimited = base_source(version)
+            f.files[leaf_cur] = '3000000'  # zero headroom on leaf
+            inv = hardware.probe(f)
+            self.assertIsNone(hardware.validate_inventory(inv))
+            self.assertEqual(inv['memory']['cgroup_status'], 'visible_only')
+            self.assertEqual(inv['memory']['visible_cgroup_limit_bytes'], 2500000)
+            self.assertEqual(inv['memory']['visible_cgroup_headroom_bytes'], 0)
+            self.assertIsNone(inv['memory']['effective_available_bytes'])
+            self.assertEqual(inv['cpu']['visible_quota_cores'], [3, 2])
+            self.assertEqual(f.reads.count(leaf_lim), 2)
+            self.assertEqual(f.reads.count(anc_lim), 2)
+            self.assertEqual(f.reads.count(leaf_cur), 1)
+
+            # Ordinary usage fluctuation does not invalidate the observation
+            # because usage is read once inside the limit bracket.
+            f, leaf_lim, anc_lim, leaf_cur, unlimited = base_source(version)
+            f.sequences[leaf_cur] = ['1000000', '2000000']
+            inv = hardware.probe(f)
+            self.assertIsNone(hardware.validate_inventory(inv))
+            self.assertEqual(inv['memory']['cgroup_status'], 'visible_only')
+            self.assertEqual(inv['memory']['visible_cgroup_headroom_bytes'], 1000000)
+            self.assertEqual(f.reads.count(leaf_cur), 1)
+
+            # Changed leaf/ancestor limits (including tightest-ancestor flips,
+            # finite<->unlimited transitions, and lost/invalid second reads)
+            # discard only memory cgroup values without retrying.
+            cases = [
+                ('leaf finite change', leaf_lim, ['3000000', '2000000']),
+                ('leaf finite to unlimited', leaf_lim, ['3000000', unlimited]),
+                ('leaf unlimited to finite', leaf_lim, [unlimited, '2000000']),
+                ('leaf second read permission error', leaf_lim, ['3000000', PermissionError()]),
+                ('leaf second read missing', leaf_lim, ['3000000', FileNotFoundError()]),
+                ('leaf second read malformed', leaf_lim, ['3000000', 'bogus']),
+                ('ancestor finite change', anc_lim, ['2500000', '4000000']),
+                ('ancestor finite to unlimited', anc_lim, ['2500000', unlimited]),
+                ('ancestor unlimited to finite', anc_lim, [unlimited, '2500000']),
+                ('ancestor second read permission error', anc_lim, ['2500000', PermissionError()]),
+                ('ancestor second read missing', anc_lim, ['2500000', FileNotFoundError()]),
+                ('ancestor second read malformed', anc_lim, ['2500000', 'bogus']),
+            ]
+            for label, target, seq in cases:
+                with self.subTest(version=version, case=label):
+                    f, leaf_lim, anc_lim, leaf_cur, unlimited = base_source(version)
+                    f.sequences[target] = seq
+                    inv = hardware.probe(f)
+                    self.assertIsNone(hardware.validate_inventory(inv))
+                    self.assertEqual(inv['memory']['cgroup_status'], 'unknown')
+                    self.assertIsNone(inv['memory']['visible_cgroup_limit_bytes'])
+                    self.assertIsNone(inv['memory']['visible_cgroup_headroom_bytes'])
+                    self.assertIsNone(inv['memory']['effective_available_bytes'])
+                    # Unrelated observations remain intact.
+                    self.assertEqual(inv['memory']['total_bytes'], 8388608)
+                    self.assertEqual(inv['memory']['available_bytes'], 4194304)
+                    self.assertEqual(inv['cpu']['visible_quota_cores'], [3, 2])
+                    self.assertEqual(inv['cpu']['cgroup_status'], 'visible_only')
+                    self.assertEqual(inv['cpu']['logical_count'], 8)
+                    self.assertLessEqual(f.reads.count(target), 2)
+                    self.assertEqual(f.reads.count(target), 2)
+
+        # v1 sentinel confirmation detects page geometry change on the second read.
+        f, leaf_lim, anc_lim, leaf_cur, unlimited = base_source(1)
+        f.files[leaf_lim] = unlimited
+        page_sizes = iter([4096, 65536])
+        f.page_size = lambda: next(page_sizes)
+        inv = hardware.probe(f)
+        self.assertIsNone(hardware.validate_inventory(inv))
+        self.assertEqual(inv['memory']['cgroup_status'], 'unknown')
+        self.assertIsNone(inv['memory']['visible_cgroup_limit_bytes'])
+        self.assertEqual(inv['cpu']['visible_quota_cores'], [3, 2])
+        self.assertEqual(f.reads.count(leaf_lim), 2)
+
+    def test_v1_cpu_cgroup_brackets_quota_and_period_reads(self):
+        def base_source():
+            f = ScriptedReads({})
+            f.files['/proc/self/cgroup'] = '5:memory:/tenant/job\n4:cpu,cpuacct:/tenant/job\n'
+            f.files['/proc/self/mountinfo'] = (
+                '1 0 0:1 /tenant /mem rw - cgroup cgroup rw,memory\n'
+                '2 0 0:2 /tenant /cpu rw - cgroup cgroup rw,cpu,cpuacct\n')
+            f.files.update({
+                '/mem/job/memory.limit_in_bytes': '3000000',
+                '/mem/job/memory.usage_in_bytes': '1000000',
+                '/mem/memory.limit_in_bytes': '2500000',
+                '/mem/memory.usage_in_bytes': '1500000',
+                # Exact fraction minimum: 3/10 (leaf) < 2/5 (ancestor)
+                '/cpu/job/cpu.cfs_quota_us': '3',
+                '/cpu/job/cpu.cfs_period_us': '10',
+                '/cpu/cpu.cfs_quota_us': '2',
+                '/cpu/cpu.cfs_period_us': '5',
+            })
+            return f
+
+        # Stable v1 control with exact fractional quota and bounded read counts.
+        f = base_source()
+        inv = hardware.probe(f)
+        self.assertIsNone(hardware.validate_inventory(inv))
+        self.assertEqual(inv['cpu']['cgroup_status'], 'visible_only')
+        self.assertEqual(inv['cpu']['visible_quota_cores'], [3, 10])
+        self.assertIsNone(inv['cpu']['quota_cores'])
+        self.assertEqual(inv['memory']['visible_cgroup_limit_bytes'], 2500000)
+        self.assertEqual(inv['memory']['visible_cgroup_headroom_bytes'], 1000000)
+        for path in ('/cpu/job/cpu.cfs_quota_us', '/cpu/job/cpu.cfs_period_us',
+                     '/cpu/cpu.cfs_quota_us', '/cpu/cpu.cfs_period_us'):
+            self.assertEqual(f.reads.count(path), 2)
+
+        cases = [
+            ('leaf quota flips tightest', '/cpu/job/cpu.cfs_quota_us', ['3', '5']),
+            ('leaf quota finite to unlimited', '/cpu/job/cpu.cfs_quota_us', ['3', '-1']),
+            ('leaf quota unlimited to finite', '/cpu/job/cpu.cfs_quota_us', ['-1', '3']),
+            ('leaf quota second read error', '/cpu/job/cpu.cfs_quota_us', ['3', PermissionError()]),
+            ('leaf period change', '/cpu/job/cpu.cfs_period_us', ['10', '5']),
+            ('leaf period second read missing', '/cpu/job/cpu.cfs_period_us', ['10', FileNotFoundError()]),
+            ('leaf period second read malformed', '/cpu/job/cpu.cfs_period_us', ['10', 'bad']),
+            ('ancestor quota flips tightest', '/cpu/cpu.cfs_quota_us', ['2', '1']),
+            ('ancestor quota finite to unlimited', '/cpu/cpu.cfs_quota_us', ['2', '-1']),
+            ('ancestor quota unlimited to finite', '/cpu/cpu.cfs_quota_us', ['-1', '2']),
+            ('ancestor quota second read error', '/cpu/cpu.cfs_quota_us', ['2', PermissionError()]),
+            ('ancestor period change', '/cpu/cpu.cfs_period_us', ['5', '10']),
+            ('ancestor period second read error', '/cpu/cpu.cfs_period_us', ['5', PermissionError()]),
+        ]
+        for label, target, seq in cases:
+            with self.subTest(case=label):
+                f = base_source()
+                f.sequences[target] = seq
+                inv = hardware.probe(f)
+                self.assertIsNone(hardware.validate_inventory(inv))
+                self.assertEqual(inv['cpu']['cgroup_status'], 'unknown')
+                self.assertIsNone(inv['cpu']['visible_quota_cores'])
+                self.assertIsNone(inv['cpu']['quota_cores'])
+                # Unrelated observations remain intact.
+                self.assertEqual(inv['memory']['cgroup_status'], 'visible_only')
+                self.assertEqual(inv['memory']['visible_cgroup_limit_bytes'], 2500000)
+                self.assertEqual(inv['memory']['visible_cgroup_headroom_bytes'], 1000000)
+                self.assertEqual(inv['memory']['total_bytes'], 8388608)
+                self.assertEqual(inv['cpu']['logical_count'], 8)
+                self.assertEqual(f.reads.count(target), 2)
 
 
 if __name__ == '__main__': unittest.main()
