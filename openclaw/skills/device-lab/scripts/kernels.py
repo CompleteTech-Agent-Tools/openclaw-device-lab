@@ -176,7 +176,7 @@ def score(weights, inputs, variant, *, backend=None):
     Only nonempty rectangular matrices are admitted. KernelError signals refusal
     or failure; no fallback, partial matrix, or timing claim is returned.
     """
-    if variant not in ('cuda-64', 'cuda-128', 'rocm-64', 'rocm-128'):
+    if type(variant) is not str or variant not in ('cuda-64', 'cuda-128', 'rocm-64', 'rocm-128'):
         _fail('unsupported_variant')
     features = _matrix(weights)
     if _matrix(inputs) != features:
@@ -214,7 +214,8 @@ def score(weights, inputs, variant, *, backend=None):
         if type(finish) is not int or finish < start:
             _fail('invalid_clock')
         elapsed = finish - start
-        if (type(proof) is not dict or set(proof) != {'dispatches', 'synchronized', 'block_size'}
+        if (type(proof) is not dict or any(type(key) is not str for key in proof)
+                or set(proof) != {'dispatches', 'synchronized', 'block_size'}
                 or type(proof['dispatches']) is not int or proof['dispatches'] != 1
                 or proof['synchronized'] is not True or type(proof['block_size']) is not int
                 or proof['block_size'] != block):
