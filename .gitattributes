@@ -96,6 +96,7 @@
 /release/hooks/pre-commit -export-ignore
 /release/ledger.py -export-ignore
 /release/routes.py -export-ignore
+/release/test_combination_authority.py -export-ignore
 /release/test_common.py -export-ignore
 /release/test_control.py -export-ignore
 /release/test_ledger.py -export-ignore
