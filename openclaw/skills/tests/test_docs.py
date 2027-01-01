@@ -1042,6 +1042,205 @@ class DocumentationLinkTests(unittest.TestCase):
             self.assertNotIn(str(scratch), result.stdout + result.stderr)
             self.assertNotRegex(result.stdout + result.stderr, r"/[A-Za-z0-9 _.-]+/")
 
+    def test_worked_quantized_weight_layout_check_recomputes_offsets_and_totals(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Worked quantized weight layout check"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0], object_pairs_hook=_unique_object)
+        self.assertEqual(
+            set(example),
+            {"pins", "layout", "tensors", "totals", "cases", "inventory_fits"},
+        )
+
+        # Verify placeholder pins (layout description, matching reader, payload).
+        pins = example["pins"]
+        self.assertEqual(set(pins), {"layout_description", "matching_reader", "payload"})
+        for name, pin in pins.items():
+            self.assertEqual(set(pin), {"revision", "bytes", "sha256"}, name)
+            self.assertRegex(pin["revision"], r"^<synthetic-[^>]+>$", name)
+            computed = hashlib.sha256(pin["bytes"].encode("utf-8")).hexdigest()
+            self.assertEqual(pin["sha256"], computed, name)
+
+        layout = example["layout"]
+        header_bytes = layout["header_bytes"]
+        nominal_bits = layout["nominal_bits_per_weight"]
+        block_weights = layout["block_weights"]
+        packed_bytes = layout["packed_weight_bytes_per_block"]
+        scale_bytes = layout["scale_bytes_per_block"]
+        block_bytes = layout["block_bytes"]
+        align = layout["row_alignment_bytes"]
+        self.assertEqual(packed_bytes * 8, block_weights * nominal_bits)
+        self.assertEqual(block_bytes, packed_bytes + scale_bytes)
+        self.assertEqual(set(layout["tail_policies"]), {"pad", "forbid"})
+
+        def ceil_div(a, b):
+            return (a + b - 1) // b
+
+        def recompute_tensor(spec, offset):
+            if spec["kind"] == "quantized":
+                full_blocks = spec["cols"] // block_weights
+                tail_weights = spec["cols"] % block_weights
+                stored_blocks = full_blocks + (1 if tail_weights else 0)
+                row_payload = stored_blocks * block_bytes
+                row_stride = ceil_div(row_payload, align) * align
+                row_padding = row_stride - row_payload
+                tensor_bytes = spec["rows"] * row_stride
+                naive_bytes = ceil_div(spec["rows"] * spec["cols"] * nominal_bits, 8)
+                return {
+                    "offset": offset,
+                    "full_blocks_per_row": full_blocks,
+                    "tail_weights_per_row": tail_weights,
+                    "stored_blocks_per_row": stored_blocks,
+                    "row_payload_bytes": row_payload,
+                    "row_stride_bytes": row_stride,
+                    "row_padding_bytes": row_padding,
+                    "tensor_bytes": tensor_bytes,
+                    "end_offset": offset + tensor_bytes,
+                    "naive_bytes": naive_bytes,
+                }
+            self.assertEqual(spec["kind"], "unquantized")
+            tensor_bytes = spec["rows"] * spec["cols"] * spec["element_bytes"]
+            return {
+                "offset": offset,
+                "tensor_bytes": tensor_bytes,
+                "end_offset": offset + tensor_bytes,
+                "naive_bytes": tensor_bytes,
+            }
+
+        # Independently recompute offsets and totals for all declared tensors.
+        cursor = header_bytes
+        by_name = {}
+        naive_quant = 0
+        actual_quant = 0
+        unquant = 0
+        for spec in example["tensors"]:
+            recomputed = recompute_tensor(spec, cursor)
+            for key, value in recomputed.items():
+                self.assertEqual(spec[key], value, (spec["name"], key))
+            cursor = recomputed["end_offset"]
+            by_name[spec["name"]] = spec
+            if spec["kind"] == "quantized":
+                naive_quant += recomputed["naive_bytes"]
+                actual_quant += recomputed["tensor_bytes"]
+            else:
+                unquant += recomputed["tensor_bytes"]
+
+        # Exact boundary tensor has zero tail and zero row padding.
+        exact = by_name["q_exact_boundary"]
+        self.assertEqual(exact["tail_weights_per_row"], 0)
+        self.assertEqual(exact["row_padding_bytes"], 0)
+
+        totals = example["totals"]
+        self.assertEqual(totals["header_bytes"], header_bytes)
+        self.assertEqual(totals["naive_quantized_bytes"], naive_quant)
+        self.assertEqual(totals["unquantized_bytes"], unquant)
+        self.assertEqual(totals["naive_resident_bytes"], naive_quant + unquant)
+        self.assertEqual(totals["naive_file_size_bytes"], header_bytes + naive_quant + unquant)
+        self.assertEqual(totals["actual_quantized_bytes"], actual_quant)
+        self.assertEqual(totals["resident_weight_bytes"], actual_quant + unquant)
+        self.assertEqual(totals["file_size_bytes"], header_bytes + actual_quant + unquant)
+        self.assertEqual(totals["file_size_bytes"], cursor)
+        # Keep file size and resident weights distinct.
+        self.assertNotEqual(totals["file_size_bytes"], totals["resident_weight_bytes"])
+
+        # Independently evaluate every case (including tail policy, exact boundary,
+        # truncated row, unknown layout, and payload contradiction).
+        def evaluate_case(case):
+            if not case["layout_pin_matched"] or case["layout_id"] is None:
+                return "hold: layout is unknown"
+            if not case["reader_pin_matched"]:
+                return "hold: reader pin mismatch"
+            computed_sha = hashlib.sha256(case["payload_bytes"].encode("utf-8")).hexdigest()
+            if (computed_sha != case["payload_sha256"]
+                    or computed_sha != pins["payload"]["sha256"]):
+                return "hold: layout contradicts pinned payload"
+            local_cursor = header_bytes
+            for name in case["tensors"]:
+                spec = by_name[name]
+                recomputed = recompute_tensor(spec, local_cursor)
+                if (spec["kind"] == "quantized"
+                        and case["tail_policy"] == "forbid"
+                        and recomputed["tail_weights_per_row"] > 0):
+                    return "hold: tail forbidden by layout"
+                local_cursor = recomputed["end_offset"]
+            if case["expected_file_size_bytes"] != local_cursor:
+                return "hold: expected size mismatch"
+            if case["observed_file_size_bytes"] < local_cursor:
+                return "hold: truncated row"
+            if case["observed_file_size_bytes"] != local_cursor:
+                return "hold: observed size mismatch"
+            return "valid"
+
+        cases = example["cases"]
+        expected_cases = {
+            "padded_tail_valid",
+            "forbidden_tail_rejected",
+            "exact_boundary_valid",
+            "truncated_row_rejected",
+            "unknown_layout_hold",
+            "contradicts_pinned_payload_hold",
+        }
+        self.assertEqual(set(cases), expected_cases)
+        for name, case in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(evaluate_case(case), case["decision"], name)
+
+        # Carry the same layout example through both synthetic inventories.
+        inventories = models.split("### Offline synthetic hardware dry run", 1)[1]
+        inventories = inventories.split("\n### ", 1)[0]
+        inventory_blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", inventories)
+        published_inv = [
+            json.loads(block, object_pairs_hook=_unique_object)
+            for block in inventory_blocks
+        ]
+        by_arch = {item["platform"]["architecture"]: item for item in published_inv}
+        self.assertEqual(set(by_arch), {"x86_64", "aarch64"})
+
+        fits = example["inventory_fits"]
+        self.assertEqual(set(fits), {"x86_64", "aarch64"})
+        for arch, fit in fits.items():
+            with self.subTest(inventory=arch):
+                self.assertEqual(
+                    fit["probe_effective_available_bytes"],
+                    by_arch[arch]["memory"]["effective_available_bytes"],
+                )
+                self.assertIsNone(fit["probe_effective_available_bytes"])
+                cap = fit["synthetic_capacity_input_bytes"]
+                overhead = fit["runtime_overhead_bytes"]
+                naive_need = totals["naive_resident_bytes"] + overhead
+                actual_need = totals["resident_weight_bytes"] + overhead
+                workspace = cap - totals["resident_weight_bytes"] - overhead
+                self.assertEqual(fit["file_size_bytes"], totals["file_size_bytes"])
+                self.assertEqual(fit["resident_weight_bytes"], totals["resident_weight_bytes"])
+                self.assertEqual(fit["naive_check_bytes"], naive_need)
+                self.assertEqual(fit["actual_check_bytes"], actual_need)
+                self.assertEqual(fit["remaining_context_workspace_bytes"], workspace)
+                self.assertEqual(fit["naive_decision"], "pass" if naive_need <= cap else "hold")
+                self.assertEqual(fit["actual_decision"], "fit" if actual_need <= cap else "hold")
+
+        # Show naive passes while actual exceeds the allowance.
+        self.assertEqual(fits["aarch64"]["naive_decision"], "pass")
+        self.assertEqual(fits["aarch64"]["actual_decision"], "hold")
+        self.assertLess(fits["aarch64"]["remaining_context_workspace_bytes"], 0)
+        # Keep file size, resident weights, and remaining context workspace distinct.
+        for arch in ("x86_64", "aarch64"):
+            fit = fits[arch]
+            self.assertEqual(
+                len({
+                    fit["file_size_bytes"],
+                    fit["resident_weight_bytes"],
+                    fit["remaining_context_workspace_bytes"],
+                }),
+                3,
+            )
+
+        normalized = " ".join(section.split()).lower()
+        for phrase in ("no claim about any upstream", "loads no model", "tail_policy"):
+            self.assertIn(phrase, normalized)
+
     def test_this_test_is_included_in_source_archives(self):
         repo = SKILL_DIR.parents[2]
         if not (repo / ".git").exists():

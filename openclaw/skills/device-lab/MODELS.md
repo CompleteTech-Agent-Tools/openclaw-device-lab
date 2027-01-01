@@ -986,6 +986,233 @@ calculation with the separately supplied budget; it does not authorize a
 smaller context. If support is absent or unknown, or the new observation
 still reports 8192, stop without prompts.
 
+### Worked quantized weight layout check
+
+A nominal bit count times parameter count can understate the real byte size of
+a quantized weight file. When blocks store per-block scales, partial tails are
+padded, each row starts on an alignment boundary, and separate unquantized
+tensors live alongside quantized blocks, operators must account for the
+declared layout rather than naive arithmetic.
+
+This invented layout is a small offline worksheet example only. It makes no
+claim about any upstream format, reader, runtime, or hardware support, and
+loads no model. Every revision, identifier, and byte string below is a
+synthetic placeholder; SHA-256 values are fixed so an operator can verify the
+comparison logic offline.
+
+In the invented format, each quantized block covers 8 weights with 4 packed
+weight bytes (nominal 4 bits per weight) plus 2 scale bytes, for 6 bytes per
+block. Every quantized row begins on a 16-byte alignment boundary. A format
+variant with `tail_policy: "pad"` rounds a partial trailing block up to a full
+block before storing it; a variant with `tail_policy: "forbid"` rejects any row
+whose column count is not an exact multiple of the block size. Separate
+unquantized tensors use their own element width and are not multiplied by the
+quantized bit count. Keep three memory quantities distinct:
+
+- **File size (`file_size_bytes`)**: header plus stored tensor bytes on disk.
+- **Resident weights (`resident_weight_bytes`)**: stored tensor bytes loaded
+  into memory, excluding the file header in this example.
+- **Remaining context workspace (`remaining_context_workspace_bytes`)**:
+  capacity input minus resident weights minus explicit runtime overhead.
+
+```json
+{
+  "pins": {
+    "layout_description": {
+      "revision": "<synthetic-layout-r1>",
+      "bytes": "synthetic-layout-v1",
+      "sha256": "fabac535accb2d05d3a0181f5d421115c4cedc5cac08964abe7ef97d6827c9ad"
+    },
+    "matching_reader": {
+      "revision": "<synthetic-reader-r1>",
+      "bytes": "synthetic-reader-v1",
+      "sha256": "2624c1e3876422d17767cfa3e5e5a6c8ea15ec28a9809f64eca286fddce4e3a4"
+    },
+    "payload": {
+      "revision": "<synthetic-payload-r1>",
+      "bytes": "synthetic-payload-v1",
+      "sha256": "96c4fe7ce3a5cefccfb455e1b5512c9d828f81f719938b15510569d3902437d7"
+    }
+  },
+  "layout": {
+    "id": "<synthetic-layout-b8-s2-a16>",
+    "header_bytes": 16,
+    "nominal_bits_per_weight": 4,
+    "block_weights": 8,
+    "packed_weight_bytes_per_block": 4,
+    "scale_bytes_per_block": 2,
+    "block_bytes": 6,
+    "row_alignment_bytes": 16,
+    "tail_policies": ["pad", "forbid"]
+  },
+  "tensors": [
+    {
+      "name": "q_main",
+      "kind": "quantized",
+      "rows": 3,
+      "cols": 20,
+      "offset": 16,
+      "full_blocks_per_row": 2,
+      "tail_weights_per_row": 4,
+      "stored_blocks_per_row": 3,
+      "row_payload_bytes": 18,
+      "row_stride_bytes": 32,
+      "row_padding_bytes": 14,
+      "tensor_bytes": 96,
+      "end_offset": 112,
+      "naive_bytes": 30
+    },
+    {
+      "name": "q_exact_boundary",
+      "kind": "quantized",
+      "rows": 2,
+      "cols": 64,
+      "offset": 112,
+      "full_blocks_per_row": 8,
+      "tail_weights_per_row": 0,
+      "stored_blocks_per_row": 8,
+      "row_payload_bytes": 48,
+      "row_stride_bytes": 48,
+      "row_padding_bytes": 0,
+      "tensor_bytes": 96,
+      "end_offset": 208,
+      "naive_bytes": 64
+    },
+    {
+      "name": "norm_unquantized",
+      "kind": "unquantized",
+      "dtype": "f16",
+      "element_bytes": 2,
+      "rows": 1,
+      "cols": 20,
+      "offset": 208,
+      "tensor_bytes": 40,
+      "end_offset": 248,
+      "naive_bytes": 40
+    }
+  ],
+  "totals": {
+    "header_bytes": 16,
+    "naive_quantized_bytes": 94,
+    "unquantized_bytes": 40,
+    "naive_resident_bytes": 134,
+    "naive_file_size_bytes": 150,
+    "actual_quantized_bytes": 192,
+    "resident_weight_bytes": 232,
+    "file_size_bytes": 248
+  },
+  "cases": {
+    "padded_tail_valid": {
+      "layout_id": "<synthetic-layout-b8-s2-a16>",
+      "tail_policy": "pad",
+      "tensors": ["q_main", "q_exact_boundary", "norm_unquantized"],
+      "layout_pin_matched": true,
+      "reader_pin_matched": true,
+      "payload_bytes": "synthetic-payload-v1",
+      "payload_sha256": "96c4fe7ce3a5cefccfb455e1b5512c9d828f81f719938b15510569d3902437d7",
+      "expected_file_size_bytes": 248,
+      "observed_file_size_bytes": 248,
+      "decision": "valid"
+    },
+    "forbidden_tail_rejected": {
+      "layout_id": "<synthetic-layout-b8-s2-a16>",
+      "tail_policy": "forbid",
+      "tensors": ["q_main", "q_exact_boundary", "norm_unquantized"],
+      "layout_pin_matched": true,
+      "reader_pin_matched": true,
+      "payload_bytes": "synthetic-payload-v1",
+      "payload_sha256": "96c4fe7ce3a5cefccfb455e1b5512c9d828f81f719938b15510569d3902437d7",
+      "expected_file_size_bytes": 248,
+      "observed_file_size_bytes": 248,
+      "decision": "hold: tail forbidden by layout"
+    },
+    "exact_boundary_valid": {
+      "layout_id": "<synthetic-layout-b8-s2-a16>",
+      "tail_policy": "forbid",
+      "tensors": ["q_exact_boundary", "norm_unquantized"],
+      "layout_pin_matched": true,
+      "reader_pin_matched": true,
+      "payload_bytes": "synthetic-payload-v1",
+      "payload_sha256": "96c4fe7ce3a5cefccfb455e1b5512c9d828f81f719938b15510569d3902437d7",
+      "expected_file_size_bytes": 152,
+      "observed_file_size_bytes": 152,
+      "decision": "valid"
+    },
+    "truncated_row_rejected": {
+      "layout_id": "<synthetic-layout-b8-s2-a16>",
+      "tail_policy": "pad",
+      "tensors": ["q_main"],
+      "layout_pin_matched": true,
+      "reader_pin_matched": true,
+      "payload_bytes": "synthetic-payload-v1",
+      "payload_sha256": "96c4fe7ce3a5cefccfb455e1b5512c9d828f81f719938b15510569d3902437d7",
+      "expected_file_size_bytes": 112,
+      "observed_file_size_bytes": 98,
+      "decision": "hold: truncated row"
+    },
+    "unknown_layout_hold": {
+      "layout_id": null,
+      "tail_policy": "pad",
+      "tensors": ["q_main", "q_exact_boundary", "norm_unquantized"],
+      "layout_pin_matched": false,
+      "reader_pin_matched": true,
+      "payload_bytes": "synthetic-payload-v1",
+      "payload_sha256": "96c4fe7ce3a5cefccfb455e1b5512c9d828f81f719938b15510569d3902437d7",
+      "expected_file_size_bytes": 248,
+      "observed_file_size_bytes": 248,
+      "decision": "hold: layout is unknown"
+    },
+    "contradicts_pinned_payload_hold": {
+      "layout_id": "<synthetic-layout-b8-s2-a16>",
+      "tail_policy": "pad",
+      "tensors": ["q_main", "q_exact_boundary", "norm_unquantized"],
+      "layout_pin_matched": true,
+      "reader_pin_matched": true,
+      "payload_bytes": "synthetic-payload-v2",
+      "payload_sha256": "9ce3a997a12583a4ad6f00c944ae6dab8edfd5fd90dc855253d6c891da79c21f",
+      "expected_file_size_bytes": 248,
+      "observed_file_size_bytes": 248,
+      "decision": "hold: layout contradicts pinned payload"
+    }
+  },
+  "inventory_fits": {
+    "x86_64": {
+      "probe_effective_available_bytes": null,
+      "synthetic_capacity_input_bytes": 320,
+      "runtime_overhead_bytes": 16,
+      "file_size_bytes": 248,
+      "resident_weight_bytes": 232,
+      "naive_check_bytes": 150,
+      "actual_check_bytes": 248,
+      "remaining_context_workspace_bytes": 72,
+      "naive_decision": "pass",
+      "actual_decision": "fit"
+    },
+    "aarch64": {
+      "probe_effective_available_bytes": null,
+      "synthetic_capacity_input_bytes": 220,
+      "runtime_overhead_bytes": 16,
+      "file_size_bytes": 248,
+      "resident_weight_bytes": 232,
+      "naive_check_bytes": 150,
+      "actual_check_bytes": 248,
+      "remaining_context_workspace_bytes": -28,
+      "naive_decision": "pass",
+      "actual_decision": "hold"
+    }
+  }
+}
+```
+
+In the `aarch64` inventory fit above, naive arithmetic adds resident bytes
+without scales, tail padding, or row stride (`134`) to runtime overhead (`16`)
+for `150 <= 220`, so the naive check passes. Using the actual layout, resident
+weights are `232` bytes and `232 + 16 = 248 > 220`, leaving `-28` bytes for
+context workspace, so the actual check holds. In both synthetic inventories,
+`probe_effective_available_bytes` remains `null`; the capacity inputs (`320`
+and `220`) are explicit synthetic assumptions, not observations from the
+hardware probe.
+
 ### Worked service closeout
 
 Closeout applies only to the instance admitted by the pre-prompt check. Keep
