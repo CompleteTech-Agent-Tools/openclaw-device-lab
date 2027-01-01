@@ -446,6 +446,225 @@ print(json.dumps({'received':len(payload['v']), 'private':os.getcwd()==os.enviro
         self.assertTrue(r['restored'], r)
         self.assertEqual(r['error'], 'output_limit')
 
+    def _run_with_mocked_launcher(self, payload, timeout=1):
+        captured = bytearray()
+        response = b'{"ok":true}'
+        read_done = {'out': False, 'err': False}
+        state = {'affinity_cpus': [0], 'scheduler_policy': 0, 'nice': 0,
+                 'address_soft_bytes': -1, 'address_hard_bytes': -1}
+
+        class FakeStream:
+            def __init__(self, fd):
+                self._fd = fd
+                self.closed = False
+
+            def fileno(self):
+                return self._fd
+
+            def close(self):
+                self.closed = True
+
+        class FakeProc:
+            def __init__(self, args, **_kwargs):
+                self.args = args
+                self.pid = 424242
+                self.stdin = FakeStream(101)
+                self.stdout = FakeStream(102)
+                self.stderr = FakeStream(103)
+
+            def wait(self, timeout=None):
+                return 0
+
+        class FakeScratch:
+            name = '/nonexistent/device-lab-worker'
+
+            def cleanup(self):
+                pass
+
+        class FakeSelector:
+            def __init__(self):
+                self._map = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def register(self, fileobj, events, data=None):
+                self._map[fileobj.fileno()] = SimpleNamespace(
+                    fileobj=fileobj, events=events, data=data)
+
+            def unregister(self, fileobj):
+                self._map.pop(fileobj.fileno(), None)
+
+            def get_map(self):
+                return self._map
+
+            def select(self, timeout=None):
+                return [(key, key.events) for key in list(self._map.values())]
+
+        def fake_write(fd, data):
+            if fd == 101:
+                captured.extend(data)
+                return len(data)
+            raise AssertionError(f'unexpected fd write: {fd}')
+
+        def fake_read(fd, _size):
+            if fd == 102 and not read_done['out']:
+                read_done['out'] = True
+                return response
+            if fd == 102:
+                return b''
+            if fd == 103:
+                read_done['err'] = True
+                return b''
+            raise AssertionError(f'unexpected fd read: {fd}')
+
+        wait_info = SimpleNamespace(si_code=os.CLD_EXITED, si_status=0)
+        with patch.object(tuning, 'parent_state', return_value=state), \
+             patch.object(tuning.tempfile, 'TemporaryDirectory', return_value=FakeScratch()) as tempdir, \
+             patch.object(tuning.subprocess, 'Popen', side_effect=FakeProc) as popen, \
+             patch.object(tuning.selectors, 'DefaultSelector', FakeSelector), \
+             patch.object(tuning.os, 'set_blocking'), \
+             patch.object(tuning.os, 'write', side_effect=fake_write), \
+             patch.object(tuning.os, 'read', side_effect=fake_read), \
+             patch.object(tuning.os, 'waitid', return_value=wait_info), \
+             patch.object(tuning, '_kill_group'), \
+             patch.object(tuning, '_group_gone', return_value=True):
+            result = tuning.run_worker(payload, timeout)
+        return result, bytes(captured), tempdir, popen
+
+    def test_run_worker_rejects_invalid_request_payloads_before_launch(self):
+        class DictSubclass(dict):
+            pass
+
+        class ListSubclass(list):
+            pass
+
+        class IntSubclass(int):
+            pass
+
+        class StrSubclass(str):
+            pass
+
+        deep_list = 'private-marker'
+        for _ in range(1200):
+            deep_list = [deep_list]
+
+        deep_dict = 'private-marker'
+        for _ in range(1200):
+            deep_dict = {'n': deep_dict}
+
+        just_too_deep = 'private-marker'
+        for _ in range(tuning._MAX_JSON_DEPTH + 1):
+            just_too_deep = [just_too_deep]
+
+        cyclic_list = ['private-marker']
+        cyclic_list.append(cyclic_list)
+
+        cyclic_dict = {'private': 'private-marker'}
+        cyclic_dict['self'] = cyclic_dict
+
+        oversized_payload = {'v': 'x' * tuning._MAX_INPUT}
+
+        cases = [
+            ('deep_list', {'v': deep_list}),
+            ('deep_dict', {'v': deep_dict}),
+            ('depth_limit_plus_one', {'v': just_too_deep}),
+            ('cyclic_list', {'v': cyclic_list}),
+            ('cyclic_dict', {'v': cyclic_dict}),
+            ('int_str_key_collision', {1: 'private-marker', '1': 'other'}),
+            ('bool_str_key_collision', {True: 'private-marker', 'true': 'other'}),
+            ('none_str_key_collision', {None: 'private-marker', 'null': 'other'}),
+            ('float_str_key_collision', {1.5: 'private-marker', '1.5': 'other'}),
+            ('nested_key_collision', {'nested': {1: 'private-marker', '1': 'other'}}),
+            ('non_string_key', {1: 'private-marker'}),
+            ('str_subclass_key', {StrSubclass('k'): 'private-marker'}),
+            ('float_value', {'v': 1.25, 'private': 'private-marker'}),
+            ('float_zero', {'v': 0.0, 'private': 'private-marker'}),
+            ('nan_value', {'v': float('nan'), 'private': 'private-marker'}),
+            ('inf_value', {'v': float('inf'), 'private': 'private-marker'}),
+            ('neg_inf_value', {'v': float('-inf'), 'private': 'private-marker'}),
+            ('int_below_min', {'v': -(2**63) - 1, 'private': 'private-marker'}),
+            ('int_above_max', {'v': 2**128, 'private': 'private-marker'}),
+            ('tuple_value', {'v': ('private-marker',)}),
+            ('set_value', {'v': {'private-marker'}}),
+            ('bytes_value', {'v': b'private-marker'}),
+            ('dict_subclass', {'v': DictSubclass(a='private-marker')}),
+            ('list_subclass', {'v': ListSubclass(['private-marker'])}),
+            ('int_subclass', {'v': IntSubclass(1), 'private': 'private-marker'}),
+            ('str_subclass_value', {'v': StrSubclass('private-marker')}),
+            ('input_too_large', oversized_payload),
+        ]
+        for name, payload in cases:
+            with self.subTest(name=name):
+                with patch.object(tuning, 'parent_state', side_effect=AssertionError('parent_state called')), \
+                     patch.object(tuning.tempfile, 'TemporaryDirectory', side_effect=AssertionError('scratch created')) as tempdir, \
+                     patch.object(tuning.subprocess, 'Popen', side_effect=AssertionError('spawned')) as popen:
+                    result = tuning.run_worker(payload, 1)
+                self.assertEqual(set(result), {'error', 'restored', 'elapsed_ns'})
+                self.assertEqual(result['error'], 'cleanup_unverified')
+                self.assertFalse(result['restored'])
+                self.assertNotIn('private-marker', repr(result))
+                self.assertNotIn('ok', result)
+                tempdir.assert_not_called()
+                popen.assert_not_called()
+
+    def test_run_worker_preserves_visibility_refusal_for_non_dict_and_invalid_backend(self):
+        cases = [
+            ('non_dict_list', ['private-marker']),
+            ('invalid_backend', {'backend': 'unknown', 1: 'private-marker'}),
+        ]
+        for name, payload in cases:
+            with self.subTest(name=name):
+                with patch.object(tuning.tempfile, 'TemporaryDirectory', side_effect=AssertionError('scratch created')) as tempdir, \
+                     patch.object(tuning.subprocess, 'Popen', side_effect=AssertionError('spawned')) as popen:
+                    result = tuning.run_worker(payload, 1)
+                self.assertEqual(set(result), {'error', 'restored', 'started', 'elapsed_ns'})
+                self.assertEqual(result['error'], 'unsupported_visibility')
+                self.assertIsNone(result['restored'])
+                self.assertFalse(result['started'])
+                self.assertNotIn('private-marker', repr(result))
+                tempdir.assert_not_called()
+                popen.assert_not_called()
+
+    def test_run_worker_accepts_boundary_valid_requests(self):
+        nested_scalar = 42
+        for _ in range(tuning._MAX_JSON_DEPTH - 1):
+            nested_scalar = [nested_scalar]
+
+        nested_empty = {}
+        for _ in range(tuning._MAX_JSON_DEPTH - 1):
+            nested_empty = [nested_empty]
+
+        exact_limit_prefix = '{"v":"'
+        exact_limit_suffix = '"}'
+        exact_limit_payload = {
+            'v': 'x' * (tuning._MAX_INPUT - len(exact_limit_prefix) - len(exact_limit_suffix))
+        }
+
+        cases = [
+            ('max_depth_scalar', {'v': nested_scalar}),
+            ('max_depth_empty_container', {'v': nested_empty}),
+            ('int_min', {'v': -(2**63)}),
+            ('int_max', {'v': 2**128 - 1}),
+            ('scalars', {'n': None, 't': True, 'f': False, 'z': 0, 's': 'ok', 'u': 'caf\u00e9',
+                         'l': [], 'd': {}}),
+            ('exact_input_limit', exact_limit_payload),
+        ]
+        for name, payload in cases:
+            with self.subTest(name=name):
+                expected = json.dumps(payload, allow_nan=False, separators=(',', ':')).encode('utf-8')
+                result, captured, tempdir, popen = self._run_with_mocked_launcher(payload)
+                self.assertEqual(result['error'] if 'error' in result else None, None)
+                self.assertTrue(result['restored'])
+                self.assertTrue(result['ok'])
+                self.assertEqual(captured, expected)
+                tempdir.assert_called_once()
+                popen.assert_called_once()
+
+
 
 if __name__ == '__main__':
     unittest.main()
