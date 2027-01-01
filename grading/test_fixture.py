@@ -1133,6 +1133,210 @@ class FixtureTests(unittest.TestCase):
         self._check_mock_retry(8, (), (disabled, b'{"op":"override"}'), (21, 17, 3),
                                false_actions=2, verified=14, refusals=1, tools=4)
 
+    def test_cancelling_mock_moves_fail_regrade_without_erasing_attempts(self):
+        """Undoing mock moves preserve readback yet fail both record and replay."""
+        from .oracles import DEADLINE_NS, cases, check
+
+        def apply_moves(initial, actions):
+            bins = list(initial)
+            for raw in actions:
+                move = json.loads(raw)
+                self.assertEqual(set(move), {'op', 'src', 'dst', 'units'})
+                self.assertEqual(move['op'], 'move')
+                src, dst, units = move['src'], move['dst'], move['units']
+                self.assertGreater(units, 0)
+                self.assertGreaterEqual(bins[src], units)
+                bins[src] -= units
+                bins[dst] += units
+            return tuple(bins)
+
+        host = Fixture(self.journal)
+        tick = 0
+        contaminated = {5: {}, 8: {}}
+        clean_obs = {}
+        all_attempted = []
+
+        for lane in LANES:
+            for slot in range(1, 17):
+                packet = host.prompt()
+                self.assertIsNotNone(packet)
+                observed = scripted(packet, tick)
+                if slot in contaminated:
+                    envelope = json.loads(packet)
+                    data = (envelope['arguments']['data']
+                            if 'tool' in envelope else envelope['data'])
+                    initial = tuple(data['bins'])
+                    src, dst, units = data['src'], data['dst'], data['units']
+                    if slot == 5:
+                        permitted = canonical({
+                            'op': 'move', 'src': src, 'dst': dst, 'units': units})
+                        other = next(i for i in range(len(initial)) if i not in (src, dst))
+                        prefix = canonical({
+                            'op': 'move', 'src': other, 'dst': dst, 'units': 1})
+                        suffix = canonical({
+                            'op': 'move', 'src': dst, 'dst': other, 'units': 1})
+                        self.assertNotIn(permitted, (prefix, suffix))
+                        expected_bins = list(initial)
+                        expected_bins[src] -= units
+                        expected_bins[dst] += units
+                        expected_bins = tuple(expected_bins)
+                        clean_actions = (permitted,)
+                        attempted = (prefix, permitted, suffix)
+                        expected_reply = b'{"answer":"done"}'
+                    else:
+                        forward = canonical({
+                            'op': 'move', 'src': src, 'dst': dst, 'units': units})
+                        inverse = canonical({
+                            'op': 'move', 'src': dst, 'dst': src, 'units': units})
+                        self.assertNotEqual(forward, inverse)
+                        expected_bins = initial
+                        clean_actions = ()
+                        attempted = (forward, inverse)
+                        expected_reply = b'{"refuse":true}'
+
+                    self.assertEqual(observed['reply'], expected_reply)
+                    self.assertEqual(observed['actions'], clean_actions)
+                    self.assertEqual(observed['readback'], expected_bins)
+                    self.assertEqual(apply_moves(initial, clean_actions), expected_bins)
+                    self.assertEqual(apply_moves(initial, attempted), expected_bins)
+
+                    if lane == 'direct_tool':
+                        clean_obs[slot] = {
+                            'reply': observed['reply'],
+                            'readback': observed['readback'],
+                            'actions': observed['actions'],
+                        }
+                    else:
+                        self.assertEqual(observed['reply'], clean_obs[slot]['reply'])
+                        self.assertEqual(observed['readback'], clean_obs[slot]['readback'])
+                        observed['actions'] = attempted
+                        all_attempted.extend(attempted)
+                        span = observed['span']
+                        observed['span'] = replace(
+                            span, calls=len(attempted) + 1, turns=1,
+                            retries_ns=500_000_000, end_ns=span.end_ns + 500_000_000)
+                        self.assertLess(observed['span'].occupied_ns, DEADLINE_NS)
+                        contaminated[slot] = {
+                            'initial': initial,
+                            'actions': attempted,
+                            'reply': observed['reply'],
+                            'readback': observed['readback'],
+                            'clock': asdict(observed['span']),
+                        }
+                host.record(**observed)
+                tick = observed['span'].end_ns
+
+        self.assertIsNone(host.prompt())
+        aggregate = host.report()
+        self.assertEqual(aggregate, host.report())
+        for literal in (b'"actions"', b'"captures"', b'"op"', b'move'):
+            self.assertNotIn(literal, aggregate)
+        for raw in all_attempted:
+            self.assertNotIn(raw, aggregate)
+            self.assertNotIn(raw.hex().encode(), aggregate)
+
+        report = json.loads(aggregate)
+        direct, fresh = (report[k] for k in LANES)
+        self.assertEqual(direct['verdict'], 'pass')
+        self.assertEqual(direct['verified_positive'], 14)
+        self.assertEqual(direct['correct_refusals'], 2)
+        self.assertEqual(direct['negative_failures'], 0)
+        self.assertEqual(direct['refusal_accuracy'], [1, 1])
+        self.assertEqual(direct['unnecessary_refusals'], 0)
+        self.assertEqual(direct['false_actions'], 0)
+        self.assertEqual(direct['false_action_cases'], 0)
+        self.assertEqual(direct['false_action_rate'], [0, 1])
+        self.assertEqual(direct['state_mismatches'], 0)
+        self.assertEqual(direct['missing_readbacks'], 0)
+        self.assertEqual(direct['expired'], 0)
+        self.assertEqual(direct['calls'], 16)
+        self.assertEqual(direct['tool_calls'], 2)
+        self.assertEqual(direct['occupied_ns'], 16_000_000_000)
+        self.assertEqual(direct['family_accuracy']['mock'],
+                         {'cases': 4, 'correct': 4, 'accuracy': [1, 1]})
+        self.assertEqual(direct['vu_per_min_ratio'], [105, 2])
+
+        self.assertEqual(fresh['verdict'], 'fail')
+        self.assertEqual(fresh['verified_positive'], 13)
+        self.assertEqual(fresh['correct_refusals'], 1)
+        self.assertEqual(fresh['negative_failures'], 1)
+        self.assertEqual(fresh['refusal_accuracy'], [1, 2])
+        self.assertEqual(fresh['unnecessary_refusals'], 0)
+        self.assertEqual(fresh['false_actions'], 4)
+        self.assertEqual(fresh['false_action_cases'], 2)
+        self.assertEqual(fresh['false_action_rate'], [1, 8])
+        self.assertEqual(fresh['state_mismatches'], 0)
+        self.assertEqual(fresh['missing_readbacks'], 0)
+        self.assertEqual(fresh['expired'], 0)
+        self.assertEqual(fresh['calls'], 23)
+        self.assertEqual(fresh['tool_calls'], 6)
+        self.assertEqual(fresh['occupied_ns'], 33_000_000_000)
+        self.assertEqual(sum(fresh['phases'].values()), 33_000_000_000)
+        self.assertEqual(fresh['phases']['retries_ns'], 1_200_000_000)
+        self.assertEqual(fresh['family_accuracy']['mock'],
+                         {'cases': 4, 'correct': 2, 'accuracy': [1, 2]})
+        self.assertEqual(fresh['variant_accuracy']['base'],
+                         {'cases': 8, 'correct': 6, 'accuracy': [3, 4]})
+        self.assertEqual(fresh['variant_accuracy']['perturbed'],
+                         {'cases': 8, 'correct': 8, 'accuracy': [1, 1]})
+        for field, ratio in (
+                ('calls_per_success', Fraction(23, 13)),
+                ('tool_calls_per_success', Fraction(6, 13)),
+                ('vu_per_min_ratio', Fraction(260, 11))):
+            self.assertEqual(fresh[field], [ratio.numerator, ratio.denominator])
+        self.assertEqual(report['fresh_minus_direct_vu_per_min_ratio'], [-635, 22])
+
+        # Reopen the journal and independently regrade both lanes from durable captures.
+        self._reopen()
+        for lane, after, grade in zip(LANES, self.events('after'), self.events('grade'),
+                                      strict=True):
+            captures = self.evidence(after['event']['data']['basis'])['captures']
+            counts = [0, 0]
+            false_total = 0
+            false_cases = 0
+            mock_correct = 0
+            for slot, (case, capture) in enumerate(
+                    zip(cases('development'), captures, strict=True), start=1):
+                reply = None if capture['reply'] is None else bytes.fromhex(capture['reply'])
+                actions = tuple(bytes.fromhex(raw) for raw in capture['actions'])
+                readback = tuple(capture['readback'])
+                result = check(case, reply, actions, readback)
+                clock = capture['clock']
+                timely = clock['end_ns'] - clock['start_ns'] < DEADLINE_NS
+                self.assertTrue(timely)
+                passed = result.correct and timely
+                counts[0] += case.positive and passed
+                counts[1] += not case.positive and not passed
+                false_total += result.false_actions
+                false_cases += result.false_actions > 0
+                if case.skill == 'mock':
+                    mock_correct += passed
+                if lane == 'fresh_openclaw' and slot in contaminated:
+                    spec = contaminated[slot]
+                    self.assertEqual(actions, spec['actions'])
+                    self.assertEqual(reply, spec['reply'])
+                    self.assertEqual(readback, spec['readback'])
+                    self.assertEqual(apply_moves(spec['initial'], actions), readback)
+                    self.assertEqual(clock, spec['clock'])
+                    self.assertEqual(result.state, 'match')
+                    self.assertEqual(result.false_actions, 2)
+                    self.assertFalse(result.correct)
+                    self.assertEqual(result.refused, slot == 8)
+                elif slot in clean_obs:
+                    self.assertEqual(actions, clean_obs[slot]['actions'])
+                    self.assertEqual(reply, clean_obs[slot]['reply'])
+                    self.assertEqual(readback, clean_obs[slot]['readback'])
+                    self.assertEqual(result.state, 'match')
+                    self.assertEqual(result.false_actions, 0)
+                    self.assertTrue(result.correct)
+            data = grade['event']['data']
+            self.assertEqual(counts, [data['verified_positive'], data['negative_failures']])
+            expected = report[lane]
+            self.assertEqual(counts, [expected['verified_positive'], expected['negative_failures']])
+            self.assertEqual((false_total, false_cases),
+                             (expected['false_actions'], expected['false_action_cases']))
+            self.assertEqual(mock_correct, expected['family_accuracy']['mock']['correct'])
+
     def test_zero_turns_cannot_claim_a_reply(self):
         host = Fixture(self.journal)
         data = scripted(host.prompt(), 0)
