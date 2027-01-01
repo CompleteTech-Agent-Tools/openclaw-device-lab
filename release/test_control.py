@@ -1197,6 +1197,106 @@ class Staging(unittest.TestCase):
         self.repo.git('config', 'commit.gpgsign', 'true')
         self.repo.signing()  # configuration only, no identity, signing or hooks
 
+    def test_pending_operation_markers_hold_and_preserve_unborn_state(self):
+        markers = (
+            ('MERGE_HEAD', 'file'),
+            ('CHERRY_PICK_HEAD', 'file'),
+            ('REVERT_HEAD', 'file'),
+            ('REBASE_HEAD', 'file'),
+            ('AUTO_MERGE', 'file'),
+            ('BISECT_START', 'file'),
+            ('rebase-apply', 'dir'),
+            ('rebase-merge', 'dir'),
+            ('sequencer', 'dir'),
+        )
+        head_path = self.root / '.git/HEAD'
+        before_head = head_path.read_bytes()
+        before_refs = self.repo.git('for-each-ref', '--format=%(refname) %(objectname) %(symref)')
+        before_doc = self.doc.read_bytes()
+        before_index = self.repo.git('ls-files', '--stage', '-z')
+
+        def place(marker, kind):
+            if kind == 'dir':
+                marker.mkdir()
+            else:
+                marker.write_bytes(b'')
+
+        def assert_intact(marker, kind):
+            self.assertTrue(os.path.lexists(marker))
+            self.assertFalse(marker.is_symlink())
+            if kind == 'dir':
+                self.assertTrue(marker.is_dir())
+                self.assertEqual(list(marker.iterdir()), [])
+            else:
+                self.assertTrue(marker.is_file())
+                self.assertEqual(marker.read_bytes(), b'')
+
+        def remove(marker, kind):
+            if kind == 'dir':
+                marker.rmdir()
+            else:
+                marker.unlink()
+
+        for name, kind in markers:
+            marker = self.root / '.git' / name
+            with self.subTest(phase='initial', marker=name, kind=kind):
+                place(marker, kind)
+                try:
+                    with self.assertRaisesRegex(Hold, 'pending Git operation'):
+                        self.repo.check(self.intent, self.pin, self.manifest, stage=True)
+                    assert_intact(marker, kind)
+                    self.assertEqual(head_path.read_bytes(), before_head)
+                    self.assertEqual(
+                        self.repo.git('for-each-ref', '--format=%(refname) %(objectname) %(symref)'),
+                        before_refs)
+                    self.assertEqual(self.doc.read_bytes(), before_doc)
+                    self.assertEqual(self.repo.git('ls-files', '--stage', '-z'), before_index)
+                finally:
+                    remove(marker, kind)
+
+        self.repo.check(self.intent, self.pin, self.manifest, stage=True)
+        staged_index = self.repo.git('ls-files', '--stage', '-z')
+        staged_bytes = self.repo.git('show', ':README.md')
+        self.assertEqual(staged_bytes, before_doc)
+
+        for name, kind in markers:
+            marker = self.root / '.git' / name
+            with self.subTest(phase='after_index_comparison', marker=name, kind=kind):
+                original = self.repo.git
+                injected = False
+
+                def git(*args, _marker=marker, _kind=kind, _original=original):
+                    nonlocal injected
+                    result = _original(*args)
+                    if not injected and args[:2] == ('diff', '--cached'):
+                        injected = True
+                        place(_marker, _kind)
+                    return result
+
+                self.repo.git = git
+                try:
+                    with self.assertRaisesRegex(Hold, 'pending Git operation'):
+                        self.repo.check(self.intent, self.pin, self.manifest, stage=False)
+                    self.assertTrue(injected)
+                    assert_intact(marker, kind)
+                    self.assertEqual(head_path.read_bytes(), before_head)
+                    self.assertEqual(
+                        original('for-each-ref', '--format=%(refname) %(objectname) %(symref)'),
+                        before_refs)
+                    self.assertEqual(self.doc.read_bytes(), before_doc)
+                    self.assertEqual(original('ls-files', '--stage', '-z'), staged_index)
+                    self.assertEqual(original('show', ':README.md'), staged_bytes)
+                finally:
+                    self.repo.git = original
+                    if os.path.lexists(marker):
+                        remove(marker, kind)
+
+        # Equivalent clean path passes once only the fixture markers are removed.
+        self.repo.check(self.intent, self.pin, self.manifest, stage=False)
+        self.assertEqual(self.repo.git('ls-files', '--stage', '-z'), staged_index)
+        self.assertEqual(self.repo.git('for-each-ref', '--format=%(refname) %(objectname) %(symref)'),
+                         before_refs)
+
 
 class Content(unittest.TestCase):
     def test_license_is_protected_successor_metadata(self):
@@ -2039,6 +2139,112 @@ class OfflineGate(unittest.TestCase):
 
         with self.assertRaisesRegex(Hold, 'sole'):
             MovingHead(self.root, self.proof).check(self.intent, self.pin, manifest)
+
+    def test_pending_operation_markers_hold_and_preserve_successor_state(self):
+        markers = (
+            ('MERGE_HEAD', 'file'),
+            ('CHERRY_PICK_HEAD', 'file'),
+            ('REVERT_HEAD', 'file'),
+            ('REBASE_HEAD', 'file'),
+            ('AUTO_MERGE', 'file'),
+            ('BISECT_START', 'file'),
+            ('rebase-apply', 'dir'),
+            ('rebase-merge', 'dir'),
+            ('sequencer', 'dir'),
+        )
+        self.prepare()
+        manifest = self.snapshot()
+        expected = encode(manifest['files'])
+        head_path = self.root / '.git/HEAD'
+        before_head = head_path.read_bytes()
+        before_refs = self.git('for-each-ref', '--format=%(refname) %(objectname) %(symref)')
+        before_index = self.git('ls-files', '--stage', '-z')
+        before_worktree = {p: (self.root / p).read_bytes() for p in self.intent['paths']}
+
+        def place(marker, kind):
+            if kind == 'dir':
+                marker.mkdir()
+            else:
+                marker.write_bytes(b'')
+
+        def assert_intact(marker, kind):
+            self.assertTrue(os.path.lexists(marker))
+            self.assertFalse(marker.is_symlink())
+            if kind == 'dir':
+                self.assertTrue(marker.is_dir())
+                self.assertEqual(list(marker.iterdir()), [])
+            else:
+                self.assertTrue(marker.is_file())
+                self.assertEqual(marker.read_bytes(), b'')
+
+        def remove(marker, kind):
+            if kind == 'dir':
+                marker.rmdir()
+            else:
+                marker.unlink()
+
+        for name, kind in markers:
+            marker = self.root / '.git' / name
+            with self.subTest(phase='initial', marker=name, kind=kind):
+                place(marker, kind)
+                try:
+                    with self.assertRaisesRegex(Hold, 'pending Git operation'):
+                        self.repo.check(self.intent, self.pin, manifest, stage=True)
+                    assert_intact(marker, kind)
+                    self.assertEqual(head_path.read_bytes(), before_head)
+                    self.assertEqual(
+                        self.git('for-each-ref', '--format=%(refname) %(objectname) %(symref)'),
+                        before_refs)
+                    self.assertEqual(self.git('ls-files', '--stage', '-z'), before_index)
+                    self.assertEqual(
+                        {p: (self.root / p).read_bytes() for p in self.intent['paths']},
+                        before_worktree)
+                finally:
+                    remove(marker, kind)
+
+        self.repo.check(self.intent, self.pin, manifest, stage=True)
+        staged_index = self.git('ls-files', '--stage', '-z')
+        self.assertEqual(encode(self.repo.blobs()), expected)
+
+        for name, kind in markers:
+            marker = self.root / '.git' / name
+            with self.subTest(phase='after_index_comparison', marker=name, kind=kind):
+                original = self.repo.git
+                injected = False
+
+                def git(*args, _marker=marker, _kind=kind, _original=original):
+                    nonlocal injected
+                    result = _original(*args)
+                    if not injected and args[:2] == ('diff', '--cached'):
+                        injected = True
+                        place(_marker, _kind)
+                    return result
+
+                self.repo.git = git
+                try:
+                    with self.assertRaisesRegex(Hold, 'pending Git operation'):
+                        self.repo.check(self.intent, self.pin, manifest, stage=False)
+                    self.assertTrue(injected)
+                    assert_intact(marker, kind)
+                    self.assertEqual(head_path.read_bytes(), before_head)
+                    self.assertEqual(
+                        original('for-each-ref', '--format=%(refname) %(objectname) %(symref)'),
+                        before_refs)
+                    self.assertEqual(original('ls-files', '--stage', '-z'), staged_index)
+                    self.assertEqual(encode(self.repo.blobs()), expected)
+                    self.assertEqual(
+                        {p: (self.root / p).read_bytes() for p in self.intent['paths']},
+                        before_worktree)
+                finally:
+                    self.repo.git = original
+                    if os.path.lexists(marker):
+                        remove(marker, kind)
+
+        # Equivalent clean path passes once only the fixture markers are removed.
+        self.repo.check(self.intent, self.pin, manifest, stage=False)
+        self.assertEqual(self.git('ls-files', '--stage', '-z'), staged_index)
+        self.assertEqual(self.git('for-each-ref', '--format=%(refname) %(objectname) %(symref)'),
+                         before_refs)
 
     def transition(self, *, wrong_preimage=False):
         self.location = 'release/hooks'
