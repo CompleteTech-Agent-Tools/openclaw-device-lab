@@ -202,7 +202,7 @@ class Journal:
         for plan, v in self.meta['prerequisites'].items():
             require(v == self.records[v['review']].get('verdict') and v['appliesTo'] == plan and
                     v['verdict'] == 'ACCEPT', 'unbound prerequisite')
-        return {k: v for k, v in self.meta.items() if k != 'pin'} | {'records': rows}
+        return deepcopy({k: v for k, v in self.meta.items() if k != 'pin'} | {'records': rows})
 
     def migrate(self, data, pin):
         fields(data, 'source prerequisites current records')
