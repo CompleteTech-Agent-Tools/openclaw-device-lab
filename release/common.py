@@ -136,12 +136,36 @@ def save(path, value):
     return sha(data)
 
 
+def _write_all(stream, data):
+    remaining = data
+    while remaining:
+        count = stream.write(remaining)
+        if type(count) is not int or not 0 < count <= len(remaining):
+            raise OSError('invalid write count')
+        remaining = remaining[count:]
+    stream.flush()
+
+
 def cli(main):
     os.umask(0o077)
     try:
-        print(encode(main()).decode())
+        data = encode(main()) + b'\n'
     except Hold as e:
         sys.exit('HOLD: ' + str(e))  # only fixed, non-sensitive messages
     except (ValueError, TypeError, AttributeError, KeyError, IndexError, OSError, OverflowError, RecursionError,
             sqlite3.Error, subprocess.SubprocessError):
+        sys.exit('HOLD: invalid input, storage or tool failure')
+    stream = sys.stdout
+    try:
+        raw = getattr(stream, 'buffer', None)
+        if raw is None:
+            _write_all(stream, data.decode('utf-8'))
+        else:
+            _write_all(raw, memoryview(data))
+    except (ValueError, TypeError, AttributeError, OSError):
+        if stream is sys.__stdout__:
+            try:
+                stream.close()
+            except OSError:
+                pass
         sys.exit('HOLD: invalid input, storage or tool failure')
