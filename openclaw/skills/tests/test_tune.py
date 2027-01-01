@@ -573,6 +573,266 @@ except Exception as exc:
             with self.subTest(runtimes=runtimes):
                 accepts(header(bad_options, bad_selected, runtimes), False)
 
+    def test_runtime_engine_options_match_writer_for_all_workloads(self):
+        spec = importlib.util.spec_from_file_location('installed_tune_rt_opts_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+        sys.path.insert(0, str(self.script.parent))
+        try:
+            import search
+        finally:
+            sys.path.pop(0)
+
+        sentinel = 'injected-runtime-opt-9c42'
+        inv = tune.hardware.probe()
+        cap = tune.hardware.identity(inv)
+        build = tune.build_digest()
+
+        def make_chain(workload, base, space, route, runtimes, manifest_sha256, binding,
+                       schema=tune.SCHEMA, engine_details=None):
+            clock_value = [0]
+
+            def clock():
+                clock_value[0] += 1
+                return clock_value[0]
+
+            def runner(config, split, _seed, _timeout):
+                details = {'executed_backend': 'cpu'}
+                if engine_details is not None:
+                    details.update(engine_details(config, split))
+                return dict(elapsed_ns=1_000_000, correct=256, total=256, peak_bytes=1024,
+                            effective=dict(config), case_digest='0' * 64, restored=True,
+                            details=details)
+
+            report = search.search(base, space, runner, max_trials=0, seconds=60,
+                                   plateau=1, min_gain_pct=5, max_peak_bytes=1_000_000,
+                                   strategy='coverage', clock=clock)
+            header = {
+                'schema': schema, 'build': build, 'workload': workload,
+                'host': {'state': 'off'}, 'manifest_sha256': manifest_sha256,
+                'binding': binding, 'missing_confirmations': [],
+                'runtimes': runtimes, 'hardware': inv, 'capability_sha256': cap,
+                'route': route, 'controls': 'e' * 64, 'masks_sha256': 'f' * 64,
+                'python': [3, 13, 0], 'utc': '2026-12-30T00:00:00+00:00',
+                'plan': report['plan'],
+            }
+            tip = '0' * 64
+            rows = []
+
+            def add(kind, data):
+                nonlocal tip
+                body = {'seq': len(rows), 'prior': tip, 'kind': kind, 'data': data}
+                tip = tune.digest(body)
+                rows.append(tune.canonical({**body, 'sha256': tip}) + b'\n')
+
+            add('plan', header)
+            for event in report['events']:
+                add('event', event)
+            add('outcome', {k: v for k, v in report.items() if k != 'events'})
+            return b''.join(rows), tip
+
+        def route_for(initial_engine, engine_options, runtime_engine_options):
+            permitted = ['cpu']
+            selection = {
+                'mode': 'cpu', 'provisional': False,
+                'selected_baseline_backend': 'cpu',
+                'permitted_backends': permitted, 'reasons': {},
+                'probe_backends': [],
+            }
+            return {
+                'selection': selection, 'probes': {}, 'device_index': None,
+                'initial_engine': initial_engine, 'engine_options': engine_options,
+                'runtime_engine_options': runtime_engine_options,
+            }
+
+        def assert_accepted(raw, tip, expected_status='replayed'):
+            emitted = []
+            with patch.object(tune, 'emit', side_effect=emitted.append):
+                code = tune.replay(io.BytesIO(raw), tip)
+            self.assertEqual(len(emitted), 1)
+            self.assertEqual(emitted[0]['status'], expected_status)
+            return code, emitted[0]
+
+        def assert_refused(raw, tip):
+            emitted = []
+            with patch.object(tune, 'emit', side_effect=emitted.append):
+                with self.assertRaises(tune.Invalid):
+                    tune.replay(io.BytesIO(raw), tip)
+            self.assertEqual(emitted, [])
+
+        # 1. Generated workload via subprocess verify (recomputed chain)
+        raw_gen = self.invoke('baseline')
+        gen_records = list(map(json.loads, raw_gen.splitlines()))
+
+        def rechain_gen(mutate):
+            lines = json.loads(json.dumps(gen_records))
+            mutate(lines[0]['data']['route'])
+            tip = '0' * 64
+            out = []
+            for line in lines:
+                body = {k: line[k] for k in ('seq', 'prior', 'kind', 'data')}
+                body['prior'] = tip
+                canonical = lambda x: json.dumps(x, sort_keys=True, separators=(',', ':'),
+                                                  ensure_ascii=False).encode()
+                tip = sha256(canonical(body)).hexdigest()
+                out.append(canonical({**body, 'sha256': tip}) + b'\n')
+            return b''.join(out), tip
+
+        gen_bad = [
+            sentinel,
+            {'injected': sentinel},
+            [],
+            ['dense', sentinel],
+            ['sparse', 'dense'],
+        ]
+        for bad in gen_bad:
+            with self.subTest(workload='generated-classifier/1', bad=bad):
+                ev, tip = rechain_gen(lambda r, b=bad: r.__setitem__('runtime_engine_options', b))
+                out = self.invoke('verify', '--tip', tip, data=ev, code=2)
+                self.assertEqual(out, b'')
+                self.assertNotIn(sentinel.encode(), out)
+
+        # Historical hold with injected runtime_engine_options still holds safely
+        # and does not emit the injected data or any recommendation.
+        lines = json.loads(json.dumps(gen_records))
+        lines[0]['data']['schema'] = 'device-lab/tuning/3'
+        lines[0]['data']['route']['runtime_engine_options'] = [sentinel]
+        tip_h = '0' * 64
+        hist_out = []
+        for line in lines:
+            body = {k: line[k] for k in ('seq', 'prior', 'kind', 'data')}
+            body['prior'] = tip_h
+            canonical = lambda x: json.dumps(x, sort_keys=True, separators=(',', ':'),
+                                              ensure_ascii=False).encode()
+            tip_h = sha256(canonical(body)).hexdigest()
+            hist_out.append(canonical({**body, 'sha256': tip_h}) + b'\n')
+        hist_raw = b''.join(hist_out)
+        hist_res = self.invoke('verify', '--tip', tip_h, data=hist_raw, code=3)
+        hist_json = json.loads(hist_res)
+        self.assertEqual(hist_json['status'], 'historical_hold')
+        self.assertIsNone(hist_json['recommendation'])
+        self.assertNotIn(sentinel.encode(), hist_res)
+
+        # Generated multi-option route: exact order required; reordered/missing refused.
+        def lin_details(config, _split):
+            return dict(features=1024, classes=4, quantization_verified=True,
+                        packed_bytes=8192, engine=config['engine'],
+                        context=config['context'], memory=config['memory'],
+                        batch=config['batch'], cache_entries=0, cache_hits=0)
+
+        controls = {'affinity': 'inherit', 'scheduler': 'inherit', 'nice_delta': 0, 'address_mib': 0}
+        gen_base = {'engine': 'dense', 'precision': 'i16', 'context': 32,
+                    'memory': 'stream', 'batch': 32, **controls}
+        gen_space = {**{k: [v] for k, v in gen_base.items()},
+                     'engine': ['dense', 'sparse']}
+        raw, tip = make_chain(
+            'generated-classifier/1', gen_base, gen_space,
+            route_for('dense', ['dense', 'sparse'], ['dense', 'sparse']),
+            {}, None, tune.digest(None), engine_details=lin_details,
+        )
+        assert_accepted(raw, tip)
+        for bad in (['sparse', 'dense'], ['dense'], ['dense', 'sparse', sentinel],
+                    sentinel, {'k': sentinel}):
+            with self.subTest(workload='generated-multi', bad=bad):
+                raw, tip = make_chain(
+                    'generated-classifier/1', gen_base, gen_space,
+                    route_for('dense', ['dense', 'sparse'], bad),
+                    {}, None, tune.digest(None), engine_details=lin_details,
+                )
+                assert_refused(raw, tip)
+
+        # 2. Private linear workload: exact order required; reordered/missing/injected refused.
+        lin_base = {'engine': 'dense', 'precision': 'i16', 'context': 64,
+                    'memory': 'stream', 'batch': 32, **controls}
+        lin_space = {**{k: [v] for k, v in lin_base.items()},
+                     'engine': ['dense', 'sparse']}
+
+        raw, tip = make_chain(
+            'device-lab/linear/1', lin_base, lin_space,
+            route_for('dense', ['dense', 'sparse'], ['dense', 'sparse']),
+            {}, 'a' * 64, 'b' * 64, engine_details=lin_details,
+        )
+        assert_accepted(raw, tip)
+        for bad in (['sparse', 'dense'], ['dense'], [], sentinel, {'k': sentinel},
+                    ['dense', 'sparse', sentinel]):
+            with self.subTest(workload='device-lab/linear/1', bad=bad):
+                raw, tip = make_chain(
+                    'device-lab/linear/1', lin_base, lin_space,
+                    route_for('dense', ['dense', 'sparse'], bad),
+                    {}, 'a' * 64, 'b' * 64, engine_details=lin_details,
+                )
+                assert_refused(raw, tip)
+
+        # 3. GGUF workload: must be exact empty list [].
+        gguf_base = {'variant': 'alpha', 'n_ctx': 128, 'n_batch': 32,
+                     'n_threads': 1, 'use_mmap': True, **controls}
+        gguf_space = {k: [v] for k, v in gguf_base.items()}
+
+        def gguf_details(_config, _split):
+            return dict(cpu_only=True, greedy=True, runtime_version='0.4.2',
+                        model_sha256='c' * 64, file_type=2)
+
+        raw, tip = make_chain(
+            'device-lab/gguf/1', gguf_base, gguf_space,
+            route_for(None, None, []),
+            {'llama-cpp-python': '0.4.2'}, 'a' * 64, 'b' * 64,
+            engine_details=gguf_details,
+        )
+        assert_accepted(raw, tip)
+        for bad in ([sentinel], ['llama-cpp-python'], sentinel, {'k': sentinel}, None):
+            with self.subTest(workload='device-lab/gguf/1', bad=bad):
+                raw, tip = make_chain(
+                    'device-lab/gguf/1', gguf_base, gguf_space,
+                    route_for(None, None, bad),
+                    {'llama-cpp-python': '0.4.2'}, 'a' * 64, 'b' * 64,
+                    engine_details=gguf_details,
+                )
+                assert_refused(raw, tip)
+
+        # 4. ONNX workload: valid CPU and narrowed routes accepted; duplicates with
+        # unchanged package keys, missing alternatives, and injections refused.
+        onnx_base = {'engine': 'onnxruntime', 'model': 'alpha', 'context': 8,
+                     'padding': 'context', 'memory': 'default', **controls}
+        onnx_space = {k: [v] for k, v in onnx_base.items()}
+        cpu_rt = {'numpy': None, 'onnx': None, 'onnxruntime': None}
+        full_rt = {'numpy': None, 'onnx': None, 'onnxruntime': None,
+                   'onnxruntime-gpu': None, 'openvino': None}
+
+        # Valid CPU route
+        raw, tip = make_chain(
+            'device-lab/onnx-classifier/1', onnx_base, onnx_space,
+            route_for('onnxruntime', ['onnxruntime'], ['onnxruntime']),
+            cpu_rt, 'a' * 64, 'b' * 64,
+        )
+        assert_accepted(raw, tip)
+
+        # Valid narrowed route where routed engine_options < manifest runtime_engine_options
+        raw, tip = make_chain(
+            'device-lab/onnx-classifier/1', onnx_base, onnx_space,
+            route_for('onnxruntime', ['onnxruntime'],
+                      ['onnxruntime', 'onnxruntime-cuda', 'openvino']),
+            full_rt, 'a' * 64, 'b' * 64,
+        )
+        assert_accepted(raw, tip)
+
+        onnx_bad = [
+            (['onnxruntime', 'onnxruntime'], cpu_rt),
+            (['onnxruntime', 'onnxruntime', 'onnxruntime-cuda', 'openvino'], full_rt),
+            ([], cpu_rt),
+            ([sentinel], cpu_rt),
+            (sentinel, cpu_rt),
+            ({'k': sentinel}, cpu_rt),
+            (['openvino'], full_rt),
+        ]
+        for bad_opts, rt in onnx_bad:
+            with self.subTest(workload='device-lab/onnx-classifier/1', bad=bad_opts):
+                raw, tip = make_chain(
+                    'device-lab/onnx-classifier/1', onnx_base, onnx_space,
+                    route_for('onnxruntime', ['onnxruntime'], bad_opts),
+                    rt, 'a' * 64, 'b' * 64,
+                )
+                assert_refused(raw, tip)
+
     def test_gguf_replay_binds_successful_arm_artifacts(self):
         # Validate the replay projection directly: it uses only recorded arm
         # evidence and never reads a model or imports the inference runtime.

@@ -120,6 +120,7 @@ def validate_workload(header):
     # Check the original list as well as the engines left after admission.
     initial = header['route']['initial_engine']
     options = header['route']['engine_options']
+    runtime_options = header['route']['runtime_engine_options']
     if 'engine' in base:
         require(type(options) is list and initial in options and
                 all(type(e) is str for e in options) and set(space['engine']) <= set(options),
@@ -142,6 +143,10 @@ def validate_workload(header):
         require(is_hash(pin) and binding != digest(None), 'workload_commitment_mismatch')
     if workload in ('generated-classifier/1', profiles.LINEAR):
         require(runtimes == {}, 'runtime_mismatch')
+        # execute() copies route['engine_options'] in order for generated and linear workloads.
+        require(type(runtime_options) is list and
+                all(type(engine) is str for engine in runtime_options) and
+                runtime_options == options, 'runtime_mismatch')
         allowed_base, allowed = profiles.plan(None, cuda=True, rocm=True)
         for key in keys[workload]:
             require(all(type(v) is type(allowed_base[key]) and v in allowed[key]
@@ -155,6 +160,9 @@ def validate_workload(header):
                 'workload_plan_mismatch')
     elif workload == 'device-lab/gguf/1':
         require(set(runtimes) == {'llama-cpp-python'}, 'runtime_mismatch')
+        # execute() emits an empty list for GGUF because route['engine_options'] is None.
+        require(type(runtime_options) is list and runtime_options == [],
+                'runtime_mismatch')
         variants = set(space['variant'])
         require(all(type(v) is str and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', v)
                     for v in variants), 'invalid_workload_shape')
@@ -166,10 +174,10 @@ def validate_workload(header):
     else:
         engine_packages = {'onnxruntime': 'onnxruntime', 'onnxruntime-cuda': 'onnxruntime-gpu',
                            'openvino': 'openvino'}
-        runtime_options = header['route']['runtime_engine_options']
         require(type(runtime_options) is list and
                 all(type(engine) is str and engine in engine_packages
                     for engine in runtime_options) and
+                len(set(runtime_options)) == len(runtime_options) and
                 set(options) <= set(runtime_options), 'runtime_mismatch')
         # profiles.versions records distributions for the complete original
         # engine list. Admission may filter that list later, so replay must
