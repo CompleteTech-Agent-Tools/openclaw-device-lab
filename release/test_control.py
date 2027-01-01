@@ -2299,3 +2299,166 @@ class OfflineGate(unittest.TestCase):
         with patch.dict(os.environ, {'GIT_INDEX_FILE': str(index)}):
             self.gate('manifest')
         assert_unchanged()
+
+    def _git_state(self):
+        files = {}
+        for folder, subdirs, names in os.walk(self.root):
+            if Path(folder) == self.root and '.git' in subdirs:
+                subdirs.remove('.git')
+            for filename in sorted(names):
+                p = Path(folder, filename)
+                files[str(p.relative_to(self.root))] = (
+                    stat.S_IMODE(p.lstat().st_mode), p.read_bytes())
+        return (
+            (self.root / '.git/HEAD').read_bytes(),
+            self.git('for-each-ref', '--format=%(refname) %(objectname) %(symref)'),
+            (self.root / '.git/index').read_bytes(),
+            self.git('ls-files', '--stage', '-v', '-z'),
+            sorted(files.items()),
+        )
+
+    def _record_git(self, func):
+        calls = []
+        original = self.repo.git
+
+        def recording_git(*args):
+            calls.append(args)
+            return original(*args)
+
+        self.repo.git = recording_git
+        try:
+            func()
+        finally:
+            self.repo.git = original
+        return calls
+
+    def test_staged_gitlink_is_rejected_before_blob_read(self):
+        self.prepare(wider=True)
+        manifest = self.approved()
+        name = WIDER[0]
+        regular_oid = self.git('rev-parse', ':' + name).decode().strip()
+        self.assertEqual(self.git('cat-file', '-t', regular_oid), b'blob\n')
+        self.assertEqual(self.git('ls-files', '--stage', '-v', '-z', '--', name),
+                         f'H 100644 {regular_oid} 0\t{name}\0'.encode())
+
+        # Clean regular-file control passes and leaves refs, index and worktree unchanged.
+        clean_state = self._git_state()
+        self.assertEqual([r['mode'] for r in self.repo.blobs() if r['path'] == name], ['100644'])
+        self.repo.check(self.intent, self.pin, manifest)
+        self.gate('index')
+        self.hook('pre-commit')
+        self.assertEqual(self._git_state(), clean_state)
+
+        # Build a real local commit object and stage it as mode 160000 at stage 0.
+        gitlink_oid = self.commit(self.parent)
+        self.assertEqual(self.git('cat-file', '-t', gitlink_oid), b'commit\n')
+        self.git('update-index', '--add', '--cacheinfo', '160000', gitlink_oid, name)
+        self.assertEqual(self.git('ls-files', '--stage', '-v', '-z', '--', name),
+                         f'H 160000 {gitlink_oid} 0\t{name}\0'.encode())
+        self.assertEqual(self.git('cat-file', '-t', gitlink_oid), b'commit\n')
+
+        gitlink_state = self._git_state()
+        def call_blobs():
+            with self.assertRaisesRegex(Hold, 'symlink or gitlink'):
+                self.repo.blobs()
+
+        calls = self._record_git(call_blobs)
+        self.assertIn(('ls-files', '--stage', '-v', '-z'), calls)
+        self.assertNotIn(('cat-file', '-s', gitlink_oid), calls)
+        self.assertNotIn(('cat-file', 'blob', gitlink_oid), calls)
+        self.assertFalse(any(args and args[0] in ('fetch', 'push', 'clone', 'ls-remote', 'submodule')
+                             for args in calls))
+        self.assertEqual(self._git_state(), gitlink_state)
+
+        with self.assertRaisesRegex(Hold, 'symlink or gitlink'):
+            self.repo.index(manifest)
+        with self.assertRaisesRegex(Hold, 'symlink or gitlink'):
+            self.repo.check(self.intent, self.pin, manifest)
+        self.gate('index', b'symlink or gitlink')
+        self.hook('pre-commit', b'symlink or gitlink')
+        self.assertEqual(self._git_state(), gitlink_state)
+
+        # Restore the regular file entry and confirm the control passes again.
+        self.git('update-index', '--add', '--cacheinfo', '100644', regular_oid, name)
+        self.assertEqual(self.git('ls-files', '--stage', '-v', '-z', '--', name),
+                         f'H 100644 {regular_oid} 0\t{name}\0'.encode())
+        self.repo.check(self.intent, self.pin, manifest)
+        self.gate('index')
+
+    def test_parent_gitlink_is_rejected_even_with_regular_index_file(self):
+        self.prepare(wider=True)
+        name = WIDER[0]
+        change = WIDER[1]
+        base_parent = self.parent
+        paths = sorted(self.source.keys() | set(WIDER))
+
+        # Stage all reviewed paths to construct a clean regular-file parent control.
+        self.git('add', '--', *self.intent['changes'])
+        regular_oid = self.git('rev-parse', ':' + name).decode().strip()
+        self.assertEqual(self.git('cat-file', '-t', regular_oid), b'blob\n')
+        clean_parent = self.commit(base_parent)
+
+        # Apply one reviewed change in the worktree so the successor delta is valid.
+        self.write({change: b'# changed example\n'})
+        self.parent = clean_parent
+        self.git('update-ref', BRANCH, clean_parent)
+        self.verifier(clean_parent)
+        self.describe([change], paths=paths)
+        self.assertEqual(self.git('ls-tree', '-rz', '--full-tree', clean_parent, '--', name),
+                         f'100644 blob {regular_oid}\t{name}\0'.encode())
+        self.assertEqual(self.git('ls-files', '--stage', '-v', '-z', '--', name),
+                         f'H 100644 {regular_oid} 0\t{name}\0'.encode())
+
+        # Clean regular-file parent control passes without altering refs, index or worktree.
+        clean_state = self._git_state()
+        self.assertEqual([r['mode'] for r in self.repo.blobs(clean_parent) if r['path'] == name],
+                         ['100644'])
+        manifest_meta = decode(self.gate('manifest'))
+        clean_manifest = decode((self.records / 'manifest').read_bytes())
+        os.environ['LAB_MANIFEST_PIN'] = manifest_meta['sha256']
+        self.gate('verify')
+        self.assertEqual(self._git_state(), clean_state)
+
+        # Build a parent commit whose tree holds a real mode 160000 commit entry,
+        # while the new index keeps a regular 100644 file at the same path.
+        gitlink_oid = self.commit(base_parent)
+        self.assertEqual(self.git('cat-file', '-t', gitlink_oid), b'commit\n')
+        self.git('update-index', '--add', '--cacheinfo', '160000', gitlink_oid, name)
+        gitlink_tree = self.git('write-tree').decode().strip()
+        gitlink_parent = self.git('commit-tree', gitlink_tree, '--no-gpg-sign',
+                                  '-p', base_parent, '-m', 'test: synthetic gitlink parent').decode().strip()
+        self.git('update-index', '--add', '--cacheinfo', '100644', regular_oid, name)
+
+        self.parent = gitlink_parent
+        self.git('update-ref', BRANCH, gitlink_parent)
+        self.verifier(gitlink_parent)
+        self.describe([change], paths=paths)
+        self.assertEqual(self.git('ls-tree', '-rz', '--full-tree', gitlink_parent, '--', name),
+                         f'160000 commit {gitlink_oid}\t{name}\0'.encode())
+        self.assertEqual(self.git('cat-file', '-t', gitlink_oid), b'commit\n')
+        self.assertEqual(self.git('ls-files', '--stage', '-v', '-z', '--', name),
+                         f'H 100644 {regular_oid} 0\t{name}\0'.encode())
+        self.assertEqual(self.git('cat-file', '-t', regular_oid), b'blob\n')
+
+        before_state = self._git_state()
+        def call_parent_blobs():
+            with self.assertRaisesRegex(Hold, 'non-blob parent entry'):
+                self.repo.blobs(gitlink_parent)
+
+        calls = self._record_git(call_parent_blobs)
+        self.assertIn(('ls-tree', '-rz', '--full-tree', gitlink_parent), calls)
+        self.assertNotIn(('cat-file', '-s', gitlink_oid), calls)
+        self.assertNotIn(('cat-file', 'blob', gitlink_oid), calls)
+        self.assertFalse(any(args and args[0] in ('fetch', 'push', 'clone', 'ls-remote', 'submodule')
+                             for args in calls))
+        self.assertEqual(self._git_state(), before_state)
+
+        with self.assertRaisesRegex(Hold, 'non-blob parent entry'):
+            self.repo.snapshot(self.intent, self.pin)
+        with self.assertRaisesRegex(Hold, 'non-blob parent entry'):
+            self.repo.check(self.intent, self.pin, clean_manifest)
+        self.gate('manifest', b'non-blob parent entry')
+        os.environ['LAB_MANIFEST_PIN'] = save(self.records / 'manifest', clean_manifest)
+        self.gate('verify', b'non-blob parent entry')
+        self.hook('pre-commit', b'non-blob parent entry')
+        self.assertEqual(self._git_state(), before_state)
