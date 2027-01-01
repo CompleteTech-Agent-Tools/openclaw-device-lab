@@ -2381,3 +2381,160 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             host.report()
         self.journal.verify()
+
+    def _run_with_persisted_clock_fault(self, fault, *, historical=False):
+        """Alter a persisted observation clock and rebuild all dependent proofs."""
+        from unittest.mock import patch
+
+        original_put = self.journal.put_raw
+        mutated = False
+
+        def put_raw(blob):
+            nonlocal mutated
+            value = json.loads(blob)
+            if value.get('synthetic') == 'observations' and not mutated:
+                captures = value['captures']
+                target = None
+                if fault in ('missing-turns-zero-call', 'null-turns-zero-call'):
+                    target = next((c for c in captures if c['clock']['calls'] == 0), None)
+                elif fault == 'retry-without-time':
+                    target = next((c for c in captures
+                                   if c['clock']['calls'] > c['clock']['turns']
+                                   and c['clock']['retries_ns'] > 0), None)
+                elif fault == 'zero-turns-with-call':
+                    target = next((c for c in captures
+                                   if c['clock']['calls'] == 1
+                                   and c['clock']['retries_ns'] > 0), None)
+                    if target is None and value['lane'].endswith('.' + LANES[0]):
+                        target = captures[0]
+                elif value['lane'].endswith('.' + LANES[0]):
+                    target = next((c for c in captures if c['clock']['calls'] == 1), None)
+                if target is not None:
+                    clock = dict(target['clock'])
+                    if fault in ('missing-turns-zero-call', 'missing-turns-single-call'):
+                        del clock['turns']
+                    elif fault in ('null-turns-zero-call', 'null-turns-single-call'):
+                        clock['turns'] = None
+                    elif fault == 'bool-turns':
+                        clock['turns'] = True
+                    elif fault == 'bool-calls':
+                        clock['calls'] = True
+                    elif fault == 'retry-without-time':
+                        moved = clock['retries_ns']
+                        clock['retries_ns'] = 0
+                        clock['deliberation_ns'] += moved
+                    elif fault == 'turns-exceed-calls':
+                        clock['turns'] = clock['calls'] + 1
+                    elif fault == 'zero-turns-with-call':
+                        clock['turns'] = 0
+                        if not clock['retries_ns']:
+                            moved = min(1, clock['deliberation_ns'])
+                            clock['deliberation_ns'] -= moved
+                            clock['retries_ns'] += moved
+                    target['clock'] = clock
+                    mutated = True
+                    blob = canonical(value)
+            return original_put(blob)
+
+        with patch.object(self.journal, 'put_raw', side_effect=put_raw):
+            first = Fixture(self.journal, run=1)
+            tick = 0
+            while (packet := first.prompt()) is not None:
+                data = scripted(packet, tick, faults=True)
+                first.record(**data)
+                tick = data['span'].end_ns
+        self.assertTrue(mutated, fault)
+        if historical:
+            self._reopen()
+            host = self._complete(2)
+        else:
+            host = first
+        tip = self.journal.verify()
+        records = self.journal.records()
+        root = self.base / 'fixture'
+        before = {p.relative_to(root): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+        with self.assertRaisesRegex(IntegrityError, 'invalid fixture clock'):
+            host.report()
+        after = {p.relative_to(root): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+        self.assertEqual(after, before)
+        self.assertEqual(self.journal.verify(), tip)
+        self.assertEqual(self.journal.records(), records)
+
+    def test_replay_requires_explicit_normalized_turns_on_observation_clock(self):
+        faults = (
+            'missing-turns-zero-call',
+            'null-turns-zero-call',
+            'missing-turns-single-call',
+            'null-turns-single-call',
+            'bool-turns',
+            'bool-calls',
+            'retry-without-time',
+            'turns-exceed-calls',
+            'zero-turns-with-call',
+        )
+        for fault in faults:
+            for historical in (False, True):
+                with self.subTest(fault=fault, historical=historical):
+                    self.setUp()
+                    self._run_with_persisted_clock_fault(fault, historical=historical)
+
+    def test_equal_calls_and_retry_time_with_distinct_turns_replay_identically(self):
+        from .metrics import Span
+
+        def run_pair(run, *, host_omitted_turns=False):
+            host = Fixture(self.journal, run=run)
+            tick = 0
+            ordinal = 0
+            while (packet := host.prompt()) is not None:
+                data = scripted(packet, tick, faults=False)
+                lane_index = ordinal // 16
+                slot_index = ordinal % 16
+                span = data['span']
+                if slot_index in (2, 10):
+                    # Retrieval slots in fresh_openclaw use calls=2, turns=1, retries_ns=100ms.
+                    # Give direct_tool the same calls and retry time with turns=2.
+                    if lane_index == 0:
+                        span = replace(
+                            span,
+                            calls=2,
+                            turns=2,
+                            deliberation_ns=span.deliberation_ns - 100_000_000,
+                            retries_ns=span.retries_ns + 100_000_000,
+                        )
+                elif host_omitted_turns and slot_index == 1:
+                    # Host construction still accepts omitted turns for 1-call slots.
+                    fields = asdict(span)
+                    fields.pop('turns')
+                    span = Span(**fields)
+                data['span'] = span
+                tick = span.end_ns
+                host.record(**data)
+                ordinal += 1
+            return host
+
+        first = run_pair(1, host_omitted_turns=True)
+        raw = first.report()
+        self.assertEqual(first.report(), raw)
+        report = json.loads(raw)
+        self.assertEqual(report['schema'], 'lab/useful-work/2.0.0')
+        self.assertEqual(report[LANES[0]]['calls'], 18)
+        self.assertEqual(report[LANES[1]]['calls'], 18)
+        self.assertEqual(report[LANES[0]]['calls_per_success'], report[LANES[1]]['calls_per_success'])
+        self.assertEqual(report[LANES[0]]['phases']['retries_ns'],
+                         report[LANES[1]]['phases']['retries_ns'])
+        self.assertNotIn(b'"turns"', raw)
+
+        # Verify persisted observations keep exact normalized integer turns.
+        for lane_index, turns in enumerate((2, 1)):
+            grade = self.events('grade')[lane_index]['event']['data']
+            proof = self.evidence(grade['proof'])
+            captures = self.evidence(proof['observations'])['captures']
+            self.assertEqual(captures[2]['clock']['calls'], 2)
+            self.assertEqual(captures[2]['clock']['turns'], turns)
+            self.assertGreater(captures[2]['clock']['retries_ns'], 0)
+            self.assertIs(type(captures[1]['clock']['turns']), int)
+            self.assertEqual(captures[1]['clock']['turns'], 1)
+
+        self._reopen()
+        second = run_pair(2)
+        self.assertEqual(second.report(), raw)

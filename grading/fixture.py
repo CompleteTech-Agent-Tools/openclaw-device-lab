@@ -462,12 +462,14 @@ class Fixture:
                         raise IntegrityError('invalid fixture readback')
                     readback = tuple(readback)
                 clock = capture['clock']
-                if type(clock) is not dict:
+                if type(clock) is not dict or type(clock.get('turns')) is not int:
                     raise IntegrityError('invalid fixture clock')
                 try:
                     span = Span(**clock)
                 except (TypeError, ValueError) as exc:
                     raise IntegrityError('invalid fixture clock') from exc
+                if canonical(clock) != canonical(asdict(span)):
+                    raise IntegrityError('invalid fixture clock')
                 verdict_row = check(case, reply, actions, readback)
                 if (capture['expired'] != span.expired
                         or canonical(capture['oracle']) != canonical(asdict(verdict_row))):
