@@ -271,3 +271,112 @@ class ProjectionPrivacyTests(Synthetic):
         self.assertEqual({key for key in a if a[key] != b[key]},
                          {'occupied_ns', 'vu_per_min_ratio'})
         self.assertNotEqual(a_bytes, b_bytes)
+
+    def test_private_resource_accounting_and_uncertainty_method_keep_projection_bytes(self):
+        # Both journals keep equal occupied_ns, peak_bytes, grades and review eligibility,
+        # while varying valid engine_ns, operator_ns (within the 5s budget) and uncertainty method.
+        variants = (
+            (100, 200, 'private-method-alpha'),
+            (1_500_000_000, 4_000_000_000, 'private-method-beta'),
+        )
+        flows = []
+        for engine_ns, operator_ns, method in variants:
+            f = self.new('live')
+            f.complete(
+                result=f.result(engine_ns=engine_ns, operator_ns=operator_ns,
+                                occupied_ns=2_000_000_000, peak_bytes=400),
+                grading=grade(verified_positive=8,
+                              uncertainty={'samples': 5, 'relative_ppm': 1700,
+                                           'method': method}),
+            )
+            f.j.verify()
+            flows.append(f)
+
+        left, right = flows
+        left_review, right_review = left.review(), right.review()
+
+        left_no_review = left.j.project(None)
+        right_no_review = right.j.project(None)
+        left_reviewed = left.j.project(left_review)
+        right_reviewed = right.j.project(right_review)
+
+        reopened_left = Journal(left.base, 'live')
+        reopened_right = Journal(right.base, 'live')
+        self.assertEqual(reopened_left.verify(), left_review.tip)
+        self.assertEqual(reopened_right.verify(), right_review.tip)
+
+        reopened_left_no_review = reopened_left.project(None)
+        reopened_right_no_review = reopened_right.project(None)
+        reopened_left_reviewed = reopened_left.project(left_review)
+        reopened_right_reviewed = reopened_right.project(right_review)
+
+        self.assertEqual(left_no_review, right_no_review)
+        self.assertEqual(left_no_review, reopened_left_no_review)
+        self.assertEqual(right_no_review, reopened_right_no_review)
+
+        self.assertEqual(left_reviewed, right_reviewed)
+        self.assertEqual(left_reviewed, reopened_left_reviewed)
+        self.assertEqual(right_reviewed, reopened_right_reviewed)
+
+        self.assertNotIn(b'private-method-', reopened_left_no_review)
+        self.assertNotIn(b'private-method-', reopened_left_reviewed)
+
+        without_review = json.loads(reopened_left_no_review)
+        with_review = json.loads(reopened_left_reviewed)
+        self.assertEqual(without_review['confirmed_frontier'], [])
+        self.assertFalse(without_review['history'][0]['eligible'])
+        self.assertEqual(with_review['confirmed_frontier'], [1])
+        self.assertTrue(with_review['history'][0]['eligible'])
+        for doc in (without_review, with_review):
+            row = doc['history'][0]
+            self.assertEqual(set(row), ROW_KEYS)
+            self.assertEqual((row['occupied_ns'], row['peak_bytes'],
+                              row['verified_positive'], row['samples'],
+                              row['relative_ppm'], row['vu_per_min_ratio']),
+                             (2_000_000_000, 400, 8, 5, 1700, [240, 1]))
+
+    def test_missing_required_resource_reading_drops_preferred_point_from_frontier(self):
+        def build(first_overrides):
+            f = self.new('live')
+            # Preferred attempt: faster rate (240 vu/min) and lower peak (400 bytes).
+            f.complete(
+                result=f.result(**{'occupied_ns': 2_000_000_000, 'peak_bytes': 400,
+                                   **first_overrides}),
+                grading=grade(verified_positive=8),
+            )
+            # Second eligible attempt: dominated by the first in the baseline (120 vu/min, 600 bytes).
+            f.complete(
+                result=f.result(occupied_ns=4_000_000_000, peak_bytes=600),
+                grading=grade(verified_positive=8),
+            )
+            tip = f.j.verify()
+            reopened = Journal(f.base, 'live')
+            self.assertEqual(reopened.verify(), tip)
+            return json.loads(reopened.project(f.review()))
+
+        baseline = build({})
+        self.assertEqual(baseline['confirmed_frontier'], [1])
+        self.assertEqual([row['eligible'] for row in baseline['history']], [True, True])
+        self.assertEqual(baseline['history'][0]['vu_per_min_ratio'], [240, 1])
+        self.assertEqual(baseline['history'][1]['vu_per_min_ratio'], [120, 1])
+
+        cases = (
+            ('engine_ns', {'eligible'}),
+            ('operator_ns', {'eligible'}),
+            ('peak_bytes', {'eligible', 'peak_bytes'}),
+        )
+        for field, changed_keys in cases:
+            with self.subTest(field=field):
+                projected = build({field: None})
+                self.assertEqual(projected['confirmed_frontier'], [2])
+                self.assertEqual([row['eligible'] for row in projected['history']], [False, True])
+                self.assertEqual(projected['history'][1], baseline['history'][1])
+                base_row, cur_row = baseline['history'][0], projected['history'][0]
+                self.assertEqual({key for key in base_row if base_row[key] != cur_row[key]},
+                                 changed_keys)
+                self.assertEqual(cur_row['occupied_ns'], base_row['occupied_ns'])
+                self.assertEqual(cur_row['vu_per_min_ratio'], base_row['vu_per_min_ratio'])
+                if field == 'peak_bytes':
+                    self.assertIsNone(cur_row['peak_bytes'])
+                else:
+                    self.assertEqual(cur_row['peak_bytes'], base_row['peak_bytes'])
