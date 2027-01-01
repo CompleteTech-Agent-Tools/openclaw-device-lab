@@ -1187,6 +1187,91 @@ class Staging(unittest.TestCase):
         self.assertEqual(self.repo.git('show', ':README.md'), b'synthetic fixture\n')
         self.assertFalse(any(args and args[0] in ('fetch', 'push', 'ls-remote') for args in calls))
 
+    def test_unborn_staged_change_after_initial_index_check_holds(self):
+        expected_manifest = encode(self.manifest)
+        expected_names = b'README.md\0'
+        for stage in (True, False):
+            # Unchanged control passes before injecting mutations.
+            self.repo.git('read-tree', '--empty')
+            if not stage:
+                self.repo.git('add', '--', self.doc.name)
+            self.repo.check(self.intent, self.pin, self.manifest, stage=stage)
+            self.assertEqual(encode(self.manifest), expected_manifest)
+            self.assertEqual(self.doc.read_bytes(), b'synthetic fixture\n')
+
+            for mutation, expected_error in (('blob', 'index differs'), ('mode', 'unexpected mode')):
+                with self.subTest(stage=stage, mutation=mutation):
+                    self.repo.git('read-tree', '--empty')
+                    if not stage:
+                        self.repo.git('add', '--', self.doc.name)
+                    original = self.repo.git
+                    injected = False
+                    cached_names = None
+                    injected_oid = None
+
+                    def git(*args):
+                        nonlocal injected, cached_names, injected_oid
+                        if not injected and args[:2] == ('diff', '--cached'):
+                            injected = True
+                            if mutation == 'blob':
+                                blob_path = self.root / 'tampered-blob'
+                                blob_path.write_bytes(b'tampered staged\n')
+                                injected_oid = original('hash-object', '-w', str(blob_path)).decode().strip()
+                                blob_path.unlink()
+                                original('update-index', '--cacheinfo', '100644', injected_oid, self.doc.name)
+                            else:
+                                injected_oid = original('rev-parse', ':' + self.doc.name).decode().strip()
+                                original('update-index', '--chmod=+x', '--', self.doc.name)
+                            cached_names = original(*args)
+                            return cached_names
+                        return original(*args)
+
+                    self.repo.git = git
+                    try:
+                        with self.assertRaisesRegex(Hold, expected_error):
+                            self.repo.check(self.intent, self.pin, self.manifest, stage=stage)
+                    finally:
+                        self.repo.git = original
+
+                    self.assertTrue(injected)
+                    self.assertEqual(cached_names, expected_names)
+                    self.assertEqual(self.doc.read_bytes(), b'synthetic fixture\n')
+                    self.assertEqual(encode(self.manifest), expected_manifest)
+                    expected_mode = '100755' if mutation == 'mode' else '100644'
+                    self.assertEqual(
+                        self.repo.git('ls-files', '--stage', '-z'),
+                        f'{expected_mode} {injected_oid} 0\tREADME.md\0'.encode())
+
+    def test_unborn_failed_final_index_read_holds(self):
+        expected_manifest = encode(self.manifest)
+        for stage in (True, False):
+            with self.subTest(stage=stage):
+                self.repo.git('read-tree', '--empty')
+                if not stage:
+                    self.repo.git('add', '--', self.doc.name)
+                original = self.repo.git
+                index_reads = 0
+
+                def git(*args):
+                    nonlocal index_reads
+                    if args[:2] == ('ls-files', '--stage'):
+                        index_reads += 1
+                        if index_reads == (3 if stage else 2):
+                            raise Hold('Git check failed')
+                    return original(*args)
+
+                self.repo.git = git
+                try:
+                    with self.assertRaisesRegex(Hold, 'Git check failed'):
+                        self.repo.check(self.intent, self.pin, self.manifest, stage=stage)
+                finally:
+                    self.repo.git = original
+
+                self.assertEqual(index_reads, 3 if stage else 2)
+                self.assertEqual(encode(self.manifest), expected_manifest)
+                self.assertEqual(self.repo.git('show', ':README.md'), b'synthetic fixture\n')
+                self.assertEqual(self.doc.read_bytes(), b'synthetic fixture\n')
+
     def test_byte_drift_and_signing_setting(self):
         self.doc.write_bytes(b'changed\n')
         with self.assertRaises(Hold):
@@ -1695,6 +1780,114 @@ class OfflineGate(unittest.TestCase):
                 if label == 'extra remote':
                     self.assertIn(b'backup', self.repo.git('remote'))
                 self.assertFalse(any(args and args[0] in ('fetch', 'push', 'ls-remote') for args in seen))
+
+    def test_successor_staged_change_after_initial_index_check_holds(self):
+        """Revalidate complete staged entries after the name-only cached diff."""
+        self.prepare()
+        manifest = self.approved()
+        manifest_path = self.records / 'manifest'
+        manifest_bytes = manifest_path.read_bytes()
+        expected_manifest = encode(manifest)
+        target = 'release/control.py'
+        reviewed_bytes = (self.root / target).read_bytes()
+        expected_names = b''.join(p.encode() + b'\0' for p in self.intent['changes'])
+
+        for stage in (True, False):
+            # Unchanged control passes before injecting mutations.
+            self.git('reset', '--hard', self.parent)
+            self.write({p: self.source[p] for p in self.intent['changes']})
+            if not stage:
+                self.git('add', '--', *self.intent['changes'])
+            self.repo.check(self.intent, self.pin, manifest, stage=stage)
+            self.assertEqual(encode(manifest), expected_manifest)
+            self.assertEqual(manifest_path.read_bytes(), manifest_bytes)
+            self.assertEqual((self.root / target).read_bytes(), reviewed_bytes)
+
+            for mutation, expected_error in (('blob', 'index differs'), ('mode', 'unexpected mode')):
+                with self.subTest(stage=stage, mutation=mutation):
+                    self.git('reset', '--hard', self.parent)
+                    self.write({p: self.source[p] for p in self.intent['changes']})
+                    if not stage:
+                        self.git('add', '--', *self.intent['changes'])
+                    original = self.repo.git
+                    injected = False
+                    cached_names = None
+                    injected_oid = None
+
+                    def git(*args):
+                        nonlocal injected, cached_names, injected_oid
+                        if not injected and args[:2] == ('diff', '--cached'):
+                            injected = True
+                            if mutation == 'blob':
+                                blob_path = self.lab / 'tampered-blob'
+                                blob_path.write_bytes(b'# tampered staged\n')
+                                injected_oid = original('hash-object', '-w', str(blob_path)).decode().strip()
+                                blob_path.unlink()
+                                original('update-index', '--cacheinfo', '100644', injected_oid, target)
+                            else:
+                                injected_oid = original('rev-parse', ':' + target).decode().strip()
+                                original('update-index', '--chmod=+x', '--', target)
+                            cached_names = original(*args)
+                            return cached_names
+                        return original(*args)
+
+                    self.repo.git = git
+                    try:
+                        with self.assertRaisesRegex(Hold, expected_error):
+                            self.repo.check(self.intent, self.pin, manifest, stage=stage)
+                    finally:
+                        self.repo.git = original
+
+                    self.assertTrue(injected)
+                    self.assertEqual(cached_names, expected_names)
+                    self.assertEqual((self.root / target).read_bytes(), reviewed_bytes)
+                    self.assertEqual(encode(manifest), expected_manifest)
+                    self.assertEqual(manifest_path.read_bytes(), manifest_bytes)
+                    expected_mode = '100755' if mutation == 'mode' else '100644'
+                    self.assertEqual(
+                        self.repo.git('ls-files', '--stage', '-z', '--', target),
+                        f'{expected_mode} {injected_oid} 0\t{target}\0'.encode())
+
+    def test_successor_failed_final_index_read_holds(self):
+        self.prepare()
+        manifest = self.approved()
+        manifest_path = self.records / 'manifest'
+        manifest_bytes = manifest_path.read_bytes()
+        expected_manifest = encode(manifest)
+        target = 'release/control.py'
+        reviewed_bytes = (self.root / target).read_bytes()
+
+        for stage in (True, False):
+            with self.subTest(stage=stage):
+                self.git('reset', '--hard', self.parent)
+                self.write({p: self.source[p] for p in self.intent['changes']})
+                if not stage:
+                    self.git('add', '--', *self.intent['changes'])
+                original = self.repo.git
+                index_reads = 0
+
+                def git(*args):
+                    nonlocal index_reads
+                    if args[:2] == ('ls-files', '--stage'):
+                        index_reads += 1
+                        # For stage=True, snapshot(clean=True) reads the index once,
+                        # then check() does an initial read (2) and a final read (3).
+                        if index_reads == (3 if stage else 2):
+                            raise Hold('Git check failed')
+                    return original(*args)
+
+                self.repo.git = git
+                try:
+                    with self.assertRaisesRegex(Hold, 'Git check failed'):
+                        self.repo.check(self.intent, self.pin, manifest, stage=stage)
+                finally:
+                    self.repo.git = original
+
+                self.assertEqual(index_reads, 3 if stage else 2)
+                self.assertEqual(encode(manifest), expected_manifest)
+                self.assertEqual(manifest_path.read_bytes(), manifest_bytes)
+                self.assertEqual(self.repo.git('show', ':' + target), reviewed_bytes)
+                self.assertEqual((self.root / target).read_bytes(), reviewed_bytes)
 
     def test_external_transition_at_same_path(self):
         self.prepare(external=True)

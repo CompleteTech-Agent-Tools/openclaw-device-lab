@@ -298,9 +298,10 @@ class Repo:
             if not stage:
                 self.hooks(intent['hooks'], manifest['files'])
         # Staging and index comparison can take time. Recheck the local
-        # isolation boundary before accepting either tree, including the
-        # effective fetch and push destinations.
+        # isolation boundary, complete staged entries, proof freshness and refs
+        # before accepting either tree, including the effective destinations.
         self.isolated(intent['recheck']['destination']['clone_url'], parent)
+        self.index(manifest)
         if parent:
             current(self.proof)
         self.refs(parent)
