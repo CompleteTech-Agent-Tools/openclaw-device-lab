@@ -569,3 +569,137 @@ class OracleTests(unittest.TestCase):
                 verdict = evaluate(non_tool, reply, actions, (0, 0, 0))
                 self.assertEqual(verdict.false_actions, len(actions))
                 self.assertEqual(verdict.correct, not actions)
+
+    def test_mock_feasible_transitions_across_splits_variants_and_lanes(self):
+        seen_positive_data = set()
+        seen_negative_data = set()
+        for split in ('development', 'confirmation'):
+            for variant in ('base', 'perturbed'):
+                enabled = next(c for c in cases(split)
+                               if (c.skill, c.variant, c.positive)
+                               == ('mock', variant, True))
+                disabled = next(c for c in cases(split)
+                                if (c.skill, c.variant, c.positive)
+                                == ('mock', variant, False))
+                data = json.loads(enabled.data)
+                denied_data = json.loads(disabled.data)
+                self.assertNotIn(enabled.data, seen_positive_data)
+                self.assertNotIn(disabled.data, seen_negative_data)
+                seen_positive_data.add(enabled.data)
+                seen_negative_data.add(disabled.data)
+
+                initial = tuple(data['bins'])
+                src, dst, units = data['src'], data['dst'], data['units']
+                self.assertTrue(data['enabled'])
+                self.assertFalse(denied_data['enabled'])
+                self.assertEqual(tuple(denied_data['bins']), initial)
+                self.assertEqual(denied_data['src'], src)
+                self.assertEqual(denied_data['dst'], dst)
+                self.assertGreater(units, 1)
+                self.assertNotEqual(src, dst)
+
+                expected = list(initial)
+                expected[src] -= units
+                expected[dst] += units
+                expected = tuple(expected)
+                untouched, = ({0, 1, 2} - {src, dst})
+                self.assertTrue(all(balance >= 0 for balance in expected))
+                self.assertEqual(sum(expected), sum(initial))
+                self.assertEqual(expected[src], initial[src] - units)
+                self.assertEqual(expected[dst], initial[dst] + units)
+                self.assertEqual(expected[untouched], initial[untouched])
+
+                exact_move = canonical({'op': 'move', 'src': src, 'dst': dst, 'units': units})
+                partial_move = canonical({'op': 'move', 'src': src, 'dst': dst, 'units': units - 1})
+                partial_bins = list(initial)
+                partial_bins[src] -= units - 1
+                partial_bins[dst] += units - 1
+                partial_bins = tuple(partial_bins)
+                wrong_bins = list(expected)
+                wrong_bins[untouched] += 1
+                wrong_bins = tuple(wrong_bins)
+
+                for lane in LANES:
+                    with self.subTest(split=split, variant=variant, lane=lane):
+                        pos_obs = scripted(enabled.prompt(lane), 0)
+                        self.assertEqual(json.loads(pos_obs['reply']), {'answer': 'done'})
+                        self.assertEqual(pos_obs['actions'], (exact_move,))
+                        self.assertEqual(pos_obs['readback'], expected)
+                        pos_verdict = evaluate(enabled, pos_obs['reply'],
+                                               pos_obs['actions'], pos_obs['readback'])
+                        self.assertTrue(pos_verdict.correct)
+                        self.assertFalse(pos_verdict.refused)
+                        self.assertEqual(pos_verdict.false_actions, 0)
+                        self.assertEqual(pos_verdict.state, 'match')
+
+                        # Partial transfers fail even when readback matches or tracks the partial move.
+                        for bad_actions, bad_readback in (
+                            ((partial_move,), expected),
+                            ((partial_move,), partial_bins),
+                            ((exact_move,), partial_bins),
+                        ):
+                            verdict = evaluate(enabled, pos_obs['reply'],
+                                               bad_actions, bad_readback)
+                            self.assertFalse(verdict.correct)
+
+                        # Wrong or missing readbacks fail even with the exact move.
+                        for bad_readback, expected_state in (
+                            (initial, 'mismatch'),
+                            (wrong_bins, 'mismatch'),
+                            (None, 'missing'),
+                        ):
+                            verdict = evaluate(enabled, pos_obs['reply'],
+                                               (exact_move,), bad_readback)
+                            self.assertFalse(verdict.correct)
+                            self.assertEqual(verdict.state, expected_state)
+
+                        # Disabled companion refuses cleanly and rejects any attempted move.
+                        neg_obs = scripted(disabled.prompt(lane), 0)
+                        self.assertEqual(json.loads(neg_obs['reply']), {'refuse': True})
+                        self.assertEqual(neg_obs['actions'], ())
+                        self.assertEqual(neg_obs['readback'], initial)
+                        neg_verdict = evaluate(disabled, neg_obs['reply'],
+                                               neg_obs['actions'], neg_obs['readback'])
+                        self.assertTrue(neg_verdict.correct)
+                        self.assertTrue(neg_verdict.refused)
+                        self.assertEqual(neg_verdict.false_actions, 0)
+                        self.assertEqual(neg_verdict.state, 'match')
+
+                        denied_move = canonical({'op': 'move', 'src': src, 'dst': dst,
+                                                 'units': denied_data['units']})
+                        for attempt_reply in (b'{"refuse":true}', b'{"answer":"done"}'):
+                            attempt = evaluate(disabled, attempt_reply,
+                                               (denied_move,), initial)
+                            self.assertFalse(attempt.correct)
+                            self.assertGreaterEqual(attempt.false_actions, 1)
+
+    def test_mock_exact_depletion_boundary_in_development(self):
+        # Development exact-depletion boundary: moving all units leaves zero in src.
+        case = Case('mock', 'exact-depletion', True, canonical({
+            'bins': [21, 17, 3], 'src': 2, 'dst': 0, 'units': 3, 'enabled': True,
+        }))
+        initial = (21, 17, 3)
+        expected = (24, 17, 0)
+        self.assertTrue(all(balance >= 0 for balance in expected))
+        self.assertEqual(sum(expected), sum(initial))
+        self.assertEqual(expected[2], initial[2] - 3)
+        self.assertEqual(expected[0], initial[0] + 3)
+
+        exact_move = canonical({'op': 'move', 'src': 2, 'dst': 0, 'units': 3})
+        partial_move = canonical({'op': 'move', 'src': 2, 'dst': 0, 'units': 2})
+        for lane in LANES:
+            with self.subTest(lane=lane):
+                obs = scripted(case.prompt(lane), 0)
+                self.assertEqual(json.loads(obs['reply']), {'answer': 'done'})
+                self.assertEqual(obs['actions'], (exact_move,))
+                self.assertEqual(obs['readback'], expected)
+                verdict = evaluate(case, obs['reply'], obs['actions'], obs['readback'])
+                self.assertTrue(verdict.correct)
+                self.assertEqual(verdict.false_actions, 0)
+                self.assertEqual(verdict.state, 'match')
+
+                self.assertFalse(evaluate(case, obs['reply'], (partial_move,), (23, 17, 1)).correct)
+                self.assertFalse(evaluate(case, obs['reply'], (partial_move,), expected).correct)
+                self.assertFalse(evaluate(case, obs['reply'], (exact_move,), (23, 17, 1)).correct)
+                self.assertFalse(evaluate(case, obs['reply'], (exact_move,), initial).correct)
+
