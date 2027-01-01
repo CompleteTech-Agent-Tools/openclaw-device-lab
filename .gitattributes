@@ -15,6 +15,7 @@
 /grading/test_metrics.py -export-ignore
 /grading/test_oracles.py -export-ignore
 /grading/test_demo.py -export-ignore
+/grading/test_zero_call_state.py -export-ignore
 /measurement -export-ignore
 /measurement/README.md -export-ignore
 /measurement/__init__.py -export-ignore
@@ -32,6 +33,7 @@
 /measurement/tests/test_portable_grading.py -export-ignore
 /measurement/tests/test_projection_privacy.py -export-ignore
 /measurement/tests/test_measurement.py -export-ignore
+/measurement/tests/test_reported_review.py -export-ignore
 /measurement/tests/test_server_recovery.py -export-ignore
 /measurement/tests/test_server_record.py -export-ignore
 /openclaw -export-ignore
@@ -82,6 +84,7 @@
 /openclaw/skills/tests/test_kernels.py -export-ignore
 /openclaw/skills/tests/test_model.py -export-ignore
 /openclaw/skills/tests/test_profiles.py -export-ignore
+/openclaw/skills/tests/test_retrieval_ranking.py -export-ignore
 /openclaw/skills/tests/test_routing.py -export-ignore
 /openclaw/skills/tests/test_search.py -export-ignore
 /openclaw/skills/tests/test_system_tuning.py -export-ignore

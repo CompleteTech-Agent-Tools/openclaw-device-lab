@@ -32,6 +32,7 @@
 !/grading/test_metrics.py
 !/grading/test_oracles.py
 !/grading/test_demo.py
+!/grading/test_zero_call_state.py
 !/measurement/
 /measurement/*
 !/measurement/README.md
@@ -51,6 +52,7 @@
 !/measurement/tests/test_measurement.py
 !/measurement/tests/test_portable_grading.py
 !/measurement/tests/test_projection_privacy.py
+!/measurement/tests/test_reported_review.py
 !/measurement/tests/test_server_recovery.py
 !/measurement/tests/test_server_record.py
 !/openclaw/
@@ -70,6 +72,7 @@
 /openclaw/skills/tests/*
 !/openclaw/skills/tests/test_cpu.py
 !/openclaw/skills/tests/test_docs.py
+!/openclaw/skills/tests/test_retrieval_ranking.py
 !/openclaw/skills/device-lab/scripts/search.py
 !/openclaw/skills/device-lab/scripts/system_tuning.py
 !/openclaw/skills/device-lab/scripts/kernels.py

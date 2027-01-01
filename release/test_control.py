@@ -2054,6 +2054,13 @@ class OfflineGate(unittest.TestCase):
         self.assertIn('LICENSE', expected)
         self.assertIn('openclaw/skills/device-lab/SKILL.md', expected)
         self.assertIn('openclaw/skills/device-lab/scripts/tune.py', expected)
+        # Package discovery needs the extracted root. Skill tests are standalone.
+        suites = {
+            'measurement/tests/test_reported_review.py': ('-t', '.'),
+            'openclaw/skills/tests/test_retrieval_ranking.py': (),
+            'grading/test_zero_call_state.py': ('-t', '.'),
+        }
+        self.assertEqual(suites.keys() - expected, set())
 
         # Reject stale, incomplete, duplicated and broad rules without having
         # to alter either production allowlist.
@@ -2096,17 +2103,34 @@ class OfflineGate(unittest.TestCase):
         for name in ('private.txt', 'grading/notes.json', 'openclaw/skills/device-lab/.env'):
             self.git('update-index', '--add', '--cacheinfo', '100644', blob, name)
         tree = self.git('write-tree').decode().strip()
+        tar_root = self.lab / 'tar'
+        zip_root = self.lab / 'zip'
         with tarfile.open(fileobj=io.BytesIO(self.git('archive', '--format=tar', tree))) as archive:
             members = [row for row in archive if not row.isdir()]
             self.assertCountEqual([row.name for row in members], expected)
             for row in members:
                 self.assertTrue(row.isfile())
                 self.assertEqual(archive.extractfile(row).read(), files[row.name], row.name)
+            archive.extractall(tar_root, members=members, filter='data')
         with zipfile.ZipFile(io.BytesIO(self.git('archive', '--format=zip', tree))) as archive:
             members = [row for row in archive.infolist() if not row.is_dir()]
             self.assertCountEqual([row.filename for row in members], expected)
             for row in members:
                 self.assertEqual(archive.read(row), files[row.filename], row.filename)
+            archive.extractall(zip_root, members=members)
+
+        for root in (tar_root, zip_root):
+            self.assertFalse((root / '.git').exists())
+            for name, top_level in suites.items():
+                with self.subTest(archive=root.name, module=name):
+                    path = Path(name)
+                    # Keep the checkout and installed packages off the import path.
+                    result = subprocess.run(
+                        [sys.executable, '-BEs', '-S', '-m', 'unittest', 'discover',
+                         '-s', str(path.parent), '-p', path.name, *top_level],
+                        cwd=root, env={}, capture_output=True, text=True, timeout=60)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertRegex(result.stderr, r'(?m)^Ran [1-9]\d* tests? in ')
 
     def test_hidden_extra_and_intent_only_index_entries(self):
         self.prepare(wider=True)
