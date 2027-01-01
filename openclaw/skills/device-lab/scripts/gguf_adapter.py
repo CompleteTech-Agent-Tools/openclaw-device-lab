@@ -36,6 +36,14 @@ def _readback_integer(value, expected):
     return type(value) is int and value == expected
 
 
+def _unchanged_tokens(submitted, expected):
+    """Confirm the mutable eval token list matches the frozen sequence."""
+    return (type(submitted) is list
+            and len(submitted) == len(expected)
+            and all(type(actual) is int and actual == token
+                    for actual, token in zip(submitted, expected)))
+
+
 def _readback_mmap(value, expected):
     """llama.cpp exposes mmap as bool in some versions and 0/1 in others."""
     if type(value) is bool:
@@ -273,10 +281,12 @@ def measure(manifest, config, split, seed):
             _need(_readback_integer(model.n_tokens, 0), 'unsupported_options')
             _check_runtime_version(llama_cpp, version)
             _check_vocabulary(model, vocab)
-            model.eval(list(tokens))
+            submitted = list(tokens)
+            model.eval(submitted)
             _check_runtime_version(llama_cpp, version)
             _check_vocabulary(model, vocab)
             _validate_effective_options(model, config)
+            _need(_unchanged_tokens(submitted, tokens), 'unsupported_options')
             _need(_readback_integer(model.n_tokens, len(tokens)), 'unsupported_options')
             _check_vocabulary(model, vocab)
             try:
@@ -312,6 +322,7 @@ def measure(manifest, config, split, seed):
                 # including when the new row width fails validation.
                 _check_vocabulary(model, vocab)
             _need(len(numeric_scores) == vocab, 'unsupported_options')
+            _need(_unchanged_tokens(submitted, tokens), 'unsupported_options')
             best = max(numeric_scores)
             winners = [i for i, score in enumerate(numeric_scores) if score == best]
             correct += len(winners) == 1 and winners[0] == expected_token
