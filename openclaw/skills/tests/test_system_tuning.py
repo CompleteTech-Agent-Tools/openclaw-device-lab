@@ -446,6 +446,293 @@ print(json.dumps({'received':len(payload['v']), 'private':os.getcwd()==os.enviro
         self.assertTrue(r['restored'], r)
         self.assertEqual(r['error'], 'output_limit')
 
+    def _run_with_fake_proc(self, *, fail_closes=(), already_closed=(),
+                            scratch_error=None, register_fail_label=None,
+                            select_interrupt=None, payload_bytes=b'{"candidate":"secret-output"}'):
+        events = []
+        state = tuning.parent_state()
+
+        class FakeStream:
+            def __init__(self, name, fd):
+                self.name = name
+                self._fd = fd
+                self.closed = name in already_closed
+                self.close_calls = 0
+
+            def fileno(self):
+                return self._fd
+
+            def close(self):
+                self.close_calls += 1
+                events.append(f'close:{self.name}')
+                if self.name in already_closed:
+                    raise AssertionError(f'closed already-closed stream {self.name}')
+                if self.name in fail_closes:
+                    raise OSError(f'private-{self.name}-close-error')
+                self.closed = True
+
+        streams = {
+            'stdin': FakeStream('stdin', 101),
+            'stdout': FakeStream('stdout', 102),
+            'stderr': FakeStream('stderr', 103),
+        }
+
+        class FakeProc:
+            def __init__(self, *args, **kwargs):
+                self.args = args[0] if args else []
+                self.pid = 424242
+                self.stdin = streams['stdin']
+                self.stdout = streams['stdout']
+                self.stderr = streams['stderr']
+                self.returncode = None
+
+            def wait(self, timeout=None):
+                events.append('wait')
+                self.returncode = 0
+                return 0
+
+        class FakeScratch:
+            def __init__(self, prefix=None):
+                self.name = '/nonexistent-fake-scratch'
+
+            def cleanup(self):
+                events.append('scratch_cleanup')
+                if scratch_error is not None:
+                    raise scratch_error
+
+        class FakeSelector:
+            def __init__(self):
+                self._map = {}
+                self._delivered = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def register(self, fileobj, event, data=None):
+                events.append(f'register:{data}')
+                if data == register_fail_label:
+                    raise OSError(f'private-register-{data}')
+                self._map[fileobj] = SimpleNamespace(fileobj=fileobj, data=data)
+
+            def unregister(self, fileobj):
+                self._map.pop(fileobj, None)
+
+            def get_map(self):
+                return self._map
+
+            def select(self, timeout=None):
+                if select_interrupt is not None:
+                    raise select_interrupt
+                if not self._delivered:
+                    self._delivered = True
+                    return [(self._map[streams['stdin']], 0),
+                            (self._map[streams['stdout']], 0),
+                            (self._map[streams['stderr']], 0)]
+                return [(key, 0) for key in list(self._map.values())]
+
+        out_chunks = [payload_bytes, b'']
+
+        def fake_write(_fd, data):
+            return len(data)
+
+        def fake_read(fd, _n):
+            if fd == streams['stdout'].fileno():
+                return out_chunks.pop(0) if out_chunks else b''
+            return b''
+
+        def fake_waitid(_idtype, _pid, _options):
+            return SimpleNamespace(si_code=os.CLD_EXITED, si_status=0)
+
+        def fake_parent_state():
+            events.append('parent_state')
+            return state
+
+        def fake_kill_group(_pid):
+            events.append('kill_group')
+
+        def fake_group_gone(_pid):
+            events.append('group_gone')
+            return True
+
+        with patch.object(tuning, 'parent_state', side_effect=fake_parent_state), \
+             patch.object(tuning.tempfile, 'TemporaryDirectory', FakeScratch), \
+             patch.object(tuning.subprocess, 'Popen', FakeProc), \
+             patch.object(tuning.selectors, 'DefaultSelector', FakeSelector), \
+             patch.object(tuning.os, 'set_blocking'), \
+             patch.object(tuning.os, 'write', side_effect=fake_write), \
+             patch.object(tuning.os, 'read', side_effect=fake_read), \
+             patch.object(tuning.os, 'waitid', side_effect=fake_waitid), \
+             patch.object(tuning, '_kill_group', side_effect=fake_kill_group), \
+             patch.object(tuning, '_group_gone', side_effect=fake_group_gone):
+            result = tuning.run_worker({'backend': 'cpu'}, 1)
+        return result, events, streams
+
+    def _assert_unverified_bounded(self, result, forbidden=()):
+        self.assertEqual(set(result.keys()), {'error', 'restored', 'elapsed_ns'})
+        self.assertEqual(result['error'], 'cleanup_unverified')
+        self.assertFalse(result['restored'])
+        self.assertIs(type(result['elapsed_ns']), int)
+        self.assertGreaterEqual(result['elapsed_ns'], 0)
+        text = str(result)
+        self.assertNotIn('candidate', text)
+        self.assertNotIn('secret-output', text)
+        self.assertNotIn('private-', text)
+        for token in forbidden:
+            self.assertNotIn(token, text)
+
+    def test_cleanup_finishes_when_each_pipe_or_multiple_pipes_fail(self):
+        cases = [
+            ('stdin', ('stdin',)),
+            ('stdout', ('stdout',)),
+            ('stderr', ('stderr',)),
+            ('stdin_stdout', ('stdin', 'stdout')),
+            ('all_three', ('stdin', 'stdout', 'stderr')),
+        ]
+        for name, fail_closes in cases:
+            with self.subTest(case=name):
+                result, events, streams = self._run_with_fake_proc(fail_closes=fail_closes)
+                self._assert_unverified_bounded(result)
+                self.assertIn('kill_group', events)
+                self.assertIn('wait', events)
+                self.assertIn('group_gone', events)
+                self.assertIn('scratch_cleanup', events)
+                self.assertEqual(events.count('parent_state'), 2)
+                for pipe in ('stdin', 'stdout', 'stderr'):
+                    self.assertGreaterEqual(streams[pipe].close_calls, 1)
+
+    def test_cleanup_finishes_with_partial_registration_and_pipe_close_error(self):
+        result, events, streams = self._run_with_fake_proc(
+            fail_closes=('stdin',),
+            register_fail_label='out',
+        )
+        self._assert_unverified_bounded(result, forbidden=('private-register-out',))
+        self.assertIn('kill_group', events)
+        self.assertIn('wait', events)
+        self.assertIn('group_gone', events)
+        self.assertIn('scratch_cleanup', events)
+        self.assertEqual(events.count('parent_state'), 2)
+        for pipe in ('stdin', 'stdout', 'stderr'):
+            self.assertEqual(streams[pipe].close_calls, 1)
+
+    def test_interrupt_propagates_without_masking_from_close_error(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self._run_with_fake_proc(
+                fail_closes=('stdin', 'stdout'),
+                select_interrupt=KeyboardInterrupt('original-interrupt'),
+            )
+
+        orig_parent_state = tuning.parent_state
+        state = orig_parent_state()
+        recorded = []
+        streams = {}
+
+        class FakeStream:
+            def __init__(self, name, fd):
+                self.name = name
+                self._fd = fd
+                self.closed = False
+
+            def fileno(self):
+                return self._fd
+
+            def close(self):
+                recorded.append(f'close:{self.name}')
+                if self.name == 'stdin':
+                    raise OSError('private-interrupt-close')
+                self.closed = True
+
+        for name, fd in (('stdin', 201), ('stdout', 202), ('stderr', 203)):
+            streams[name] = FakeStream(name, fd)
+
+        class FakeProc:
+            def __init__(self, *args, **kwargs):
+                self.pid = 424243
+                self.stdin = streams['stdin']
+                self.stdout = streams['stdout']
+                self.stderr = streams['stderr']
+
+            def wait(self, timeout=None):
+                recorded.append('wait')
+                return 0
+
+        class FakeScratch:
+            def __init__(self, prefix=None):
+                self.name = '/nonexistent-fake-scratch'
+
+            def cleanup(self):
+                recorded.append('scratch_cleanup')
+
+        class InterruptSelector:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def register(self, fileobj, event, data=None):
+                pass
+
+            def get_map(self):
+                return {'x': 1}
+
+            def select(self, timeout=None):
+                raise KeyboardInterrupt
+
+        with patch.object(tuning, 'parent_state', side_effect=lambda: (recorded.append('parent_state'), state)[1]), \
+             patch.object(tuning.tempfile, 'TemporaryDirectory', FakeScratch), \
+             patch.object(tuning.subprocess, 'Popen', FakeProc), \
+             patch.object(tuning.selectors, 'DefaultSelector', InterruptSelector), \
+             patch.object(tuning.os, 'set_blocking'), \
+             patch.object(tuning, '_kill_group', side_effect=lambda _pid: recorded.append('kill_group')), \
+             patch.object(tuning, '_group_gone', side_effect=lambda _pid: (recorded.append('group_gone'), True)[1]):
+            with self.assertRaises(KeyboardInterrupt):
+                tuning.run_worker({'backend': 'cpu'}, 1)
+
+        self.assertIn('kill_group', recorded)
+        self.assertIn('wait', recorded)
+        self.assertIn('group_gone', recorded)
+        self.assertIn('close:stdin', recorded)
+        self.assertIn('close:stdout', recorded)
+        self.assertIn('close:stderr', recorded)
+        self.assertIn('scratch_cleanup', recorded)
+        self.assertEqual(recorded.count('parent_state'), 2)
+
+    def test_cleanup_skips_already_closed_pipe_and_handles_scratch_error(self):
+        result, events, streams = self._run_with_fake_proc(
+            fail_closes=('stdout',),
+            already_closed=('stdin',),
+            register_fail_label='in',
+            scratch_error=OSError('private-scratch-error'),
+        )
+        self._assert_unverified_bounded(result, forbidden=('private-scratch-error',))
+        self.assertEqual(streams['stdin'].close_calls, 0)
+        self.assertGreaterEqual(streams['stdout'].close_calls, 1)
+        self.assertGreaterEqual(streams['stderr'].close_calls, 1)
+        self.assertIn('kill_group', events)
+        self.assertIn('wait', events)
+        self.assertIn('group_gone', events)
+        self.assertIn('scratch_cleanup', events)
+        self.assertEqual(events.count('parent_state'), 2)
+
+    def test_cleanup_failure_suppresses_decoded_success(self):
+        result, events, _streams = self._run_with_fake_proc(
+            scratch_error=OSError('private-scratch-error'),
+        )
+        self._assert_unverified_bounded(result, forbidden=('private-scratch-error',))
+        self.assertIn('kill_group', events)
+        self.assertIn('wait', events)
+        self.assertIn('group_gone', events)
+        self.assertIn('scratch_cleanup', events)
+        self.assertEqual(events.count('parent_state'), 2)
+
+        ok_result, ok_events, _ok_streams = self._run_with_fake_proc()
+        self.assertTrue(ok_result['restored'], ok_result)
+        self.assertEqual(ok_result['candidate'], 'secret-output')
+        self.assertEqual(ok_events.count('parent_state'), 2)
+
 
 if __name__ == '__main__':
     unittest.main()
