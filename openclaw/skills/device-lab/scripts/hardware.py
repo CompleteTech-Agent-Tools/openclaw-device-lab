@@ -59,10 +59,13 @@ class Source:
         return raw.decode('ascii')
 
     def listdir(self, path):
-        entries = os.listdir(path)
-        if len(entries) > _MAX_ENTRIES:
-            raise ValueError('oversized')
-        return entries
+        names = []
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if len(names) >= _MAX_ENTRIES:
+                    raise ValueError('oversized')
+                names.append(entry.name)
+        return names
 
 
 def _number(text):

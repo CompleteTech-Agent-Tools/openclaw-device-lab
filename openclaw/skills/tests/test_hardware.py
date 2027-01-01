@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -48,6 +49,32 @@ class Fake:
         v = self.dirs[path]
         if isinstance(v, Exception): raise v
         return v
+
+
+class FakeScan:
+    """Yield name-only entries or raise a scripted error during enumeration."""
+    def __init__(self, items):
+        self.items = iter(items)
+        self.consumed = 0
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.closed = True
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.closed:
+            raise AssertionError('read after close')
+        item = next(self.items)
+        self.consumed += 1
+        if isinstance(item, Exception):
+            raise item
+        return SimpleNamespace(name=item)
 
 
 class ScriptedCgroupSnapshots(Fake):
@@ -1017,6 +1044,73 @@ class HardwareTests(unittest.TestCase):
         with patch('builtins.open', return_value=io.BytesIO(b'x' * (hardware._MAX_READ + 1))):
             with self.assertRaises(ValueError):
                 hardware.Source().read('/proc/meminfo')
+
+    @patch.object(hardware.os, 'listdir', side_effect=AssertionError('eager listing'))
+    def test_listdir_bounds_consumption_and_closes_scan(self, _listdir):
+        names = [f'entry{i}' for i in range(hardware._MAX_ENTRIES)]
+        names[-1] = names[0]  # Preserve duplicates for the bus-specific checks.
+        source = hardware.Source()
+        for items, error, consumed in (
+                (names, None, len(names)),
+                (names + ['extra', AssertionError('read past limit')], ValueError, len(names) + 1),
+                (['first', OSError('interrupted')], OSError, 2)):
+            with self.subTest(error=error):
+                scan = FakeScan(items)
+                with patch.object(hardware.os, 'scandir', return_value=scan) as scandir:
+                    if error is None:
+                        self.assertEqual(source.listdir('devices'), names)
+                    else:
+                        with self.assertRaises(error):
+                            source.listdir('devices')
+                scandir.assert_called_once_with('devices')
+                self.assertEqual(scan.consumed, consumed)
+                self.assertTrue(scan.closed)
+
+    @patch.object(hardware.os, 'listdir', side_effect=AssertionError('eager listing'))
+    def test_probe_discards_only_the_failed_directory(self, _listdir):
+        pci, drm = '/sys/bus/pci/devices', '/sys/class/drm'
+        source = Fake()
+        source.dirs[pci] = ['gpu0']
+        source.dirs[drm] = ['card0', 'card0-DP-1']
+        source.files.update({
+            pci + '/gpu0/class': '0x030000',
+            pci + '/gpu0/vendor': '0x10de',
+            drm + '/card0/device/vendor': '0x8086',
+        })
+        baseline = self._probe_synthetic_inventory(source)
+        self.assertEqual(baseline['gpu']['pci']['counts']['nvidia'], 1)
+        self.assertEqual(baseline['gpu']['drm']['counts']['intel'], 1)
+        source.listdir = hardware.Source().listdir
+        oversized = ['card0'] + [f'card0-DP-{i}' for i in range(hardware._MAX_ENTRIES)]
+        for root, bus, items in (
+                (None, None, None),
+                (pci, 'pci', ['gpu0', OSError('interrupted')]),
+                (drm, 'drm', oversized + [AssertionError('read past limit')])):
+            with self.subTest(bus=bus):
+                scans = {path: FakeScan(names) for path, names in source.dirs.items()}
+                expected = copy.deepcopy(baseline)
+                if root:
+                    scans[root] = FakeScan(items)
+                    expected['gpu'][bus] = {'status': 'unknown', 'counts': None}
+                source.reads.clear()
+                with patch.object(hardware.os, 'scandir', side_effect=scans.__getitem__):
+                    result = self._probe_synthetic_inventory(source)
+                self.assertEqual(result, expected)
+                self.assertTrue(all(scan.closed for scan in scans.values()))
+                if root:
+                    self.assertFalse(any(path.startswith(root + '/') for path in source.reads))
+                else:
+                    self.assertEqual(hardware.identity(result), hardware.identity(baseline))
+
+    def test_injected_directory_limit_precedes_drm_filtering(self):
+        source = Fake()
+        drm = '/sys/class/drm'
+        vendor = drm + '/card0/device/vendor'
+        source.files[vendor] = '0x8086'
+        source.dirs[drm] = ['card0'] + [f'renderD{i}' for i in range(hardware._MAX_ENTRIES)]
+        result = self._probe_synthetic_inventory(source)
+        self.assertEqual(result['gpu']['drm'], {'status': 'unknown', 'counts': None})
+        self.assertNotIn(vendor, source.reads)
 
     def test_gpu_vendor_counts_and_no_readiness(self):
         f = Fake()
