@@ -259,6 +259,25 @@ def _worker_json(raw):
     return value
 
 
+def _check_json_value(value, depth=0):
+    """Validate an outgoing request against the worker's integer JSON contract."""
+    if depth > _MAX_JSON_DEPTH:
+        raise ValueError('json_too_deep')
+    if type(value) is dict:
+        for key, item in value.items():
+            if type(key) is not str:
+                raise ValueError('invalid_json_name')
+            _check_json_value(item, depth + 1)
+    elif type(value) is list:
+        for item in value:
+            _check_json_value(item, depth + 1)
+    elif type(value) is int:
+        if not -(2**63) <= value < 2**128:
+            raise ValueError('integer_out_of_range')
+    elif value is not None and type(value) not in (str, bool):
+        raise ValueError('invalid_json_value')
+
+
 def run_worker(payload, timeout_s):
     """Run the bundled worker without ambient environment, and reap its group."""
     start = time.monotonic_ns()
@@ -278,6 +297,7 @@ def run_worker(payload, timeout_s):
     try:
         if (type(timeout_s) not in (int, float) or not 0 < timeout_s <= 300):
             raise ValueError('invalid_timeout')
+        _check_json_value(payload)
         raw = json.dumps(payload, allow_nan=False, separators=(',', ':')).encode('utf-8')
         if len(raw) > _MAX_INPUT:
             raise ValueError('input_too_large')
