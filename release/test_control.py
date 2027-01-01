@@ -2299,3 +2299,106 @@ class OfflineGate(unittest.TestCase):
         with patch.dict(os.environ, {'GIT_INDEX_FILE': str(index)}):
             self.gate('manifest')
         assert_unchanged()
+
+    def test_isolated_rejects_linked_worktree_states_without_pruning(self):
+        self.prepare()
+        url = self.intent['recheck']['destination']['clone_url']
+        manifest = decode(self.gate('manifest'))
+        os.environ['LAB_MANIFEST_PIN'] = manifest['sha256']
+        self.gate('verify')
+
+        index = self.root / '.git/index'
+        head = self.root / '.git/HEAD'
+        before_index = index.read_bytes()
+        before_head = head.read_bytes()
+        before_files = {p: (self.root / p).read_bytes() for p in self.intent['paths']}
+        before_refs = self.git('for-each-ref', '--format=%(refname) %(objectname) %(symref)')
+        self.assertEqual(before_refs, f'{BRANCH} {self.parent} \n'.encode())
+
+        linked = self.lab / 'linked-worktree'
+        self.git('worktree', 'add', '--detach', str(linked), self.parent)
+        self.assertEqual(self.git('for-each-ref', '--format=%(refname) %(objectname) %(symref)'),
+                         before_refs)
+
+        worktrees_dir = self.root / '.git/worktrees'
+        self.assertTrue(worktrees_dir.is_dir())
+        registered = sorted(p.name for p in worktrees_dir.iterdir())
+        self.assertEqual(len(registered), 1)
+        worktree_entry = worktrees_dir / registered[0]
+        before_registration = {p.name: p.read_bytes() for p in worktree_entry.iterdir() if p.is_file()}
+        linked_git = linked / '.git'
+        self.assertTrue(linked_git.is_file())
+        self.assertFalse(linked_git.is_dir())
+        before_linked_files = {p: (linked / p).read_bytes() for p in self.intent['paths']}
+
+        def assert_original_unchanged():
+            self.assertEqual(index.read_bytes(), before_index)
+            self.assertEqual(head.read_bytes(), before_head)
+            self.assertEqual({p: (self.root / p).read_bytes() for p in self.intent['paths']}, before_files)
+            self.assertEqual(self.git('for-each-ref', '--format=%(refname) %(objectname) %(symref)'),
+                             before_refs)
+
+        def assert_registration_unchanged():
+            self.assertTrue(worktrees_dir.is_dir())
+            self.assertEqual(sorted(p.name for p in worktrees_dir.iterdir()), registered)
+            self.assertEqual({p.name: p.read_bytes() for p in worktree_entry.iterdir() if p.is_file()},
+                             before_registration)
+
+        # Original checkout with registered worktree metadata.
+        with self.subTest(state='original-with-linked-worktree'):
+            self.assertTrue(worktrees_dir.is_dir())
+            with self.assertRaisesRegex(Hold, '^invalid evidence$'):
+                self.repo.isolated(url, self.parent)
+            self.gate('manifest', b'invalid evidence')
+            self.gate('stage', b'invalid evidence')
+            assert_original_unchanged()
+            assert_registration_unchanged()
+            self.assertEqual({p: (linked / p).read_bytes() for p in self.intent['paths']},
+                             before_linked_files)
+
+        # Linked checkout with its .git file.
+        with self.subTest(state='linked-checkout'):
+            self.assertTrue(linked_git.is_file())
+            self.assertFalse(linked_git.is_dir())
+            with self.assertRaisesRegex(Hold, '^invalid evidence$'):
+                Repo(linked, self.proof).isolated(url, self.parent)
+            for op in ('manifest', 'stage'):
+                p = subprocess.run(
+                    [sys.executable, '-BEs', '-c',
+                     'import sys; sys.path.insert(0, sys.argv.pop(1)); root = sys.argv.pop(1); '
+                     'import common, control; common.cli(lambda: control.main(root))',
+                     str(self.root / 'release'), str(linked), op],
+                    cwd=linked, capture_output=True, timeout=20)
+                self.assertNotEqual(p.returncode, 0, op)
+                self.assertIn(b'HOLD: invalid evidence', p.stderr)
+            assert_original_unchanged()
+            assert_registration_unchanged()
+            self.assertTrue(linked_git.is_file())
+            self.assertEqual({p: (linked / p).read_bytes() for p in self.intent['paths']},
+                             before_linked_files)
+
+        # Stale registration after the temporary linked directory disappears.
+        shutil.rmtree(linked)
+        with self.subTest(state='stale-registration'):
+            self.assertFalse(linked.exists())
+            self.assertTrue(worktrees_dir.is_dir())
+            with self.assertRaisesRegex(Hold, '^invalid evidence$'):
+                self.repo.isolated(url, self.parent)
+            self.gate('manifest', b'invalid evidence')
+            self.gate('stage', b'invalid evidence')
+            assert_original_unchanged()
+            assert_registration_unchanged()
+
+        # After explicit fixture cleanup, the original checkout passes again.
+        self.git('worktree', 'prune')
+        self.assertFalse(worktrees_dir.exists())
+        assert_original_unchanged()
+        self.repo.isolated(url, self.parent)
+        with patch.dict(os.environ, {'LAB_MANIFEST': str(self.records / 'manifest-after-cleanup'),
+                                     'LAB_MANIFEST_PIN': ''}):
+            rebuilt = decode(self.gate('manifest'))
+            self.assertEqual(rebuilt['sha256'], manifest['sha256'])
+        self.gate('verify')
+        self.gate('stage')
+        self.hook('pre-commit')
+        self.hook('commit-msg')
