@@ -2085,3 +2085,275 @@ class Checker(unittest.TestCase):
         first_check = 'check/' + promotion + '/' + devices[0] + '/actual-matching-source'
         self.add(first_check, issued='2001-02-09T23:59:59Z')
         self.held(reason='premature')
+
+
+class ProductionPermutationBinding(unittest.TestCase):
+    """Selection binding depends on list order, while proof traversal does not."""
+
+    CLASS_TASKS = {'restart': 'cold', 'speed': 'hot', 'efficiency': 'cool'}
+    CLASS_TAGS = (
+        'class-controls actual-treatment independent-readback recovery-reserve '
+        'operation-recheck fresh-grant fenced-lease'
+    )
+    COMBINE_TAGS = 'actual-compatible-treatments sustained-proof fresh-grant fenced-lease'
+    PROMOTION_TAGS = 'actual-matching-source fresh-confirmation scientific-decision verified-promotion'
+    RETENTION_TAGS = 'signed-winner verified-winner matching-readback'
+    PLATFORM_TAGS = 'enrolled independent-platform-proof'
+
+    def setUp(self):
+        self.raw, self.bindings = fixture()
+        self.roles = self.bindings['roles']
+        self.raw['dispatch'].append(dict(id='cool', requires=[self.roles['operation']]))
+        self.raw['conditions']['cool'] = 'sample'
+        self.raw['classAssignments']['efficiency'] = 'cool'
+        self.raw['conditions'][self.roles['combine']]['verifiedClasses'] = ['hot', 'cold', 'cool']
+        self.raw['conditions'][self.roles['promotion']]['sourceAny'].append('cool')
+        self.devices = [h('unit-a'), h('unit-b'), h('unit-c')]
+        self.classes = ['restart', 'speed', 'efficiency']
+        self.at = utc('2002-01-01T00:00:00Z')
+        self.shared_ordinary = h('shared-ordinary-prerequisite')
+        self.orders = [
+            ('canonical', self.devices, self.classes),
+            ('device-rotated', [self.devices[1], self.devices[2], self.devices[0]], self.classes),
+            ('device-reversed', list(reversed(self.devices)), self.classes),
+            ('device-interior-swap', [self.devices[0], self.devices[2], self.devices[1]], self.classes),
+            ('class-rotated', self.devices, [self.classes[1], self.classes[2], self.classes[0]]),
+            ('class-reversed', self.devices, list(reversed(self.classes))),
+            ('class-interior-swap', self.devices, [self.classes[0], self.classes[2], self.classes[1]]),
+            ('both-rotated', [self.devices[2], self.devices[0], self.devices[1]],
+             [self.classes[2], self.classes[0], self.classes[1]]),
+            ('both-reversed', list(reversed(self.devices)), list(reversed(self.classes))),
+        ]
+
+    def make_selection(self, devices, classes):
+        return dict(
+            kind='scope', name='claims', candidate=h('candidate'), release=h('live'),
+            artifact=h('artifact'), attempt=h('attempt'), previous=None, variant='base',
+            classes=list(classes), devices=list(devices), source='sample',
+        )
+
+    def build_bundle(self, devices, classes, *, omit_key=None, stale_key=None,
+                     reused_pair=None, routes_pin=None, bindings_pin=None):
+        selection = self.make_selection(devices, classes)
+        binding = sha(encode(selection))
+        data = {}
+        receipts = {}
+
+        def add(key, issued, *, verdict=None, evidence=None):
+            if key == omit_key:
+                return
+            if verdict is None:
+                verdict = 'ACCEPT' if key.startswith('task/') else 'PASS'
+            proof = dict(
+                key=key, binding=binding, issuer='synthetic', reviewer='separate',
+                evidence=h(key) if evidence is None else evidence,
+                review=h('review:' + key), verdict=verdict,
+                issued=issued, expires=UNTIL,
+            )
+            data[key] = proof
+            receipts[key] = sha(encode(proof))
+
+        reused_evidence = h('reused-nonadjacent-authority')
+        reused_keys = set(reused_pair) if reused_pair else set()
+
+        def evidence_for(key, default=None):
+            if key in reused_keys:
+                return reused_evidence
+            return default
+
+        # Ordinary prerequisites intentionally share evidence in the valid control
+        # to confirm that authority uniqueness is tracked only on authority roles.
+        add('task/sample', '2001-01-01T00:01:00Z', evidence=self.shared_ordinary)
+        add('evidence/observed', '2001-01-01T00:01:00Z', evidence=self.shared_ordinary)
+
+        op = self.roles['operation']
+        for d in devices:
+            for tag in SIMPLE['operation'].split():
+                key = f'check/{op}/{d}/{tag}'
+                default = self.shared_ordinary if tag == 'named-operation' else None
+                add(key, '2001-01-01T00:02:00Z', evidence=evidence_for(key, default))
+        add(f'task/{op}', '2001-01-01T00:03:00Z')
+
+        class_times = {
+            'cold': ('2001-01-01T00:04:00Z', '2001-01-01T00:05:00Z'),
+            'hot': ('2001-01-01T00:04:10Z', '2001-01-01T00:05:10Z'),
+            'cool': ('2001-01-01T00:04:20Z', '2001-01-01T00:05:20Z'),
+        }
+        for cls in classes:
+            task = self.CLASS_TASKS[cls]
+            check_at, task_at = class_times[task]
+            tags = self.CLASS_TAGS.split()
+            if cls == self.bindings['bootClass']:
+                tags.append('boot-inverse')
+            for d in devices:
+                for tag in tags:
+                    key = f'check/{task}/{d}/{tag}'
+                    issued = '2001-01-01T00:02:59Z' if key == stale_key else check_at
+                    add(key, issued, evidence=evidence_for(key))
+            add(f'task/{task}', task_at)
+
+        for d in devices:
+            for tag in self.PLATFORM_TAGS.split():
+                add(f"check/{self.roles['platform']}/{d}/{tag}", '2001-01-01T00:03:30Z')
+        add(f"task/{self.roles['platform']}", '2001-01-01T00:04:30Z')
+
+        for d in devices:
+            for tag in self.COMBINE_TAGS.split():
+                key = f"check/{self.roles['combine']}/{d}/{tag}"
+                add(key, '2001-01-01T00:06:00Z', evidence=evidence_for(key))
+        add(f"task/{self.roles['combine']}", '2001-01-01T00:07:00Z')
+
+        for d in devices:
+            for tag in self.PROMOTION_TAGS.split():
+                add(f"check/{self.roles['promotion']}/{d}/{tag}", '2001-01-01T00:06:10Z')
+        add(f"task/{self.roles['promotion']}", '2001-01-01T00:07:10Z')
+
+        for d in devices:
+            for tag in self.RETENTION_TAGS.split():
+                add(f"check/{self.roles['retention']}/{d}/{tag}", '2001-01-01T00:08:00Z')
+        add(f"task/{self.roles['retention']}", '2001-01-01T00:09:00Z')
+
+        catalog = dict(
+            routes=sha(encode(self.raw)) if routes_pin is None else routes_pin,
+            bindings=sha(encode(self.bindings)) if bindings_pin is None else bindings_pin,
+            selection=binding,
+            receipts=receipts,
+        )
+        return selection, catalog, data
+
+    def evaluate(self, selection, catalog, data):
+        proofs = Proofs(selection, catalog, data, self.at)
+        return Gate(Routes(self.raw, self.bindings), selection, proofs).check('pre')
+
+    def test_permutations_require_own_selection_pin_and_rebound_receipts(self):
+        base_sel, base_cat, base_data = self.build_bundle(self.devices, self.classes)
+        base_used = self.evaluate(base_sel, base_cat, base_data)
+
+        # Control has shared ordinary prerequisites and distinct authorities.
+        self.assertEqual(base_data['task/sample']['evidence'], self.shared_ordinary)
+        self.assertEqual(base_data['evidence/observed']['evidence'], self.shared_ordinary)
+        op_tag = f"check/{self.roles['operation']}/{self.devices[0]}/named-operation"
+        self.assertEqual(base_data[op_tag]['evidence'], self.shared_ordinary)
+        self.assertIn(f"check/cold/{self.devices[1]}/boot-inverse", base_used)
+        self.assertIn(f"check/{self.roles['platform']}/{self.devices[2]}/independent-platform-proof", base_used)
+
+        seen_bindings = {base_cat['selection']}
+        for label, devs, clss in self.orders[1:]:
+            with self.subTest(order=label):
+                perm_sel, perm_cat, perm_data = self.build_bundle(devs, clss)
+                self.assertNotIn(perm_cat['selection'], seen_bindings)
+                seen_bindings.add(perm_cat['selection'])
+                # Required proof keys coincide across every permutation.
+                self.assertEqual(set(perm_data), set(base_data))
+
+                # Reusing the canonical catalog pin against the permuted selection holds.
+                with self.assertRaisesRegex(Hold, 'wrong subject or superseded selection'):
+                    self.evaluate(perm_sel, base_cat, base_data)
+
+                # Updating only catalog['selection'] while keeping canonical receipts holds.
+                unrebound_cat = copy.deepcopy(base_cat)
+                unrebound_cat['selection'] = perm_cat['selection']
+                with self.assertRaisesRegex(Hold, 'wrong branch or non-passing decision'):
+                    self.evaluate(perm_sel, unrebound_cat, base_data)
+
+                # Rebuilding valid rebound evidence yields identical keys and issue times.
+                perm_used = self.evaluate(perm_sel, perm_cat, perm_data)
+                self.assertEqual(perm_used, base_used)
+
+    def test_interior_defects_hold_regardless_of_visit_order(self):
+        interior_readback = f'check/hot/{self.devices[1]}/independent-readback'
+        interior_boot_inverse = f'check/cold/{self.devices[1]}/boot-inverse'
+        nonadjacent_pair = (
+            f'check/cold/{self.devices[0]}/fresh-grant',
+            f'check/cool/{self.devices[2]}/fenced-lease',
+        )
+        defects = (
+            ('missing-interior-readback', dict(omit_key=interior_readback),
+             'missing or unverified receipt'),
+            ('stale-boot-inverse', dict(stale_key=interior_boot_inverse),
+             'stale, premature or expired evidence'),
+            ('reused-nonadjacent-authority', dict(reused_pair=nonadjacent_pair),
+             'authority cannot transfer'),
+        )
+        for label, devs, clss in self.orders:
+            for defect_name, kwargs, reason in defects:
+                with self.subTest(order=label, defect=defect_name):
+                    sel, cat, data = self.build_bundle(devs, clss, **kwargs)
+                    with self.assertRaisesRegex(Hold, reason):
+                        self.evaluate(sel, cat, data)
+
+    def test_cli_production_permutations_and_defects_grant_no_authority(self):
+        with tempfile.TemporaryDirectory(dir=os.environ['LAB_SCRATCH'], prefix='fixture-') as tmp:
+            directory = Path(tmp)
+            graph = directory / 'graph'
+            adapter = directory / 'adapter'
+            routes_pin = save(graph, self.raw)
+            bindings_pin = save(adapter, self.bindings)
+            script = Path(__file__).with_name('routes.py')
+
+            def invoke(name, selection, catalog, receipts):
+                cat_path = directory / f'cat-{name}'
+                bundle_path = directory / f'bundle-{name}'
+                pin = save(cat_path, catalog)
+                bundle_path.write_bytes(encode(dict(selection=selection, receipts=receipts)) + b'\n')
+                cmd = [sys.executable, '-BEs', script,
+                       '--routes', graph, '--bindings', adapter,
+                       '--catalog', cat_path, '--bundle', bundle_path,
+                       '--stage', 'pre', '--pin', pin]
+                return subprocess.run(cmd, capture_output=True)
+
+            base_sel, base_cat, base_data = self.build_bundle(
+                self.devices, self.classes, routes_pin=routes_pin, bindings_pin=bindings_pin)
+            expected_count = len(self.evaluate(base_sel, base_cat, base_data))
+            res = invoke('canonical', base_sel, base_cat, base_data)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(decode(res.stdout),
+                             dict(stage='pre', matched=expected_count, authority='NONE'))
+
+            # Combined permutation with its own selection pin and rebound receipts succeeds.
+            perm_devs = [self.devices[2], self.devices[0], self.devices[1]]
+            perm_clss = [self.classes[2], self.classes[0], self.classes[1]]
+            perm_sel, perm_cat, perm_data = self.build_bundle(
+                perm_devs, perm_clss, routes_pin=routes_pin, bindings_pin=bindings_pin)
+            self.assertNotEqual(perm_cat['selection'], base_cat['selection'])
+            res = invoke('perm-valid', perm_sel, perm_cat, perm_data)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(decode(res.stdout),
+                             dict(stage='pre', matched=expected_count, authority='NONE'))
+
+            # Permuted selection with canonical catalog pin is rejected.
+            res = invoke('perm-old-pin', perm_sel, base_cat, base_data)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(res.stdout, b'')
+            self.assertIn(b'wrong subject or superseded selection', res.stderr)
+
+            # Permuted selection with updated catalog selection pin but unrebound receipts holds.
+            unrebound_cat = copy.deepcopy(base_cat)
+            unrebound_cat['selection'] = perm_cat['selection']
+            res = invoke('perm-unrebound', perm_sel, unrebound_cat, base_data)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(res.stdout, b'')
+            self.assertIn(b'wrong branch or non-passing decision', res.stderr)
+
+            # Representative defect cases on the permuted selection hold via CLI.
+            cli_defects = (
+                ('missing-readback',
+                 dict(omit_key=f'check/hot/{self.devices[1]}/independent-readback'),
+                 b'missing or unverified receipt'),
+                ('stale-boot',
+                 dict(stale_key=f'check/cold/{self.devices[1]}/boot-inverse'),
+                 b'stale, premature or expired evidence'),
+                ('reused-authority',
+                 dict(reused_pair=(f'check/cold/{self.devices[0]}/fresh-grant',
+                                   f'check/cool/{self.devices[2]}/fenced-lease')),
+                 b'authority cannot transfer'),
+            )
+            for name, kwargs, expected_err in cli_defects:
+                with self.subTest(defect=name):
+                    sel, cat, data = self.build_bundle(
+                        perm_devs, perm_clss, routes_pin=routes_pin,
+                        bindings_pin=bindings_pin, **kwargs)
+                    res = invoke(f'perm-{name}', sel, cat, data)
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertEqual(res.stdout, b'')
+                    self.assertIn(expected_err, res.stderr)
