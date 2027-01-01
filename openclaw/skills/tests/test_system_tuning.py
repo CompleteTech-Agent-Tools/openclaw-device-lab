@@ -200,6 +200,70 @@ class Controls(unittest.TestCase):
             with patch.object(tuning, '__file__', str(path / 'system_tuning.py')):
                 return tuning.run_worker(payload or {}, timeout)
 
+    def test_worker_does_not_launch_at_or_after_original_deadline(self):
+        for launch_time in (1.0, 1.25):
+            with self.subTest(launch_time=launch_time):
+                before = tuning.parent_state()
+                with patch.object(tuning.time, 'monotonic_ns', side_effect=(0, 50)), \
+                     patch.object(tuning.time, 'monotonic', return_value=launch_time), \
+                     patch.object(tuning.subprocess, 'Popen', side_effect=AssertionError('spawned')), \
+                     patch.object(tuning, '_kill_group', side_effect=AssertionError('signalled')), \
+                     patch.object(tuning.os, 'write', side_effect=AssertionError('transmitted')), \
+                     patch.object(tuning, 'parent_state', side_effect=(before, before)):
+                    result = tuning.run_worker({'request': 'never transmit'}, 1)
+                self.assertEqual(result['error'], 'timeout')
+                self.assertTrue(result['restored'], result)
+                self.assertNotIn('private', str(result))
+
+    def test_worker_skipped_launch_reports_cleanup_failures(self):
+        before = tuning.parent_state()
+        changed = {**before, 'nice': before['nice'] + 1}
+        cases = (
+            ('changed_parent', (before, changed), None),
+            ('cleanup_error', (before, before), OSError('private cleanup detail')),
+        )
+        for name, states, cleanup_error in cases:
+            with self.subTest(name=name):
+                scratch = SimpleNamespace(name='/private/scratch')
+                if cleanup_error is not None:
+                    scratch.cleanup = lambda error=cleanup_error: (_ for _ in ()).throw(error)
+                else:
+                    scratch.cleanup = lambda: None
+                with patch.object(tuning.time, 'monotonic_ns', side_effect=(0, 50)), \
+                     patch.object(tuning.time, 'monotonic', return_value=1), \
+                     patch.object(tuning.tempfile, 'TemporaryDirectory', return_value=scratch), \
+                     patch.object(tuning.subprocess, 'Popen', side_effect=AssertionError('spawned')), \
+                     patch.object(tuning, '_kill_group', side_effect=AssertionError('signalled')), \
+                     patch.object(tuning.os, 'write', side_effect=AssertionError('transmitted')), \
+                     patch.object(tuning, 'parent_state', side_effect=states):
+                    result = tuning.run_worker({}, 1)
+                self.assertEqual(result['error'], 'cleanup_unverified')
+                self.assertFalse(result['restored'])
+                self.assertNotIn('/private', str(result))
+                self.assertNotIn('private cleanup detail', str(result))
+
+    def test_worker_launches_just_before_deadline_with_remaining_budget(self):
+        code = "import json; print(json.dumps({'started': True}))"
+        real_popen = subprocess.Popen
+        created = []
+
+        def spawn(*args, **kwargs):
+            created.append(real_popen(*args, **kwargs))
+            return created[-1]
+
+        # The launch check is 0.25 seconds before the original one second budget
+        # ends. Every later check advances beyond the launch instant but remains
+        # inside that same absolute deadline.
+        moments = iter((0.75, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8))
+        with patch.object(tuning.time, 'monotonic_ns', side_effect=(0, 100)), \
+             patch.object(tuning.time, 'monotonic', side_effect=lambda: next(moments, 0.8)), \
+             patch.object(tuning.subprocess, 'Popen', side_effect=spawn):
+            result = self.invoke_fake(code, timeout=1)
+        self.assertTrue(result['restored'], result)
+        self.assertTrue(result['started'])
+        self.assertEqual(len(created), 1)
+        self.assertIsNotNone(created[0].returncode)
+
     def test_worker_uses_private_environment_and_reaps(self):
         code = '''import json, os, sys
 payload=json.load(sys.stdin)
