@@ -1664,6 +1664,172 @@ class ContractTests(unittest.TestCase):
                     self.assertEqual(Compiled.run_calls, expected_runs)
                     self.assertEqual(Compiled.thread_reads, drift_at)
 
+    def test_openvino_inputs_bounded_single_pass_and_metadata_gated(self):
+        class Numpy:
+            int64 = object()
+            @staticmethod
+            def asarray(value, **kwargs):
+                return value
+            @staticmethod
+            def zeros(shape, **kwargs):
+                return [[0] * shape[1] for _ in range(shape[0])]
+
+        class Port:
+            def __init__(self, name, element_type='i64', partial_shape=None,
+                         fail_name=False, fail_type=False, fail_shape=False):
+                self._name = name
+                self._element_type = element_type
+                self._partial_shape = [1, None] if partial_shape is None else partial_shape
+                self._fail_name = fail_name
+                self._fail_type = fail_type
+                self._fail_shape = fail_shape
+                self.metadata_reads = []
+            def get_any_name(self):
+                self.metadata_reads.append('name')
+                if self._fail_name:
+                    raise RuntimeError('private-ov-name-error')
+                return self._name
+            @property
+            def element_type(self):
+                self.metadata_reads.append('element_type')
+                if self._fail_type:
+                    raise RuntimeError('private-ov-type-error')
+                return self._element_type
+            @property
+            def partial_shape(self):
+                self.metadata_reads.append('partial_shape')
+                if self._fail_shape:
+                    raise RuntimeError('private-ov-shape-error')
+                return self._partial_shape
+
+        class BoundedOneShot:
+            def __init__(self, items, fail_on_fifth=False):
+                self._items = list(items)
+                self._fail_on_fifth = fail_on_fifth
+                self._iter_calls = 0
+                self.yielded = 0
+                self.asked_fifth = False
+            def __iter__(self):
+                self._iter_calls += 1
+                if self._iter_calls > 1:
+                    raise AssertionError('compiled.inputs iterated more than once')
+                for idx, item in enumerate(self._items):
+                    if self._fail_on_fifth and idx == 4:
+                        self.asked_fifth = True
+                        raise AssertionError('private-fifth-item-requested')
+                    self.yielded += 1
+                    yield item
+
+        def make_openvino(inputs_obj):
+            state = {'input_reads': 0, 'calls': [], 'feeds': []}
+            class Compiled:
+                outputs = [object()]
+                @property
+                def inputs(self):
+                    state['input_reads'] += 1
+                    return inputs_obj
+                def get_property(self, key):
+                    return ['CPU'] if key == 'EXECUTION_DEVICES' else '1'
+                def __call__(self, feed):
+                    state['calls'].append('run')
+                    state['feeds'].append(feed)
+                    return {'scores': Logits([[0, 1]])}
+                def output(self, index):
+                    return 'scores'
+            class Core:
+                def read_model(self, model): return model
+                def compile_model(self, model, device, properties): return Compiled()
+            return types.SimpleNamespace(Core=Core), state
+
+        # 1. Excess ports (4+) stop at the 4th item and never read port metadata.
+        excess_ports = [Port('input_ids'), Port('attention_mask'),
+                        Port('token_type_ids'), Port('extra'), Port('never')]
+        bounded = BoundedOneShot(excess_ports, fail_on_fifth=True)
+        ov, state = make_openvino(bounded)
+        with patch.dict(sys.modules, {'openvino': ov, 'numpy': Numpy}):
+            with self.assertRaisesRegex(engines.EngineError, '^unsupported_model$') as caught:
+                engines._open('openvino', b'model', 'default')
+        self.assertEqual(caught.exception.args, ('unsupported_model',))
+        self.assertNotIn('private', str(caught.exception))
+        self.assertEqual(state['input_reads'], 1)
+        self.assertEqual(bounded.yielded, 4)
+        self.assertFalse(bounded.asked_fifth)
+        self.assertEqual(state['calls'], [])
+        self.assertTrue(all(p.metadata_reads == [] for p in excess_ports))
+
+        # 2. Fewer than two ports are rejected before reading metadata.
+        for count in (0, 1):
+            with self.subTest(case=f'{count}_ports'):
+                few_ports = [Port('input_ids')][:count]
+                ov, state = make_openvino(BoundedOneShot(few_ports))
+                with patch.dict(sys.modules, {'openvino': ov, 'numpy': Numpy}):
+                    with self.assertRaisesRegex(engines.EngineError, '^unsupported_model$'):
+                        engines._open('openvino', b'model', 'default')
+                self.assertEqual(state['calls'], [])
+                self.assertTrue(all(p.metadata_reads == [] for p in few_ports))
+
+        # 3. Valid one-shot reordered 2- and 3-input models work across repeated
+        #    calls, retain only validated names, and add token types only when required.
+        valid_cases = [
+            (['attention_mask', 'input_ids'], 'i64', False),
+            (['attention_mask', 'input_ids'], "<Type: 'int64_t'>", False),
+            (['token_type_ids', 'attention_mask', 'input_ids'], 'i64', True),
+            (['attention_mask', 'token_type_ids', 'input_ids'], "<Type: 'int64_t'>", True),
+        ]
+        for names, elem_type, needs_token_types in valid_cases:
+            with self.subTest(names=names, element_type=elem_type):
+                ports = [Port(name, element_type=elem_type) for name in names]
+                one_shot = BoundedOneShot(ports)
+                ov, state = make_openvino(one_shot)
+                with patch.dict(sys.modules, {'openvino': ov, 'numpy': Numpy}):
+                    predict = engines._open('openvino', b'model', 'default')
+                    predict([3, 4], [1, 1])
+                    predict([5, 6, 7], [1, 1, 0])
+                self.assertEqual(state['input_reads'], 1)
+                self.assertEqual(one_shot.yielded, len(names))
+                self.assertEqual(len(state['feeds']), 2)
+                for feed, ids, mask in zip(state['feeds'], ([[3, 4]], [[5, 6, 7]]), ([[1, 1]], [[1, 1, 0]])):
+                    self.assertEqual(set(feed), set(names))
+                    self.assertEqual(feed['input_ids'], ids)
+                    self.assertEqual(feed['attention_mask'], mask)
+                    if needs_token_types:
+                        self.assertEqual(feed['token_type_ids'], [[0] * len(ids[0])])
+                    else:
+                        self.assertNotIn('token_type_ids', feed)
+                # Closure must not retain raw Port objects or the runtime input collection.
+                captured = [cell.cell_contents for cell in (predict.__closure__ or ())]
+                self.assertFalse(any(obj is one_shot for obj in captured))
+                self.assertFalse(any(isinstance(obj, Port) for obj in captured))
+                self.assertFalse(any(isinstance(obj, (list, tuple)) and any(isinstance(x, Port) for x in obj)
+                                     for obj in captured))
+
+        # 4. Malformed or failing metadata is rejected without running the model.
+        invalid_cases = [
+            ('non-string name', [Port(123), Port('attention_mask')]),
+            ('bytes name', [Port(b'input_ids'), Port('attention_mask')]),
+            ('duplicate two', [Port('input_ids'), Port('input_ids')]),
+            ('duplicate three', [Port('input_ids'), Port('attention_mask'), Port('input_ids')]),
+            ('unknown name two', [Port('input_ids'), Port('other')]),
+            ('unknown name three', [Port('input_ids'), Port('attention_mask'), Port('other')]),
+            ('wrong element type', [Port('input_ids', element_type='f32'), Port('attention_mask')]),
+            ('wrong int32 type', [Port('input_ids'), Port('attention_mask', element_type="<Type: 'int32_t'>")]),
+            ('rank 1', [Port('input_ids', partial_shape=[None]), Port('attention_mask')]),
+            ('rank 3', [Port('input_ids'), Port('attention_mask', partial_shape=[1, None, 1])]),
+            ('failing name', [Port('input_ids', fail_name=True), Port('attention_mask')]),
+            ('failing element_type', [Port('input_ids'), Port('attention_mask', fail_type=True)]),
+            ('failing partial_shape', [Port('input_ids', fail_shape=True), Port('attention_mask')]),
+        ]
+        for label, bad_ports in invalid_cases:
+            with self.subTest(case=label):
+                ov, state = make_openvino(BoundedOneShot(bad_ports))
+                with patch.dict(sys.modules, {'openvino': ov, 'numpy': Numpy}):
+                    with self.assertRaisesRegex(engines.EngineError, '^unsupported_model$') as caught:
+                        engines._open('openvino', b'model', 'default')
+                self.assertEqual(caught.exception.args, ('unsupported_model',))
+                self.assertNotIn('private', str(caught.exception))
+                self.assertEqual(state['input_reads'], 1)
+                self.assertEqual(state['calls'], [])
+
 
 if __name__ == '__main__':
     unittest.main()

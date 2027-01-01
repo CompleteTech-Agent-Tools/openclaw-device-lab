@@ -371,19 +371,22 @@ def _open(engine, raw, memory):
             _need((type(threads) is int and threads == 1) or
                   (type(threads) is str and threads == '1'), 'profile_mismatch')
         check_openvino_state()
-        inputs = list(compiled.inputs)
-        input_names = [p.get_any_name() for p in inputs]
-        _need(len(input_names) in (2, 3) and all(type(name) is str for name in input_names) and
+        # Consume a bounded prefix once and reject wrong port counts before
+        # reading port metadata. Only validated names are retained for feeds.
+        ports = tuple(islice(iter(compiled.inputs), 4))
+        _need(len(ports) in (2, 3), 'unsupported_model')
+        input_names = tuple(p.get_any_name() for p in ports)
+        _need(all(type(name) is str for name in input_names) and
               len(set(input_names)) == len(input_names) and
               set(input_names) in ({'input_ids', 'attention_mask'},
                                    {'input_ids', 'attention_mask', 'token_type_ids'}) and
               all(str(p.element_type) in ('<Type: \'int64_t\'>', 'i64') and
-                  len(p.partial_shape) == 2 for p in inputs),
+                  len(p.partial_shape) == 2 for p in ports),
               'unsupported_model')
         _need(len(compiled.outputs) == 1, 'unsupported_model')
         def predict(ids, mask):
             feed = {'input_ids': np.asarray([ids], dtype=np.int64), 'attention_mask': np.asarray([mask], dtype=np.int64)}
-            if len(inputs) == 3:
+            if 'token_type_ids' in input_names:
                 feed['token_type_ids'] = np.zeros((1, len(ids)), dtype=np.int64)
             check_openvino_state()
             result = compiled(feed)
