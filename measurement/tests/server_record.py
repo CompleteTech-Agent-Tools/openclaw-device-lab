@@ -22,6 +22,16 @@ LIMIT_FIELDS = frozenset((
     'min_steady_headroom_bytes', 'max_steady_storage_read_bytes',
     'max_steady_storage_write_bytes', 'allow_throttling', 'required_placement'))
 MAX_COUNTER = 2**64 - 1
+SHARED_STORAGE_LIMIT_FIELDS = frozenset((
+    'max_cold_storage_read_bytes', 'max_cold_storage_write_bytes',
+    'max_steady_storage_read_bytes', 'max_steady_storage_write_bytes'))
+_SHARED_STORAGE_CHECKS = (
+    ('cold_start', (
+        ('storage_read_bytes', 'max_cold_storage_read_bytes'),
+        ('storage_write_bytes', 'max_cold_storage_write_bytes'))),
+    ('steady_state', (
+        ('storage_read_bytes', 'max_steady_storage_read_bytes'),
+        ('storage_write_bytes', 'max_steady_storage_write_bytes'))))
 
 
 def _fields(value, fields):
@@ -66,6 +76,12 @@ def _limits(limits):
     required = limits['required_placement']
     require(required is None or (type(required) is str and required in OBSERVED),
             'invalid_required_placement')
+
+
+def _shared_storage_limits(shared_limits):
+    _fields(shared_limits, SHARED_STORAGE_LIMIT_FIELDS)
+    for name in SHARED_STORAGE_LIMIT_FIELDS:
+        _counter(shared_limits[name], nullable=False)
 
 
 def _phase_reasons(name, readings, checks, allow_throttling):
@@ -132,3 +148,58 @@ def compare(record, limits):
         'hold_reasons': reasons,
     }
     return result
+
+
+def compare_shared_storage(first, second, limits, shared_limits):
+    """Compare two attributed, nonoverlapping synthetic records against shared storage limits.
+
+    Fixture-only comparison for two records sharing an operator's storage activity
+    allowance over a common review interval. Uses existing phase storage counts
+    directly and keeps cold-start and steady-state read/write allowances separate.
+    Requires distinct control and candidate roles, preserves each record's own
+    compare result, keeps unknown contributions unknown, returns sanitized phase
+    hold reasons, and never grants promotion or performs storage sampling,
+    cumulative counter conversion, or service dispatch.
+    """
+    _limits(limits)
+    _shared_storage_limits(shared_limits)
+    require(first is not None and second is not None, 'server_record_missing')
+    first_summary = compare(first, limits)
+    second_summary = compare(second, limits)
+    require(first_summary['fixture_id'] != second_summary['fixture_id'],
+            'distinct_fixture_roles_required')
+    by_role = {
+        first_summary['fixture_id']: first_summary,
+        second_summary['fixture_id']: second_summary,
+    }
+    control = by_role['synthetic-control']
+    candidate = by_role['synthetic-candidate']
+    shared_storage = {}
+    reasons = []
+    for phase, checks in _SHARED_STORAGE_CHECKS:
+        totals = {}
+        for field, limit_name in checks:
+            control_value = control[phase][field]
+            candidate_value = candidate[phase][field]
+            if control_value is None or candidate_value is None:
+                totals[field] = None
+                reasons.append(f'missing_shared_{phase}_{field}')
+            else:
+                total = control_value + candidate_value
+                totals[field] = total
+                if total > shared_limits[limit_name]:
+                    reasons.append(f'insufficient_shared_{phase}_{field}')
+        shared_storage[phase] = totals
+    if control['status'] != 'ready':
+        reasons.append('control_record_held')
+    if candidate['status'] != 'ready':
+        reasons.append('candidate_record_held')
+    return {
+        'status': 'hold' if reasons else 'ready',
+        'records': {
+            'synthetic-control': control,
+            'synthetic-candidate': candidate,
+        },
+        'shared_storage': shared_storage,
+        'hold_reasons': reasons,
+    }
