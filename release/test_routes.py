@@ -10,7 +10,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 from common import Hold, decode, encode, save, sha, utc
-from routes import Gate, Proofs, Routes, SIMPLE, SPECIAL
+from routes import Gate, Proofs, Routes, SIMPLE, SIMPLE_AUTHORITY, SPECIAL
 
 WHEN = '2001-01-01T00:00:00Z'
 UNTIL = '2099-01-01T00:00:00Z'
@@ -57,6 +57,233 @@ def fixture():
                milestones={'sample': dict(gate='portable-only',
                                           requiredForCertificate=['other', roles['certificate']])})
     return raw, bindings
+
+
+class SimpleAuthorityReuse(unittest.TestCase):
+    """Verify authority grants cannot transfer across simple prerequisite roles."""
+
+    AUTHORITY_ROLES = ('runtime', 'enrollment', 'provision', 'baselineCheck')
+    CHECK_AT = '2002-01-01T00:00:00Z'
+
+    def grant_key(self, roles, role):
+        tags = SIMPLE_AUTHORITY[role]
+        self.assertEqual(len(tags), 1)
+        return 'check/' + roles[role] + '/' + next(iter(tags))
+
+    def build_closure(self, order, scope_name='simple-closure', extra_scopes=None,
+                      dispatch_updates=None, scope_evidence=()):
+        raw, bindings = fixture()
+        roles = bindings['roles']
+        raw['scopedGates'][scope_name] = scope(list(order), list(scope_evidence))
+        if extra_scopes:
+            raw['scopedGates'].update(extra_scopes)
+        if dispatch_updates:
+            by_id = {row['id']: row for row in raw['dispatch']}
+            for task_id, requires in dispatch_updates.items():
+                if task_id in by_id:
+                    by_id[task_id]['requires'] = list(requires)
+                else:
+                    raw['dispatch'].append(dict(id=task_id, requires=list(requires)))
+        selection = dict(kind='scope', name=scope_name, candidate=h('candidate'),
+                         release=h('active'), artifact=h('artifact'), attempt=h('attempt'),
+                         previous=None, variant='base', classes=[], devices=[h('unit')],
+                         source=None)
+        data = {}
+        catalog = dict(routes=sha(encode(raw)), bindings=sha(encode(bindings)),
+                       selection=sha(encode(selection)), receipts={})
+
+        def add_receipt(key, **overrides):
+            receipt = dict(
+                key=key, binding=catalog['selection'], issuer='synthetic:' + key,
+                reviewer='separate:' + key, evidence=h(key), review=h('review:' + key),
+                verdict='ACCEPT' if key.startswith('task/') else 'PASS',
+                issued=WHEN, expires=UNTIL,
+            ) | overrides
+            data[key] = receipt
+            catalog['receipts'][key] = sha(encode(receipt))
+            return receipt
+
+        for role in self.AUTHORITY_ROLES:
+            task = roles[role]
+            add_receipt('task/' + task)
+            for tag in SIMPLE[role].split():
+                add_receipt('check/' + task + '/' + tag)
+        for tag in scope_evidence:
+            add_receipt('evidence/' + tag)
+        return raw, bindings, selection, catalog, data, add_receipt
+
+    def repin(self, catalog, data, key, **overrides):
+        receipt = dict(data[key]) | overrides
+        data[key] = receipt
+        catalog['receipts'][key] = sha(encode(receipt))
+        return receipt
+
+    def expected_role_receipts(self, roles, role_names):
+        expected = set()
+        for role in role_names:
+            task = roles[role]
+            expected.add('task/' + task)
+            expected.update('check/' + task + '/' + tag for tag in SIMPLE[role].split())
+        return expected
+
+    def run_check(self, raw, bindings, selection, catalog, data):
+        proofs = Proofs(selection, catalog, data, utc(self.CHECK_AT))
+        used = Gate(Routes(raw, bindings), selection, proofs).check('pre')
+        return proofs, used
+
+    def test_distinct_grants_succeed_in_single_closure(self):
+        raw, bindings, selection, catalog, data, _ = self.build_closure(
+            [fixture()[1]['roles'][r] for r in self.AUTHORITY_ROLES]
+        )
+        roles = bindings['roles']
+        proofs, used = self.run_check(raw, bindings, selection, catalog, data)
+        self.assertEqual(set(used), self.expected_role_receipts(roles, self.AUTHORITY_ROLES))
+        expected_authority = {
+            data[self.grant_key(roles, role)]['evidence']: self.grant_key(roles, role)
+            for role in self.AUTHORITY_ROLES
+        }
+        self.assertEqual(proofs.authority, expected_authority)
+
+    def test_reused_grant_digest_rejected_in_both_sibling_orders(self):
+        for i, role_a in enumerate(self.AUTHORITY_ROLES):
+            for role_b in self.AUTHORITY_ROLES[i + 1:]:
+                rest = [r for r in self.AUTHORITY_ROLES if r not in (role_a, role_b)]
+                for first, second in ((role_a, role_b), (role_b, role_a)):
+                    with self.subTest(first=first, second=second):
+                        roles = fixture()[1]['roles']
+                        order = [roles[first], roles[second], *(roles[r] for r in rest)]
+                        raw, bindings, selection, catalog, data, _ = self.build_closure(order)
+                        roles = bindings['roles']
+                        first_key = self.grant_key(roles, first)
+                        second_key = self.grant_key(roles, second)
+                        original_evidence = data[second_key]['evidence']
+                        shared_evidence = data[first_key]['evidence']
+                        # Reuse only the evidence digest; keep distinct keys, reviews,
+                        # issuers, reviewers and valid timestamps, then re-pin.
+                        reused = self.repin(catalog, data, second_key, evidence=shared_evidence)
+                        self.assertNotEqual(data[first_key]['key'], reused['key'])
+                        self.assertNotEqual(data[first_key]['review'], reused['review'])
+                        self.assertNotEqual(data[first_key]['issuer'], reused['issuer'])
+                        self.assertNotEqual(data[first_key]['reviewer'], reused['reviewer'])
+                        self.assertEqual(data[first_key]['issued'], reused['issued'])
+                        self.assertEqual(data[first_key]['expires'], reused['expires'])
+
+                        proofs = Proofs(selection, catalog, data, utc(self.CHECK_AT))
+                        with self.assertRaisesRegex(Hold, 'authority cannot transfer'):
+                            Gate(Routes(raw, bindings), selection, proofs).check('pre')
+                        self.assertIn(first_key, proofs.used)
+                        self.assertNotIn(second_key, proofs.used)
+                        self.assertEqual(proofs.authority[shared_evidence], first_key)
+
+                        # A fresh check after restoring distinct grant evidence succeeds.
+                        self.repin(catalog, data, second_key, evidence=original_evidence)
+                        fresh_proofs, used = self.run_check(raw, bindings, selection, catalog, data)
+                        self.assertEqual(
+                            set(used), self.expected_role_receipts(roles, self.AUTHORITY_ROLES)
+                        )
+                        self.assertEqual(fresh_proofs.authority[original_evidence], second_key)
+
+    def test_shared_prerequisite_diamond_allows_revisit_and_blocks_transfer(self):
+        roles = fixture()[1]['roles']
+        diamond = {
+            'diamond-left': [roles['enrollment'], roles['provision']],
+            'diamond-right': [roles['enrollment'], roles['baselineCheck']],
+            'diamond-top': ['diamond-left', 'diamond-right', roles['runtime']],
+        }
+        raw, bindings, selection, catalog, data, add_receipt = self.build_closure(
+            ['diamond-top'], scope_name='diamond-closure', dispatch_updates=diamond
+        )
+        roles = bindings['roles']
+        for task_id in ('diamond-left', 'diamond-right', 'diamond-top'):
+            add_receipt('task/' + task_id)
+
+        expected = self.expected_role_receipts(roles, self.AUTHORITY_ROLES) | {
+            'task/diamond-left', 'task/diamond-right', 'task/diamond-top',
+        }
+        _, used = self.run_check(raw, bindings, selection, catalog, data)
+        self.assertEqual(set(used), expected)
+
+        shared_key = self.grant_key(roles, 'enrollment')
+        target_key = self.grant_key(roles, 'baselineCheck')
+        original_target = data[target_key]['evidence']
+        self.repin(catalog, data, target_key, evidence=data[shared_key]['evidence'])
+        proofs = Proofs(selection, catalog, data, utc(self.CHECK_AT))
+        with self.assertRaisesRegex(Hold, 'authority cannot transfer'):
+            Gate(Routes(raw, bindings), selection, proofs).check('pre')
+        self.assertIn(shared_key, proofs.used)
+        self.assertNotIn(target_key, proofs.used)
+
+        self.repin(catalog, data, target_key, evidence=original_target)
+        _, recovered = self.run_check(raw, bindings, selection, catalog, data)
+        self.assertEqual(set(recovered), expected)
+
+    def test_ordinary_supporting_evidence_may_repeat_across_roles(self):
+        roles = fixture()[1]['roles']
+        raw, bindings, selection, catalog, data, _ = self.build_closure(
+            [roles[r] for r in self.AUTHORITY_ROLES],
+            scope_evidence=('shared-ordinary',),
+        )
+        roles = bindings['roles']
+        shared_ordinary = h('repeated-ordinary-support')
+        grant_keys = {self.grant_key(roles, role) for role in self.AUTHORITY_ROLES}
+        for role in self.AUTHORITY_ROLES:
+            task = roles[role]
+            for tag in SIMPLE[role].split():
+                key = 'check/' + task + '/' + tag
+                if key not in grant_keys:
+                    self.repin(catalog, data, key, evidence=shared_ordinary)
+        runtime_grant = self.grant_key(roles, 'runtime')
+        self.repin(catalog, data, 'evidence/shared-ordinary',
+                   evidence=data[runtime_grant]['evidence'])
+
+        proofs, used = self.run_check(raw, bindings, selection, catalog, data)
+        expected = self.expected_role_receipts(roles, self.AUTHORITY_ROLES) | {
+            'evidence/shared-ordinary',
+        }
+        self.assertEqual(set(used), expected)
+        self.assertEqual(
+            proofs.authority,
+            {data[key]['evidence']: key for key in grant_keys},
+        )
+        self.assertNotIn(shared_ordinary, proofs.authority)
+
+    def test_smaller_closure_does_not_consume_unrelated_receipts(self):
+        roles = fixture()[1]['roles']
+        raw, bindings, selection, catalog, data, _ = self.build_closure(
+            [roles[r] for r in self.AUTHORITY_ROLES],
+            extra_scopes={'small-closure': scope([roles['runtime']], [])},
+        )
+        roles = bindings['roles']
+        provision_grant = self.grant_key(roles, 'provision')
+        baseline_grant = self.grant_key(roles, 'baselineCheck')
+        # Reuse authority evidence in unrelated receipts not reached by small-closure.
+        self.repin(catalog, data, baseline_grant, evidence=data[provision_grant]['evidence'])
+
+        small_selection = dict(selection, name='small-closure')
+        small_catalog = dict(catalog, selection=sha(encode(small_selection)), receipts={})
+        small_data = {}
+        for key, receipt in data.items():
+            rebound = dict(receipt, binding=small_catalog['selection'])
+            small_data[key] = rebound
+            small_catalog['receipts'][key] = sha(encode(rebound))
+
+        small_proofs, small_used = self.run_check(
+            raw, bindings, small_selection, small_catalog, small_data
+        )
+        runtime_only = self.expected_role_receipts(roles, ('runtime',))
+        self.assertEqual(set(small_used), runtime_only)
+        runtime_grant = self.grant_key(roles, 'runtime')
+        self.assertEqual(
+            small_proofs.authority,
+            {small_data[runtime_grant]['evidence']: runtime_grant},
+        )
+        for unrelated in ('enrollment', 'provision', 'baselineCheck'):
+            self.assertNotIn('task/' + roles[unrelated], small_used)
+            self.assertNotIn(self.grant_key(roles, unrelated), small_used)
+
+        # The full closure still rejects the unrelated reused grant.
+        with self.assertRaisesRegex(Hold, 'authority cannot transfer'):
+            self.run_check(raw, bindings, selection, catalog, data)
 
 
 class RouteConstruction(unittest.TestCase):
