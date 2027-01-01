@@ -894,6 +894,248 @@ other run artifacts under local handling rules, then verify the private
 scratch area is empty. Record shutdown and cleanup observations privately;
 do not put paths or live commands in this worksheet.
 
+### Worked generation stop rule comparison
+
+Even when the tokenizer, prompt template, and model pins match, a different
+effective end-of-turn rule can cut off a reply early or let generation continue
+into another turn. This synthetic worksheet compares placeholder records for
+intended termination token IDs, optional text stops, and a generation limit
+against the pinned build's documented behavior and independently supplied
+effective settings. It is strictly conditional on local documentation for the
+exact pinned build; it invents no Strata flags, defaults, or support claims,
+and uses no model or service.
+
+```json
+{
+  "intended": {
+    "model": "<synthetic-model-a>",
+    "tokenizer": "<synthetic-tokenizer-a>",
+    "template": "<synthetic-template-a>",
+    "termination_ids": [200, 201],
+    "text_stops": ["<synthetic-stop-text-a>"],
+    "generation_limit_tokens": 6,
+    "documented_behavior": "<synthetic-documented-stop-rule-a>"
+  },
+  "pinned_build": {
+    "build_id": "<synthetic-build-a>",
+    "source_revision": "<synthetic-source-r1>",
+    "local_doc_ref": "<synthetic-local-doc-ref-a>",
+    "documented_behavior": "<synthetic-documented-stop-rule-a>",
+    "support_status": "unknown-until-local-doc-review"
+  },
+  "cases": {
+    "exact_match": {
+      "model": "<synthetic-model-a>",
+      "tokenizer": "<synthetic-tokenizer-a>",
+      "template": "<synthetic-template-a>",
+      "termination_ids": [200, 201],
+      "text_stops": ["<synthetic-stop-text-a>"],
+      "generation_limit_tokens": 6,
+      "effective_behavior": "<synthetic-documented-stop-rule-a>",
+      "classification": "exact_match",
+      "decision": "match"
+    },
+    "extra_early_stop": {
+      "model": "<synthetic-model-a>",
+      "tokenizer": "<synthetic-tokenizer-a>",
+      "template": "<synthetic-template-a>",
+      "termination_ids": [200, 201, 202],
+      "text_stops": ["<synthetic-stop-text-a>"],
+      "generation_limit_tokens": 6,
+      "effective_behavior": "<synthetic-documented-stop-rule-a>",
+      "classification": "extra_early_stop",
+      "decision": "hold"
+    },
+    "missing_terminator": {
+      "model": "<synthetic-model-a>",
+      "tokenizer": "<synthetic-tokenizer-a>",
+      "template": "<synthetic-template-a>",
+      "termination_ids": [200],
+      "text_stops": ["<synthetic-stop-text-a>"],
+      "generation_limit_tokens": 6,
+      "effective_behavior": "<synthetic-documented-stop-rule-a>",
+      "classification": "missing_terminator",
+      "decision": "hold"
+    },
+    "unknown_effective_behavior": {
+      "model": "<synthetic-model-a>",
+      "tokenizer": "<synthetic-tokenizer-a>",
+      "template": "<synthetic-template-a>",
+      "termination_ids": null,
+      "text_stops": null,
+      "generation_limit_tokens": 6,
+      "effective_behavior": "unknown",
+      "classification": "unknown_effective_behavior",
+      "decision": "hold"
+    }
+  },
+  "traces": {
+    "intended_terminator": {
+      "rule_case": "exact_match",
+      "tokens": [
+        {"id": 10, "text": "a"},
+        {"id": 11, "text": "b"},
+        {"id": 200, "text": "<eot>"},
+        {"id": 12, "text": "c"}
+      ],
+      "expected": {
+        "tokens_generated": 3,
+        "event": "termination_id",
+        "tied_events": [],
+        "observed_intended_terminator": true,
+        "reached_cap": false,
+        "stopped_by_extra_id": false
+      }
+    },
+    "text_stop": {
+      "rule_case": "exact_match",
+      "tokens": [
+        {"id": 10, "text": "a"},
+        {"id": 11, "text": "b"},
+        {"id": 12, "text": "<synthetic-stop-text-a>"},
+        {"id": 13, "text": "d"}
+      ],
+      "expected": {
+        "tokens_generated": 3,
+        "event": "text_stop",
+        "tied_events": [],
+        "observed_intended_terminator": false,
+        "reached_cap": false,
+        "stopped_by_extra_id": false
+      }
+    },
+    "cap_without_terminator": {
+      "rule_case": "exact_match",
+      "tokens": [
+        {"id": 10, "text": "a"},
+        {"id": 11, "text": "b"},
+        {"id": 12, "text": "c"},
+        {"id": 13, "text": "d"},
+        {"id": 14, "text": "e"},
+        {"id": 15, "text": "f"}
+      ],
+      "expected": {
+        "tokens_generated": 6,
+        "event": "length_cap",
+        "tied_events": [],
+        "observed_intended_terminator": false,
+        "reached_cap": true,
+        "stopped_by_extra_id": false
+      }
+    },
+    "terminator_at_cap_tie": {
+      "rule_case": "exact_match",
+      "tokens": [
+        {"id": 10, "text": "a"},
+        {"id": 11, "text": "b"},
+        {"id": 12, "text": "c"},
+        {"id": 13, "text": "d"},
+        {"id": 14, "text": "e"},
+        {"id": 200, "text": "<eot>"}
+      ],
+      "expected": {
+        "tokens_generated": 6,
+        "event": "tie",
+        "tied_events": ["length_cap", "termination_id"],
+        "observed_intended_terminator": true,
+        "reached_cap": true,
+        "stopped_by_extra_id": false
+      }
+    },
+    "terminator_and_text_stop_tie": {
+      "rule_case": "exact_match",
+      "tokens": [
+        {"id": 10, "text": "a"},
+        {"id": 11, "text": "b"},
+        {"id": 200, "text": "<synthetic-stop-text-a>"},
+        {"id": 12, "text": "c"}
+      ],
+      "expected": {
+        "tokens_generated": 3,
+        "event": "tie",
+        "tied_events": ["termination_id", "text_stop"],
+        "observed_intended_terminator": true,
+        "reached_cap": false,
+        "stopped_by_extra_id": false
+      }
+    },
+    "extra_early_stop_trace": {
+      "rule_case": "extra_early_stop",
+      "tokens": [
+        {"id": 10, "text": "a"},
+        {"id": 202, "text": "<extra>"},
+        {"id": 11, "text": "b"},
+        {"id": 200, "text": "<eot>"}
+      ],
+      "expected": {
+        "tokens_generated": 2,
+        "event": "termination_id",
+        "tied_events": [],
+        "observed_intended_terminator": false,
+        "reached_cap": false,
+        "stopped_by_extra_id": true
+      }
+    },
+    "missing_terminator_trace": {
+      "rule_case": "missing_terminator",
+      "tokens": [
+        {"id": 10, "text": "a"},
+        {"id": 201, "text": "<eot2>"},
+        {"id": 11, "text": "b"},
+        {"id": 12, "text": "c"},
+        {"id": 13, "text": "d"},
+        {"id": 14, "text": "e"}
+      ],
+      "expected": {
+        "tokens_generated": 6,
+        "event": "length_cap",
+        "tied_events": [],
+        "observed_intended_terminator": false,
+        "reached_cap": true,
+        "stopped_by_extra_id": false
+      }
+    }
+  },
+  "inventories": {
+    "x86_64": {
+      "inventory": "<synthetic-x86-inventory>",
+      "prior_hold": "hold: effective available memory unknown; upstream target support, build flags, pinned source, and toolchain unknown",
+      "stop_rule_case": "exact_match",
+      "stop_rule_outcome": "match",
+      "overall_decision": "hold",
+      "reason": "earlier holds remain; matching stop rule does not clear unknown memory or build prerequisites"
+    },
+    "aarch64": {
+      "inventory": "<synthetic-arm-inventory>",
+      "prior_hold": "hold: memory budget and accelerator placement unknown; upstream target support, offline, strict-model, and overlong-request behavior unknown",
+      "stop_rule_case": "exact_match",
+      "stop_rule_outcome": "match",
+      "overall_decision": "hold",
+      "reason": "earlier holds remain; matching stop rule does not clear unknown memory, accelerator placement, or upstream prerequisites"
+    }
+  }
+}
+```
+
+Each case keeps the same model, tokenizer, and template placeholders while
+varying only the independently supplied effective stop rule. An exact match
+confirms consistency with the recorded placeholders and documented behavior
+only; it does not clear any earlier hold. An extra early stop introduces a
+stop ID or text stop outside the intended set and can cut off a reply before
+an intended terminator appears. A missing terminator omits an intended ID or
+text stop and can let generation continue past the turn boundary until the
+length cap is reached. Unknown effective behavior is never treated as a match
+and keeps the preparation on hold.
+
+Keep reaching a length cap distinct from observing the intended terminator.
+In the traces above, hitting the 6-token length cap without a terminator sets
+`reached_cap` to true and `observed_intended_terminator` to false. Ties are
+recorded explicitly as `tie` with both simultaneous events listed so a
+terminator emitted on the final allowed token, or a token that matches both a
+termination ID and an optional text stop, is not collapsed into a single
+cause. Both synthetic inventories (`x86_64` and `aarch64`) keep their earlier
+holds even under `exact_match`.
+
 ### Worked context fit decision
 
 This separate synthetic decision uses the worksheet's hypothetical 6 GiB
