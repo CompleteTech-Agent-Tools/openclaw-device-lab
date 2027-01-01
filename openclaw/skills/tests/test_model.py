@@ -248,6 +248,139 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(len(packed), size)
             self.assertEqual(model._unpack(packed, precision), weights)
 
+    def _expected_trained_weights(self):
+        # Balanced design across 4 classes: each class owns an 8-feature signal
+        # group (64 vs 0 -> 3*64 - 0 clipped to 7; competing classes 0 vs 64 ->
+        # -64 clipped to -7). Every shared distractor column (32..1023) is added
+        # equally to all classes in every round (3*m - 3*m == 0).
+        expected = []
+        for label in range(model.CLASSES):
+            signal_start = label * 8
+            signal_end = signal_start + 8
+            row = [0] * model.FEATURES
+            for feature in range(model.CLASSES * 8):
+                row[feature] = 7 if signal_start <= feature < signal_end else -7
+            expected.append(row)
+        return expected
+
+    def test_training_oracle_and_alternative_noise_samples(self):
+        expected = self._expected_trained_weights()
+        first = model._train()
+
+        self.assertEqual(len(first), model.CLASSES)
+        for label, row in enumerate(first):
+            self.assertEqual(len(row), model.FEATURES)
+            signal_range = range(label * 8, label * 8 + 8)
+            for feature in range(model.CLASSES * 8):
+                expected_value = 7 if feature in signal_range else -7
+                self.assertEqual(type(row[feature]), int)
+                self.assertEqual(row[feature], expected_value)
+            for feature in range(model.CLASSES * 8, model.FEATURES):
+                self.assertEqual(type(row[feature]), int)
+                self.assertEqual(row[feature], 0)
+        self.assertEqual(first, expected)
+
+        # Mutating a prior return must not affect subsequent training results.
+        first[0][0] = -7
+        first[0][8] = 7
+        first[0][32] = 5
+        first[0][model.FEATURES - 1] = -3
+        second = model._train()
+        self.assertEqual(second, expected)
+        self.assertIsNot(second, first)
+        self.assertTrue(all(a is not b for a, b in zip(second, first)))
+
+        # Exercise deterministic alternative legal noise schedules, including
+        # repeated draws across rounds and the highest feature index, without
+        # relying on stdlib Random's specific sample sequence.
+        last = model.FEATURES - 1
+        schedules = {
+            'repeated_with_boundaries': [
+                [32, 33, 34, 35, 36, 37, 100, 511, 512, last - 2, last - 1, last]
+                for _ in range(64)
+            ],
+            'alternating_overlap_with_highest': [
+                list(range(32, 40)) + [last - 3, last - 2, last - 1, last]
+                if round_index % 2 == 0
+                else list(range(36, 44)) + [last - 3, last - 2, last - 1, last]
+                for round_index in range(64)
+            ],
+            'sliding_covering_tail': [
+                [(32 + ((round_index * 7 + offset) % (model.FEATURES - 32)))
+                 for offset in range(12)]
+                for round_index in range(64)
+            ],
+        }
+
+        for name, samples in schedules.items():
+            with self.subTest(schedule=name):
+                draws = []
+
+                class FixedNoiseRandom:
+                    def __init__(self, seed):
+                        self.seed = seed
+
+                    def sample(self, population, k):
+                        choices = list(population)
+                        self.assert_valid_call(choices, k)
+                        sample = list(samples[len(draws)])
+                        draws.append((choices, k, sample))
+                        return sample
+
+                    @staticmethod
+                    def assert_valid_call(choices, k):
+                        if k != 12 or choices[0] != 32 or choices[-1] != last:
+                            raise AssertionError(
+                                f'unexpected sample call: k={k}, len={len(choices)}')
+
+                with patch.object(model, 'Random', FixedNoiseRandom):
+                    trained = model._train()
+                self.assertEqual(len(draws), 64)
+                for choices, k, sample in draws:
+                    self.assertEqual(k, 12)
+                    self.assertEqual(len(set(sample)), 12)
+                    self.assertTrue(all(token in choices for token in sample))
+                self.assertEqual(trained, expected)
+
+        # Confirm the schedule with repeated draws actually repeated indices
+        # across rounds and included the highest feature index.
+        flat_repeated = [token for sample in schedules['repeated_with_boundaries']
+                         for token in sample]
+        self.assertIn(last, flat_repeated)
+        self.assertEqual(flat_repeated.count(last), 64)
+
+    def test_generated_measurement_packs_expected_trained_weights(self):
+        expected = self._expected_trained_weights()
+        base, _ = model.plan()
+        original_pack = model._pack
+        expected_sizes = {'i16': 8192, 'int8': 4096, 'int4': 2048}
+
+        for precision in ('i16', 'int8', 'int4'):
+            for engine in ('dense', 'sparse'):
+                for split, seed in (('baseline', 17), ('dev', 29),
+                                    ('confirm-1', 43), ('confirm-2', 101)):
+                    with self.subTest(precision=precision, engine=engine,
+                                      split=split, seed=seed):
+                        observed = []
+
+                        def spy_pack(weights, selected_precision):
+                            observed.append((copy.deepcopy(weights),
+                                             selected_precision))
+                            return original_pack(weights, selected_precision)
+
+                        config = {**base, 'engine': engine,
+                                  'precision': precision}
+                        with patch.object(model, '_pack', side_effect=spy_pack):
+                            result = model.measure(config, split, seed)
+
+                        self.assertEqual(len(observed), 1)
+                        self.assertEqual(observed[0][0], expected)
+                        self.assertEqual(observed[0][1], precision)
+                        self.assertEqual(result['correct'], result['total'])
+                        self.assertTrue(result['details']['quantization_verified'])
+                        self.assertEqual(result['details']['packed_bytes'],
+                                         expected_sizes[precision])
+
     def test_context_memory_uses_selected_prefix_and_resets_per_measurement(self):
         base, _ = model.plan()
         shared = ['t0'] * 4 + ['t1'] * 4 + ['t2'] * 8
