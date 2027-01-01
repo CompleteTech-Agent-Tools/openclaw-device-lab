@@ -1257,6 +1257,149 @@ class PairTests(unittest.TestCase):
         assert_fixture_verdict(result, 'prefer_candidate', ['bounded_correct_work_gain'])
         self.assertEqual(set(result['metrics']), {'baseline', 'candidate'})
 
+    def test_disjoint_case_groups_and_concatenation_pooling(self):
+        ms = SECOND // 1000
+        group_a = {
+            'name': 'group_a',
+            'cases': [
+                dict(input_sha256=h('group a pos 0 input'),
+                     expected_sha256=h('group a pos 0 answer'), positive=True),
+                dict(input_sha256=h('group a neg 0 input'),
+                     expected_sha256=h('group a neg 0 answer'), positive=False),
+            ],
+            'occupied': {'baseline': 2 * SECOND, 'candidate': 1 * SECOND},
+            'latencies': {'baseline': [200 * ms, 300 * ms], 'candidate': [100 * ms, 400 * ms]},
+            'peak_bytes': {'baseline': 3072, 'candidate': 5120},
+        }
+        group_b = {
+            'name': 'group_b',
+            'cases': [
+                dict(input_sha256=h('group b pos 0 input'),
+                     expected_sha256=h('group b pos 0 answer'), positive=True),
+                dict(input_sha256=h('group b neg 0 input'),
+                     expected_sha256=h('group b neg 0 answer'), positive=False),
+                dict(input_sha256=h('group b pos 1 input'),
+                     expected_sha256=h('group b pos 1 answer'), positive=True),
+                dict(input_sha256=h('group b neg 1 input'),
+                     expected_sha256=h('group b neg 1 answer'), positive=False),
+                dict(input_sha256=h('group b pos 2 input'),
+                     expected_sha256=h('group b pos 2 answer'), positive=True),
+            ],
+            'occupied': {'baseline': 6 * SECOND, 'candidate': 9 * SECOND},
+            'latencies': {
+                'baseline': [500 * ms, 600 * ms, 400 * ms, 700 * ms, 300 * ms],
+                'candidate': [200 * ms, 300 * ms, 150 * ms, 250 * ms, 350 * ms],
+            },
+            'peak_bytes': {'baseline': 4096, 'candidate': 3584},
+        }
+        self.assertTrue(
+            {r['input_sha256'] for r in group_a['cases']}.isdisjoint(
+                {r['input_sha256'] for r in group_b['cases']}))
+
+        def build_packet(groups, *, candidate_occupied_override=None):
+            cases = [deepcopy(row) for g in groups for row in g['cases']]
+            p = fixture(occupied_limit=12 * SECOND)
+            p['contract']['cases'] = cases
+            p['contract']['max_latency_ns'] = SECOND
+            for profile in p['capability']['profiles']:
+                profile['probe_answer_sha256'] = cases[0]['expected_sha256']
+            for lane, run in (('baseline', p['baseline']), ('candidate', p['candidate']['run'])):
+                latencies = [lat for g in groups for lat in g['latencies'][lane]]
+                occupied = sum(g['occupied'][lane] for g in groups)
+                if lane == 'candidate' and candidate_occupied_override is not None:
+                    occupied = candidate_occupied_override
+                run['result'].update(
+                    occupied_ns=occupied,
+                    time_error_ns=0,
+                    peak_bytes=max(g['peak_bytes'][lane] for g in groups),
+                    samples=[dict(input_sha256=case['input_sha256'],
+                                  answer_sha256=case['expected_sha256'],
+                                  latency_ns=lat)
+                             for case, lat in zip(cases, latencies)],
+                )
+            return self.rebind(p, candidate_setting=('cuda', 2))
+
+        def check_metrics(verdict, groups):
+            cases = [row for g in groups for row in g['cases']]
+            expected_pos = sum(1 for row in cases if row['positive'])
+            for lane in ('baseline', 'candidate'):
+                expected_occ = sum(g['occupied'][lane] for g in groups)
+                expected_max_lat = max(lat for g in groups for lat in g['latencies'][lane])
+                expected_peak = max(g['peak_bytes'][lane] for g in groups)
+                expected_rate = Fraction(expected_pos * 60 * SECOND, expected_occ)
+                ratio = [expected_rate.numerator, expected_rate.denominator]
+                m = verdict['metrics'][lane]
+                self.assertEqual(m['samples'], len(cases))
+                self.assertEqual(m['verified_positive'], expected_pos)
+                self.assertEqual(m['negative_failures'], 0)
+                self.assertEqual(m['occupied_ns'], expected_occ)
+                self.assertEqual(m['time_error_ns'], 0)
+                self.assertEqual(m['max_latency_ns'], expected_max_lat)
+                self.assertEqual(m['peak_bytes'], expected_peak)
+                self.assertEqual(m['vu_per_min_ratio'], ratio)
+                self.assertEqual(m['rate_lower'], ratio)
+                self.assertEqual(m['rate_upper'], ratio)
+
+        # Individual disjoint groups: candidate wins A, loses B.
+        verdict_a = verify(build_packet((group_a,)))
+        self.assertEqual((verdict_a['decision'], verdict_a['reasons'], verdict_a['benchmark_admissibility']),
+                         ('prefer_candidate', ['bounded_correct_work_gain'], 'fixture_only'))
+        check_metrics(verdict_a, (group_a,))
+
+        verdict_b = verify(build_packet((group_b,)))
+        self.assertEqual((verdict_b['decision'], verdict_b['reasons'], verdict_b['benchmark_admissibility']),
+                         ('keep_incumbent', ['no_useful_rate_gain'], 'fixture_only'))
+        check_metrics(verdict_b, (group_b,))
+
+        # Unweighted mean of group rates would pick candidate (40 > 30),
+        # while pooled useful units over summed occupied time favors incumbent (24 < 30).
+        mean_base = (Fraction(*verdict_a['metrics']['baseline']['vu_per_min_ratio']) +
+                     Fraction(*verdict_b['metrics']['baseline']['vu_per_min_ratio'])) / 2
+        mean_cand = (Fraction(*verdict_a['metrics']['candidate']['vu_per_min_ratio']) +
+                     Fraction(*verdict_b['metrics']['candidate']['vu_per_min_ratio'])) / 2
+        self.assertEqual((mean_base, mean_cand), (Fraction(30, 1), Fraction(40, 1)))
+        self.assertGreater(mean_cand, mean_base)
+
+        # Both concatenation orders produce identical pooled metrics and decision.
+        pooled_results = []
+        for order in ((group_a, group_b), (group_b, group_a)):
+            with self.subTest(order=tuple(g['name'] for g in order)):
+                verdict = verify(build_packet(order))
+                self.assertEqual((verdict['decision'], verdict['reasons'], verdict['benchmark_admissibility']),
+                                 ('keep_incumbent', ['no_useful_rate_gain'], 'fixture_only'))
+                check_metrics(verdict, order)
+                pooled_results.append(verdict)
+        self.assertEqual(pooled_results[0]['metrics'], pooled_results[1]['metrics'])
+        self.assertLess(
+            Fraction(*pooled_results[0]['metrics']['candidate']['vu_per_min_ratio']),
+            Fraction(*pooled_results[0]['metrics']['baseline']['vu_per_min_ratio']))
+
+        # A wrong negative answer in the second group rejects the full candidate
+        # even when its combined occupied time beats the incumbent.
+        wrong_neg = build_packet((group_a, group_b), candidate_occupied_override=6 * SECOND)
+        second_group_neg_index = len(group_a['cases']) + 1
+        self.assertFalse(wrong_neg['contract']['cases'][second_group_neg_index]['positive'])
+        wrong_neg['candidate']['run']['result']['samples'][second_group_neg_index]['answer_sha256'] = (
+            h('wrong second-group negative answer'))
+        self.rebind(wrong_neg, candidate_setting=('cuda', 2))
+        rejected = verify(wrong_neg)
+        self.assertEqual((rejected['decision'], rejected['reasons'], rejected['benchmark_admissibility']),
+                         ('reject_candidate', ['candidate_quality_failed'], 'fixture_only'))
+        cand_metrics = rejected['metrics']['candidate']
+        self.assertEqual((cand_metrics['verified_positive'], cand_metrics['negative_failures']), (4, 1))
+        self.assertEqual(cand_metrics['vu_per_min_ratio'], [40, 1])
+        self.assertGreater(
+            Fraction(*cand_metrics['vu_per_min_ratio']),
+            Fraction(*rejected['metrics']['baseline']['vu_per_min_ratio']))
+
+        # Omitting a boundary sample between groups holds before any rate is awarded.
+        for omit_index in (len(group_a['cases']) - 1, len(group_a['cases'])):
+            with self.subTest(omit_index=omit_index):
+                omitted = build_packet((group_a, group_b))
+                omitted['candidate']['run']['result']['samples'].pop(omit_index)
+                self.rebind(omitted, candidate_setting=('cuda', 2))
+                self.held(omitted, 'candidate_input_manifest_mismatch')
+
 
 class CliTests(Synthetic):
     def test_output_delivery_handles_short_writes_and_flushes_each_document(self):
