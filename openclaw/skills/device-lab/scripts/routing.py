@@ -65,6 +65,8 @@ def choose(base, space, mode='cpu', probes=None):
     if type(mode) is not str or mode not in _MODES:
         raise RoutingError('invalid_mode')
     if (type(base) is not dict or type(space) is not dict or
+            any(type(k) is not str for k in base) or
+            any(type(k) is not str for k in space) or
             set(base) != set(space)):
         raise RoutingError('invalid_plan')
     new_base, new_space = copy.deepcopy(base), copy.deepcopy(space)

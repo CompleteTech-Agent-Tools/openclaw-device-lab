@@ -5,10 +5,16 @@ import json
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'device-lab' / 'scripts'))
+from core import canonical
 import routing
 from search import search, verify_report
+
+
+class AxisName(str):
+    """String subclass lookalike for axis key validation tests."""
 
 
 R = 768 * 1024 * 1024
@@ -352,6 +358,98 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(report['plan']['base'], base)
         self.assertEqual(report['plan']['space'], space)
         self.assert_replayable_roundtrip(report)
+
+    def test_non_string_and_lookalike_axis_names_rejected_before_copy(self):
+        cases = [
+            ('engineless_lookalike_base_only',
+             {AxisName('variant'): 'q'}, {'variant': ['q']}, {}),
+            ('engineless_lookalike_space_only',
+             {'variant': 'q'}, {AxisName('variant'): ['q']}, {}),
+            ('engineless_extra_int_both',
+             {'variant': 'q', 1: 'x'}, {'variant': ['q'], 1: ['x']}, {}),
+            ('engineless_extra_subclass_both',
+             {'variant': 'q', AxisName('extra'): 'x'},
+             {'variant': ['q'], AxisName('extra'): ['x']}, {}),
+            ('engine_lookalike_base_only',
+             {AxisName('engine'): 'dense', 'batch': 1},
+             {'engine': ['dense', 'cuda-64', 'sparse'], 'batch': [1, 32]},
+             {'cuda': probe('cuda')}),
+            ('engine_lookalike_space_only',
+             {'engine': 'dense', 'batch': 1},
+             {AxisName('engine'): ['dense', 'cuda-64', 'sparse'], 'batch': [1, 32]},
+             {'cuda': probe('cuda')}),
+            ('engine_batch_lookalike_base_only',
+             {'engine': 'dense', AxisName('batch'): 1},
+             {'engine': ['dense', 'cuda-64', 'sparse'], 'batch': [1, 32]},
+             {'cuda': probe('cuda')}),
+            ('engine_batch_lookalike_space_only',
+             {'engine': 'dense', 'batch': 1},
+             {'engine': ['dense', 'cuda-64', 'sparse'], AxisName('batch'): [1, 32]},
+             {'cuda': probe('cuda')}),
+            ('engine_extra_int_both',
+             {'engine': 'dense', 'batch': 1, 1: 'x'},
+             {'engine': ['dense', 'cuda-64', 'sparse'], 'batch': [1, 32], 1: ['x']},
+             {'cuda': probe('cuda')}),
+            ('engine_extra_subclass_both',
+             {'engine': 'dense', 'batch': 1, AxisName('extra'): 'x'},
+             {'engine': ['dense', 'cuda-64', 'sparse'], 'batch': [1, 32],
+              AxisName('extra'): ['x']},
+             {'cuda': probe('cuda')}),
+        ]
+        for label, base, space, final_probes in cases:
+            for selection_kind, probes in (('provisional', None), ('final', final_probes)):
+                with self.subTest(case=label, selection=selection_kind):
+                    base_items = [(type(k), k, copy.deepcopy(v)) for k, v in base.items()]
+                    space_items = [(type(k), k, copy.deepcopy(v)) for k, v in space.items()]
+                    probes_before = copy.deepcopy(probes)
+                    with mock.patch.object(
+                            routing.copy, 'deepcopy',
+                            side_effect=AssertionError('deepcopy must not run for invalid keys')):
+                        with self.assertRaisesRegex(routing.RoutingError, '^invalid_plan$'):
+                            routing.choose(base, space, 'auto', probes)
+                    self.assertEqual([(type(k), k, v) for k, v in base.items()], base_items)
+                    self.assertEqual([(type(k), k, v) for k, v in space.items()], space_items)
+                    self.assertEqual(probes, probes_before)
+
+    def test_custom_string_axis_round_trips_through_canonical(self):
+        cases = [
+            ('engineless_custom_axis',
+             {'variant': 'q', 'custom_axis': 'alpha'},
+             {'variant': ['q'], 'custom_axis': ['alpha', 'beta']},
+             {},
+             {'variant': 'q', 'custom_axis': 'alpha'},
+             {'variant': ['q'], 'custom_axis': ['alpha', 'beta']}),
+            ('engine_custom_axis',
+             {'engine': 'dense', 'batch': 1, 'custom_axis': 'alpha'},
+             {'engine': ['cuda-128', 'dense', 'sparse'], 'batch': [1, 32],
+              'custom_axis': ['alpha', 'beta']},
+             {'cuda': probe('cuda')},
+             {'engine': 'dense', 'batch': 1, 'custom_axis': 'alpha'},
+             {'engine': ['dense', 'cuda-128', 'sparse'], 'batch': [1, 32],
+              'custom_axis': ['alpha', 'beta']}),
+        ]
+        for label, base, space, final_probes, exp_base, exp_space in cases:
+            for selection_kind, probes in (('provisional', None), ('final', final_probes)):
+                with self.subTest(case=label, selection=selection_kind):
+                    before = copy.deepcopy((base, space, probes))
+                    selected, filtered, decision = routing.choose(base, space, 'auto', probes)
+                    self.assertTrue(all(type(k) is str for k in selected))
+                    self.assertTrue(all(type(k) is str for k in filtered))
+                    wire = canonical({'base': selected, 'space': filtered,
+                                      'selection': decision})
+                    decoded = json.loads(wire.decode('ascii'))
+                    self.assertEqual(decoded['base'], exp_base)
+                    self.assertEqual(decoded['space'], exp_space)
+                    self.assertEqual(decoded['selection'], decision)
+                    self.assertEqual(decoded['space']['custom_axis'], ['alpha', 'beta'])
+                    if 'engine' in exp_space:
+                        self.assertEqual(decoded['base']['engine'], 'dense')
+                        self.assertEqual(decoded['space']['engine'],
+                                         ['dense', 'cuda-128', 'sparse'])
+                    self.assertEqual((base, space, probes), before)
+                    selected['custom_axis'] = 'mutated'
+                    filtered['custom_axis'].append('gamma')
+                    self.assertEqual((base, space, probes), before)
 
 
 if __name__ == '__main__':
