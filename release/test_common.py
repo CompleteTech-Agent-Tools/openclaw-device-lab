@@ -2,7 +2,9 @@
 import contextlib
 import io
 import os
+import stat
 import tempfile
+import threading
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -559,6 +561,318 @@ class PrivateExportTests(unittest.TestCase):
                 self.assertNotIn('hidden', message)
                 self.assertNotIn(str(path), message)
                 self.assertEqual(stderr.getvalue(), '')
+
+    def _assert_private_file(self, path, expected):
+        st = path.lstat()
+        self.assertTrue(stat.S_ISREG(st.st_mode))
+        self.assertEqual(st.st_nlink, 1)
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
+        self.assertEqual(path.read_bytes(), expected)
+
+    def _assert_retry_refused(self, path, expected):
+        with self.assertRaises(FileExistsError):
+            common.save(path, {'writer': 'retry'})
+        self._assert_private_file(path, expected)
+
+    def _run_writer(self, path, value, results, key):
+        try:
+            results[key] = ('ok', common.save(path, value))
+        except BaseException as exc:
+            results[key] = ('err', exc)
+
+    def _join_started(self, *threads):
+        for thread in threads:
+            if thread.ident is not None:
+                thread.join(timeout=5.0)
+
+    def test_concurrent_save_paused_after_creation_blocks_competitor_and_retry(self):
+        self.assertEqual(stat.S_IMODE(self.root.stat().st_mode), 0o700)
+        path = self.root / 'race-after-create.json'
+        first_value = {'writer': 'first', 'payload': 'alpha café 雪'}
+        second_value = {'writer': 'competitor', 'payload': 'beta'}
+        expected_first = common.encode(first_value) + b'\n'
+        real_open = os.open
+        lock = threading.Lock()
+        first_id = None
+        paused = threading.Event()
+        release = threading.Event()
+        results = {}
+
+        def tracked_open(target, flags, mode=0o777):
+            nonlocal first_id
+            fd = real_open(target, flags, mode)
+            if Path(target) == path:
+                with lock:
+                    if first_id is None:
+                        first_id = threading.get_ident()
+                        is_first = True
+                    else:
+                        is_first = False
+                if is_first:
+                    paused.set()
+                    if not release.wait(timeout=5.0):
+                        os.close(fd)
+                        raise TimeoutError('timed out waiting to release first writer after create')
+            return fd
+
+        first = threading.Thread(target=self._run_writer, args=(path, first_value, results, 'first'))
+        second = threading.Thread(target=self._run_writer, args=(path, second_value, results, 'second'))
+        with patch.object(common.os, 'open', side_effect=tracked_open):
+            try:
+                first.start()
+                self.assertTrue(paused.wait(timeout=5.0), 'first writer did not pause after create')
+                self._assert_private_file(path, b'')
+                second.start()
+                second.join(timeout=5.0)
+                self.assertFalse(second.is_alive(), 'competitor did not finish within bound')
+                self.assertEqual(results['second'][0], 'err')
+                self.assertIsInstance(results['second'][1], FileExistsError)
+                self._assert_private_file(path, b'')
+            finally:
+                release.set()
+                self._join_started(first, second)
+        self.assertFalse(first.is_alive(), 'first writer did not finish within bound')
+        self.assertFalse(second.is_alive(), 'competitor did not finish within bound')
+        self.assertEqual(results['first'][0], 'ok')
+        pin = results['first'][1]
+        self.assertEqual(pin, common.sha(expected_first))
+        self._assert_private_file(path, expected_first)
+        self.assertEqual(common.load(path, pin), first_value)
+        self._assert_retry_refused(path, expected_first)
+
+    def test_concurrent_save_paused_after_partial_write_blocks_competitor_and_retry(self):
+        path = self.root / 'race-after-partial-write.json'
+        first_value = {'writer': 'first', 'payload': 'alpha café 雪'}
+        second_value = {'writer': 'competitor', 'payload': 'beta'}
+        expected_first = common.encode(first_value) + b'\n'
+        prefix = 7
+        self.assertLess(prefix, len(expected_first))
+        real_fdopen = os.fdopen
+        paused = threading.Event()
+        release = threading.Event()
+        results = {}
+        first_calls = 0
+
+        @contextlib.contextmanager
+        def partial_fdopen(fd, mode):
+            with real_fdopen(fd, mode) as stream:
+                original = stream.write
+
+                def write(data):
+                    nonlocal first_calls
+                    first_calls += 1
+                    if first_calls == 1:
+                        written = original(data[:prefix])
+                        stream.flush()
+                        paused.set()
+                        if not release.wait(timeout=5.0):
+                            raise TimeoutError('timed out waiting to release first writer after partial write')
+                        return written
+                    return original(data)
+
+                with patch.object(stream, 'write', write):
+                    yield stream
+
+        first = threading.Thread(target=self._run_writer, args=(path, first_value, results, 'first'))
+        second = threading.Thread(target=self._run_writer, args=(path, second_value, results, 'second'))
+        with patch.object(common.os, 'fdopen', partial_fdopen):
+            try:
+                first.start()
+                self.assertTrue(paused.wait(timeout=5.0), 'first writer did not pause after partial write')
+                self._assert_private_file(path, expected_first[:prefix])
+                second.start()
+                second.join(timeout=5.0)
+                self.assertFalse(second.is_alive(), 'competitor did not finish within bound')
+                self.assertEqual(results['second'][0], 'err')
+                self.assertIsInstance(results['second'][1], FileExistsError)
+                self._assert_private_file(path, expected_first[:prefix])
+            finally:
+                release.set()
+                self._join_started(first, second)
+        self.assertFalse(first.is_alive(), 'first writer did not finish within bound')
+        self.assertFalse(second.is_alive(), 'competitor did not finish within bound')
+        self.assertEqual(results['first'][0], 'ok')
+        pin = results['first'][1]
+        self.assertEqual(pin, common.sha(expected_first))
+        self._assert_private_file(path, expected_first)
+        self.assertEqual(common.load(path, pin), first_value)
+        self._assert_retry_refused(path, expected_first)
+
+    def test_concurrent_save_failure_after_partial_write_blocks_competitor_and_retry(self):
+        path = self.root / 'race-failed-after-partial-write.json'
+        first_value = {'writer': 'first', 'payload': 'alpha café 雪'}
+        second_value = {'writer': 'competitor', 'payload': 'beta'}
+        expected_first = common.encode(first_value) + b'\n'
+        expected_second = common.encode(second_value) + b'\n'
+        prefix = 7
+        self.assertLess(prefix, len(expected_first))
+        real_fdopen = os.fdopen
+        paused = threading.Event()
+        release = threading.Event()
+        results = {}
+        first_calls = 0
+
+        @contextlib.contextmanager
+        def failing_fdopen(fd, mode):
+            with real_fdopen(fd, mode) as stream:
+                original = stream.write
+
+                def write(data):
+                    nonlocal first_calls
+                    first_calls += 1
+                    if first_calls == 1:
+                        written = original(data[:prefix])
+                        stream.flush()
+                        paused.set()
+                        if not release.wait(timeout=5.0):
+                            raise TimeoutError('timed out waiting to release failing writer')
+                        return written
+                    raise OSError('simulated write failure after competitor race')
+
+                with patch.object(stream, 'write', write):
+                    yield stream
+
+        first = threading.Thread(target=self._run_writer, args=(path, first_value, results, 'first'))
+        second = threading.Thread(target=self._run_writer, args=(path, second_value, results, 'second'))
+        with patch.object(common.os, 'fdopen', failing_fdopen):
+            try:
+                first.start()
+                self.assertTrue(paused.wait(timeout=5.0), 'first writer did not pause after partial write')
+                self._assert_private_file(path, expected_first[:prefix])
+                second.start()
+                second.join(timeout=5.0)
+                self.assertFalse(second.is_alive(), 'competitor did not finish within bound')
+                self.assertEqual(results['second'][0], 'err')
+                self.assertIsInstance(results['second'][1], FileExistsError)
+                self._assert_private_file(path, expected_first[:prefix])
+            finally:
+                release.set()
+                self._join_started(first, second)
+        self.assertFalse(first.is_alive(), 'first writer did not finish within bound')
+        self.assertFalse(second.is_alive(), 'competitor did not finish within bound')
+        self.assertEqual(results['first'][0], 'err')
+        self.assertIsInstance(results['first'][1], OSError)
+        self._assert_private_file(path, expected_first[:prefix])
+        for pin in (common.sha(expected_first), common.sha(expected_second)):
+            with self.assertRaisesRegex(common.Hold, 'external fingerprint mismatch'):
+                common.load(path, pin)
+        self._assert_retry_refused(path, expected_first[:prefix])
+
+    def test_concurrent_save_paused_in_directory_sync_loss_of_ack_blocks_competitor_and_retry(self):
+        path = self.root / 'race-dir-sync-failure.json'
+        first_value = {'writer': 'first', 'payload': 'alpha café 雪'}
+        second_value = {'writer': 'competitor', 'payload': 'beta'}
+        expected_first = common.encode(first_value) + b'\n'
+        expected_second = common.encode(second_value) + b'\n'
+        real_open = os.open
+        real_close = os.close
+        real_fsync = os.fsync
+        lock = threading.Lock()
+        dir_fds = set()
+        closed_fds = set()
+        paused = threading.Event()
+        release = threading.Event()
+        results = {}
+
+        def tracked_open(target, flags, mode=0o777):
+            fd = real_open(target, flags, mode)
+            if Path(target) == self.root:
+                with lock:
+                    dir_fds.add(fd)
+            return fd
+
+        def tracked_close(fd):
+            with lock:
+                closed_fds.add(fd)
+            return real_close(fd)
+
+        def tracked_fsync(fd):
+            with lock:
+                is_dir = fd in dir_fds
+            if is_dir:
+                paused.set()
+                if not release.wait(timeout=5.0):
+                    raise TimeoutError('timed out waiting to release writer in directory sync')
+                raise OSError('simulated parent sync failure')
+            return real_fsync(fd)
+
+        first = threading.Thread(target=self._run_writer, args=(path, first_value, results, 'first'))
+        second = threading.Thread(target=self._run_writer, args=(path, second_value, results, 'second'))
+        with patch.object(common.os, 'open', side_effect=tracked_open), \
+                patch.object(common.os, 'close', side_effect=tracked_close), \
+                patch.object(common.os, 'fsync', side_effect=tracked_fsync):
+            try:
+                first.start()
+                self.assertTrue(paused.wait(timeout=5.0), 'first writer did not pause in directory sync')
+                self._assert_private_file(path, expected_first)
+                second.start()
+                second.join(timeout=5.0)
+                self.assertFalse(second.is_alive(), 'competitor did not finish within bound')
+                self.assertEqual(results['second'][0], 'err')
+                self.assertIsInstance(results['second'][1], FileExistsError)
+                self._assert_private_file(path, expected_first)
+            finally:
+                release.set()
+                self._join_started(first, second)
+        self.assertFalse(first.is_alive(), 'first writer did not finish within bound')
+        self.assertFalse(second.is_alive(), 'competitor did not finish within bound')
+        self.assertEqual(results['first'][0], 'err')
+        self.assertIsInstance(results['first'][1], OSError)
+        self.assertTrue(dir_fds)
+        self.assertTrue(dir_fds <= closed_fds)
+        self._assert_private_file(path, expected_first)
+        self.assertEqual(common.load(path, common.sha(expected_first)), first_value)
+        with self.assertRaisesRegex(common.Hold, 'external fingerprint mismatch'):
+            common.load(path, common.sha(expected_second))
+        self._assert_retry_refused(path, expected_first)
+
+    def test_concurrent_save_to_distinct_destinations_both_succeed(self):
+        first_path = self.root / 'control-first.json'
+        second_path = self.root / 'control-second.json'
+        first_value = {'writer': 'first', 'payload': 'alpha café 雪'}
+        second_value = {'writer': 'second', 'payload': 'beta 雪'}
+        expected_first = common.encode(first_value) + b'\n'
+        expected_second = common.encode(second_value) + b'\n'
+        real_open = os.open
+        paused = threading.Event()
+        release = threading.Event()
+        results = {}
+
+        def tracked_open(target, flags, mode=0o777):
+            fd = real_open(target, flags, mode)
+            if Path(target) == first_path:
+                paused.set()
+                if not release.wait(timeout=5.0):
+                    os.close(fd)
+                    raise TimeoutError('timed out waiting to release first control writer')
+            return fd
+
+        first = threading.Thread(target=self._run_writer, args=(first_path, first_value, results, 'first'))
+        second = threading.Thread(target=self._run_writer, args=(second_path, second_value, results, 'second'))
+        with patch.object(common.os, 'open', side_effect=tracked_open):
+            try:
+                first.start()
+                self.assertTrue(paused.wait(timeout=5.0), 'first writer did not pause after create')
+                second.start()
+                second.join(timeout=5.0)
+                self.assertFalse(second.is_alive(), 'second control writer did not finish within bound')
+                self.assertEqual(results['second'][0], 'ok')
+                second_pin = results['second'][1]
+                self.assertEqual(second_pin, common.sha(expected_second))
+                self._assert_private_file(second_path, expected_second)
+                self.assertEqual(common.load(second_path, second_pin), second_value)
+            finally:
+                release.set()
+                self._join_started(first, second)
+        self.assertFalse(first.is_alive(), 'first control writer did not finish within bound')
+        self.assertFalse(second.is_alive(), 'second control writer did not finish within bound')
+        self.assertEqual(results['first'][0], 'ok')
+        first_pin = results['first'][1]
+        self.assertEqual(first_pin, common.sha(expected_first))
+        self._assert_private_file(first_path, expected_first)
+        self.assertEqual(common.load(first_path, first_pin), first_value)
+        self._assert_retry_refused(first_path, expected_first)
+        self._assert_retry_refused(second_path, expected_second)
 
 
 class UtcTimestampTests(unittest.TestCase):
