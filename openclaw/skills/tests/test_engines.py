@@ -1664,6 +1664,119 @@ class ContractTests(unittest.TestCase):
                     self.assertEqual(Compiled.run_calls, expected_runs)
                     self.assertEqual(Compiled.thread_reads, drift_at)
 
+    def test_onnx_integral_scores_preserve_exact_ordering_and_mixed_float_comparison(self):
+        class SinglePassRow:
+            def __init__(self, values):
+                self.values = tuple(values)
+                self.iterations = 0
+            def __iter__(self):
+                self.iterations += 1
+                if self.iterations == 1:
+                    return iter(self.values)
+                return iter(reversed(self.values))
+
+        cases = [
+            ('above_2_53', [2**53, 2**53 + 1], 1),
+            ('above_2_53_reversed', [2**53 + 1, 2**53], 0),
+            ('int64_max', [2**63 - 2, 2**63 - 1], 1),
+            ('int64_max_reversed', [2**63 - 1, 2**63 - 2], 0),
+            ('int64_min_negative_max', [-(2**63), -(2**63) + 1], 1),
+            ('int64_min_negative_max_reversed', [-(2**63) + 1, -(2**63)], 0),
+            ('negative_2_53', [-(2**53 + 1), -(2**53)], 1),
+            ('negative_2_53_reversed', [-(2**53), -(2**53 + 1)], 0),
+            ('uint64_max', [2**64 - 2, 2**64 - 1], 1),
+            ('uint64_max_reversed', [2**64 - 1, 2**64 - 2], 0),
+            ('mixed_int_wins', [float(2**53), 2**53 + 1], 1),
+            ('mixed_int_wins_reversed', [2**53 + 1, float(2**53)], 0),
+            ('mixed_float_wins', [2**53, float(2**53 + 2)], 1),
+            ('mixed_negative_float_wins', [float(-(2**53)), -(2**53 + 1)], 0),
+        ]
+        for label, values, winner in cases:
+            loser = 1 - winner
+            for expected, score in ((winner, 1), (loser, 0)):
+                with self.subTest(case=label, expected=expected):
+                    m = manifest()
+                    m['cases']['baseline'][0]['expected'] = expected
+                    row = SinglePassRow(values)
+                    with patch.object(engines, '_artifact', return_value=b'model'), \
+                            patch.object(engines, '_open', return_value=lambda *_: ArrayLikeLogits(row, shape=(1, 2))):
+                        result = engines.measure(m, m['baseline'], 'baseline', 1)
+                    self.assertEqual((result['correct'], result['total']), (score, 1))
+                    self.assertEqual(row.iterations, 1)
+
+    def test_onnx_integral_genuine_ties_and_invalid_rows(self):
+        m = manifest()
+        ties = [
+            ('above_2_53_tie', [2**53 + 1, 2**53 + 1]),
+            ('int64_max_tie', [2**63 - 1, 2**63 - 1]),
+            ('uint64_max_tie', [2**64 - 1, 2**64 - 1]),
+            ('int64_min_tie', [-(2**63), -(2**63)]),
+            ('mixed_equal_tie', [2**53, float(2**53)]),
+            ('zero_negative_zero_tie', [0, -0.0]),
+        ]
+        for label, values in ties:
+            with self.subTest(case=label), \
+                    patch.object(engines, '_artifact', return_value=b'model'), \
+                    patch.object(engines, '_open', return_value=lambda *_: ArrayLikeLogits(values, shape=(1, 2))), \
+                    self.assertRaisesRegex(engines.EngineError, '^ambiguous_output$'):
+                engines.measure(m, m['baseline'], 'baseline', 1)
+
+        invalid = [
+            ('bool_true', [True, 2**53]),
+            ('bool_false', [2**53, False]),
+            ('string', [2**53, 'private-score']),
+            ('object', [2**53, object()]),
+            ('none', [2**53, None]),
+            ('complex', [2**53, 1 + 0j]),
+            ('nan_with_int', [2**53 + 1, float('nan')]),
+            ('pos_inf_with_int', [2**53 + 1, float('inf')]),
+            ('neg_inf_with_int', [2**53 + 1, float('-inf')]),
+        ]
+        for label, values in invalid:
+            with self.subTest(case=label), \
+                    patch.object(engines, '_artifact', return_value=b'model'), \
+                    patch.object(engines, '_open', return_value=lambda *_: ArrayLikeLogits(values, shape=(1, 2))), \
+                    self.assertRaisesRegex(engines.EngineError, '^invalid_output$') as caught:
+                engines.measure(m, m['baseline'], 'baseline', 1)
+            self.assertEqual(caught.exception.args, ('invalid_output',))
+            self.assertNotIn('private-score', str(caught.exception))
+
+    def test_onnx_late_invalid_row_after_exact_ints_cleans_up_profiled_arm(self):
+        class ProfiledPredictor:
+            def __init__(self, second_row):
+                self.second_row = second_row
+                self.calls = 0
+                self.finish_calls = []
+            def __call__(self, *_):
+                self.calls += 1
+                if self.calls == 1:
+                    return ArrayLikeLogits([2**53, 2**53 + 1], shape=(1, 2))
+                return ArrayLikeLogits(self.second_row, shape=(1, 2))
+            def finish(self, verify=True):
+                self.finish_calls.append(verify)
+                return {'verified': verify}
+
+        m = manifest()
+        m['space']['engine'].append('onnxruntime-cuda')
+        cfg = {**m['baseline'], 'engine': 'onnxruntime-cuda'}
+        m['cases']['baseline'].append({'input_ids': [9], 'expected': 1})
+        for label, second_row, code in [
+            ('late_nan', [float('nan'), 2**53], 'invalid_output'),
+            ('late_bool', [True, 2**53], 'invalid_output'),
+            ('late_nonnumeric', [2**53, 'private-val'], 'invalid_output'),
+            ('late_tie', [2**64 - 1, 2**64 - 1], 'ambiguous_output'),
+        ]:
+            with self.subTest(case=label):
+                predictor = ProfiledPredictor(second_row)
+                with patch.object(engines, '_artifact', return_value=b'model'), \
+                        patch.object(engines, '_open', return_value=predictor), \
+                        self.assertRaisesRegex(engines.EngineError, '^' + code + '$') as caught:
+                    engines.measure(m, cfg, 'baseline', 1)
+                self.assertEqual(caught.exception.args, (code,))
+                self.assertNotIn('private-val', str(caught.exception))
+                self.assertEqual(predictor.calls, 2)
+                self.assertEqual(predictor.finish_calls, [False])
+
 
 if __name__ == '__main__':
     unittest.main()
