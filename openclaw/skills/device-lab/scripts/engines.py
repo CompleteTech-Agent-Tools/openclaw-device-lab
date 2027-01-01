@@ -36,6 +36,10 @@ def _integer(value, low, high):
     return type(value) is int and low <= value <= high
 
 
+def _plain_keys(value, expected):
+    return type(value) is dict and all(type(key) is str for key in value) and value.keys() == expected
+
+
 def _single_ort_output(result):
     """Accept only ORT's ordered one-output result list."""
     _need(type(result) is list and len(result) == 1, 'invalid_output')
@@ -56,16 +60,16 @@ def _single_openvino_output(result, port):
 
 def plan(manifest):
     """Validate the closed manifest structurally, without opening files or imports."""
-    _need(type(manifest) is dict and set(manifest) == {'schema', 'models', 'cases', 'space', 'baseline', 'pad_id'}, 'invalid_manifest')
-    _need(manifest['schema'] == 'device-lab/onnx-classifier/1', 'invalid_schema')
+    _need(_plain_keys(manifest, {'schema', 'models', 'cases', 'space', 'baseline', 'pad_id'}), 'invalid_manifest')
+    _need(type(manifest['schema']) is str and manifest['schema'] == 'device-lab/onnx-classifier/1', 'invalid_schema')
     _need(_integer(manifest['pad_id'], 0, 2**31-1), 'invalid_manifest')
     models, cases, space, base = (manifest[k] for k in ('models', 'cases', 'space', 'baseline'))
     _need(type(models) is dict and 1 <= len(models) <= 16, 'invalid_models')
     for name, model in models.items():
         _need(type(name) is str and re.fullmatch(r'[a-zA-Z0-9_-]{1,32}', name) is not None, 'invalid_models')
-        _need(type(model) is dict and set(model) == {'path', 'sha256', 'family', 'precision'}, 'invalid_models')
+        _need(_plain_keys(model, {'path', 'sha256', 'family', 'precision'}), 'invalid_models')
         _need(type(model['path']) is str and 0 < len(model['path']) <= 4096 and '\x00' not in model['path'] and os.path.isabs(model['path']), 'invalid_models')
-        _need(type(model['family']) is str and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', model['family']) is not None and model['precision'] in ('fp32', 'int8'), 'invalid_models')
+        _need(type(model['family']) is str and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', model['family']) is not None and type(model['precision']) is str and model['precision'] in ('fp32', 'int8'), 'invalid_models')
         _need(type(model['sha256']) is str and re.fullmatch(r'[0-9a-f]{64}', model['sha256']) is not None, 'invalid_models')
     _need(len({m['family'] for m in models.values()}) == 1 and len({m['precision'] for m in models.values()}) == len(models), 'invalid_models')
     _need(len({m['sha256'] for m in models.values()}) == len(models), 'duplicate_model')
@@ -75,7 +79,7 @@ def plan(manifest):
         _need(type(split) is str and (split in ('baseline', 'dev') or re.fullmatch(r'confirm-[1-9][0-9]{0,5}', split)), 'invalid_split')
         _need(type(rows) is list and 1 <= len(rows) <= 256, 'invalid_cases')
         for row in rows:
-            _need(type(row) is dict and set(row) == {'input_ids', 'expected'}, 'invalid_cases')
+            _need(_plain_keys(row, {'input_ids', 'expected'}), 'invalid_cases')
             ids = row['input_ids']
             _need(type(ids) is list and 1 <= len(ids) <= 8192 and all(_integer(x, 0, 2**31-1) for x in ids), 'invalid_cases')
             _need(_integer(row['expected'], 0, 65535), 'invalid_cases')
@@ -83,7 +87,7 @@ def plan(manifest):
             _need(key not in seen, 'duplicate_case')
             seen.add(key)
     keys = {'engine', 'model', 'context', 'padding', 'memory'}
-    _need(type(space) is dict and set(space) == keys and type(base) is dict and set(base) == keys, 'invalid_config')
+    _need(_plain_keys(space, keys) and _plain_keys(base, keys), 'invalid_config')
     allowed = {'engine': {'onnxruntime', 'onnxruntime-cuda', 'openvino'}, 'model': set(models),
                'padding': {'context', 'bucket'}, 'memory': {'default', 'optimized'}}
     for key, values in space.items():
@@ -407,7 +411,7 @@ def _open(engine, raw, memory):
 def measure(manifest, config, split, seed):
     """Run one deterministic ordered split; execution limits belong to the caller."""
     _, space = plan(manifest)
-    _need(type(config) is dict and set(config) == set(space), 'invalid_config')
+    _need(_plain_keys(config, set(space)), 'invalid_config')
     _need(all(type(config[k]) is type(space[k][0]) and config[k] in space[k] for k in space), 'invalid_config')
     _need(type(split) is str and split in manifest['cases'], 'split_missing')
     _need(_integer(seed, 0, 2**64-1), 'invalid_seed')
