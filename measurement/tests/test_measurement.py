@@ -4,11 +4,12 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 import json
 from math import gcd
+import re
 
-from measurement import IntegrityError, Invalid, Journal, Review, canonical, digest, validate
+from measurement import IntegrityError, Invalid, Journal, Review, VERSION, canonical, digest, validate
 from measurement.projection import render
 from measurement.replay import History
-from measurement.schema import ORIGINS
+from measurement.schema import ORIGINS, PAYLOADS, raw_refs
 from .support import Synthetic, context, decision, empty, grade, h, treatment
 from .test_durability import _REBUILD_REVIEWED
 
@@ -2614,3 +2615,958 @@ class ProjectionTests(Synthetic):
         self.assertEqual(reopened.records(), records)
         self.assertEqual(json.loads(reopened.project(review))['confirmed_frontier'], [1, 5])
         self.assertEqual((f.path / 'events.jsonl').read_bytes(), original_bytes)
+
+
+class RawReferenceClassificationTests(Synthetic):
+    _SHA_RE = re.compile(r'[0-9a-f]{64}')
+
+    def _digests(self, value):
+        found = []
+        if type(value) is dict:
+            for key, item in value.items():
+                if type(key) is str and self._SHA_RE.fullmatch(key):
+                    found.append(key)
+                found.extend(self._digests(item))
+        elif type(value) is list:
+            for item in value:
+                found.extend(self._digests(item))
+        elif type(value) is str and self._SHA_RE.fullmatch(value):
+            found.append(value)
+        return found
+
+    def _envelope(self, kind, data, *, cause=None, index=1):
+        producer = {
+            'before': 'synthetic-controller',
+            'decision': 'synthetic-controller',
+            'next_decision': 'synthetic-controller',
+            'action': 'synthetic-worker',
+            'grade': 'synthetic-grader',
+            'correction': 'synthetic-grader',
+            'confirmation': 'synthetic-reviewer',
+        }.get(kind, 'synthetic-witness')
+        return {
+            'schema': VERSION,
+            'event_id': f'raw-class-{kind}-{index}',
+            'measurement_id': f'm-raw-class-{index}',
+            'kind': kind,
+            'producer': producer,
+            'cause': cause,
+            'utc': '2026-01-01T00:00:01.123456Z',
+            'clock_id': 'synthetic-clock',
+            'monotonic_ns': index * 1_000_000_000,
+            'data': data,
+        }
+
+    def _resources(self):
+        return {
+            'engine_ns': 100,
+            'occupied_ns': 2_000_000_000,
+            'operator_ns': 200,
+            'peak_bytes': 500,
+            'energy_uj': None,
+            'energy_domain': None,
+            'temperature_mc': None,
+            'tokens': None,
+        }
+
+    def _raw_files(self, flow):
+        return {p.name for p in (flow.path / 'raw').iterdir()}
+
+    def _store_raw(self, flow, tag, tracked=None):
+        key = flow.j.put_raw(('synthetic:' + tag).encode())
+        self.assertEqual(key, h(tag))
+        if tracked is not None:
+            tracked.add(key)
+        return key
+
+    def test_all_payload_kinds_classify_private_raw_refs_and_external_commitments(self):
+        before_with_release = {
+            **context(),
+            'plan_digest': h('cls-before-plan'),
+            'registry_id': h('cls-before-registry'),
+            'build_id': h('cls-before-build'),
+            'release_id': h('cls-before-release'),
+            'controller_sha256': h('cls-before-controller'),
+            'inputs': {'work': h('cls-before-in-1'), 'calibration': h('cls-before-in-2')},
+            'environment_sha256': h('cls-before-env'),
+            'model': {'route': 'synthetic-model', 'revision': h('cls-before-rev')},
+        }
+        before_without_release = {
+            **context(),
+            'plan_digest': h('cls-before-nr-plan'),
+            'registry_id': h('cls-before-nr-registry'),
+            'build_id': h('cls-before-nr-build'),
+            'release_id': None,
+            'controller_sha256': h('cls-before-nr-controller'),
+            'inputs': {'work': h('cls-before-nr-in-1'), 'reference': h('cls-before-nr-in-2')},
+            'environment_sha256': h('cls-before-nr-env'),
+            'model': {'route': 'synthetic-model', 'revision': h('cls-before-nr-rev')},
+        }
+
+        cases = [
+            (
+                'before-with-release',
+                self._envelope('before', before_with_release, cause=None, index=1),
+                set(),
+                {
+                    h('cls-before-plan'), h('cls-before-registry'), h('cls-before-build'),
+                    h('cls-before-release'), h('cls-before-controller'), h('cls-before-in-1'),
+                    h('cls-before-in-2'), h('cls-before-env'), h('cls-before-rev'),
+                },
+            ),
+            (
+                'before-without-release',
+                self._envelope('before', before_without_release, cause=None, index=2),
+                set(),
+                {
+                    h('cls-before-nr-plan'), h('cls-before-nr-registry'), h('cls-before-nr-build'),
+                    h('cls-before-nr-controller'), h('cls-before-nr-in-1'),
+                    h('cls-before-nr-in-2'), h('cls-before-nr-env'), h('cls-before-nr-rev'),
+                },
+            ),
+            (
+                'decision',
+                self._envelope(
+                    'decision',
+                    decision('measure_once', h('cls-dec-in-1'), h('cls-dec-in-2')),
+                    cause=h('cls-dec-cause'),
+                    index=3,
+                ),
+                set(),
+                {h('cls-dec-cause'), h('cls-dec-in-1'), h('cls-dec-in-2')},
+            ),
+            (
+                'authority-granted',
+                self._envelope(
+                    'authority',
+                    {'status': 'granted', 'proof': h('cls-auth-grant-proof')},
+                    cause=h('cls-auth-grant-cause'),
+                    index=4,
+                ),
+                {h('cls-auth-grant-proof')},
+                {h('cls-auth-grant-cause')},
+            ),
+            (
+                'authority-denied',
+                self._envelope(
+                    'authority',
+                    {'status': 'denied', 'proof': h('cls-auth-deny-proof')},
+                    cause=h('cls-auth-deny-cause'),
+                    index=5,
+                ),
+                {h('cls-auth-deny-proof')},
+                {h('cls-auth-deny-cause')},
+            ),
+            (
+                'authority-missing',
+                self._envelope(
+                    'authority',
+                    {'status': 'missing', 'proof': None},
+                    cause=h('cls-auth-miss-cause'),
+                    index=6,
+                ),
+                set(),
+                {h('cls-auth-miss-cause')},
+            ),
+            (
+                'lease',
+                self._envelope(
+                    'lease',
+                    {'lease_id': 'l-cls', 'target_id': 'synthetic-target',
+                     'boot_id': 'synthetic-boot', 'fence': 1, 'proof': h('cls-lease-proof')},
+                    cause=h('cls-lease-cause'),
+                    index=7,
+                ),
+                {h('cls-lease-proof')},
+                {h('cls-lease-cause')},
+            ),
+            (
+                'snapshot',
+                self._envelope(
+                    'snapshot',
+                    {'entry': h('cls-snap-entry'), 'armed': h('cls-snap-armed')},
+                    cause=h('cls-snap-cause'),
+                    index=8,
+                ),
+                {h('cls-snap-entry'), h('cls-snap-armed')},
+                {h('cls-snap-cause')},
+            ),
+            (
+                'action',
+                self._envelope(
+                    'action',
+                    {'job_id': 'j-cls', 'binding': h('cls-act-binding'), 'resolved': treatment()},
+                    cause=h('cls-act-cause'),
+                    index=9,
+                ),
+                {h('cls-act-binding')},
+                {h('cls-act-cause')},
+            ),
+            (
+                'after-completed',
+                self._envelope(
+                    'after',
+                    {
+                        'outcome': 'completed',
+                        'origin': 'measured_here',
+                        'reason': None,
+                        'basis': h('cls-after-comp-basis'),
+                        'result': {
+                            'observed': treatment(),
+                            'readback': h('cls-after-comp-readback'),
+                            'resources': self._resources(),
+                        },
+                    },
+                    cause=h('cls-after-comp-cause'),
+                    index=10,
+                ),
+                {h('cls-after-comp-basis'), h('cls-after-comp-readback')},
+                {h('cls-after-comp-cause')},
+            ),
+            (
+                'after-reported-estimated',
+                self._envelope(
+                    'after',
+                    {
+                        'outcome': 'reported',
+                        'origin': 'estimated',
+                        'reason': None,
+                        'basis': h('cls-after-est-basis'),
+                        'result': {
+                            'observed': None,
+                            'readback': None,
+                            'resources': self._resources(),
+                        },
+                    },
+                    cause=h('cls-after-est-cause'),
+                    index=11,
+                ),
+                {h('cls-after-est-basis')},
+                {h('cls-after-est-cause')},
+            ),
+            (
+                'after-reported-source-verified',
+                self._envelope(
+                    'after',
+                    {
+                        'outcome': 'reported',
+                        'origin': 'source_verified',
+                        'reason': None,
+                        'basis': h('cls-after-src-basis'),
+                        'result': None,
+                    },
+                    cause=h('cls-after-src-cause'),
+                    index=12,
+                ),
+                {h('cls-after-src-basis')},
+                {h('cls-after-src-cause')},
+            ),
+            (
+                'after-interrupted-unknown',
+                self._envelope(
+                    'after',
+                    empty('interrupted'),
+                    cause=h('cls-after-unk-cause'),
+                    index=13,
+                ),
+                set(),
+                {h('cls-after-unk-cause')},
+            ),
+            (
+                'restoration-match',
+                self._envelope(
+                    'restoration',
+                    {'status': 'match', 'readback': h('cls-rest-match-rb'),
+                     'proof': h('cls-rest-match-proof')},
+                    cause=h('cls-rest-match-cause'),
+                    index=14,
+                ),
+                {h('cls-rest-match-rb'), h('cls-rest-match-proof')},
+                {h('cls-rest-match-cause')},
+            ),
+            (
+                'restoration-unchanged',
+                self._envelope(
+                    'restoration',
+                    {'status': 'unchanged', 'readback': None, 'proof': h('cls-rest-unch-proof')},
+                    cause=h('cls-rest-unch-cause'),
+                    index=15,
+                ),
+                {h('cls-rest-unch-proof')},
+                {h('cls-rest-unch-cause')},
+            ),
+            (
+                'restoration-unknown',
+                self._envelope(
+                    'restoration',
+                    {'status': 'unknown', 'readback': None, 'proof': None},
+                    cause=h('cls-rest-unk-cause'),
+                    index=16,
+                ),
+                set(),
+                {h('cls-rest-unk-cause')},
+            ),
+            (
+                'recovery-with-readback',
+                self._envelope(
+                    'recovery',
+                    {'clearance': h('cls-rec-clr'), 'readback': h('cls-rec-rb'),
+                     'proof': h('cls-rec-proof')},
+                    cause=h('cls-rec-cause'),
+                    index=17,
+                ),
+                {h('cls-rec-clr'), h('cls-rec-rb'), h('cls-rec-proof')},
+                {h('cls-rec-cause')},
+            ),
+            (
+                'recovery-without-readback',
+                self._envelope(
+                    'recovery',
+                    {'clearance': h('cls-rec-nr-clr'), 'readback': None,
+                     'proof': h('cls-rec-nr-proof')},
+                    cause=h('cls-rec-nr-cause'),
+                    index=18,
+                ),
+                {h('cls-rec-nr-clr'), h('cls-rec-nr-proof')},
+                {h('cls-rec-nr-cause')},
+            ),
+            (
+                'grade',
+                self._envelope(
+                    'grade',
+                    grade(rubric=h('cls-grade-rubric'), proof=h('cls-grade-proof')),
+                    cause=h('cls-grade-cause'),
+                    index=19,
+                ),
+                {h('cls-grade-proof')},
+                {h('cls-grade-cause'), h('cls-grade-rubric')},
+            ),
+            (
+                'correction',
+                self._envelope(
+                    'correction',
+                    {
+                        'supersedes': h('cls-corr-supersedes'),
+                        'reason': 'synthetic-regrade',
+                        'grade': grade(rubric=h('cls-corr-rubric'), proof=h('cls-corr-proof')),
+                    },
+                    cause=h('cls-corr-cause'),
+                    index=20,
+                ),
+                {h('cls-corr-proof')},
+                {h('cls-corr-cause'), h('cls-corr-supersedes'), h('cls-corr-rubric')},
+            ),
+            (
+                'confirmation-confirmed',
+                self._envelope(
+                    'confirmation',
+                    {
+                        'grade': h('cls-conf-c-grade'),
+                        'status': 'confirmed',
+                        'long_run': h('cls-conf-c-longrun'),
+                        'proof': h('cls-conf-c-proof'),
+                    },
+                    cause=h('cls-conf-c-cause'),
+                    index=21,
+                ),
+                {h('cls-conf-c-longrun'), h('cls-conf-c-proof')},
+                {h('cls-conf-c-cause'), h('cls-conf-c-grade')},
+            ),
+            (
+                'confirmation-unconfirmed-proof-only',
+                self._envelope(
+                    'confirmation',
+                    {
+                        'grade': h('cls-conf-up-grade'),
+                        'status': 'unconfirmed',
+                        'long_run': None,
+                        'proof': h('cls-conf-up-proof'),
+                    },
+                    cause=h('cls-conf-up-cause'),
+                    index=22,
+                ),
+                {h('cls-conf-up-proof')},
+                {h('cls-conf-up-cause'), h('cls-conf-up-grade')},
+            ),
+            (
+                'confirmation-unconfirmed-long-run-only',
+                self._envelope(
+                    'confirmation',
+                    {
+                        'grade': h('cls-conf-ul-grade'),
+                        'status': 'unconfirmed',
+                        'long_run': h('cls-conf-ul-longrun'),
+                        'proof': None,
+                    },
+                    cause=h('cls-conf-ul-cause'),
+                    index=23,
+                ),
+                {h('cls-conf-ul-longrun')},
+                {h('cls-conf-ul-cause'), h('cls-conf-ul-grade')},
+            ),
+            (
+                'confirmation-unconfirmed-none',
+                self._envelope(
+                    'confirmation',
+                    {
+                        'grade': h('cls-conf-un-grade'),
+                        'status': 'unconfirmed',
+                        'long_run': None,
+                        'proof': None,
+                    },
+                    cause=h('cls-conf-un-cause'),
+                    index=24,
+                ),
+                set(),
+                {h('cls-conf-un-cause'), h('cls-conf-un-grade')},
+            ),
+            (
+                'next-decision',
+                self._envelope(
+                    'next_decision',
+                    decision('retain', h('cls-nd-in-1'), h('cls-nd-in-2')),
+                    cause=h('cls-nd-cause'),
+                    index=25,
+                ),
+                set(),
+                {h('cls-nd-cause'), h('cls-nd-in-1'), h('cls-nd-in-2')},
+            ),
+            (
+                'revoke',
+                self._envelope(
+                    'revoke',
+                    {'reason': 'synthetic-revoke', 'proof': h('cls-rev-proof')},
+                    cause=h('cls-rev-cause'),
+                    index=26,
+                ),
+                {h('cls-rev-proof')},
+                {h('cls-rev-cause')},
+            ),
+        ]
+
+        covered_kinds = set()
+        for label, event, expected_raw, expected_external in cases:
+            with self.subTest(case=label):
+                covered_kinds.add(event['kind'])
+                validate(event)
+                found = self._digests(event)
+                self.assertEqual(len(found), len(set(found)))
+                self.assertTrue(expected_raw.isdisjoint(expected_external))
+                self.assertEqual(raw_refs(event), expected_raw)
+                self.assertEqual(set(found), expected_raw | expected_external)
+
+        self.assertEqual(covered_kinds, set(PAYLOADS))
+
+    def test_repeated_raw_references_deduplicate_without_absorbing_external_digests(self):
+        cases = [
+            (
+                'snapshot-repeated',
+                self._envelope(
+                    'snapshot',
+                    {'entry': h('rep-snap'), 'armed': h('rep-snap')},
+                    cause=h('rep-snap-cause'),
+                    index=1,
+                ),
+                {h('rep-snap')},
+                {h('rep-snap-cause')},
+            ),
+            (
+                'after-repeated',
+                self._envelope(
+                    'after',
+                    {
+                        'outcome': 'completed',
+                        'origin': 'measured_here',
+                        'reason': None,
+                        'basis': h('rep-after'),
+                        'result': {
+                            'observed': treatment(),
+                            'readback': h('rep-after'),
+                            'resources': self._resources(),
+                        },
+                    },
+                    cause=h('rep-after-cause'),
+                    index=2,
+                ),
+                {h('rep-after')},
+                {h('rep-after-cause')},
+            ),
+            (
+                'restoration-repeated',
+                self._envelope(
+                    'restoration',
+                    {'status': 'match', 'readback': h('rep-rest'), 'proof': h('rep-rest')},
+                    cause=h('rep-rest-cause'),
+                    index=3,
+                ),
+                {h('rep-rest')},
+                {h('rep-rest-cause')},
+            ),
+            (
+                'recovery-all-repeated',
+                self._envelope(
+                    'recovery',
+                    {'clearance': h('rep-rec-all'), 'readback': h('rep-rec-all'),
+                     'proof': h('rep-rec-all')},
+                    cause=h('rep-rec-all-cause'),
+                    index=4,
+                ),
+                {h('rep-rec-all')},
+                {h('rep-rec-all-cause')},
+            ),
+            (
+                'recovery-clearance-equals-proof',
+                self._envelope(
+                    'recovery',
+                    {'clearance': h('rep-rec-shared'), 'readback': h('rep-rec-other'),
+                     'proof': h('rep-rec-shared')},
+                    cause=h('rep-rec-part-cause'),
+                    index=5,
+                ),
+                {h('rep-rec-shared'), h('rep-rec-other')},
+                {h('rep-rec-part-cause')},
+            ),
+            (
+                'confirmation-repeated',
+                self._envelope(
+                    'confirmation',
+                    {
+                        'grade': h('rep-conf-grade'),
+                        'status': 'confirmed',
+                        'long_run': h('rep-conf-shared'),
+                        'proof': h('rep-conf-shared'),
+                    },
+                    cause=h('rep-conf-cause'),
+                    index=6,
+                ),
+                {h('rep-conf-shared')},
+                {h('rep-conf-cause'), h('rep-conf-grade')},
+            ),
+        ]
+
+        for label, event, expected_raw, expected_external in cases:
+            with self.subTest(case=label):
+                validate(event)
+                self.assertTrue(expected_raw.isdisjoint(expected_external))
+                self.assertEqual(raw_refs(event), expected_raw)
+                self.assertEqual(set(self._digests(event)), expected_raw | expected_external)
+
+        f = self.new(seed_proofs=False)
+        f.begin()
+        f.send('decision', decision('measure_once', f.last))
+        grant = self._store_raw(f, 'dedup-grant')
+        f.send('authority', {'status': 'granted', 'proof': grant})
+        lease_proof = self._store_raw(f, 'dedup-lease')
+        f.lease(proof=lease_proof)
+
+        snap_shared = h('dedup-snap-shared')
+        snap_data = {'entry': snap_shared, 'armed': snap_shared}
+        snap_event = f.event('snapshot', snap_data)
+        self.assertEqual(raw_refs(snap_event), {snap_shared})
+        tip_before_snap = f.j.verify()
+        with self.assertRaisesRegex(Invalid, 'missing raw evidence'):
+            f.j.append(snap_event)
+        self.assertEqual(f.j.verify(expected_tip=tip_before_snap), tip_before_snap)
+        self.assertEqual(f.j.put_raw(b'synthetic:dedup-snap-shared'), snap_shared)
+        snap_tip = f.send('snapshot', snap_data)
+        self.assertNotEqual(snap_tip, tip_before_snap)
+        self.assertEqual(f.j.verify(expected_tip=snap_tip), snap_tip)
+
+        binding = self._store_raw(f, 'dedup-binding')
+        f.action(binding=binding)
+
+        after_shared = h('dedup-after-shared')
+        after_data = f.result()
+        after_data['basis'] = after_shared
+        after_data['result']['readback'] = after_shared
+        after_event = f.event('after', after_data)
+        self.assertEqual(raw_refs(after_event), {after_shared})
+        tip_before_after = f.j.verify()
+        with self.assertRaisesRegex(Invalid, 'missing raw evidence'):
+            f.j.append(after_event)
+        self.assertEqual(f.j.verify(expected_tip=tip_before_after), tip_before_after)
+        self.assertEqual(f.j.put_raw(b'synthetic:dedup-after-shared'), after_shared)
+        after_tip = f.send('after', after_data)
+        self.assertNotEqual(after_tip, tip_before_after)
+
+        reopened = Journal(f.base, f.realm)
+        self.assertEqual(reopened.verify(expected_tip=after_tip), after_tip)
+        self.assertEqual(
+            self._raw_files(f),
+            {grant, lease_proof, snap_shared, binding, after_shared},
+        )
+
+    def test_external_commitments_and_event_links_never_require_private_raw_files(self):
+        f = self.new(seed_proofs=False)
+        stored_raw = set()
+        external_digests = set()
+
+        def before_changes(tag, *, include_release=True):
+            changes = {
+                'plan_digest': h(f'{tag}-plan'),
+                'registry_id': h(f'{tag}-registry'),
+                'build_id': h(f'{tag}-build'),
+                'release_id': h(f'{tag}-release') if include_release else None,
+                'controller_sha256': h(f'{tag}-controller'),
+                'inputs': {'work': h(f'{tag}-in-1'), 'reference': h(f'{tag}-in-2')},
+                'environment_sha256': h(f'{tag}-env'),
+                'model': {'route': 'synthetic-model', 'revision': h(f'{tag}-rev')},
+            }
+            external_digests.update(self._digests(changes))
+            return changes
+
+        # Attempt 1: full lifecycle including correction and confirmation.
+        before1 = f.begin(**before_changes('ext-a1', include_release=True))
+        external_digests.add(before1)
+        self.assertEqual(self._raw_files(f), set())
+        self.assertEqual(f.j.verify(), before1)
+
+        a1_dec_extra = h('ext-a1-dec-input')
+        external_digests.add(a1_dec_extra)
+        dec1 = f.send('decision', decision('measure_once', f.last, a1_dec_extra))
+        external_digests.add(dec1)
+        self.assertEqual(self._raw_files(f), set())
+        self.assertEqual(f.j.verify(), dec1)
+
+        a1_grant = self._store_raw(f, 'ext-a1-grant', stored_raw)
+        external_digests.add(f.send('authority', {'status': 'granted', 'proof': a1_grant}))
+        a1_lease = self._store_raw(f, 'ext-a1-lease', stored_raw)
+        f.lease(proof=a1_lease)
+        external_digests.add(f.last)
+
+        a1_entry = self._store_raw(f, 'ext-a1-entry', stored_raw)
+        a1_armed = self._store_raw(f, 'ext-a1-armed', stored_raw)
+        external_digests.add(f.send('snapshot', {'entry': a1_entry, 'armed': a1_armed}))
+
+        a1_binding = self._store_raw(f, 'ext-a1-binding', stored_raw)
+        f.action(binding=a1_binding)
+        external_digests.add(f.last)
+
+        a1_basis = self._store_raw(f, 'ext-a1-basis', stored_raw)
+        a1_readback = self._store_raw(f, 'ext-a1-readback', stored_raw)
+        after1 = f.result()
+        after1['basis'] = a1_basis
+        after1['result']['readback'] = a1_readback
+        external_digests.add(f.send('after', after1))
+
+        a1_restore = self._store_raw(f, 'ext-a1-restore', stored_raw)
+        external_digests.add(
+            f.send('restoration', {'status': 'match', 'readback': a1_entry, 'proof': a1_restore})
+        )
+
+        a1_rubric = h('ext-a1-rubric')
+        external_digests.add(a1_rubric)
+        a1_grade_proof = self._store_raw(f, 'ext-a1-grade', stored_raw)
+        grade1 = f.send('grade', grade(rubric=a1_rubric, proof=a1_grade_proof))
+        external_digests.add(grade1)
+
+        a1_corr_rubric = h('ext-a1-corr-rubric')
+        external_digests.add(a1_corr_rubric)
+        a1_corr_proof = h('ext-a1-corr-proof')
+        corr_data = {
+            'supersedes': grade1,
+            'reason': 'synthetic-regrade',
+            'grade': grade(rubric=a1_corr_rubric, proof=a1_corr_proof),
+        }
+        corr_event = f.event('correction', corr_data)
+        tip_before_corr = f.j.verify()
+        tip_bytes_before_corr = (f.path / 'tip.json').read_bytes()
+        log_bytes_before_corr = (f.path / 'events.jsonl').read_bytes()
+        with self.assertRaisesRegex(Invalid, 'missing raw evidence'):
+            f.j.append(corr_event)
+        self.assertEqual((f.path / 'tip.json').read_bytes(), tip_bytes_before_corr)
+        self.assertEqual((f.path / 'events.jsonl').read_bytes(), log_bytes_before_corr)
+        self.assertEqual(f.j.verify(expected_tip=tip_before_corr), tip_before_corr)
+
+        self._store_raw(f, 'ext-a1-corr-proof', stored_raw)
+        corr1 = f.send('correction', corr_data)
+        external_digests.add(corr1)
+
+        a1_long_run = self._store_raw(f, 'ext-a1-long-run', stored_raw)
+        a1_confirm = self._store_raw(f, 'ext-a1-confirm', stored_raw)
+        external_digests.add(
+            f.send('confirmation', {
+                'grade': corr1, 'status': 'confirmed',
+                'long_run': a1_long_run, 'proof': a1_confirm,
+            })
+        )
+        self.assertNotIn(corr1, self._raw_files(f))
+
+        a1_nd_extra = h('ext-a1-nd-input')
+        external_digests.add(a1_nd_extra)
+        raw_before_nd1 = self._raw_files(f)
+        external_digests.add(f.send('next_decision', decision('retain', f.last, a1_nd_extra)))
+        self.assertEqual(self._raw_files(f), raw_before_nd1)
+
+        # Attempt 2: optional-null raw-free path adds zero files to raw/.
+        raw_before_a2 = self._raw_files(f)
+        external_digests.add(f.begin(**before_changes('ext-a2', include_release=False)))
+        a2_dec_extra = h('ext-a2-dec-input')
+        external_digests.add(a2_dec_extra)
+        external_digests.add(f.send('decision', decision('measure_once', f.last, a2_dec_extra)))
+        external_digests.add(f.send('authority', {'status': 'missing', 'proof': None}))
+        external_digests.add(f.send('after', empty('no_run')))
+        a2_nd_extra = h('ext-a2-nd-input')
+        external_digests.add(a2_nd_extra)
+        external_digests.add(f.send('next_decision', decision('stop', f.last, a2_nd_extra)))
+        self.assertEqual(self._raw_files(f), raw_before_a2)
+
+        # Attempt 3: pre-snapshot unknown restoration, null-readback recovery, revoke.
+        external_digests.add(f.begin(**before_changes('ext-a3', include_release=True)))
+        a3_dec_extra = h('ext-a3-dec-input')
+        external_digests.add(a3_dec_extra)
+        external_digests.add(f.send('decision', decision('measure_once', f.last, a3_dec_extra)))
+        a3_grant = self._store_raw(f, 'ext-a3-grant', stored_raw)
+        external_digests.add(f.send('authority', {'status': 'granted', 'proof': a3_grant}))
+        a3_lease = self._store_raw(f, 'ext-a3-lease', stored_raw)
+        f.lease(proof=a3_lease)
+        external_digests.add(f.last)
+        external_digests.add(f.send('after', empty('interrupted')))
+
+        raw_before_unknown_restore = self._raw_files(f)
+        external_digests.add(
+            f.send('restoration', {'status': 'unknown', 'readback': None, 'proof': None})
+        )
+        self.assertEqual(self._raw_files(f), raw_before_unknown_restore)
+
+        a3_clearance = self._store_raw(f, 'ext-a3-clearance', stored_raw)
+        a3_recovery = self._store_raw(f, 'ext-a3-recovery', stored_raw)
+        external_digests.add(
+            f.send('recovery', {
+                'clearance': a3_clearance, 'readback': None, 'proof': a3_recovery,
+            })
+        )
+        a3_revoke = self._store_raw(f, 'ext-a3-revoke', stored_raw)
+        external_digests.add(f.send('revoke', {'reason': 'synthetic-revoke', 'proof': a3_revoke}))
+        a3_nd_extra = h('ext-a3-nd-input')
+        external_digests.add(a3_nd_extra)
+        external_digests.add(f.send('next_decision', decision('stop', f.last, a3_nd_extra)))
+
+        # Attempt 4: reported/estimated result, grade, unconfirmed null confirmation, hold.
+        external_digests.add(f.begin(**before_changes('ext-a4', include_release=True)))
+        a4_dec_extra = h('ext-a4-dec-input')
+        external_digests.add(a4_dec_extra)
+        external_digests.add(f.send('decision', decision('report', f.last, a4_dec_extra)))
+        a4_basis = self._store_raw(f, 'ext-a4-basis', stored_raw)
+        external_digests.add(
+            f.send('after', {
+                'outcome': 'reported',
+                'origin': 'estimated',
+                'reason': None,
+                'basis': a4_basis,
+                'result': {'observed': None, 'readback': None, 'resources': self._resources()},
+            })
+        )
+        a4_rubric = h('ext-a4-rubric')
+        external_digests.add(a4_rubric)
+        a4_grade_proof = self._store_raw(f, 'ext-a4-grade', stored_raw)
+        grade4 = f.send('grade', grade(rubric=a4_rubric, proof=a4_grade_proof))
+        external_digests.add(grade4)
+
+        raw_before_unconfirmed = self._raw_files(f)
+        external_digests.add(
+            f.send('confirmation', {
+                'grade': grade4, 'status': 'unconfirmed', 'long_run': None, 'proof': None,
+            })
+        )
+        self.assertEqual(self._raw_files(f), raw_before_unconfirmed)
+
+        a4_nd_extra = h('ext-a4-nd-input')
+        external_digests.add(a4_nd_extra)
+        external_digests.add(f.send('next_decision', decision('hold', f.last, a4_nd_extra)))
+
+        self.assertEqual(self._raw_files(f), stored_raw)
+        self.assertTrue(stored_raw.isdisjoint(external_digests))
+        for record in f.j.records():
+            event = record['event']
+            refs = raw_refs(event)
+            self.assertTrue(refs <= stored_raw)
+            self.assertTrue(set(self._digests(event)) - refs <= external_digests)
+
+        tip = f.j.verify()
+        reopened = Journal(f.base, f.realm)
+        self.assertEqual(reopened.verify(expected_tip=tip), tip)
+        history = json.loads(reopened.project())['history']
+        self.assertEqual(len(history), 4)
+        self.assertTrue(all(row['missing_raw'] is False for row in history))
+
+    def test_withholding_one_private_reference_refuses_without_side_effects_then_retries_across_reopen(
+        self,
+    ):
+        cases = (
+            ('snapshot', 'entry'),
+            ('snapshot', 'armed'),
+            ('after', 'basis'),
+            ('after', 'result.readback'),
+            ('restoration', 'readback'),
+            ('restoration', 'proof'),
+            ('recovery', 'clearance'),
+            ('recovery', 'proof'),
+            ('confirmation', 'long_run'),
+            ('confirmation', 'proof'),
+        )
+
+        for kind, withheld_role in cases:
+            with self.subTest(kind=kind, withheld=withheld_role):
+                f = self.new(seed_proofs=False)
+                f.begin()
+                f.send('decision', decision('measure_once', f.last))
+                grant = self._store_raw(f, 'w-grant')
+                f.send('authority', {'status': 'granted', 'proof': grant})
+                lease_proof = self._store_raw(f, 'w-lease')
+                f.lease(proof=lease_proof)
+
+                if kind == 'snapshot':
+                    candidate_blobs = {
+                        'entry': ('w-entry', b'synthetic:w-entry'),
+                        'armed': ('w-armed', b'synthetic:w-armed'),
+                    }
+                    candidate_event = f.event(
+                        'snapshot', {'entry': h('w-entry'), 'armed': h('w-armed')}
+                    )
+                else:
+                    entry = self._store_raw(f, 'w-entry')
+                    armed = self._store_raw(f, 'w-armed')
+                    f.send('snapshot', {'entry': entry, 'armed': armed})
+                    binding = self._store_raw(f, 'w-binding')
+                    f.action(binding=binding)
+
+                    if kind == 'after':
+                        after_data = f.result()
+                        after_data['basis'] = h('w-basis')
+                        after_data['result']['readback'] = h('w-after-readback')
+                        candidate_blobs = {
+                            'basis': ('w-basis', b'synthetic:w-basis'),
+                            'result.readback': ('w-after-readback', b'synthetic:w-after-readback'),
+                        }
+                        candidate_event = f.event('after', after_data)
+                    else:
+                        basis = self._store_raw(f, 'w-basis')
+                        after_readback = self._store_raw(f, 'w-after-readback')
+                        after_data = f.result()
+                        after_data['basis'] = basis
+                        after_data['result']['readback'] = after_readback
+                        f.send('after', after_data)
+
+                        if kind == 'restoration':
+                            candidate_blobs = {
+                                'readback': (
+                                    'w-mismatch-readback', b'synthetic:w-mismatch-readback'
+                                ),
+                                'proof': ('w-mismatch-proof', b'synthetic:w-mismatch-proof'),
+                            }
+                            candidate_event = f.event(
+                                'restoration',
+                                {
+                                    'status': 'mismatch',
+                                    'readback': h('w-mismatch-readback'),
+                                    'proof': h('w-mismatch-proof'),
+                                },
+                            )
+                        elif kind == 'recovery':
+                            mismatch_readback = self._store_raw(f, 'w-mismatch-readback')
+                            mismatch_proof = self._store_raw(f, 'w-mismatch-proof')
+                            f.send(
+                                'restoration',
+                                {
+                                    'status': 'mismatch',
+                                    'readback': mismatch_readback,
+                                    'proof': mismatch_proof,
+                                },
+                            )
+                            candidate_blobs = {
+                                'clearance': ('w-clearance', b'synthetic:w-clearance'),
+                                'proof': ('w-recovery-proof', b'synthetic:w-recovery-proof'),
+                            }
+                            candidate_event = f.event(
+                                'recovery',
+                                {
+                                    'clearance': h('w-clearance'),
+                                    'readback': entry,
+                                    'proof': h('w-recovery-proof'),
+                                },
+                            )
+                        else:
+                            restore_proof = self._store_raw(f, 'w-restore-proof')
+                            f.send(
+                                'restoration',
+                                {'status': 'match', 'readback': entry, 'proof': restore_proof},
+                            )
+                            grade_proof = self._store_raw(f, 'w-grade-proof')
+                            grade_digest = f.send(
+                                'grade', grade(rubric=h('w-rubric'), proof=grade_proof)
+                            )
+                            candidate_blobs = {
+                                'long_run': ('w-long-run', b'synthetic:w-long-run'),
+                                'proof': ('w-confirm-proof', b'synthetic:w-confirm-proof'),
+                            }
+                            candidate_event = f.event(
+                                'confirmation',
+                                {
+                                    'grade': grade_digest,
+                                    'status': 'confirmed',
+                                    'long_run': h('w-long-run'),
+                                    'proof': h('w-confirm-proof'),
+                                },
+                            )
+
+                for role, (tag, _) in candidate_blobs.items():
+                    if role != withheld_role:
+                        self._store_raw(f, tag)
+
+                missing_tag, missing_blob = candidate_blobs[withheld_role]
+                missing_digest = h(missing_tag)
+                candidate_refs = raw_refs(candidate_event)
+                self.assertGreaterEqual(len(candidate_refs), 2)
+                self.assertIn(missing_digest, candidate_refs)
+                self.assertFalse((f.path / 'raw' / missing_digest).exists())
+                if kind == 'confirmation':
+                    grade_link = candidate_event['data']['grade']
+                    self.assertNotIn(grade_link, candidate_refs)
+                    self.assertFalse((f.path / 'raw' / grade_link).exists())
+
+                tip_before = f.j.verify()
+                tip_bytes = (f.path / 'tip.json').read_bytes()
+                log_bytes = (f.path / 'events.jsonl').read_bytes()
+                records_before = f.j.records()
+                self.assertIsNone(json.loads(tip_bytes)['body']['pending'])
+
+                with self.assertRaisesRegex(Invalid, 'missing raw evidence'):
+                    f.j.append(candidate_event)
+
+                self.assertEqual((f.path / 'tip.json').read_bytes(), tip_bytes)
+                self.assertIsNone(json.loads((f.path / 'tip.json').read_bytes())['body']['pending'])
+                self.assertFalse((f.path / '.next').exists())
+                self.assertEqual((f.path / 'events.jsonl').read_bytes(), log_bytes)
+                self.assertEqual(f.j.verify(expected_tip=tip_before), tip_before)
+                self.assertEqual(f.j.records(), records_before)
+
+                after_refusal = Journal(f.base, f.realm)
+                self.assertEqual(after_refusal.verify(expected_tip=tip_before), tip_before)
+                self.assertEqual(after_refusal.records(), records_before)
+
+                after_refusal.put_raw(missing_blob + b':wrong')
+                with self.assertRaisesRegex(Invalid, 'missing raw evidence'):
+                    after_refusal.append(candidate_event)
+                self.assertEqual((f.path / 'tip.json').read_bytes(), tip_bytes)
+                self.assertEqual((f.path / 'events.jsonl').read_bytes(), log_bytes)
+                self.assertFalse((f.path / '.next').exists())
+
+                self.assertEqual(after_refusal.put_raw(missing_blob), missing_digest)
+
+                reopened = Journal(f.base, f.realm)
+                record_digest = reopened.append(candidate_event)
+                self.assertNotEqual(record_digest, tip_before)
+                self.assertEqual(reopened.verify(expected_tip=record_digest), record_digest)
+                self.assertIsNone(json.loads((f.path / 'tip.json').read_bytes())['body']['pending'])
+                self.assertFalse((f.path / '.next').exists())
+
+                verified = Journal(f.base, f.realm)
+                self.assertEqual(verified.verify(expected_tip=record_digest), record_digest)
+                self.assertEqual(len(verified.records()), len(records_before) + 1)
+                self.assertEqual(verified.records()[-1]['event'], candidate_event)
+                self.assertEqual(verified.append(candidate_event), record_digest)
+                self.assertEqual(len(verified.records()), len(records_before) + 1)
+                history = json.loads(verified.project())['history']
+                self.assertTrue(history)
+                self.assertTrue(all(row['missing_raw'] is False for row in history))
