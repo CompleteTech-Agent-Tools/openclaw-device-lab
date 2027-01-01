@@ -249,8 +249,9 @@ class Repo:
                     'changes differ from reviewed files')
             # Until the staged gate runs, a separate installation may still have the old pair.
             self.hooks(intent['hooks'], base, rows)
-            current(self.proof)
         self.refs(parent)
+        if parent is not None:
+            current(self.proof)
         return dict(version=1, parent=parent, intent=pin, files=rows)
 
     @staticmethod
@@ -301,9 +302,9 @@ class Repo:
         # isolation boundary before accepting either tree, including the
         # effective fetch and push destinations.
         self.isolated(intent['recheck']['destination']['clone_url'], parent)
+        self.refs(parent)
         if parent:
             current(self.proof)
-        self.refs(parent)
 
     def signing(self):
         require(self.git('config', '--bool', '--get', 'commit.gpgSign') == b'true\n',
