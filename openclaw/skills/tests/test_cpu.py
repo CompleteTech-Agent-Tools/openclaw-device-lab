@@ -1286,5 +1286,247 @@ class ScriptedEvidenceStreamTests(MainWatchdogTests):
                     self.assert_watchdog_restored(calls, old)
 
 
+class ComparisonBoundaryTests(unittest.TestCase):
+    """Full sealed-scan through bench.experiment comparisons with synthetic ticks.
+
+    All clock spans are injected with a deterministic monotonic clock and fixed
+    resolution; they verify boundary decision logic and are not measurements.
+    """
+
+    class DeterministicClock:
+        def __init__(self, start, tick):
+            self.now = start
+            self.tick = tick
+
+        def __call__(self):
+            value = self.now
+            self.now += self.tick
+            return value
+
+    def run_with_occupied(self, plan, target_occupied_ns, raw_baseline=b'', *,
+                          start_ns=10_000, tick_ns=1):
+        clock = self.DeterministicClock(start_ns, tick_ns)
+        clock_info = SimpleNamespace(resolution=tick_ns * 1e-9,
+                                     implementation='synthetic-monotonic')
+        original_readback = bench.Control.readback
+        probes = []
+        injected = []
+
+        def readback(control, task):
+            result = original_readback(control, task)
+            probes.append(control.active)
+            if len(probes) == 2:
+                # Charge the deciding cost to restoration after the real probe
+                # finishes; three clock reads remain (restoration end, limit
+                # check, and final end), consuming two ticks between now and end.
+                extra = (start_ns + target_occupied_ns) - (clock.now + 2 * tick_ns)
+                self.assertGreaterEqual(extra, 0)
+                clock.now += extra
+                injected.append(extra)
+            return result
+
+        state = bench.initial_state()
+        with patch.object(wire.time, 'get_clock_info', return_value=clock_info), \
+             patch.object(bench, 'clock', clock), \
+             patch.object(bench.Control, 'readback', readback):
+            record = bench.experiment(plan, BytesIO(raw_baseline), state)
+        raw = wire.seal(record)
+        self.assertEqual(len(probes), 2)
+        self.assertEqual(len(injected), 1)
+        return record, raw, state, injected[0]
+
+    @staticmethod
+    def independent_grade(task, result, tick_ns):
+        cases = task.context['cases']
+        samples = result['samples']
+        occupied = result['occupied_ns']
+        err = max(2 * tick_ns, (occupied + 19) // 20)
+        latencies = [row['latency_ns'] for row in samples]
+        ordered = sorted(latencies)
+        n = len(ordered)
+        p50 = ordered[(50 * n + 99) // 100 - 1]
+        p95 = ordered[(95 * n + 99) // 100 - 1]
+        passed = [row['answer_sha256'] == case['expected_sha256']
+                  for row, case in zip(samples, cases)]
+        positive = sum(case['positive'] for case in cases)
+        verified_positive = sum(ok and case['positive'] for ok, case in zip(passed, cases))
+        negative_failures = sum(not ok and not case['positive'] for ok, case in zip(passed, cases))
+        ties = [i for i, case in enumerate(cases) if case['kind'] == 'tie']
+
+        def ratio(num, den):
+            f = Fraction(num, den)
+            return [f.numerator, f.denominator]
+
+        return {
+            'samples': len(cases),
+            'verified_positive': verified_positive,
+            'negative_failures': negative_failures,
+            'max_latency_ns': max(latencies),
+            'peak_bytes': result['peak_bytes'],
+            'occupied_ns': occupied,
+            'time_error_ns': err,
+            'vu_per_min_ratio': ratio(60_000_000_000 * verified_positive, occupied),
+            'rate_lower': ratio(60_000_000_000 * verified_positive, occupied + err),
+            'rate_upper': ratio(60_000_000_000 * verified_positive, occupied - err),
+            'issues': [],
+            'correct': sum(passed),
+            'positive': positive,
+            'negative': len(cases) - positive,
+            'tie_cases': len(ties),
+            'tie_correct': sum(passed[i] for i in ties),
+            'latency': {'samples': n, 'p50_ns': p50, 'p95_ns': p95},
+        }
+
+    def assert_decoded_comparison(self, decoded, task, raw_baseline, baseline_decoded,
+                                  plan, candidate_ns, tick_ns, expected_choice, expected_reason):
+        self.assertEqual(decoded['kind'], 'comparison')
+        self.assertEqual(decoded['before']['binding']['treatment'], plan)
+        self.assertEqual(decoded['before']['binding']['baseline_sha256'],
+                         sha256(raw_baseline).hexdigest())
+        self.assertEqual(decoded['context']['workload_sha256'], task.context['workload_sha256'])
+        self.assertEqual(decoded['context']['environment']['tick_ns'], tick_ns)
+
+        base_res = baseline_decoded['after']['result']
+        cand_res = decoded['after']['result']
+        expected_base_grade = self.independent_grade(task, base_res, tick_ns)
+        expected_cand_grade = self.independent_grade(task, cand_res, tick_ns)
+        self.assertEqual(decoded['baseline_grade'], expected_base_grade)
+        self.assertEqual(decoded['grading'], expected_cand_grade)
+        self.assertEqual(cand_res['occupied_ns'], candidate_ns)
+        self.assertEqual(cand_res['time_error_ns'], expected_cand_grade['time_error_ns'])
+
+        self.assertEqual(decoded['decision'], {'choice': expected_choice, 'reason': expected_reason})
+        expected_entry = wire.expected_control(decoded['context'])
+        self.assertEqual(decoded['restoration'], {
+            'status': 'match',
+            'entry_sha256': expected_entry,
+            'readback_sha256': expected_entry,
+        })
+        self.assertEqual(decoded['confirmed_frontier'], [])
+        self.assertEqual(decoded['confirmation'], 'not_verified')
+        self.assertEqual(decoded['authority'], 'none')
+        self.assertEqual(decoded['persistence'], 'none')
+        self.assertEqual(decoded['cleanup'], 'released_no_persistence')
+        self.assertEqual(cand_res['phases_ns']['inference'],
+                         sum(row['latency_ns'] for row in cand_res['samples']))
+        self.assertEqual(sum(cand_res['phases_ns'].values()), candidate_ns)
+        self.assertFalse(tracemalloc.is_tracing())
+
+    def test_touching_and_one_tick_boundaries_for_cached_and_index(self):
+        tick_ns = 1
+        clock_info = SimpleNamespace(resolution=tick_ns * 1e-9,
+                                     implementation='synthetic-monotonic')
+        with patch.object(wire.time, 'get_clock_info', return_value=clock_info):
+            task = wire.prepare()
+
+        # At baseline occupied_ns = 2211: ceil(2211 / 20) = 111, so scan's
+        # upper-rate denominator is 2211 - 111 = 2100.
+        # Around candidate occupied_ns = 2000:
+        #   1999 -> err 100, lower-rate denominator 2099 (< 2100): keep candidate
+        #   2000 -> err 100, lower-rate denominator 2100 (== 2100): exact touch
+        #   2001 -> err 101, lower-rate denominator 2102 (> 2100): rounding step
+        baseline_ns = 2211
+        _, raw_baseline, base_state, _ = self.run_with_occupied('scan', baseline_ns, tick_ns=tick_ns)
+        baseline_decoded = wire.open_wire(raw_baseline)
+        self.assertEqual(base_state['restoration']['status'], 'match')
+        self.assertEqual(baseline_decoded['after']['result']['occupied_ns'], baseline_ns)
+        self.assertEqual(baseline_decoded['grading']['time_error_ns'], 111)
+        self.assertEqual(baseline_decoded['confirmed_frontier'], [])
+
+        cases = (
+            (1999, 100, 'exploratory_keep', 'bounded_correct_work_gain'),
+            (2000, 100, 'keep_scan', 'gain_within_uncertainty'),
+            (2001, 101, 'keep_scan', 'gain_within_uncertainty'),
+        )
+        for plan in ('cached', 'index'):
+            latencies_seen = []
+            restorations_seen = []
+            for candidate_ns, expected_err, expected_choice, expected_reason in cases:
+                with self.subTest(plan=plan, candidate_ns=candidate_ns):
+                    _, raw, state, extra = self.run_with_occupied(
+                        plan, candidate_ns, raw_baseline=raw_baseline, tick_ns=tick_ns)
+                    decoded = wire.open_wire(raw)
+                    self.assert_decoded_comparison(
+                        decoded, task, raw_baseline, baseline_decoded,
+                        plan, candidate_ns, tick_ns, expected_choice, expected_reason)
+                    self.assertEqual(decoded['grading']['time_error_ns'], expected_err)
+                    self.assertEqual(state['restoration'], decoded['restoration'])
+                    old_upper = Fraction(*decoded['baseline_grade']['rate_upper'])
+                    new_lower = Fraction(*decoded['grading']['rate_lower'])
+                    if candidate_ns == 1999:
+                        self.assertGreater(new_lower, old_upper)
+                    elif candidate_ns == 2000:
+                        self.assertEqual(new_lower, old_upper)
+                    else:
+                        self.assertLess(new_lower, old_upper)
+                    latencies_seen.append([r['latency_ns']
+                                           for r in decoded['after']['result']['samples']])
+                    restorations_seen.append(decoded['after']['result']['phases_ns']['restoration'])
+                    self.assertGreater(extra, 0)
+            # Identical prediction latencies across all three runs; only restoration moved.
+            self.assertEqual(latencies_seen[0], [tick_ns] * len(task.context['cases']))
+            self.assertEqual(latencies_seen[0], latencies_seen[1])
+            self.assertEqual(latencies_seen[1], latencies_seen[2])
+            self.assertEqual([r - restorations_seen[0] for r in restorations_seen], [0, 1, 2])
+
+    def test_five_percent_rounding_step_flips_choice_across_one_tick(self):
+        tick_ns = 1
+        clock_info = SimpleNamespace(resolution=tick_ns * 1e-9,
+                                     implementation='synthetic-monotonic')
+        with patch.object(wire.time, 'get_clock_info', return_value=clock_info):
+            task = wire.prepare()
+
+        # At baseline occupied_ns = 2212: err = 111, upper-rate denominator = 2101.
+        # Stepping candidate from 2000 to 2001 crosses the 5% rounding boundary
+        # (err 100 -> 101), moving lower-rate denominator from 2100 to 2102 and
+        # flipping the choice directly past equality.
+        baseline_ns = 2212
+        _, raw_baseline, _, _ = self.run_with_occupied('scan', baseline_ns, tick_ns=tick_ns)
+        baseline_decoded = wire.open_wire(raw_baseline)
+        self.assertEqual(baseline_decoded['grading']['time_error_ns'], 111)
+
+        for plan in ('cached', 'index'):
+            latencies_seen = []
+            for candidate_ns, expected_err, expected_choice, expected_reason in (
+                (2000, 100, 'exploratory_keep', 'bounded_correct_work_gain'),
+                (2001, 101, 'keep_scan', 'gain_within_uncertainty'),
+            ):
+                with self.subTest(plan=plan, candidate_ns=candidate_ns):
+                    _, raw, _, _ = self.run_with_occupied(
+                        plan, candidate_ns, raw_baseline=raw_baseline, tick_ns=tick_ns)
+                    decoded = wire.open_wire(raw)
+                    self.assert_decoded_comparison(
+                        decoded, task, raw_baseline, baseline_decoded,
+                        plan, candidate_ns, tick_ns, expected_choice, expected_reason)
+                    self.assertEqual(decoded['grading']['time_error_ns'], expected_err)
+                    latencies_seen.append([r['latency_ns']
+                                           for r in decoded['after']['result']['samples']])
+            self.assertEqual(latencies_seen[0], [tick_ns] * len(task.context['cases']))
+            self.assertEqual(latencies_seen[0], latencies_seen[1])
+
+    def test_exact_tie_on_occupied_interval_reports_no_useful_rate_gain(self):
+        tick_ns = 1
+        clock_info = SimpleNamespace(resolution=tick_ns * 1e-9,
+                                     implementation='synthetic-monotonic')
+        with patch.object(wire.time, 'get_clock_info', return_value=clock_info):
+            task = wire.prepare()
+
+        occupied_ns = 2211
+        _, raw_baseline, _, _ = self.run_with_occupied('scan', occupied_ns, tick_ns=tick_ns)
+        baseline_decoded = wire.open_wire(raw_baseline)
+        for plan in ('cached', 'index'):
+            with self.subTest(plan=plan):
+                _, raw, _, _ = self.run_with_occupied(
+                    plan, occupied_ns, raw_baseline=raw_baseline, tick_ns=tick_ns)
+                decoded = wire.open_wire(raw)
+                self.assert_decoded_comparison(
+                    decoded, task, raw_baseline, baseline_decoded,
+                    plan, occupied_ns, tick_ns, 'keep_scan', 'no_useful_rate_gain')
+                self.assertEqual(decoded['baseline_grade']['vu_per_min_ratio'],
+                                 decoded['grading']['vu_per_min_ratio'])
+                self.assertEqual([r['latency_ns'] for r in decoded['after']['result']['samples']],
+                                 [tick_ns] * len(task.context['cases']))
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
