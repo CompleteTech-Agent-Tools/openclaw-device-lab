@@ -73,9 +73,15 @@ def _frontier(points):
     """Maximize exact verified units/minute and minimize peak bytes; retain ties."""
     keep = []
     for group in points.values():
-        for index, rate, peak in group:
-            if not any(r >= rate and p <= peak and (r > rate or p < peak)
-                       for _, r, p in group):
+        ordered = sorted(group, key=lambda item: (item[1], -item[2]), reverse=True)
+        best_peak = None
+        best_rate = None
+        for index, rate, peak in ordered:
+            if best_peak is None or peak < best_peak:
+                best_peak = peak
+                best_rate = rate
+                keep.append(index)
+            elif peak == best_peak and rate == best_rate:
                 keep.append(index)
     return sorted(keep)
 

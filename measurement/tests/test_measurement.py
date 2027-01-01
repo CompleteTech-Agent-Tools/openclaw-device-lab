@@ -2,11 +2,13 @@
 
 from copy import deepcopy
 from dataclasses import asdict, replace
+from fractions import Fraction
 import json
 from math import gcd
+import random
 
 from measurement import IntegrityError, Invalid, Journal, Review, canonical, digest, validate
-from measurement.projection import render
+from measurement.projection import _frontier, render
 from measurement.replay import History
 from measurement.schema import ORIGINS
 from .support import Synthetic, context, decision, empty, grade, h, treatment
@@ -2837,3 +2839,147 @@ class ProjectionTests(Synthetic):
             self.assertEqual(projected['confirmed_frontier'], frontier)
         self.assertEqual((f.path / 'events.jsonl').read_bytes(), journal_bytes)
         self.assertEqual(reopened.verify(), tip)
+
+    def test_frontier_matches_exhaustive_reference_across_synthetic_sets_and_permutations(self):
+        def reference(points):
+            keep = []
+            for group in points.values():
+                for index, rate, peak in group:
+                    if not any(r >= rate and p <= peak and (r > rate or p < peak)
+                               for _, r, p in group):
+                        keep.append(index)
+            return sorted(keep)
+
+        base = 2**54
+        near_a = Fraction(base, 1)
+        near_b = Fraction(base + 1, 1)
+        near_c = Fraction(base + 2, 1)
+        self.assertEqual(float(near_a), float(near_b))
+        self.assertEqual(float(near_b), float(near_c))
+
+        explicit_cases = (
+            ('empty_map', {}),
+            ('empty_groups', {'a': [], 'b': []}),
+            ('single_point', {'a': [(7, Fraction(3, 2), 100)]}),
+            ('equal_peak_ascending_rates', {
+                'a': [(i, Fraction(i, 3), 100) for i in range(1, 25)],
+            }),
+            ('equal_peak_descending_rates', {
+                'a': [(i, Fraction(25 - i, 3), 100) for i in range(1, 25)],
+            }),
+            ('equal_peak_with_duplicate_winners', {
+                'a': [(1, Fraction(1, 1), 50), (2, Fraction(5, 1), 50),
+                      (3, Fraction(3, 1), 50), (4, Fraction(5, 1), 50),
+                      (5, Fraction(2, 1), 50), (6, Fraction(5, 1), 50)],
+            }),
+            ('equal_rate_adverse_peaks', {
+                'a': [(i, Fraction(7, 4), 100 + i) for i in range(1, 20)],
+                'b': [(20 + i, Fraction(7, 4), 200 - i) for i in range(1, 20)],
+            }),
+            ('near_equal_rates_beyond_float', {
+                'a': [(1, near_a, 100), (2, near_b, 100), (3, near_b, 100),
+                      (4, near_c, 101), (5, near_a, 99), (6, near_c, 101)],
+            }),
+            ('duplicate_winners_and_dominated_twins', {
+                'a': [(1, Fraction(10, 3), 100), (2, Fraction(10, 3), 100),
+                      (3, Fraction(5, 2), 80), (4, Fraction(5, 2), 80),
+                      (5, Fraction(10, 3), 101), (6, Fraction(10, 3), 101),
+                      (7, Fraction(9, 3), 100), (8, Fraction(9, 3), 100),
+                      (9, Fraction(4, 2), 90)],
+            }),
+            ('disjoint_cohorts_and_empty_cohort', {
+                'empty': [],
+                'c1': [(10, Fraction(2, 1), 200), (2, Fraction(4, 1), 300),
+                       (6, Fraction(4, 1), 300), (1, Fraction(1, 1), 400)],
+                'c2': [(9, Fraction(1, 1), 500), (3, Fraction(1, 1), 500),
+                       (4, Fraction(1, 1), 600)],
+                'c3': [(5, Fraction(100, 1), 10), (7, Fraction(99, 1), 9),
+                       (8, Fraction(100, 1), 11)],
+            }),
+        )
+        for name, case in explicit_cases:
+            with self.subTest(case=name):
+                self.assertEqual(_frontier(case), reference(case))
+
+        rng = random.Random(20270101)
+        for trial in range(120):
+            cohort_count = rng.randint(1, 4)
+            total_points = rng.randint(0, 24)
+            ordinals = list(range(1, total_points + 1))
+            rng.shuffle(ordinals)
+            points = {f'c{c}': [] for c in range(cohort_count)}
+            rate_pool = [Fraction(num, den)
+                         for num in (1, 2, 3, 4)
+                         for den in (1, 2, 3)]
+            peak_pool = [10, 10, 20, 30, 40]
+            for ordinal in ordinals:
+                cohort = f'c{rng.randrange(cohort_count)}'
+                if rng.random() < 0.2:
+                    rate = Fraction(base + rng.randint(0, 3), 1)
+                else:
+                    rate = rng.choice(rate_pool)
+                peak = rng.choice(peak_pool)
+                points[cohort].append((ordinal, rate, peak))
+            expected = reference(points)
+            self.assertEqual(_frontier(points), expected, f'trial {trial} base')
+            for perm in range(3):
+                shuffled = {}
+                for key, group in points.items():
+                    copy = list(group)
+                    rng.shuffle(copy)
+                    shuffled[key] = copy
+                self.assertEqual(_frontier(shuffled), expected, f'trial {trial} perm {perm}')
+
+    def test_frontier_fully_nondominated_input_avoids_quadratic_comparisons(self):
+        class Counted:
+            __slots__ = ('value', 'counter')
+
+            def __init__(self, value, counter):
+                self.value = value
+                self.counter = counter
+
+            def _cmp(self, other, op):
+                self.counter[0] += 1
+                return op(self.value, other.value)
+
+            def __lt__(self, other):
+                return self._cmp(other, lambda a, b: a < b)
+
+            def __le__(self, other):
+                return self._cmp(other, lambda a, b: a <= b)
+
+            def __gt__(self, other):
+                return self._cmp(other, lambda a, b: a > b)
+
+            def __ge__(self, other):
+                return self._cmp(other, lambda a, b: a >= b)
+
+            def __eq__(self, other):
+                return self._cmp(other, lambda a, b: a == b)
+
+            def __ne__(self, other):
+                return self._cmp(other, lambda a, b: a != b)
+
+            def __neg__(self):
+                return Counted(-self.value, self.counter)
+
+        n = 256
+        # An all-pairs scan on n strictly nondominated points performs at least
+        # n * (n - 1) // 2 = 32,640 comparisons; a sorted sweep is O(n log n).
+        bound = 3 * n * n.bit_length()
+        self.assertLess(bound, n * (n - 1) // 2)
+
+        for order in ('ascending', 'descending', 'shuffled'):
+            counter = [0]
+            group = [
+                (i, Counted(Fraction(i, 1), counter), Counted(i * 10, counter))
+                for i in range(1, n + 1)
+            ]
+            if order == 'descending':
+                group.reverse()
+            elif order == 'shuffled':
+                random.Random(42).shuffle(group)
+            with self.subTest(order=order):
+                result = _frontier({'cohort': group})
+                self.assertEqual(result, list(range(1, n + 1)))
+                self.assertLessEqual(counter[0], bound)
