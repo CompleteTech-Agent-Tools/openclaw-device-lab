@@ -2,6 +2,7 @@
 
 from dataclasses import asdict
 import errno
+import fcntl
 from hashlib import sha256
 import json
 import os
@@ -105,6 +106,129 @@ def files(path):
 
 
 class DurabilityTests(Synthetic):
+    def test_delayed_close_errors_preserve_each_commit_boundary(self):
+        real_close = os.close
+
+        def close_once_for(path, message, *, writable=False):
+            """Close only the selected inode, then report its delayed error."""
+            fired = False
+
+            def fault(fd):
+                nonlocal fired
+                try:
+                    matches = path.exists() and os.path.samestat(
+                        os.fstat(fd), path.stat())
+                except OSError:
+                    matches = False
+                if writable:
+                    matches = matches and (
+                        fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE) == os.O_WRONLY
+                if matches and not fired:
+                    fired = True
+                    real_close(fd)
+                    raise OSError(errno.EIO, message)
+                return real_close(fd)
+
+            return fault, lambda: fired
+
+        # The raw .next file is only a scratch name until replace. A close
+        # error after its contents were synced must leave the named object absent.
+        raw_flow = self.new()
+        blob = b'synthetic:delayed-close-raw'
+        raw_next = raw_flow.path / 'raw' / '.next'
+        fault, fired = close_once_for(raw_next, 'raw scratch close failure')
+        with patch.object(os, 'close', fault), self.assertRaisesRegex(
+                OSError, 'raw scratch close failure'):
+            raw_flow.j.put_raw(blob)
+        self.assertTrue(fired())
+        self.assertEqual(raw_next.read_bytes(), blob)
+        key = sha256(blob).hexdigest()
+        self.assertFalse((raw_flow.path / 'raw' / key).exists())
+        raw_cold = Journal(raw_flow.base, raw_flow.realm)
+        self.assertEqual(raw_cold.records(), ())
+        self.assertEqual(raw_cold.put_raw(blob), key)
+        self.assertEqual(raw_cold._read_raw(key), blob)
+        self.assertEqual(raw_cold.verify(), raw_cold.verify())
+
+        # A prepared tip scratch close error happens before rename, so neither
+        # the committed tip nor log changes and the exact event can be retried.
+        tip_flow = self.new()
+        event = tip_flow.event('before', context())
+        old_tip = (tip_flow.path / 'tip.json').read_bytes()
+        old_log = (tip_flow.path / 'events.jsonl').read_bytes()
+        tip_next = tip_flow.path / '.next'
+        fault, fired = close_once_for(tip_next, 'prepared tip scratch close failure')
+        with patch.object(os, 'close', fault), self.assertRaisesRegex(
+                OSError, 'prepared tip scratch close failure'):
+            tip_flow.j.append(event)
+        self.assertTrue(fired())
+        self.assertEqual((tip_flow.path / 'tip.json').read_bytes(), old_tip)
+        self.assertEqual((tip_flow.path / 'events.jsonl').read_bytes(), old_log)
+        prepared_scratch = json.loads(tip_next.read_bytes())['body']['pending']
+        self.assertEqual(prepared_scratch['event'], event)
+        tip_cold = Journal(tip_flow.base, tip_flow.realm)
+        self.assertEqual(tip_cold.records(), ())
+        receipt = tip_cold.append(event)
+        self.assertEqual(tip_cold.append(event), receipt)
+        self.assertEqual(len(tip_cold.records()), 1)
+
+        # The log close error occurs after a full synced line was appended,
+        # while the tip still marks that exact line pending for recovery.
+        log_flow = self.new()
+        event = log_flow.event('before', context())
+        log_path = log_flow.path / 'events.jsonl'
+        fault, fired = close_once_for(log_path, 'appended log close failure', writable=True)
+        with patch.object(os, 'close', fault), self.assertRaisesRegex(
+                OSError, 'appended log close failure'):
+            log_flow.j.append(event)
+        self.assertTrue(fired())
+        log_cold = Journal(log_flow.base, log_flow.realm)
+        pending = json.loads((log_flow.path / 'tip.json').read_bytes())['body']['pending']
+        line = canonical(pending) + b'\n'
+        self.assertEqual(log_path.read_bytes(), line)
+        self.assertEqual(pending['event'], event)
+        with self.assertRaises(Interrupted):
+            log_cold.records()
+        recovered = log_cold.recover()
+        self.assertEqual(recovered, pending['digest'])
+        self.assertEqual(log_cold.append(event), recovered)
+        self.assertEqual(len(log_cold.records()), 1)
+        self.assertEqual(log_cold.verify(expected_tip=recovered), recovered)
+
+        # A realm lock descriptor closes after append has committed. The caller
+        # gets an error, but a fresh opener sees the event and exact retry is safe.
+        lock_flow = self.new()
+        event = lock_flow.event('before', context())
+        root = lock_flow.path
+        flock = fcntl.flock
+        lock_fds = []
+
+        def record_lock_fd(fd, operation):
+            if operation == fcntl.LOCK_EX | fcntl.LOCK_NB:
+                lock_fds.append(fd)
+            return flock(fd, operation)
+
+        fault, fired = close_once_for(root, 'realm lock close failure')
+
+        def close_lock_once(fd):
+            nonlocal fault
+            if lock_fds and fd == lock_fds[0]:
+                return fault(fd)
+            return real_close(fd)
+
+        with patch.object(os, 'close', close_lock_once), \
+                patch.object(storage.fcntl, 'flock', record_lock_fd), \
+                self.assertRaisesRegex(OSError, 'realm lock close failure'):
+            lock_flow.j.append(event)
+        self.assertTrue(fired())
+        lock_cold = Journal(lock_flow.base, lock_flow.realm)
+        committed = lock_cold.records()
+        self.assertEqual(len(committed), 1)
+        receipt = committed[0]['digest']
+        self.assertEqual(lock_cold.append(event), receipt)
+        self.assertEqual(len(lock_cold.records()), 1)
+        self.assertEqual(lock_cold.verify(expected_tip=receipt), receipt)
+
     def test_record_snapshots_and_append_inputs_are_isolated(self):
         f = self.new()
         f.arm = 1  # This hand-built opening event is the first attempt.
