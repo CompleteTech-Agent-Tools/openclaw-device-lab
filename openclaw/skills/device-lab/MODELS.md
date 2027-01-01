@@ -287,6 +287,102 @@ consistency with the recorded bytes and labels, not authorship. It does not
 prove that the components are compatible, that Strata supports them, or that the
 template has the intended behavior.
 
+### Worked storage check before staging
+
+Before staging the pinned inputs, record how many bytes the build can still
+use at each storage location. Neither the `x86_64` nor the `aarch64` inventory
+reports free workspace. The operator supplies artifact sizes, build estimates
+and storage limits independently. All byte counts below are synthetic. They
+imply no upstream Strata space requirement. Keep local paths private and use
+one label for all roles drawing on the same free space.
+
+1. Start with the inputs already resident in workspace A. The 1,000 bytes
+   include the quantized model, tokenizer and chat template. Record
+   `free_bytes` **after** those inputs are present. Use the smaller of free
+   space and remaining quota where a quota applies, then set aside any
+   reserve. Use `null` if the effective limit is unknown.
+2. List each input that needs a second local copy in `copy_inputs`. Reusing
+   an original costs zero extra bytes. A separate copy costs its full size
+   at the destination, even when the destination shares A.
+3. Assume all four groups overlap at peak. A holds the originals and
+   temporary build products. The destination holds the staged copies and
+   retained outputs. For each location, sum its copies, temporary products
+   and retained outputs to get `extra_bytes`. Add its resident inputs once
+   to get `peak_bytes`. Give no credit for future cleanup.
+4. Compare **extra bytes** with free bytes at each location. Equality fits.
+   A shortfall or an unknown limit anywhere means hold before staging. Hold
+   also if any size, placement or overlap is uncertain.
+
+```json
+{
+  "resident_bytes": {
+    "<source-tree>": 120, "<toolchain>": 200, "<locked-inputs>": 80,
+    "<model-main>": 560, "<tokenizer-main>": 32, "<chat-template>": 8
+  },
+  "temporary_bytes": {"<objects>": 140, "<link-scratch>": 60},
+  "retained_bytes": {"<runner>": 72, "<build-record>": 8},
+  "cases": {
+    "shared_reuse": {
+      "inventory": "x86_64", "workspace": "A", "destination": "A",
+      "copy_inputs": [],
+      "locations": {
+        "A": {"free_bytes": 280, "peak_bytes": 1280, "extra_bytes": 280, "disposition": "fit"}
+      },
+      "storage": "fit"
+    },
+    "shared_copy": {
+      "inventory": "aarch64", "workspace": "A", "destination": "A",
+      "copy_inputs": ["<model-main>", "<tokenizer-main>", "<chat-template>"],
+      "locations": {
+        "A": {"free_bytes": 979, "peak_bytes": 1880, "extra_bytes": 880, "disposition": "fit"}
+      },
+      "storage": "fit"
+    },
+    "split_short": {
+      "inventory": "aarch64", "workspace": "A", "destination": "B",
+      "copy_inputs": ["<model-main>", "<tokenizer-main>", "<chat-template>"],
+      "locations": {
+        "A": {"free_bytes": 300, "peak_bytes": 1200, "extra_bytes": 200, "disposition": "fit"},
+        "B": {"free_bytes": 679, "peak_bytes": 680, "extra_bytes": 680, "disposition": "shortfall"}
+      },
+      "storage": "hold"
+    },
+    "split_exact": {
+      "inventory": "aarch64", "workspace": "A", "destination": "B",
+      "copy_inputs": ["<model-main>", "<tokenizer-main>", "<chat-template>"],
+      "locations": {
+        "A": {"free_bytes": 300, "peak_bytes": 1200, "extra_bytes": 200, "disposition": "fit"},
+        "B": {"free_bytes": 680, "peak_bytes": 680, "extra_bytes": 680, "disposition": "fit"}
+      },
+      "storage": "fit"
+    },
+    "split_unknown": {
+      "inventory": "x86_64", "workspace": "A", "destination": "B",
+      "copy_inputs": ["<model-main>", "<tokenizer-main>", "<chat-template>"],
+      "locations": {
+        "A": {"free_bytes": 300, "peak_bytes": 1200, "extra_bytes": 200, "disposition": "fit"},
+        "B": {"free_bytes": null, "peak_bytes": 680, "extra_bytes": 680, "disposition": "unknown"}
+      },
+      "storage": "hold"
+    }
+  }
+}
+```
+
+With reuse on `x86_64`, the 200 temporary bytes and 80 retained bytes exactly
+fill A's 280 free bytes. With a second bundle on `aarch64`, the copies add
+560 + 32 + 8 = 600 bytes. All 880 extra bytes fit in the shared 979 bytes.
+
+Split those same 979 free bytes between A and B. A needs 200 of its 300
+bytes. B needs 600 + 80 = 680 but has only 679. A's spare 100 bytes cannot
+cover B's one-byte shortfall. At 680 free bytes B fits exactly. In the
+split `x86_64` case B's limit is unknown, so hold even though A fits.
+
+This calculation uses only the supplied numbers. It probes no filesystem
+and authorizes no copying, building or deletion. Keep the 8K decision on
+hold for both inventories. Model RAM, accelerator fit and service admission
+each require separate evidence.
+
 ### Worked offline build record
 
 Carry the selected build path through to the exact binary under review. Use

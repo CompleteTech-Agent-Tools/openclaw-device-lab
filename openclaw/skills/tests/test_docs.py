@@ -985,6 +985,98 @@ class DocumentationLinkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             json.loads('{"gpu":{"pci":1,"pci":2}}', object_pairs_hook=_unique_object)
 
+    def test_strata_storage_before_staging_recomputes_each_location(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Worked storage check before staging"
+        self.assertEqual(models.count(heading), 1)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0], object_pairs_hook=_unique_object)
+        self.assertEqual(set(example), {
+            "resident_bytes", "temporary_bytes", "retained_bytes", "cases",
+        })
+
+        bundle = {"<model-main>", "<tokenizer-main>", "<chat-template>"}
+        resident = example["resident_bytes"]
+        temporary = example["temporary_bytes"]
+        retained = example["retained_bytes"]
+        self.assertEqual(set(resident), bundle | {
+            "<source-tree>", "<toolchain>", "<locked-inputs>",
+        })
+        self.assertEqual(set(temporary), {"<objects>", "<link-scratch>"})
+        self.assertEqual(set(retained), {"<runner>", "<build-record>"})
+        for group in (resident, temporary, retained):
+            for size in group.values():
+                self.assertIs(type(size), int)
+                self.assertGreater(size, 0)
+
+        cases = example["cases"]
+        scenarios = {
+            "shared_reuse": ("x86_64", "A"),
+            "shared_copy": ("aarch64", "A"),
+            "split_short": ("aarch64", "B"),
+            "split_exact": ("aarch64", "B"),
+            "split_unknown": ("x86_64", "B"),
+        }
+        self.assertEqual(set(cases), set(scenarios))
+        for name, case in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(set(case), {
+                    "inventory", "workspace", "destination", "copy_inputs", "locations", "storage",
+                })
+                work, dest = case["workspace"], case["destination"]
+                self.assertEqual(work, "A")
+                self.assertEqual((case["inventory"], dest), scenarios[name])
+                copies = case["copy_inputs"]
+                self.assertIs(type(copies), list)
+                self.assertCountEqual(copies, [] if name == "shared_reuse" else bundle)
+
+                # Charge each live allocation to its location, merging shared roles.
+                extra = {work: 0, dest: 0}
+                extra[work] += sum(temporary.values())
+                extra[dest] += sum(resident[item] for item in copies) + sum(retained.values())
+                locations = case["locations"]
+                self.assertEqual(set(locations), set(extra))
+                storage = "fit"
+                for location, needed in extra.items():
+                    row = locations[location]
+                    self.assertEqual(set(row), {
+                        "free_bytes", "peak_bytes", "extra_bytes", "disposition",
+                    })
+                    baseline = sum(resident.values()) if location == work else 0
+                    self.assertIs(type(row["peak_bytes"]), int)
+                    self.assertEqual(row["peak_bytes"], baseline + needed, location)
+                    self.assertIs(type(row["extra_bytes"]), int)
+                    self.assertEqual(row["extra_bytes"], needed, location)
+                    free = row["free_bytes"]
+                    if free is None:
+                        disposition = "unknown"
+                    else:
+                        self.assertIs(type(free), int)
+                        self.assertGreaterEqual(free, 0)
+                        disposition = "fit" if free >= needed else "shortfall"
+                    self.assertEqual(row["disposition"], disposition, location)
+                    if disposition != "fit":
+                        storage = "hold"
+                self.assertEqual(case["storage"], storage)
+
+                if name == "shared_reuse":
+                    self.assertEqual(locations[work]["free_bytes"], extra[work])
+                elif name == "split_short":
+                    total_free = sum(row["free_bytes"] for row in locations.values())
+                    self.assertGreater(total_free, sum(extra.values()))
+                    shared = cases["shared_copy"]["locations"]["A"]
+                    self.assertEqual(total_free, shared["free_bytes"])
+                    self.assertEqual(locations[dest]["free_bytes"], extra[dest] - 1)
+                elif name == "split_exact":
+                    self.assertEqual(locations[work], cases["split_short"]["locations"][work])
+                    self.assertEqual(locations[dest]["free_bytes"], extra[dest])
+                    self.assertEqual(storage, "fit")
+                elif name == "split_unknown":
+                    self.assertGreaterEqual(locations[work]["free_bytes"], extra[work])
+                    self.assertIsNone(locations[dest]["free_bytes"])
+
     def test_strata_synthetic_artifact_byte_comparison(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
         heading = "### Synthetic artifact byte comparison"
