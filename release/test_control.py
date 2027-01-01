@@ -511,7 +511,7 @@ class HistoricalOpenReservation(unittest.TestCase):
         intent = dict(oc=number(5), plan='Z92', parent=None, model='synthetic', recorded='2001-01-01T00:10:00Z')
         routes = type('RoutesFixture', (), {
             'graph': {'Z90': [], 'Z91': [], 'identity': [], 'Z92': ['identity'], 'Z93': []},
-            'conditions': {'identity': {}}, 'roles': {'identity': 'identity'}})()
+            'conditions': {'identity': {}}, 'roles': {'identity': 'identity'}, 'alias': {}})()
 
         kinds = {number(1): 'turn', number(2): 'review', number(3): 'turn',
                  number(4): 'review', number(5): 'turn'}
@@ -600,7 +600,7 @@ class HistoricalOpenReservation(unittest.TestCase):
                     patch.object(evidence, 'bootstrap', side_effect=bootstrap_fixture), \
                     patch.object(evidence, 'Routes', return_value=type('RoutesFixture', (), {
                         'roles': {'identity': 'Z90'}, 'graph': {'Z90': [], 'Z91': ['Z90']},
-                        'conditions': {'Z90': 'identity'}})()), \
+                        'conditions': {'Z90': 'identity'}, 'alias': {}})()), \
                     patch.object(evidence, 'now', return_value=datetime(2001, 1, 1, 0, 3, tzinfo=UTC)):
                 return evidence.main()
 
@@ -732,7 +732,7 @@ class HistoricalOpenReservation(unittest.TestCase):
             with patch.object(sys, 'argv', argv), \
                     patch.object(evidence, 'Routes', return_value=type('RoutesFixture', (), {
                         'roles': {'identity': 'Z90'}, 'graph': {'Z90': [], 'Z91': ['Z90']},
-                        'conditions': {'Z90': 'identity'}})()), \
+                        'conditions': {'Z90': 'identity'}, 'alias': {}})()), \
                     patch.object(evidence, 'now', return_value=datetime(2001, 1, 1, 0, 3, tzinfo=UTC)), \
                     contextlib.redirect_stdout(output):
                 evidence.cli(evidence.main)
@@ -848,7 +848,8 @@ class HistoricalBootstrap(unittest.TestCase):
         records.append(turn)
         graph = {'work': [], 'identity': ['work'], 'Z90': ['identity']}
         routes = type('RoutesFixture', (), {
-            'roles': {'identity': 'identity'}, 'graph': graph, 'conditions': {'identity': 'identity'}})()
+            'roles': {'identity': 'identity'}, 'graph': graph, 'conditions': {'identity': 'identity'},
+            'alias': {}})()
         data = {'records': records, 'current': turn['id'], 'prerequisites': {
             'work': review_work['verdict'], 'identity': review_identity['verdict']}}
         intent = {'oc': turn['id'], 'plan': 'Z90', 'parent': None, 'model': 'writer-model',
@@ -1022,6 +1023,132 @@ class HistoricalBootstrap(unittest.TestCase):
         data['records'][1]['native']['end'] = '2001-01-01T00:04:00Z'
         data['records'][2]['utc'] = '2001-01-01T00:03:30Z'
         with self.assertRaises(Hold):
+            evidence.bootstrap(routes, data, intent, self.reservation_kinds(data))
+
+    def routed_fixture(self, *, writer_requires, alias=None, extra_graph=None):
+        """Build a real Routes mapping and a complete synthetic review history."""
+        from routes import Routes, SIMPLE, SPECIAL, ordered
+
+        roles = {k: 'role-' + k for k in sorted(SIMPLE.keys() | SPECIAL)}
+        bindings = dict(roles=roles, pluginTasks=['plugin-task'], pluginAction='extension',
+                        production='claims', bootClass='restart')
+        graph = {v: [] for v in roles.values()}
+        graph.update({'plugin-task': [], 'work': [], 'regular': [], 'plain_alias': [],
+                      'mid': [], 'top': [], 'cond_alias': [], 'stage_alias': [],
+                      'id_alias': [], 'unused_alias': []})
+        graph['cold'] = [roles['operation']]
+        graph['hot'] = [roles['operation']]
+        graph[roles['installation']] = [roles['package']]
+        graph[roles['retention']] = [roles['promotion']]
+        graph[roles['readiness']] = [roles['certificate']]
+        graph[roles['execution']] = [roles['readiness']]
+        if extra_graph:
+            graph.update(extra_graph)
+        graph['writer'] = list(writer_requires)
+        conditions = {k: 'sample' for k in [*roles.values(), 'cold', 'hot']}
+        conditions[roles['combine']] = dict(minimumDistinct=2, verifiedClasses=['hot', 'cold'], scope='sample')
+        conditions[roles['promotion']] = dict(sourceAny=['role-runtime', 'hot', 'cold'], scope='sample')
+        raw = dict(version=2, dispatch=[dict(id=k, requires=v) for k, v in graph.items()],
+                   conditions=conditions, classAssignments={'restart': 'cold', 'speed': 'hot'},
+                   equivalentRequests=dict(alias or {}),
+                   scopedGates={'claims': dict(name='sample', limit='sample', parents=[],
+                                               tasks=[roles['combine'], roles['retention']],
+                                               evidence=['observed'])},
+                   actionGates={'extension': dict(scopes=[], tasks=[roles['installation']],
+                                                  preEvidence=[], postEvidence=['listed'])},
+                   milestones={'sample': dict(gate='claims',
+                                              requiredForCertificate=[roles['certificate']])})
+        routes = Routes(raw, bindings)
+
+        def stamp(minutes):
+            hours, mins = divmod(minutes, 60)
+            return f'2001-01-01T{hours:02d}:{mins:02d}:00Z'
+
+        def native(start, end, run, model):
+            return dict(sessionId='synthetic', session_key='synthetic', **{RUN_ID: run},
+                        model=model, effort='fixture', start=start, end=end,
+                        requestCount=1, history_sha256=sha(run.encode()),
+                        response_sha256=sha((run + '-response').encode()), terminalStop='stop',
+                        client_sha256=sha((run + '-client').encode()), finalLFomitted=True,
+                        costType='unknown')
+
+        def row(i, plan, actor, model, at, parent=None):
+            return dict(id=oc(i), plan=plan, parentOC=parent, actor=actor, utc=at,
+                        model=model, effort='fixture', paths=[], scope='bootstrap',
+                        base_revision=None)
+
+        tasks = ordered(routes.graph, routes.graph['writer'])
+        records, prerequisites = [], {}
+        seq, minute = 1, 0
+        for task in tasks:
+            work = row(seq, task, 'writer', 'writer-model', stamp(minute))
+            work['native'] = native(stamp(minute), stamp(minute + 1), f'work-{seq}', 'writer-model')
+            records.append(work)
+            review = row(seq + 1, task, 'reviewer', 'review-model', stamp(minute + 1), work['id'])
+            review['native'] = native(stamp(minute + 1), stamp(minute + 2), f'review-{seq}', 'review-model')
+            review['verdict'] = dict(review=review['id'], target=work['id'],
+                                     digest=work['native']['response_sha256'],
+                                     reviewDigest=review['native']['response_sha256'],
+                                     verdict='ACCEPT', appliesTo=task, operatorChecks='synthetic',
+                                     time=stamp(minute + 3))
+            records.append(review)
+            prerequisites[task] = review['verdict']
+            seq += 2
+            minute += 3
+        turn = row(seq, 'writer', 'writer', 'writer-model', stamp(minute))
+        turn.update(status='reserved', remainingUSD=1, concurrency=1)
+        records.append(turn)
+        data = {'records': records, 'current': turn['id'], 'prerequisites': prerequisites}
+        intent = {'oc': turn['id'], 'plan': 'writer', 'parent': None, 'model': 'writer-model',
+                  'recorded': stamp(minute + 1)}
+        return routes, data, intent
+
+    def test_accepts_plain_equivalent_request_and_preserves_exact_key(self):
+        routes, data, intent = self.routed_fixture(
+            writer_requires=['plain_alias', 'role-identity'],
+            extra_graph={'regular': ['work'], 'plain_alias': ['work']},
+            alias={'plain_alias': 'regular'})
+        self.assertEqual(set(data['prerequisites']), {'work', 'plain_alias', 'role-identity'})
+        self.assertEqual(evidence.bootstrap(routes, data, intent, self.reservation_kinds(data)), 3)
+
+    def test_accepts_unused_conditional_alias(self):
+        routes, data, intent = self.routed_fixture(
+            writer_requires=['work', 'role-identity'],
+            alias={'unused_alias': 'role-runtime'})
+        self.assertEqual(evidence.bootstrap(routes, data, intent, self.reservation_kinds(data)), 2)
+
+    def test_rejects_conditional_alias_several_edges_below_writer(self):
+        routes, data, intent = self.routed_fixture(
+            writer_requires=['top', 'role-identity'],
+            extra_graph={'mid': ['cond_alias'], 'top': ['mid']},
+            alias={'cond_alias': 'role-runtime'})
+        with self.assertRaisesRegex(Hold, 'wrong bootstrap closure'):
+            evidence.bootstrap(routes, data, intent, self.reservation_kinds(data))
+
+    def test_rejects_alias_to_named_stage_target(self):
+        parents = {'certificate': [], 'readiness': ['role-certificate'], 'execution': ['role-readiness']}
+        for stage, requires in parents.items():
+            with self.subTest(stage=stage):
+                target = 'role-' + stage
+                routes, data, intent = self.routed_fixture(
+                    writer_requires=['stage_alias', 'role-identity'],
+                    extra_graph={'stage_alias': requires},
+                    alias={'stage_alias': target})
+                with self.assertRaisesRegex(Hold, 'wrong bootstrap closure'):
+                    evidence.bootstrap(routes, data, intent, self.reservation_kinds(data))
+
+    def test_rejects_alias_offered_instead_of_required_identity(self):
+        routes, data, intent = self.routed_fixture(
+            writer_requires=['work', 'id_alias'],
+            alias={'id_alias': 'role-identity'})
+        with self.assertRaisesRegex(Hold, 'wrong bootstrap closure'):
+            evidence.bootstrap(routes, data, intent, self.reservation_kinds(data))
+
+    def test_rejects_identity_alias_alongside_actual_identity(self):
+        routes, data, intent = self.routed_fixture(
+            writer_requires=['work', 'role-identity', 'id_alias'],
+            alias={'id_alias': 'role-identity'})
+        with self.assertRaisesRegex(Hold, 'wrong bootstrap closure'):
             evidence.bootstrap(routes, data, intent, self.reservation_kinds(data))
 
 
