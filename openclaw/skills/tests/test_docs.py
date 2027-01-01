@@ -752,6 +752,163 @@ class DocumentationLinkTests(unittest.TestCase):
         for phrase in ("digest", "revision", "quantization", "template", "authorship"):
             self.assertIn(phrase, normalized)
 
+    def test_worked_ordered_artifact_row_reconciliation(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Worked ordered artifact row reconciliation"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0], object_pairs_hook=_unique_object)
+        self.assertEqual(set(example), {"required_rows", "cases", "inventory_applications"})
+
+        required_rows = example["required_rows"]
+        self.assertIs(type(required_rows), list)
+        required_keys = []
+        required_by_key = {}
+        for row in required_rows:
+            self.assertEqual(set(row), {"role", "component", "revision", "sha256"})
+            self.assertRegex(row["revision"], r"^<synthetic-[^>]+>$")
+            self.assertRegex(row["sha256"], r"^[0-9a-f]{64}$")
+            key = (row["role"], row["component"])
+            self.assertNotIn(key, required_by_key, f"duplicate required row: {key}")
+            required_keys.append(key)
+            required_by_key[key] = row
+
+        # Individual shards are reconciled separately, and different roles may
+        # share identical bytes when explicitly pinned on both sides.
+        self.assertIn(("model", "shard-1"), required_by_key)
+        self.assertIn(("model", "shard-2"), required_by_key)
+        self.assertEqual(
+            required_by_key[("tokenizer", "primary")]["sha256"],
+            required_by_key[("template", "primary")]["sha256"],
+        )
+
+        def naive_lookup_result(observed_rows):
+            lookup = {(row["role"], row["component"]): row for row in observed_rows}
+            if set(lookup) != set(required_by_key):
+                return "missing"
+            for key, req in required_by_key.items():
+                obs = lookup[key]
+                if obs["revision"] != req["revision"] or obs["record_sha256"] != req["sha256"]:
+                    return "mismatch"
+            return "allow"
+
+        def ordered_reconcile(observed_rows):
+            counts = {}
+            by_key = {}
+            for row in observed_rows:
+                key = (row["role"], row["component"])
+                counts[key] = counts.get(key, 0) + 1
+                by_key.setdefault(key, []).append(row)
+            duplicates = {key for key, count in counts.items() if count > 1}
+            missing = set(required_by_key) - set(counts)
+            extra = set(counts) - set(required_by_key)
+            mismatched = set()
+            if not (duplicates or missing or extra):
+                for key, req in required_by_key.items():
+                    obs = by_key[key][0]
+                    if obs["revision"] != req["revision"] or obs["record_sha256"] != req["sha256"]:
+                        mismatched.add(key)
+            ok = not (duplicates or missing or extra or mismatched)
+            return ok, duplicates, missing, extra, mismatched
+
+        cases = example["cases"]
+        expected_cases = {
+            "conflicting_duplicate_bad_first",
+            "conflicting_duplicate_bad_last",
+            "identical_repeated_entry",
+            "missing_component_masked_by_count",
+            "clean_reordered_bundle",
+        }
+        self.assertEqual(set(cases), expected_cases)
+
+        results = {}
+        for name, case in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(set(case), {"observed_rows", "naive_lookup_result", "ordered_decision"})
+                rows = case["observed_rows"]
+                self.assertIs(type(rows), list)
+                for row in rows:
+                    self.assertEqual(set(row), {"role", "component", "revision", "bytes", "record_sha256"})
+                    calculated = hashlib.sha256(row["bytes"].encode("utf-8")).hexdigest()
+                    self.assertEqual(row["record_sha256"], calculated, f"{name}: {row['role']}/{row['component']}")
+
+                self.assertEqual(naive_lookup_result(rows), case["naive_lookup_result"], name)
+                ok, duplicates, missing, extra, mismatched = ordered_reconcile(rows)
+                results[name] = (ok, duplicates, missing, extra, mismatched)
+                decision = case["ordered_decision"]
+                if ok:
+                    self.assertTrue(decision.startswith("allow:"), name)
+                else:
+                    self.assertTrue(decision.startswith("stop:"), name)
+
+        # Both conflicting duplicate orders stop preparation; bad-first fools naive lookup.
+        self.assertFalse(results["conflicting_duplicate_bad_first"][0])
+        self.assertEqual(results["conflicting_duplicate_bad_first"][1], {("model", "shard-2")})
+        self.assertEqual(cases["conflicting_duplicate_bad_first"]["naive_lookup_result"], "allow")
+
+        self.assertFalse(results["conflicting_duplicate_bad_last"][0])
+        self.assertEqual(results["conflicting_duplicate_bad_last"][1], {("model", "shard-2")})
+        self.assertEqual(cases["conflicting_duplicate_bad_last"]["naive_lookup_result"], "mismatch")
+
+        bad_first_shards = [
+            (r["revision"], r["record_sha256"])
+            for r in cases["conflicting_duplicate_bad_first"]["observed_rows"]
+            if (r["role"], r["component"]) == ("model", "shard-2")
+        ]
+        bad_last_shards = [
+            (r["revision"], r["record_sha256"])
+            for r in cases["conflicting_duplicate_bad_last"]["observed_rows"]
+            if (r["role"], r["component"]) == ("model", "shard-2")
+        ]
+        self.assertEqual(len(bad_first_shards), 2)
+        self.assertEqual(bad_first_shards, list(reversed(bad_last_shards)))
+
+        # Identical repeated entry stops preparation even though naive lookup returns allow.
+        self.assertFalse(results["identical_repeated_entry"][0])
+        self.assertEqual(results["identical_repeated_entry"][1], {("model", "shard-1")})
+        self.assertEqual(cases["identical_repeated_entry"]["naive_lookup_result"], "allow")
+
+        # Missing shard is masked by matching row count, caught by ordered reconciliation.
+        masked_rows = cases["missing_component_masked_by_count"]["observed_rows"]
+        self.assertEqual(len(masked_rows), len(required_rows))
+        self.assertFalse(results["missing_component_masked_by_count"][0])
+        self.assertEqual(results["missing_component_masked_by_count"][1], {("model", "shard-1")})
+        self.assertEqual(results["missing_component_masked_by_count"][2], {("model", "shard-2")})
+
+        # Clean reordered bundle has identical keys in a different order and passes.
+        clean_rows = cases["clean_reordered_bundle"]["observed_rows"]
+        clean_keys = [(r["role"], r["component"]) for r in clean_rows]
+        self.assertNotEqual(clean_keys, required_keys)
+        self.assertTrue(results["clean_reordered_bundle"][0])
+
+        # Apply to the two existing inventory dry runs, keeping capability decisions separate.
+        dry_run = models.split("### Offline synthetic hardware dry run", 1)[1].split("\n### ", 1)[0]
+        inventories = [
+            json.loads(block, object_pairs_hook=_unique_object)
+            for block in re.findall(r"```json\s*([\s\S]*?)\s*```", dry_run)
+        ]
+        architectures = {inv["platform"]["architecture"] for inv in inventories}
+        apps = example["inventory_applications"]
+        self.assertEqual({app["inventory_architecture"] for app in apps}, architectures)
+        for app in apps:
+            self.assertEqual(
+                set(app),
+                {"inventory_architecture", "bundle_case", "bundle_decision",
+                 "capability_decision", "preparation_status", "note"},
+            )
+            bundle_ok = results[app["bundle_case"]][0]
+            expected_bundle = "allow" if bundle_ok else "stop"
+            self.assertEqual(app["bundle_decision"], expected_bundle)
+            self.assertEqual(app["capability_decision"], "hold")
+            expected_prep = "stop" if expected_bundle == "stop" else "hold"
+            self.assertEqual(app["preparation_status"], expected_prep)
+
+        normalized = " ".join(section.split()).lower()
+        for phrase in ("lookup table", "exactly once", "shard", "identical bytes", "no client manifest"):
+            self.assertIn(phrase, normalized)
+
     def test_strata_context_ceiling_reconciliation_is_self_consistent(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
         heading = "### Worked context ceiling reconciliation"
