@@ -79,6 +79,7 @@
 !/openclaw/skills/tests/test_search.py
 !/openclaw/skills/tests/test_system_tuning.py
 !/openclaw/skills/tests/test_kernels.py
+!/openclaw/skills/tests/test_kernel_names.py
 !/openclaw/skills/tests/test_model.py
 !/openclaw/skills/tests/test_tune.py
 !/openclaw/skills/device-lab/scripts/gguf_adapter.py
