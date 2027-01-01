@@ -1219,6 +1219,52 @@ class Content(unittest.TestCase):
         with self.assertRaises(Hold):
             scan('README.md', b'api_' + b'key=' + b'X' * 32)
 
+    def test_checked_paths_spelling_and_prefix_boundaries(self):
+        # Pure list checks stay independent of filesystem case sensitivity.
+        single_valid = (
+            'grading/Case.py',
+            'grading/case.py',
+            'grading/Area/one.py',
+            'grading/area/two.py',
+            'grading/shared/Sub/one.py',
+            'grading/shared/sub/two.py',
+            'measurement/area/sub/Deep/one.py',
+            'measurement/area/sub/deep/two.py',
+            'openclaw/Adapter.py',
+            'openclaw/adapter.py',
+        )
+        for name in single_valid:
+            with self.subTest(single=name):
+                self.assertEqual(checked_paths([name], successor=True), [name])
+
+        collisions = (
+            ('first-tree case-only leaf', False, ['release/Ledger.py', 'release/ledger.py']),
+            ('successor case-only leaf', True, ['grading/Case.py', 'grading/case.py']),
+            ('successor leaf collision in openclaw', True, ['openclaw/Adapter.py', 'openclaw/adapter.py']),
+            ('parent directory depth 2', True, ['grading/Area/one.py', 'grading/area/two.py']),
+            ('parent directory depth 3', True, ['grading/shared/Sub/one.py', 'grading/shared/sub/two.py']),
+            ('parent directory depth 4', True, ['measurement/area/sub/Deep/one.py', 'measurement/area/sub/deep/two.py']),
+            ('separated divergent parents', True, ['grading/A/x.py', 'grading/M/y.py', 'grading/a/z.py']),
+        )
+        for label, successor, paths in collisions:
+            with self.subTest(collision=label):
+                self.assertEqual(paths, sorted(set(paths)))
+                with self.assertRaisesRegex(Hold, 'case collision'):
+                    checked_paths(paths, successor=successor)
+
+        accepted = (
+            ('first-tree prefix siblings', False, ['release/ledger.py', 'release/ledger_extra.py']),
+            ('leaf prefix siblings', True, ['grading/tool.py', 'grading/tool_extra.py']),
+            ('measurement leaf prefix siblings', True, ['measurement/run.py', 'measurement/runner.py']),
+            ('directory prefix siblings', True, ['grading/app/a.py', 'grading/app2/b.py']),
+            ('openclaw directory prefix siblings', True, ['openclaw/mod/x.py', 'openclaw/mod_v2/y.py']),
+            ('nested consistent spelling', True,
+             ['grading/Area/Sub/a.py', 'grading/Area/Sub/b.py', 'grading/Area/Sub2/c.py']),
+        )
+        for label, successor, paths in accepted:
+            with self.subTest(accepted=label):
+                self.assertEqual(checked_paths(paths, successor=successor), paths)
+
     def test_message(self):
         message(b'build(release): add offline checks\n\nSynthetic description.\n')
         for bad in (b'', b'update', b'fix: ', b'feat: title\nbody', b'feat: ' + b'x' * 80):
@@ -1924,6 +1970,104 @@ class OfflineGate(unittest.TestCase):
                 self.repo.check(self.intent, self.pin, manifest | {'files': rows})
         with patch.dict(os.environ, LAB_MANIFEST_PIN=sha(b'other')):
             self.hook('pre-commit', b'unapproved gate')
+
+    def test_successor_rejects_parent_spelling_collision_before_staging(self):
+        # Commit wider paths into the signed synthetic parent so the colliding
+        # paths below target unchanged parent entries.
+        self.prepare(wider=True)
+        nested = 'measurement/tests/nested/item.py'
+        nested_rules = (b'!/measurement/tests/nested/\n'
+                        b'/measurement/tests/nested/*\n'
+                        b'!/measurement/tests/nested/item.py\n')
+        gitignore = (self.root / '.gitignore').read_bytes() + nested_rules
+        self.write({'.gitignore': gitignore, nested: b'# nested fixture\n'})
+        self.describe({p: (self.root / p).read_bytes()
+                       for p in (*self.intent['changes'], nested)})
+        self.approved()
+        base_parent = self.commit(self.parent)
+        base_paths = list(self.intent['paths'])
+        self.verifier(base_parent)
+
+        def worktree_state():
+            state = {}
+            for folder, subdirs, files in os.walk(self.root):
+                if Path(folder) == self.root:
+                    subdirs.remove('.git')
+                for name in files:
+                    path = Path(folder, name)
+                    state[str(path.relative_to(self.root))] = path.read_bytes()
+            return state
+
+        cases = (
+            ('unchanged parent directory', 'measurement/Tests/extra.py'),
+            ('unchanged parent leaf', 'openclaw/Adapter.py'),
+            ('deeper unchanged parent directory', 'measurement/tests/Nested/extra.py'),
+        )
+        for label, colliding in cases:
+            with self.subTest(case=label):
+                self.assertEqual(checked_paths([colliding], successor=True), [colliding])
+                self.write({colliding: b'# colliding synthetic path\n'})
+                self.parent = base_parent
+                self.git('update-ref', BRANCH, base_parent)
+                self.describe([colliding], paths=sorted(set(base_paths) | {colliding}))
+                before_index = self.repo.git('ls-files', '--stage', '-z')
+                before_worktree = worktree_state()
+                calls = []
+                original = self.repo.git
+
+                def recording_git(*args):
+                    calls.append(args)
+                    return original(*args)
+
+                placeholder = dict(version=1, parent=self.parent, intent=self.pin, files=[])
+                self.repo.git = recording_git
+                try:
+                    with self.assertRaisesRegex(Hold, 'case collision'):
+                        self.repo.check(self.intent, self.pin, placeholder, stage=True)
+                finally:
+                    self.repo.git = original
+                self.assertFalse(any(args and args[0] == 'add' for args in calls))
+                self.gate('manifest', b'case collision')
+                self.assertEqual(self.repo.git('ls-files', '--stage', '-z'), before_index)
+                self.assertEqual(worktree_state(), before_worktree)
+                path = self.root / colliding
+                path.unlink()
+                # Clean up empty intermediate directories created for this case.
+                for parent_dir in path.parents:
+                    if parent_dir == self.root:
+                        break
+                    try:
+                        parent_dir.rmdir()
+                    except OSError:
+                        break
+
+    def test_successor_accepts_consistent_spelling_and_prefix_siblings(self):
+        self.prepare(wider=True)
+        self.approved()
+        base_parent = self.commit(self.parent)
+        base_paths = list(self.intent['paths'])
+        self.verifier(base_parent)
+
+        additions = {
+            'measurement/tests/test_clock_extra.py': b'# sibling leaf sharing prefix\n',
+            'measurement/tests_extra/helper.py': b'# sibling directory sharing prefix\n',
+        }
+        rules = (b'!/measurement/tests/test_clock_extra.py\n'
+                 b'!/measurement/tests_extra/\n'
+                 b'/measurement/tests_extra/*\n'
+                 b'!/measurement/tests_extra/helper.py\n')
+        changes = {'.gitignore': (self.root / '.gitignore').read_bytes() + rules, **additions}
+        self.write(changes)
+        self.parent = base_parent
+        self.git('update-ref', BRANCH, base_parent)
+        self.describe(changes, paths=sorted(set(base_paths) | set(additions)))
+        manifest = self.approved()
+        self.assertEqual(manifest['parent'], base_parent)
+        self.assertEqual([r['path'] for r in manifest['files']], self.intent['paths'])
+        self.gate('index')
+        self.hook('pre-commit')
+        self.hook('commit-msg')
+        self.repo.check(self.intent, self.pin, manifest, stage=False)
 
     def test_literal_names_only_and_no_first_tree_expansion(self):
         for name in WIDER:
