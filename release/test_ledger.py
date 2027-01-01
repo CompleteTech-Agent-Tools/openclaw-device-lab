@@ -1,4 +1,5 @@
 """Only fabricated metadata, always in a disposable owner-only directory."""
+import json
 import os
 import sqlite3
 import subprocess
@@ -1251,3 +1252,247 @@ os._exit(73)'''
             for secret in (b'boundary-reconciled', b'across-target', b'across-review',
                            b'privateReference', b'prompt_sha256'):
                 self.assertNotIn(secret, public)
+
+    def test_pending_index_bytes_ignore_varied_private_history_content(self):
+        def canonical_bytes(value):
+            return json.dumps(value, ensure_ascii=False, sort_keys=True,
+                              separators=(',', ':'), allow_nan=False).encode('utf-8')
+
+        def make_profile(label, year, writer_model, reviewer_model, effort, base_rev,
+                         paths, seconds, concurrency, remaining, reported, tools,
+                         cost_type, lf_omitted, plans, refusal_stop, failure_stop):
+            def ts(offset):
+                return f'{year}-01-01T00:00:{offset:02d}Z'
+
+            def req(tag, offset, *, kind='turn', parent=None, plan=None, reviewer=False):
+                return dict(
+                    kind=kind, parentOC=parent,
+                    actor='reviewer' if reviewer else 'writer',
+                    model=reviewer_model if reviewer else writer_model,
+                    plan=plan or plans['target'], utc=ts(offset), effort=effort,
+                    prompt_sha256=h(f'{label}:{tag}:prompt'),
+                    source_sha256=h(f'{label}:{tag}:source'),
+                    scope=f'{label}-scope-{tag}', lease=f'{label}-lease-{tag}',
+                    base_revision=base_rev, paths=list(paths), seconds=seconds,
+                    concurrency=concurrency, remainingUSD=remaining,
+                    privateReference=f'{label}-ref-{tag}')
+
+            def res(tag, start, end, *, empty=False, reviewer=False, stop='stop',
+                    no_response=False):
+                n = dict(
+                    sessionId=f'{label}-session-{tag}',
+                    session_key=f'{label}-key-{tag}',
+                    runId=f'{label}-run-{tag}',
+                    model=reviewer_model if reviewer else writer_model,
+                    effort=effort, start=ts(start), end=ts(end), requestCount=1,
+                    history_sha256=h(f'{label}:{tag}:history'),
+                    response_sha256=None if no_response else h(f'{label}:{tag}:response'),
+                    terminalStop=stop, client_sha256=h(f'{label}:{tag}:client'),
+                    finalLFomitted=lf_omitted, costType=cost_type)
+                if empty:
+                    n.update(model=None, effort=None, requestCount=0, history_sha256=None,
+                             response_sha256=None, finalLFomitted=None, terminalStop=refusal_stop)
+                return dict(native=n, reportedUSD=None if empty else reported,
+                            tools=0 if empty else tools)
+
+            rows = []
+            for pos, tag in enumerate(('seed-complete', 'seed-empty', 'seed-open'), 1):
+                row = req(tag, pos)
+                del row['kind']
+                row['id'] = number(pos)
+                if pos < 3:
+                    row.update(res(tag, pos, pos, empty=pos == 2))
+                else:
+                    row['status'] = 'reserved'
+                rows.append(row)
+            imported = dict(source=f'synthetic-{label}', prerequisites={},
+                            current=number(3), records=rows)
+            return dict(label=label, imported=imported, ts=ts, req=req, res=res,
+                        plans=plans, failure_stop=failure_stop,
+                        operator_checks=f'{label} synthetic operator verification')
+
+        def entry(position, kind, state, prompt):
+            return dict(position=position, kind=kind, state=state, prompt=prompt)
+
+        def expected_index(entries):
+            return {'publication': 'PENDING INDEPENDENT REVIEW', 'entries': list(entries)}
+
+        def cli_index(db, head, out):
+            return decode(subprocess.check_output(
+                [sys.executable, '-BEs', 'ledger.py', '--db', db,
+                 'index', '--out', out, '--head', head],
+                cwd=HERE, timeout=10))
+
+        def open_and_check(spec, expected_bytes, checkpoint):
+            with journal(spec['db'], head=checkpoint) as log:
+                log.compare(spec['imported'], spec['pin'])
+                self.assertEqual(encode(log.index()), expected_bytes)
+
+        profiles = [
+            make_profile(
+                'alpha', 2001, 'alpha-writer', 'alpha-reviewer', 'effort-alpha',
+                'rev-alpha-1', ['alpha/plan.md'], 12, 1, 1.25, 0.15, 1,
+                'alpha-estimate', True,
+                dict(target='A10', review='A11', correction='A12'),
+                'alpha fixture refusal', 'alpha fixture failure'),
+            make_profile(
+                'beta', 2002, 'beta-writer', 'beta-reviewer', 'effort-beta',
+                'rev-beta-2', ['beta/notes.md', 'beta/checks.txt'], 45, 2, 4.5, 0.75, 3,
+                'beta-metered', False,
+                dict(target='B20', review='B21', correction='B22'),
+                'beta fixture refusal', 'beta fixture failure'),
+        ]
+
+        # Confirm the two synthetic histories really differ across private fields.
+        a_seed, b_seed = profiles[0]['imported'], profiles[1]['imported']
+        self.assertNotEqual(a_seed['source'], b_seed['source'])
+        for field in ('model', 'effort', 'prompt_sha256', 'source_sha256', 'base_revision',
+                      'paths', 'privateReference', 'remainingUSD', 'utc', 'plan'):
+            self.assertNotEqual(a_seed['records'][0][field], b_seed['records'][0][field], msg=field)
+        for field in ('sessionId', 'session_key', 'runId', 'history_sha256', 'response_sha256',
+                      'client_sha256', 'finalLFomitted', 'costType'):
+            self.assertNotEqual(a_seed['records'][0]['native'][field],
+                                b_seed['records'][0]['native'][field], msg=field)
+        self.assertNotEqual(a_seed['records'][0]['reportedUSD'], b_seed['records'][0]['reportedUSD'])
+        self.assertNotEqual(a_seed['records'][0]['tools'], b_seed['records'][0]['tools'])
+        self.assertNotEqual(profiles[0]['operator_checks'], profiles[1]['operator_checks'])
+
+        for spec in profiles:
+            spec['db'] = self.root / ('ledger-' + spec['label'])
+            spec['projection'] = self.root / ('projection-' + spec['label'])
+            spec['pin'] = save(spec['projection'], spec['imported'])
+            with journal(spec['db'], create=True) as log:
+                log.migrate(spec['imported'], spec['pin'])
+                spec['head'] = log.head
+
+        # Verify checkpoints byte for byte against an independently built public index.
+        def check_checkpoint(label, entries):
+            expected_bytes = canonical_bytes(expected_index(entries))
+            with self.subTest(checkpoint=label):
+                self.assertNotEqual(profiles[0]['head'], profiles[1]['head'])
+                for spec in profiles:
+                    open_and_check(spec, expected_bytes, spec['head'])
+                # Each ledger rejects the other history's checkpoint head.
+                with self.assertRaisesRegex(Hold, 'stale or missing checkpoint'):
+                    with journal(profiles[0]['db'], head=profiles[1]['head']):
+                        pass
+                with self.assertRaisesRegex(Hold, 'stale or missing checkpoint'):
+                    with journal(profiles[1]['db'], head=profiles[0]['head']):
+                        pass
+            return expected_bytes
+
+        def step(op, body_fn):
+            for spec in profiles:
+                with journal(spec['db'], head=spec['head'], write=True) as log:
+                    result = log.append(op, body_fn(spec))
+                    spec['head'] = log.head
+                spec['last'] = result
+
+        entries = [
+            entry(1, 'turn', 'completed', 'recorded'),
+            entry(2, 'turn', 'abandoned', 'no-gateway-event'),
+            entry(3, 'turn', 'reserved', 'unknown'),
+        ]
+        check_checkpoint('imported', entries)
+
+        # Completed target (pos 4).
+        step('reserve', lambda s: s['req']('target', 10))
+        entries.append(entry(4, 'turn', 'reserved', 'unknown'))
+        check_checkpoint('target-reserved', entries)
+        step('outcome', lambda s: dict(id=number(4), value=s['res']('target', 10, 11)))
+        entries[-1] = entry(4, 'turn', 'completed', 'recorded')
+        check_checkpoint('target-completed', entries)
+
+        # Independent review with CHANGES REQUIRED decision (pos 5).
+        step('reserve', lambda s: s['req']('review', 12, kind='review', parent=number(4),
+                                           plan=s['plans']['review'], reviewer=True))
+        step('outcome', lambda s: dict(id=number(5),
+                                       value=s['res']('review', 12, 13, reviewer=True)))
+        step('decision', lambda s: dict(
+            id=number(5),
+            value=dict(
+                target=number(4),
+                digest=h(f"{s['label']}:target:response"),
+                review=number(5),
+                reviewDigest=h(f"{s['label']}:review:response"),
+                verdict='CHANGES REQUIRED',
+                appliesTo=s['plans']['target'],
+                operatorChecks=s['operator_checks'],
+                time=s['ts'](14))))
+        entries.append(entry(5, 'review', 'completed', 'recorded'))
+        check_checkpoint('review-changes-required', entries)
+
+        # Correction following the CHANGES REQUIRED decision (pos 6).
+        step('reserve', lambda s: s['req']('correction', 15, kind='correction',
+                                           parent=number(5), plan=s['plans']['correction']))
+        step('outcome', lambda s: dict(id=number(6),
+                                       value=s['res']('correction', 15, 16)))
+        entries.append(entry(6, 'correction', 'completed', 'recorded'))
+        check_checkpoint('correction-completed', entries)
+
+        # Interrupted reservation reconciled to a failed outcome (pos 7).
+        step('reserve', lambda s: s['req']('interrupted', 17))
+        entries.append(entry(7, 'turn', 'reserved', 'unknown'))
+        check_checkpoint('interrupt-reserved', entries)
+
+        step('interrupt', lambda s: dict(
+            id=number(7),
+            value=dict(utc=s['ts'](18), evidence_sha256=h(f"{s['label']}:interrupt"))))
+        entries[-1] = entry(7, 'turn', 'interrupted', 'unknown')
+        check_checkpoint('interrupt-recorded', entries)
+
+        step('outcome', lambda s: dict(
+            id=number(7),
+            value=s['res']('interrupted', 17, 19, stop=s['failure_stop'], no_response=True)))
+        entries[-1] = entry(7, 'turn', 'failed', 'recorded')
+        final_expected = expected_index(entries)
+        final_expected_bytes = check_checkpoint('interrupt-reconciled-failed', entries)
+
+        # Verify distinct response bindings and decision metadata survived reopen.
+        with journal(profiles[0]['db'], head=profiles[0]['head']) as log_a, \
+                journal(profiles[1]['db'], head=profiles[1]['head']) as log_b:
+            va = log_a.records[number(5)]['verdict']
+            vb = log_b.records[number(5)]['verdict']
+            for field in ('digest', 'reviewDigest', 'appliesTo', 'operatorChecks', 'time'):
+                self.assertNotEqual(va[field], vb[field], msg=field)
+
+        # Exercise CLI index export to fresh private files and compare bytes and digests.
+        out_a = self.root / 'exported-index-alpha'
+        out_b = self.root / 'exported-index-beta'
+        report_a = cli_index(profiles[0]['db'], profiles[0]['head'], out_a)
+        report_b = cli_index(profiles[1]['db'], profiles[1]['head'], out_b)
+        self.assertNotEqual(report_a['head'], report_b['head'])
+        self.assertEqual(report_a['head'], profiles[0]['head'])
+        self.assertEqual(report_b['head'], profiles[1]['head'])
+        self.assertEqual(report_a['events'], report_b['events'])
+        self.assertEqual(report_a['allocations'], report_b['allocations'])
+        self.assertEqual(out_a.read_bytes(), final_expected_bytes + b'\n')
+        self.assertEqual(out_b.read_bytes(), final_expected_bytes + b'\n')
+        self.assertEqual(out_a.read_bytes(), out_b.read_bytes())
+        expected_digest = sha(final_expected_bytes + b'\n')
+        self.assertEqual(report_a['pending_sha256'], expected_digest)
+        self.assertEqual(report_b['pending_sha256'], expected_digest)
+        self.assertEqual(load(out_a, report_a['pending_sha256']), final_expected)
+        self.assertEqual(load(out_b, report_b['pending_sha256']), final_expected)
+
+        # Negative control: change one public state in beta only (complete open pos 3).
+        beta = profiles[1]
+        with journal(beta['db'], head=beta['head'], write=True) as log:
+            log.append('outcome', dict(id=number(3), value=beta['res']('seed-open', 3, 20)))
+            changed_head = log.head
+        changed_entries = list(entries)
+        changed_entries[2] = entry(3, 'turn', 'completed', 'recorded')
+        changed_expected_bytes = canonical_bytes(expected_index(changed_entries))
+        with journal(beta['db'], head=changed_head) as log_b, \
+                journal(profiles[0]['db'], head=profiles[0]['head']) as log_a:
+            self.assertEqual(encode(log_b.index()), changed_expected_bytes)
+            self.assertNotEqual(encode(log_b.index()), encode(log_a.index()))
+            actual_b = log_b.index()['entries']
+            actual_a = log_a.index()['entries']
+            self.assertEqual([i for i in range(len(actual_a)) if actual_a[i] != actual_b[i]], [2])
+            log_b.compare(beta['imported'], beta['pin'])
+            log_a.compare(profiles[0]['imported'], profiles[0]['pin'])
+        out_b_changed = self.root / 'exported-index-beta-changed'
+        report_b_changed = cli_index(beta['db'], changed_head, out_b_changed)
+        self.assertEqual(out_b_changed.read_bytes(), changed_expected_bytes + b'\n')
+        self.assertNotEqual(report_b_changed['pending_sha256'], report_a['pending_sha256'])
