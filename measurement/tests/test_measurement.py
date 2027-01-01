@@ -2614,3 +2614,73 @@ class ProjectionTests(Synthetic):
         self.assertEqual(reopened.records(), records)
         self.assertEqual(json.loads(reopened.project(review))['confirmed_frontier'], [1, 5])
         self.assertEqual((f.path / 'events.jsonl').read_bytes(), original_bytes)
+
+    def test_superseded_rubric_withdrawals_follow_attempt_commitments(self):
+        f = self.new('live')
+        original_rubric, middle_rubric, final_rubric = (h('rubric-original'),
+                                                        h('rubric-middle'),
+                                                        h('rubric-final'))
+        for proof in ('proof-original', 'proof-middle', 'proof-final',
+                      'proof-peer', 'proof-none'):
+            f.j.put_raw(('synthetic:' + proof).encode())
+        f.complete(grading=grade(rubric=original_rubric, proof=h('proof-original')))
+        records = f.j.records()
+        original_grade = next(r['digest'] for r in records
+                              if r['event']['kind'] == 'grade')
+        correction_one = f.send('correction', {
+            'reason': 'regrade-one', 'supersedes': original_grade,
+            'grade': grade(rubric=middle_rubric, proof=h('proof-middle'),
+                           verified_positive=5)})
+        correction_two = f.send('correction', {
+            'reason': 'regrade-two', 'supersedes': correction_one,
+            'grade': grade(rubric=final_rubric, proof=h('proof-final'),
+                           verified_positive=3)})
+        f.confirm()
+        f.close('retain')
+        final_grade = correction_two
+
+        # One other point shares only the original rubric; one shares none.
+        f.complete(grading=grade(rubric=original_rubric, proof=h('proof-peer')))
+        f.complete(grading=grade(rubric=h('rubric-unrelated'), proof=h('proof-none')))
+        review = f.review()
+        journal = Journal(f.base, 'live')
+        tip = journal.verify()
+        journal_bytes = (f.path / 'events.jsonl').read_bytes()
+        records_before = journal.records()
+        baseline = json.loads(journal.project(review))
+        self.assertEqual(baseline['confirmed_frontier'], [1, 2, 3])
+        self.assertEqual([row['eligible'] for row in baseline['history']], [True, True, True])
+
+        cases = ((original_rubric, [False, False, True], [3]),
+                 (middle_rubric, [False, True, True], [2, 3]),
+                 (final_rubric, [False, True, True], [2, 3]),
+                 (h('unrelated-withdrawal'), [True, True, True], [1, 2, 3]),
+                 (original_grade, [False, True, True], [2, 3]),
+                 (final_grade, [False, True, True], [2, 3]))
+        for commitment, eligible, frontier in cases:
+            with self.subTest(commitment=commitment):
+                projected = json.loads(journal.project(
+                    replace(review, revoked=frozenset([commitment]))))
+                self.assertEqual([row['eligible'] for row in projected['history']], eligible)
+                self.assertEqual([row['revoked'] for row in projected['history']],
+                                 [not item for item in eligible])
+                self.assertEqual(projected['confirmed_frontier'], frontier)
+
+        # The review is an input snapshot: projection and cold replay do not
+        # append events or disclose rubric, grade-record or proof commitments.
+        export = journal.project(review)
+        for private in (original_rubric, middle_rubric, final_rubric, original_grade,
+                        correction_one, final_grade, h('proof-original'), h('proof-middle'),
+                        h('proof-final'), h('proof-peer'), h('proof-none')):
+            self.assertNotIn(private.encode(), export)
+        reopened = Journal(f.base, 'live')
+        self.assertEqual(reopened.verify(), tip)
+        self.assertEqual(reopened.records(), records_before)
+        self.assertEqual(json.loads(reopened.project(review))['confirmed_frontier'], [1, 2, 3])
+        for commitment, eligible, frontier in cases:
+            projected = json.loads(reopened.project(
+                replace(review, revoked=frozenset([commitment]))))
+            self.assertEqual([row['eligible'] for row in projected['history']], eligible)
+            self.assertEqual(projected['confirmed_frontier'], frontier)
+        self.assertEqual((f.path / 'events.jsonl').read_bytes(), journal_bytes)
+        self.assertEqual(reopened.verify(), tip)
