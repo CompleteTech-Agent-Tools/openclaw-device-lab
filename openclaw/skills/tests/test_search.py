@@ -858,6 +858,111 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(fresh['incumbent'], {'x': 3})
         self.assertTrue(verify_report(json.loads(json.dumps(fresh))))
 
+    def test_coverage_confirmation_rejects_original_baseline_digest_only(self):
+        digest = lambda label: hashlib.sha256(label.encode()).hexdigest()
+        baseline_digest = digest('original-baseline-cohort')
+
+        def run_case(reused_lane=None, *, promote_first=False, dev_uses_baseline=False,
+                     reuse_split='confirm-1'):
+            calls = []
+            dev_generation = 1
+
+            def measured(config, split, seed, timeout):
+                nonlocal dev_generation
+                calls.append((split, seed, config['x']))
+                result = runner(config, split, seed, timeout)
+                # Every quality, peak, timing and gain check passes. Only the
+                # selected confirmation result can violate baseline freshness.
+                if promote_first:
+                    improves = ((split == 'dev' and config['x'] == (2 if dev_generation == 1 else 3))
+                                or (split == 'confirm-1' and config['x'] == 2)
+                                or (split == 'confirm-2' and config['x'] == 3))
+                    result['elapsed_ns'] = 80 if improves else 100
+                else:
+                    result['elapsed_ns'] = 80 if config['x'] == 2 else 100
+                if split == 'baseline':
+                    result['case_digest'] = baseline_digest
+                elif split == 'dev' and dev_uses_baseline and seed == 17:
+                    result['case_digest'] = baseline_digest
+                elif split == reuse_split and seed == 101 and config['x'] == reused_lane:
+                    result['case_digest'] = baseline_digest
+                else:
+                    cohort = f'dev-{dev_generation}' if split == 'dev' else split
+                    result['case_digest'] = digest(f'{cohort}:{seed}')
+                if split == 'confirm-1' and config['x'] == 1:
+                    dev_generation = 2
+                return result
+
+            report = search({'x': 1}, {'x': [1, 2, 3]}, measured,
+                            strategy='coverage', clock=SequenceClock(range(1, 2000)),
+                            max_trials=2 if promote_first else 1)
+            return report, calls
+
+        # Returning the baseline cohort from the candidate is rejected at
+        # that exact arm; the incumbent confirmation is never dispatched.
+        candidate_reuse, calls = run_case(reused_lane=2)
+        trial = candidate_reuse['trials'][0]
+        self.assertEqual(trial['decision'], 'reject')
+        self.assertEqual(trial['reason'], 'confirmation_not_fresh')
+        self.assertEqual(candidate_reuse['stop'], 'trial_limit')
+        self.assertEqual([sample['split'] for sample in trial['samples'][-1:]], ['confirm-1'])
+        self.assertEqual(trial['samples'][-1]['lane'], 'candidate')
+        self.assertEqual(trial['samples'][-1]['result']['case_digest'], baseline_digest)
+        self.assertEqual(calls[-1], ('confirm-1', 101, 2))
+        self.assertEqual(trial['after'], {'x': 1})
+        self.assertEqual(candidate_reuse['incumbent'], {'x': 1})
+
+        # A fresh candidate followed by the original baseline cohort on the
+        # incumbent arm also rejects, with both samples recorded.
+        incumbent_reuse, calls = run_case(reused_lane=1)
+        trial = incumbent_reuse['trials'][0]
+        self.assertEqual(trial['decision'], 'reject')
+        self.assertEqual(trial['reason'], 'confirmation_not_fresh')
+        self.assertEqual([sample['lane'] for sample in trial['samples'][-2:]],
+                         ['candidate', 'incumbent'])
+        self.assertEqual(trial['samples'][-2]['result']['case_digest'],
+                         digest('confirm-1:101'))
+        self.assertEqual(trial['samples'][-1]['result']['case_digest'], baseline_digest)
+        self.assertEqual(calls[-2:], [('confirm-1', 101, 2), ('confirm-1', 101, 1)])
+        self.assertEqual(trial['after'], {'x': 1})
+        self.assertEqual(incumbent_reuse['incumbent'], {'x': 1})
+
+        # A fresh confirmation promotes, and baseline freshness remains tied
+        # to the original baseline after the incumbent has changed to x=2.
+        after_promotion, calls = run_case(reused_lane=2, promote_first=True,
+                                          reuse_split='confirm-2')
+        self.assertEqual(after_promotion['trials'][0]['decision'], 'promote',
+                         after_promotion['trials'][0]['reason'])
+        second = after_promotion['trials'][1]
+        self.assertEqual(second['before'], {'x': 2})
+        self.assertEqual(second['decision'], 'reject')
+        self.assertEqual(second['reason'], 'confirmation_not_fresh')
+        self.assertEqual([sample['lane'] for sample in second['samples'][-2:]],
+                         ['candidate', 'incumbent'])
+        self.assertEqual(second['samples'][-1]['result']['case_digest'], baseline_digest)
+        self.assertEqual(second['after'], {'x': 2})
+        self.assertEqual(after_promotion['incumbent'], {'x': 2})
+        self.assertEqual(calls[-1], ('confirm-2', 101, 2))
+
+        # A fresh control and baseline reuse confined to development remain
+        # valid; the baseline rule is applied to confirmation cohorts.
+        fresh, _ = run_case()
+        self.assertEqual(fresh['trials'][0]['reason'], 'confirmed_gain')
+        self.assertEqual(fresh['incumbent'], {'x': 2})
+        dev_reuse, _ = run_case(dev_uses_baseline=True)
+        self.assertEqual(dev_reuse['trials'][0]['reason'], 'confirmed_gain')
+        self.assertEqual(dev_reuse['incumbent'], {'x': 2})
+
+        for report in (candidate_reuse, incumbent_reuse, after_promotion, fresh, dev_reuse):
+            encoded = json.loads(json.dumps(report))
+            self.assertTrue(verify_report(encoded))
+        edited = copy.deepcopy(incumbent_reuse)
+        edited['trials'][0]['decision'] = 'promote'
+        self.assertFalse(verify_report(edited))
+        omitted = copy.deepcopy(incumbent_reuse)
+        omitted['trials'][0]['samples'].pop()
+        self.assertFalse(verify_report(omitted))
+
     def test_coverage_exact_gain_is_paired_per_seed_and_replays(self):
         # Each seed has its own incumbent duration and digest. Comparing pooled
         # durations or adjacent arms would not exercise the paired threshold.
