@@ -45,6 +45,7 @@
 /measurement/tests/*
 !/measurement/tests/__init__.py
 !/measurement/tests/server_record.py
+!/measurement/tests/server_storage_layers.py
 !/measurement/tests/support.py
 !/measurement/tests/test_durability.py
 !/measurement/tests/test_inference.py
@@ -53,6 +54,7 @@
 !/measurement/tests/test_projection_privacy.py
 !/measurement/tests/test_server_recovery.py
 !/measurement/tests/test_server_record.py
+!/measurement/tests/test_server_storage_layers.py
 !/openclaw/
 /openclaw/*
 !/openclaw/skills/
