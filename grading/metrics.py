@@ -93,12 +93,16 @@ def vu_rate(verified, occupied_ns):
     return _ratio(60_000_000_000 * verified, occupied_ns)
 
 
+def _nearest_rank(n, p):
+    return (p * n + 99) // 100
+
+
 def _latency(values):
     values = sorted(values)
     n = len(values)
 
     def rank(p):
-        return values[(p * n + 99) // 100 - 1] if n else None
+        return values[_nearest_rank(n, p) - 1] if n else None
 
     return {'samples': n, 'p50_ns': rank(50), 'p95_ns': rank(95)}
 
@@ -224,6 +228,42 @@ def _report_header(split):
 
 def comparison(split, direct, fresh):
     return {**_report_header(split), **_paired_rates(direct, fresh)}
+
+
+def _check_latency_bounds(lane):
+    occupied, visible = lane['occupied_latency'], lane['visible_ttft']
+    n, m = occupied['samples'], visible['samples']
+    if not n:
+        return
+
+    r50, r95 = _nearest_rank(n, 50), _nearest_rank(n, 95)
+    p50, p95 = occupied['p50_ns'], occupied['p95_ns']
+    # Each occupied rank fixes a value and sets a floor for every later
+    # rank. Verification and grading each cost at least one tick per span.
+    fixed = ((r50, p50), (r95, p95))
+    floors = [(1, 2), *fixed]
+    if m:
+        if m == 1 and visible['p50_ns'] != visible['p95_ns']:
+            raise ValueError('inconsistent single visible sample')
+        # At least m - r + 1 distinct spans must contain a visible tick
+        # at or above visible rank r. That bounds occupied rank n - m + r.
+        floors.extend(((n - m + _nearest_rank(m, 50), visible['p50_ns']),
+                       (n - m + _nearest_rank(m, 95), visible['p95_ns'])))
+
+    # Charge only increases in the floor, once per affected span. There
+    # are at most five constraints regardless of the reported counts.
+    minimum = floor = 0
+    for rank, value in sorted(floors):
+        if any(rank <= position and value > limit for position, limit in fixed):
+            raise ValueError('inconsistent latency ranks')
+        if value > floor:
+            minimum += (value - floor) * (n - rank + 1)
+            floor = value
+    total = lane['occupied_ns']
+    if total < minimum:
+        raise ValueError('occupied duration below latency minimum')
+    if r95 == n and total > r50 * p50 + (n - r50) * p95:
+        raise ValueError('occupied duration above latency maximum')
 
 
 def encode_report(report):
@@ -415,6 +455,9 @@ def encode_report(report):
                 raise ValueError('invalid comparison history totals')
         fields['comparison_history'] = history
     canonical(fields)  # Keep all other wire type, depth and range checks.
+
+    for name in LANES:
+        _check_latency_bounds(fields[name])
 
     # Failure counters are case populations, except false_actions, which is an
     # attempt count. Causes may overlap, so reconcile each population against
