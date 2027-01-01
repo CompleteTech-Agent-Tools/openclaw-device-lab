@@ -434,6 +434,17 @@ def encode_report(report):
         if (expired > incorrect or false_cases > incorrect
                 or missing + mismatches > incorrect):
             raise ValueError('failure cases exceed incorrect population')
+        cases = lane['cases']
+        if cases:
+            # Span.expired includes equality at DEADLINE_NS, so the first
+            # cases - expired sorted occupied durations are strictly below
+            # DEADLINE_NS and all later ones meet or exceed it.
+            timely = cases - expired
+            occupied_latency = lane['occupied_latency']
+            for percentile, key in ((50, 'p50_ns'), (95, 'p95_ns')):
+                rank = (percentile * cases + 99) // 100
+                if (occupied_latency[key] >= DEADLINE_NS) != (rank > timely):
+                    raise ValueError('occupied latency disagrees with expired count')
         tool_calls = lane['tool_calls']
         if tool_calls > lane['cases'] * MAX_ACTIONS:
             raise ValueError('tool calls exceed trace capacity')
