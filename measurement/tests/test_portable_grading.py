@@ -2,6 +2,7 @@
 from copy import deepcopy
 from hashlib import sha256
 import importlib.util
+import json
 from pathlib import Path
 import unittest
 
@@ -198,6 +199,54 @@ class PortableGradingTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         implementation.canonical(value)
                     self.assertEqual(value, before)
+
+    def test_canonical_rejects_surrogates_without_mutating_inputs(self):
+        surrogate_values = (
+            '\ud800',
+            '\udc00',
+            '\ud83d\ude00',
+            '\ude00\ud83d',
+            [[['\ud800']]],
+            [['\ud83d\ude00']],
+            {'\ud800': 'x'},
+            {'ok': {'\ud83d\ude00': 1}},
+            {'k': '\udc00'},
+            {'ok': {'k': '\ud83d\ude00'}},
+            {'\U0001f600': 'scalar', '\ud83d\ude00': 'pair'},
+        )
+        for value in surrogate_values:
+            before = deepcopy(value)
+            for implementation in (schema, portable_core_impl):
+                with self.subTest(implementation=implementation.__name__, value=repr(value)):
+                    with self.assertRaises(implementation.Invalid):
+                        implementation.canonical(value)
+                    self.assertEqual(value, before)
+
+    def test_canonical_round_trips_valid_unicode_text_with_matching_ascii_wire_bytes(self):
+        cases = (
+            ('\U0001f600', True),
+            ('\U00010000', True),
+            ({'\U0001f600': 'grin', '\U00010000': [['\U0001f600', '\U00010000']]}, True),
+            ('e\u0301', True),
+            ('a\u0300\u0323', True),
+            ({'e\u0301': 'a\u0300\u0323'}, True),
+            ('\\ud800', False),
+            ('\\ud83d\\ude00', False),
+            ('\\\\', False),
+            ({'\\ud800': ['\\ud83d\\ude00', '\\\\']}, False),
+        )
+        for value, expects_unicode_escape in cases:
+            with self.subTest(value=repr(value)):
+                wires = {}
+                for implementation in (schema, portable_core_impl):
+                    wire = implementation.canonical(value)
+                    self.assertIsInstance(wire, bytes)
+                    text = wire.decode('ascii')
+                    self.assertEqual(json.loads(text), value)
+                    if expects_unicode_escape:
+                        self.assertIn(r'\u', text)
+                    wires[implementation.__name__] = wire
+                self.assertEqual(wires[schema.__name__], wires[portable_core_impl.__name__])
 
     def test_mixed_cases_and_all_simultaneous_limits(self):
         contract, result = grading_input(max_latency=44, max_occupied=154, max_peak=99)

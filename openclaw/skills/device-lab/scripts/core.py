@@ -19,11 +19,18 @@ def require(condition, message):
 
 def canonical(value):
     """Wire bytes: strict JSON values, integer numbers only, no final newline."""
+    def check_str(s):
+        try:
+            s.encode('utf-8')
+        except UnicodeEncodeError:
+            raise Invalid('surrogate code point') from None
+
     def check(v, depth):
         require(depth <= 24, 'too deeply nested')
         if type(v) is dict:
             for k, item in v.items():
                 require(type(k) is str, 'non-string key')
+                check_str(k)
                 check(item, depth + 1)
         elif type(v) is list:
             for item in v:
@@ -31,8 +38,10 @@ def canonical(value):
         elif type(v) is int:
             # Wire fields remain 64-bit; an exact derived rate needs up to 100 bits.
             require(-(2**63) <= v < 2**128, 'out of range')
+        elif type(v) is str:
+            check_str(v)
         else:
-            require(v is None or type(v) in (str, bool), 'non-wire value')
+            require(v is None or type(v) is bool, 'non-wire value')
     check(value, 0)
     return json.dumps(value, sort_keys=True, separators=(',', ':'),
                       ensure_ascii=True, allow_nan=False).encode('ascii')
