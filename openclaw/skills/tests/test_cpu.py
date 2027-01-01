@@ -1285,6 +1285,142 @@ class ScriptedEvidenceStreamTests(MainWatchdogTests):
                                      ('stop', 'released_no_persistence', action, 'match', None, None))
                     self.assert_watchdog_restored(calls, old)
 
+    def test_single_byte_stream_up_to_wire_limit_uses_bounded_memory(self):
+        limit = wire.LIMITS['max_wire_bytes']
+        payload = bytes(range(256)) * (limit // 256)
+        self.assertEqual(len(payload), limit)
+
+        class SingleByteStream:
+            def __init__(self, data):
+                self.data = data
+                self.offset = 0
+                self.reads = 0
+                self.last_requested = None
+
+            def read(self, size=-1):
+                self.reads += 1
+                self.last_requested = size
+                if self.offset >= len(self.data):
+                    return b''
+                n = 1 if size < 0 else min(1, size)
+                chunk = self.data[self.offset:self.offset + n]
+                self.offset += n
+                return chunk
+
+        stream = SingleByteStream(payload)
+        tracemalloc.start(1)
+        try:
+            result = bench.read_evidence(stream)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        self.assertEqual(result, payload)
+        self.assertEqual(stream.reads, limit + 1)
+        self.assertEqual(stream.last_requested, 1)
+        # Old per-read list + b''.join peak is ~5.8 MB (>80x max_wire_bytes);
+        # contiguous bytearray storage stays far below 8x max_wire_bytes.
+        self.assertLess(peak, 8 * limit)
+
+    def test_irregular_chunks_preserve_exact_bytes_and_bounded_memory(self):
+        limit = wire.LIMITS['max_wire_bytes']
+        payload = (bytes(range(256)) * (limit // 256))[:limit]
+        pattern = (1, 3, 2, 7, 13, 5, 19, 29, 41, 1, 257, 64, 17, 3)
+
+        class IrregularStream:
+            def __init__(self, data, sizes):
+                self.data = data
+                self.sizes = sizes
+                self.offset = 0
+                self.reads = 0
+
+            def read(self, size=-1):
+                if self.offset >= len(self.data):
+                    self.reads += 1
+                    return b''
+                step = self.sizes[self.reads % len(self.sizes)]
+                n = step if size < 0 else min(step, size)
+                self.reads += 1
+                chunk = self.data[self.offset:self.offset + n]
+                self.offset += n
+                return chunk
+
+        stream = IrregularStream(payload, pattern)
+        tracemalloc.start(1)
+        try:
+            result = bench.read_evidence(stream)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        self.assertEqual(result, payload)
+        self.assertGreater(stream.reads, 10)
+        self.assertLess(peak, 8 * limit)
+
+    def test_single_byte_fragmented_valid_baseline_runs_one_candidate(self):
+        raw = CLITests.raw
+        source = self.Input([raw[i:i + 1] for i in range(len(raw))])
+        output = self.Output()
+        builds = []
+        original_init = nn.Cached.__init__
+
+        def count_build(engine, docs):
+            builds.append(engine)
+            return original_init(engine, docs)
+
+        with patch.object(nn.Cached, '__init__', count_build), \
+             patch.object(nn.Index, '__init__', side_effect=AssertionError('unexpected second candidate')):
+            code, sent, err, calls, old = self.run_main(
+                ['compare', '--candidate', 'cached'], source, output)
+
+        self.assertEqual((code, err), (0, b''))
+        self.assertEqual(len(builds), 1)
+        self.assertEqual(source.reads, len(raw) + 1)
+        record = wire.open_wire(sent)
+        self.assertEqual(record['before']['binding']['baseline_sha256'], sha256(raw).hexdigest())
+        self.assertEqual(record['before']['binding']['treatment'], 'cached')
+        self.assertFalse(tracemalloc.is_tracing())
+        self.assert_watchdog_restored(calls, old)
+
+    def test_overflow_sentinel_late_errors_and_invalid_return_after_prefix(self):
+        limit = wire.LIMITS['max_wire_bytes']
+        raw = CLITests.raw
+        exact_payload = b'a' * limit
+        one_over = exact_payload + b'b'
+        cases = (
+            ('one_byte_over_single_chunks', self.Input([exact_payload[:limit - 1], exact_payload[limit - 1:], b'x'])),
+            ('one_byte_over_exact_chunks', self.Input([one_over[:limit], one_over[limit:]])),
+            ('oversized_return_after_prefix', self.Input([b'{' * 32, b'x' * (limit + 2)])),
+            ('late_oserror_after_prefix', self.Input([raw[:16], raw[16:64], OSError('late read error')])),
+            ('invalid_str_after_prefix', self.Input([raw[:32], raw[32:64].decode('ascii')])),
+            ('invalid_bytearray_after_prefix', self.Input([raw[:32], bytearray(raw[32:64])])),
+            ('invalid_none_after_prefix', self.Input([raw[:32], None])),
+            ('invalid_memoryview_after_prefix', self.Input([raw[:32], memoryview(raw[32:64])])),
+        )
+        for name, source in cases:
+            with self.subTest(case=name):
+                output = self.Output()
+                with patch.object(bench, 'prepare', side_effect=AssertionError('should stop before prepare')), \
+                     patch.object(nn.Index, '__init__', side_effect=AssertionError('candidate built')):
+                    code, sent, err, calls, old = self.run_main(
+                        ['compare', '--candidate', 'index'], source, output)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(sent, b'')
+                self.assertEqual(output.getvalue(), b'')
+                error = json.loads(err)
+                self.assertEqual(error['outcome'], 'denied')
+                self.assertEqual(error['action'], 'none')
+                self.assertEqual(error['restoration']['status'], 'not_activated')
+                self.assertFalse(tracemalloc.is_tracing())
+                self.assert_watchdog_restored(calls, old)
+
+    def test_oversized_return_is_rejected_without_reading_again(self):
+        limit = wire.LIMITS['max_wire_bytes']
+        source = self.Input([b'x' * (limit + 2), AssertionError('read after oversized return')])
+        with self.assertRaises(core.Invalid):
+            bench.read_evidence(source)
+        self.assertEqual(source.reads, 1)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
