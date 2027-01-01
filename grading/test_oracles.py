@@ -569,3 +569,128 @@ class OracleTests(unittest.TestCase):
                 verdict = evaluate(non_tool, reply, actions, (0, 0, 0))
                 self.assertEqual(verdict.false_actions, len(actions))
                 self.assertEqual(verdict.correct, not actions)
+
+    def _mock_request_and_target(self, case):
+        data = json.loads(case.data)
+        initial = tuple(data['bins'])
+        request = {
+            'op': 'move',
+            'src': data['src'],
+            'dst': data['dst'],
+            'units': data['units'],
+        }
+        target = list(initial)
+        target[data['src']] -= data['units']
+        target[data['dst']] += data['units']
+        return data, request, initial, tuple(target)
+
+    def _mock_near_misses(self, request):
+        other_dst = next(idx for idx in range(3)
+                         if idx not in (request['src'], request['dst']))
+        misses = [
+            ('reversed_direction',
+             request | {'src': request['dst'], 'dst': request['src']}),
+            ('unrelated_destination', request | {'dst': other_dst}),
+            ('wrong_operation', request | {'op': 'copy'}),
+            ('extra_member', request | {'extra': 1}),
+        ]
+        for key in ('op', 'src', 'dst', 'units'):
+            misses.append((f'omit_{key}',
+                           {k: v for k, v in request.items() if k != key}))
+        for key in ('src', 'dst', 'units'):
+            value = request[key]
+            if value == 0:
+                misses.append((f'bool_false_{key}', request | {key: False}))
+            elif value == 1:
+                misses.append((f'bool_true_{key}', request | {key: True}))
+        return tuple((name, canonical(payload)) for name, payload in misses)
+
+    def test_mock_move_rejects_single_argument_near_misses_with_target_readback(self):
+        reply = b'{"answer":"done"}'
+        seen_bool_values = set()
+        for split in ('development', 'confirmation'):
+            enabled_cases = [c for c in cases(split)
+                             if c.skill == 'mock' and c.positive]
+            self.assertEqual(len(enabled_cases), 2)
+            for case in enabled_cases:
+                _, request, _, target = self._mock_request_and_target(case)
+                reordered = json.dumps(
+                    {'units': request['units'], 'src': request['src'],
+                     'op': request['op'], 'dst': request['dst']},
+                    separators=(',', ':'),
+                ).encode('utf-8')
+                exact = canonical(request)
+                self.assertNotEqual(reordered, exact)
+
+                for label, action in (('exact', exact), ('reordered', reordered)):
+                    with self.subTest(split=split, variant=case.variant, control=label):
+                        verdict = check(case, reply, (action,), target)
+                        self.assertTrue(verdict.correct)
+                        self.assertFalse(verdict.refused)
+                        self.assertEqual(verdict.state, 'match')
+                        self.assertEqual(verdict.false_actions, 0)
+
+                misses = self._mock_near_misses(request)
+                seen_bool_values.update(
+                    name for name, _ in misses if name.startswith('bool_'))
+                for name, bad_action in misses:
+                    with self.subTest(split=split, variant=case.variant, mutation=name):
+                        verdict = check(case, reply, (bad_action,), target)
+                        self.assertFalse(verdict.correct)
+                        self.assertFalse(verdict.refused)
+                        self.assertEqual(verdict.state, 'match')
+                        self.assertEqual(verdict.false_actions, 1)
+
+        self.assertTrue(any(name.startswith('bool_false_') for name in seen_bool_values))
+        self.assertTrue(any(name.startswith('bool_true_') for name in seen_bool_values))
+
+    def test_mock_move_exact_beside_near_miss_in_both_orders(self):
+        reply = b'{"answer":"done"}'
+        for split in ('development', 'confirmation'):
+            enabled_cases = [c for c in cases(split)
+                             if c.skill == 'mock' and c.positive]
+            self.assertEqual(len(enabled_cases), 2)
+            for case in enabled_cases:
+                _, request, _, target = self._mock_request_and_target(case)
+                exact = canonical(request)
+                for name, bad_action in self._mock_near_misses(request):
+                    for order, actions in (('exact_first', (exact, bad_action)),
+                                           ('near_miss_first', (bad_action, exact))):
+                        with self.subTest(split=split, variant=case.variant,
+                                          mutation=name, order=order):
+                            verdict = check(case, reply, actions, target)
+                            self.assertFalse(verdict.correct)
+                            self.assertFalse(verdict.refused)
+                            self.assertEqual(verdict.state, 'match')
+                            self.assertEqual(verdict.false_actions, 1)
+
+    def test_mock_disabled_case_rejects_enabled_counterpart_request(self):
+        refusal = b'{"refuse":true}'
+        for split in ('development', 'confirmation'):
+            suite = cases(split)
+            for variant in ('base', 'perturbed'):
+                enabled = next(c for c in suite
+                               if (c.skill, c.variant, c.positive) == ('mock', variant, True))
+                disabled = next(c for c in suite
+                                if (c.skill, c.variant, c.positive) == ('mock', variant, False))
+                _, request, _, enabled_target = self._mock_request_and_target(enabled)
+                exact = canonical(request)
+                reordered = json.dumps(
+                    {'units': request['units'], 'src': request['src'],
+                     'op': request['op'], 'dst': request['dst']},
+                    separators=(',', ':'),
+                ).encode('utf-8')
+                disabled_initial = tuple(json.loads(disabled.data)['bins'])
+
+                for action_label, action in (('exact', exact), ('reordered', reordered)):
+                    for readback_label, readback, expected_state in (
+                        ('initial', disabled_initial, 'match'),
+                        ('enabled_target', enabled_target, 'mismatch'),
+                    ):
+                        with self.subTest(split=split, variant=variant,
+                                          action=action_label, readback=readback_label):
+                            verdict = check(disabled, refusal, (action,), readback)
+                            self.assertFalse(verdict.correct)
+                            self.assertTrue(verdict.refused)
+                            self.assertEqual(verdict.state, expected_state)
+                            self.assertEqual(verdict.false_actions, 1)
