@@ -70,6 +70,7 @@
 /openclaw/skills/tests/*
 !/openclaw/skills/tests/test_cpu.py
 !/openclaw/skills/tests/test_docs.py
+!/openclaw/skills/tests/test_strata_unknown_tokens.py
 !/openclaw/skills/device-lab/scripts/search.py
 !/openclaw/skills/device-lab/scripts/system_tuning.py
 !/openclaw/skills/device-lab/scripts/kernels.py
@@ -88,6 +89,7 @@
 !/openclaw/skills/tests/test_engines.py
 !/openclaw/skills/tests/test_profiles.py
 !/openclaw/skills/device-lab/MODELS.md
+!/openclaw/skills/device-lab/STRATA_UNKNOWN_TOKENS.md
 !/openclaw/skills/device-lab/scripts/hardware.py
 !/openclaw/skills/device-lab/scripts/routing.py
 !/openclaw/skills/device-lab/scripts/admission.py
