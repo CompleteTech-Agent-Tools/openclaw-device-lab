@@ -732,6 +732,98 @@ class ProtocolTests(unittest.TestCase):
         self.assertFalse(tracemalloc.is_tracing())
 
 
+class BaselineInputTests(unittest.TestCase):
+    class Stream:
+        def __init__(self, *reads, terminal=False):
+            self.reads = list(reads)
+            self.terminal = terminal
+            self.calls = 0
+
+        def isatty(self):
+            return self.terminal
+
+        def read(self, size=-1):
+            self.calls += 1
+            if not self.reads:
+                raise AssertionError('unexpected additional read')
+            value = self.reads.pop(0)
+            if isinstance(value, BaseException):
+                raise value
+            return value
+
+    def test_empty_pipe_is_the_only_nonterminal_baseline_input(self):
+        source = self.Stream(b'')
+        state = bench.initial_state()
+        result = bench.experiment('scan', source, state)
+        self.assertEqual(source.calls, 1)
+        self.assertEqual(result['kind'], 'baseline')
+        self.assertEqual(result['restoration']['status'], 'match')
+        self.assertFalse(tracemalloc.is_tracing())
+
+    def test_ambiguous_first_read_stops_without_followup_or_work(self):
+        # None may mean temporarily unavailable, while false and empty nonbytes
+        # values are not EOF. Every one must fail on the first observation.
+        cases = (('unexpected byte', (b'x',)), ('temporarily unavailable then data', (None, b'x')),
+                 ('false', (False,)), ('empty text', ('',)), ('empty bytearray', (bytearray(),)),
+                 ('read error', (OSError('synthetic read failure'),)))
+        for label, reads in cases:
+            with self.subTest(label=label):
+                source = self.Stream(*reads)
+                state = bench.initial_state()
+                prepare = patch.object(bench, 'prepare', side_effect=AssertionError('prepared'))
+                control = patch.object(bench, 'Control', side_effect=AssertionError('control entered'))
+                scan = patch.object(nn.Scan, 'predict', side_effect=AssertionError('inference started'))
+                with prepare, control, scan, self.assertRaises((core.Invalid, OSError)):
+                    bench.experiment('scan', source, state)
+                self.assertEqual(source.calls, 1)
+                self.assertEqual(state['action'], 'none')
+                self.assertEqual(state['restoration']['status'], 'not_activated')
+                self.assertEqual(state['cleanup'], 'released_no_persistence')
+                self.assertFalse(tracemalloc.is_tracing())
+
+    def test_interactive_terminal_path_never_reads(self):
+        source = self.Stream(terminal=True)
+        source.read = lambda size=-1: (_ for _ in ()).throw(AssertionError('terminal read'))
+        result = bench.experiment('scan', source, bench.initial_state())
+        self.assertEqual(result['kind'], 'baseline')
+        self.assertEqual(result['restoration']['status'], 'match')
+
+    def test_main_denies_read_error_and_cleans_alarm_and_tracing(self):
+        class Input:
+            buffer = BaselineInputTests.Stream(OSError('private stream detail'))
+
+        out, err = BytesIO(), BytesIO()
+        old_handler = object()
+        timers = []
+        def timer(which, seconds):
+            timers.append(seconds)
+
+        with patch.object(bench, 'sys') as fake_sys, \
+             patch.object(bench.signal, 'signal', side_effect=[old_handler, old_handler]) as signal_mock, \
+             patch.object(bench.signal, 'setitimer', side_effect=timer):
+            fake_sys.platform = 'linux'
+            fake_sys.version_info = (3, 13)
+            fake_sys.flags = SimpleNamespace(isolated=True, dont_write_bytecode=True, optimize=0)
+            fake_sys.stdin = Input()
+            fake_sys.stdout = SimpleNamespace(buffer=out)
+            fake_sys.stderr = SimpleNamespace(buffer=err)
+            status = bench.main(['baseline'])
+
+        diagnostic = json.loads(err.getvalue())
+        self.assertEqual(status, 2)
+        self.assertEqual(out.getvalue(), b'')
+        self.assertEqual(diagnostic['outcome'], 'denied')
+        self.assertEqual(diagnostic['reason'], 'local_check_failed')
+        self.assertNotIn(b'private stream detail', err.getvalue())
+        self.assertEqual(diagnostic['action'], 'none')
+        self.assertEqual(diagnostic['cleanup'], 'released_no_persistence')
+        self.assertEqual(timers, [bench.LIMITS['wall_seconds'], 0])
+        self.assertEqual(signal_mock.call_count, 2)
+        self.assertIs(signal_mock.call_args_list[0].args[1], bench.deadline)
+        self.assertIs(signal_mock.call_args_list[-1].args[1], old_handler)
+        self.assertFalse(tracemalloc.is_tracing())
+
+
 class CLITests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
