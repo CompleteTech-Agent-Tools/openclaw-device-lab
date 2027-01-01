@@ -6,8 +6,8 @@ from pathlib import Path
 import re
 import unittest
 
-from measurement.schema import Invalid
-from measurement.tests.server_record import compare
+from measurement.schema import Invalid, require
+from measurement.tests.server_record import MAX_COUNTER, compare
 
 
 class EqualString(str):
@@ -553,6 +553,450 @@ class ServerRecordTests(unittest.TestCase):
         self.assertEqual(sample, original_sample)
         self.assertEqual(cap, original_cap)
         self.assertEqual(compare(sample, cap), expected)
+
+
+_PINNED_PHASES = ('cold_start', 'steady_state')
+_PINNED_PHASE_FIELDS = frozenset(('pinned_host_bytes', 'covered_by_server_ram'))
+_PINNED_LIMIT_FIELDS = frozenset(('max_cold_pinned_host_bytes', 'max_steady_pinned_host_bytes'))
+_PINNED_COVERAGE = frozenset(('included', 'disjoint', 'unknown'))
+_PINNED_LIMIT_KEYS = {
+    'cold_start': ('max_cold_pinned_host_bytes', 'max_cold_server_ram_bytes'),
+    'steady_state': ('max_steady_pinned_host_bytes', 'max_steady_server_ram_bytes'),
+}
+
+
+def _exact_fields(value, fields):
+    require(type(value) is dict and all(type(name) is str for name in value), 'invalid_fields')
+    require(value.keys() == fields, 'invalid_fields')
+
+
+def _pinned_counter(value, nullable=True):
+    require((nullable and value is None) or
+            (type(value) is int and 0 <= value <= MAX_COUNTER), 'invalid_counter')
+
+
+def pinned_readings(cold_bytes=256_000_000, cold_coverage='included',
+                    steady_bytes=0, steady_coverage='included'):
+    return {
+        'cold_start': {
+            'pinned_host_bytes': cold_bytes,
+            'covered_by_server_ram': cold_coverage,
+        },
+        'steady_state': {
+            'pinned_host_bytes': steady_bytes,
+            'covered_by_server_ram': steady_coverage,
+        },
+    }
+
+
+def pinned_limits(max_cold=512_000_000, max_steady=128_000_000):
+    return {
+        'max_cold_pinned_host_bytes': max_cold,
+        'max_steady_pinned_host_bytes': max_steady,
+    }
+
+
+def _validate_pinned_limits(cap):
+    _exact_fields(cap, _PINNED_LIMIT_FIELDS)
+    for name in _PINNED_LIMIT_FIELDS:
+        _pinned_counter(cap[name], nullable=False)
+
+
+def _validate_pinned_readings(readings):
+    _exact_fields(readings, frozenset(_PINNED_PHASES))
+    for phase in _PINNED_PHASES:
+        entry = readings[phase]
+        _exact_fields(entry, _PINNED_PHASE_FIELDS)
+        _pinned_counter(entry['pinned_host_bytes'], nullable=True)
+        coverage = entry['covered_by_server_ram']
+        require(coverage is None or (type(coverage) is str and coverage in _PINNED_COVERAGE),
+                'invalid_pinned_coverage')
+
+
+def compare_with_pinned(base_record, base_limits, pinned, pin_limits):
+    """Fixture-only comparison adding page-locked host buffer accounting.
+
+    Uses server_record.compare for existing checks, preserves all of its holds,
+    and keeps pinned-host evidence strictly local to tests.
+    """
+    _validate_pinned_limits(pin_limits)
+    summary = compare(base_record, base_limits)
+    reasons = list(summary['hold_reasons'])
+    if pinned is None:
+        reasons.append('missing_pinned_host_readings')
+        return {
+            'status': 'hold',
+            'server_record': summary,
+            'pinned_host': None,
+            'hold_reasons': reasons,
+        }
+    _validate_pinned_readings(pinned)
+    pinned_summary = {}
+    for phase in _PINNED_PHASES:
+        pin_limit_key, ram_limit_key = _PINNED_LIMIT_KEYS[phase]
+        pin_limit = pin_limits[pin_limit_key]
+        ram_limit = base_limits[ram_limit_key]
+        reading = pinned[phase]
+        pinned_bytes = reading['pinned_host_bytes']
+        coverage = reading['covered_by_server_ram']
+        phase_base = summary[phase]
+        ram_bytes = None if phase_base is None else phase_base['server_ram_bytes']
+
+        if pinned_bytes is None:
+            reasons.append(f'missing_{phase}_pinned_host_bytes')
+        elif pinned_bytes > pin_limit:
+            reasons.append(f'insufficient_{phase}_pinned_host_bytes')
+
+        effective_ram = None
+        if coverage is None:
+            reasons.append(f'missing_{phase}_pinned_host_coverage')
+        elif coverage == 'unknown':
+            reasons.append(f'unresolved_{phase}_pinned_host_overlap')
+        elif pinned_bytes is not None and ram_bytes is not None:
+            if coverage == 'included':
+                effective_ram = ram_bytes
+            else:
+                effective_ram = ram_bytes + pinned_bytes
+                if effective_ram > ram_limit:
+                    reasons.append(f'insufficient_{phase}_combined_ram_bytes')
+
+        pinned_summary[phase] = {
+            'pinned_host_bytes': pinned_bytes,
+            'covered_by_server_ram': coverage,
+            'effective_server_ram_bytes': effective_ram,
+        }
+
+    return {
+        'status': 'hold' if reasons else 'ready',
+        'server_record': summary,
+        'pinned_host': pinned_summary,
+        'hold_reasons': reasons,
+    }
+
+
+def compare_shared_pinned(entries, shared_limit):
+    """Compare simultaneous staging of multiple fixtures against a shared pinned limit."""
+    _pinned_counter(shared_limit, nullable=False)
+    results = [compare_with_pinned(rec, base_cap, pin, pin_cap)
+               for rec, base_cap, pin, pin_cap in entries]
+    reasons = []
+    totals = {}
+    for result in results:
+        for reason in result['hold_reasons']:
+            if reason not in reasons:
+                reasons.append(reason)
+    for phase in _PINNED_PHASES:
+        total = 0
+        missing = False
+        for result in results:
+            phase_pin = None if result['pinned_host'] is None else result['pinned_host'][phase]
+            if phase_pin is None or phase_pin['pinned_host_bytes'] is None:
+                missing = True
+            else:
+                total += phase_pin['pinned_host_bytes']
+        if missing:
+            totals[phase] = None
+            reasons.append(f'missing_shared_{phase}_pinned_host_bytes')
+        else:
+            totals[phase] = total
+            if total > shared_limit:
+                reasons.append(f'insufficient_shared_{phase}_pinned_host_bytes')
+    return {
+        'status': 'hold' if reasons else 'ready',
+        'total_pinned_host_bytes': totals,
+        'entries': results,
+        'hold_reasons': reasons,
+    }
+
+
+class PinnedHostBufferTests(unittest.TestCase):
+    def test_exhausting_pinned_limit_holds_while_base_record_is_ready(self):
+        sample, cap = record(), limits()
+        pin = pinned_readings(cold_bytes=600_000_000, cold_coverage='included',
+                              steady_bytes=0, steady_coverage='included')
+        pin_cap = pinned_limits(max_cold=512_000_000, max_steady=128_000_000)
+
+        base = compare(sample, cap)
+        self.assertEqual(base['status'], 'ready')
+        self.assertEqual(base['hold_reasons'], [])
+
+        result = compare_with_pinned(sample, cap, pin, pin_cap)
+        self.assertEqual(result['status'], 'hold')
+        self.assertEqual(result['server_record'], base)
+        self.assertEqual(result['hold_reasons'], ['insufficient_cold_start_pinned_host_bytes'])
+        self.assertEqual(result['pinned_host']['cold_start']['effective_server_ram_bytes'],
+                         sample['cold_start']['server_ram_bytes'])
+
+    def test_included_coverage_counts_pinned_bytes_once(self):
+        sample, cap = record(), limits()
+        sample['cold_start']['server_ram_bytes'] = 9_000_000_000
+        cap['max_cold_server_ram_bytes'] = 10_000_000_000
+        # 9e9 + 4e9 would exceed 10e9 if double-counted, but pinned bytes are already in RAM.
+        pin = pinned_readings(cold_bytes=4_000_000_000, cold_coverage='included',
+                              steady_bytes=0, steady_coverage='included')
+        pin_cap = pinned_limits(max_cold=4_000_000_000, max_steady=0)
+
+        result = compare_with_pinned(sample, cap, pin, pin_cap)
+        self.assertEqual(result['status'], 'ready')
+        self.assertEqual(result['hold_reasons'], [])
+        self.assertEqual(result['pinned_host']['cold_start']['effective_server_ram_bytes'],
+                         9_000_000_000)
+
+    def test_disjoint_coverage_adds_pinned_bytes_before_ram_ceiling(self):
+        sample, cap = record(), limits()
+        sample['cold_start']['server_ram_bytes'] = 8_000_000_000
+        cap['max_cold_server_ram_bytes'] = 10_000_000_000
+        pin_cap = pinned_limits(max_cold=3_000_000_000, max_steady=0)
+
+        exact = pinned_readings(cold_bytes=2_000_000_000, cold_coverage='disjoint',
+                                steady_bytes=0, steady_coverage='disjoint')
+        ok = compare_with_pinned(sample, cap, exact, pin_cap)
+        self.assertEqual(ok['status'], 'ready')
+        self.assertEqual(ok['hold_reasons'], [])
+        self.assertEqual(ok['pinned_host']['cold_start']['effective_server_ram_bytes'],
+                         10_000_000_000)
+
+        over = pinned_readings(cold_bytes=2_000_000_001, cold_coverage='disjoint',
+                               steady_bytes=0, steady_coverage='disjoint')
+        held = compare_with_pinned(sample, cap, over, pin_cap)
+        self.assertEqual(held['status'], 'hold')
+        self.assertEqual(held['server_record']['status'], 'ready')
+        self.assertEqual(held['hold_reasons'], ['insufficient_cold_start_combined_ram_bytes'])
+        self.assertEqual(held['pinned_host']['cold_start']['effective_server_ram_bytes'],
+                         10_000_000_001)
+
+    def test_cold_staging_released_and_persistent_steady_buffers(self):
+        sample, cap = record(), limits()
+        pin_cap = pinned_limits(max_cold=2_000_000_000, max_steady=500_000_000)
+
+        staged_then_released = pinned_readings(
+            cold_bytes=2_000_000_000, cold_coverage='included',
+            steady_bytes=0, steady_coverage='included')
+        released = compare_with_pinned(sample, cap, staged_then_released, pin_cap)
+        self.assertEqual(released['status'], 'ready')
+        self.assertEqual(released['pinned_host']['cold_start']['pinned_host_bytes'], 2_000_000_000)
+        self.assertEqual(released['pinned_host']['steady_state']['pinned_host_bytes'], 0)
+
+        persistent_ok = pinned_readings(
+            cold_bytes=500_000_000, cold_coverage='disjoint',
+            steady_bytes=500_000_000, steady_coverage='disjoint')
+        self.assertEqual(compare_with_pinned(sample, cap, persistent_ok, pin_cap)['status'], 'ready')
+
+        persistent_over_pinned = pinned_readings(
+            cold_bytes=500_000_000, cold_coverage='included',
+            steady_bytes=500_000_001, steady_coverage='included')
+        held_steady = compare_with_pinned(sample, cap, persistent_over_pinned, pin_cap)
+        self.assertEqual(held_steady['status'], 'hold')
+        self.assertEqual(held_steady['hold_reasons'], ['insufficient_steady_state_pinned_host_bytes'])
+
+        sample_tight, cap_tight = record(), limits()
+        sample_tight['steady_state']['server_ram_bytes'] = 8_800_000_000
+        cap_tight['max_steady_server_ram_bytes'] = 9_000_000_000
+        persistent_over_ram = pinned_readings(
+            cold_bytes=0, cold_coverage='disjoint',
+            steady_bytes=250_000_000, steady_coverage='disjoint')
+        held_ram = compare_with_pinned(sample_tight, cap_tight, persistent_over_ram, pin_cap)
+        self.assertEqual(held_ram['status'], 'hold')
+        self.assertEqual(held_ram['hold_reasons'], ['insufficient_steady_state_combined_ram_bytes'])
+        self.assertEqual(held_ram['pinned_host']['steady_state']['effective_server_ram_bytes'],
+                         9_050_000_000)
+
+    def test_unresolved_overlap_and_missing_readings_hold(self):
+        sample, cap = record(), limits()
+        pin_cap = pinned_limits(max_cold=1_000_000_000, max_steady=1_000_000_000)
+
+        for coverage, expected_reason in (
+                ('unknown', 'unresolved_cold_start_pinned_host_overlap'),
+                (None, 'missing_cold_start_pinned_host_coverage')):
+            with self.subTest(coverage=coverage):
+                pin = pinned_readings(cold_bytes=0, cold_coverage=coverage,
+                                      steady_bytes=0, steady_coverage='included')
+                result = compare_with_pinned(sample, cap, pin, pin_cap)
+                self.assertEqual(result['status'], 'hold')
+                self.assertEqual(result['hold_reasons'], [expected_reason])
+                self.assertIsNone(result['pinned_host']['cold_start']['effective_server_ram_bytes'])
+
+        missing_bytes = pinned_readings(cold_bytes=None, cold_coverage='included',
+                                        steady_bytes=None, steady_coverage='disjoint')
+        result = compare_with_pinned(sample, cap, missing_bytes, pin_cap)
+        self.assertEqual(result['status'], 'hold')
+        self.assertEqual(result['hold_reasons'], [
+            'missing_cold_start_pinned_host_bytes',
+            'missing_steady_state_pinned_host_bytes',
+        ])
+        self.assertIsNone(result['pinned_host']['cold_start']['pinned_host_bytes'])
+        self.assertIsNone(result['pinned_host']['steady_state']['pinned_host_bytes'])
+        self.assertIsNone(result['pinned_host']['cold_start']['effective_server_ram_bytes'])
+        self.assertIsNone(result['pinned_host']['steady_state']['effective_server_ram_bytes'])
+
+        missing_all = compare_with_pinned(sample, cap, None, pin_cap)
+        self.assertEqual(missing_all['status'], 'hold')
+        self.assertEqual(missing_all['hold_reasons'], ['missing_pinned_host_readings'])
+        self.assertIsNone(missing_all['pinned_host'])
+
+    def test_zero_and_exact_inclusive_limits_including_counter_max(self):
+        sample, cap = record(), limits()
+        for coverage in ('included', 'disjoint'):
+            with self.subTest(case='zero', coverage=coverage):
+                pin = pinned_readings(cold_bytes=0, cold_coverage=coverage,
+                                      steady_bytes=0, steady_coverage=coverage)
+                result = compare_with_pinned(sample, cap, pin, pinned_limits(max_cold=0, max_steady=0))
+                self.assertEqual(result['status'], 'ready')
+                self.assertEqual(result['pinned_host']['cold_start']['pinned_host_bytes'], 0)
+                self.assertEqual(result['pinned_host']['steady_state']['pinned_host_bytes'], 0)
+
+        sample['cold_start']['server_ram_bytes'] = MAX_COUNTER
+        cap['max_cold_server_ram_bytes'] = MAX_COUNTER
+        pin_max = pinned_readings(cold_bytes=MAX_COUNTER, cold_coverage='included',
+                                  steady_bytes=0, steady_coverage='included')
+        ok_max = compare_with_pinned(
+            sample, cap, pin_max, pinned_limits(max_cold=MAX_COUNTER, max_steady=0))
+        self.assertEqual(ok_max['status'], 'ready')
+        self.assertEqual(ok_max['pinned_host']['cold_start']['pinned_host_bytes'], MAX_COUNTER)
+
+        # Disjoint MAX_COUNTER + MAX_COUNTER must not overflow; it holds against the RAM ceiling.
+        pin_disjoint = pinned_readings(cold_bytes=MAX_COUNTER, cold_coverage='disjoint',
+                                       steady_bytes=0, steady_coverage='included')
+        held_disjoint = compare_with_pinned(
+            sample, cap, pin_disjoint, pinned_limits(max_cold=MAX_COUNTER, max_steady=0))
+        self.assertEqual(held_disjoint['status'], 'hold')
+        self.assertEqual(held_disjoint['hold_reasons'], ['insufficient_cold_start_combined_ram_bytes'])
+        self.assertEqual(held_disjoint['pinned_host']['cold_start']['effective_server_ram_bytes'],
+                         MAX_COUNTER + MAX_COUNTER)
+
+    def test_preserves_existing_server_record_holds(self):
+        sample, cap = record(), limits()
+        sample['placement']['observed'] = 'cpu'
+        sample['cold_start']['storage_write_bytes'] = None
+        pin = pinned_readings(cold_bytes=128_000_000, cold_coverage='included',
+                              steady_bytes=64_000_000, steady_coverage='included')
+        pin_cap = pinned_limits(max_cold=256_000_000, max_steady=128_000_000)
+
+        base = compare(sample, cap)
+        self.assertEqual(base['status'], 'hold')
+
+        result = compare_with_pinned(sample, cap, pin, pin_cap)
+        self.assertEqual(result['status'], 'hold')
+        self.assertEqual(result['hold_reasons'], base['hold_reasons'])
+
+        missing_base = compare_with_pinned(None, cap, pin, pin_cap)
+        self.assertEqual(missing_base['status'], 'hold')
+        self.assertEqual(missing_base['hold_reasons'], ['server_record_missing'])
+        self.assertIsNone(missing_base['pinned_host']['cold_start']['effective_server_ram_bytes'])
+
+        # Combine base holds with pinned holds without dropping either.
+        over_pin = pinned_readings(cold_bytes=300_000_000, cold_coverage='unknown',
+                                   steady_bytes=64_000_000, steady_coverage='included')
+        combined = compare_with_pinned(sample, cap, over_pin, pin_cap)
+        self.assertEqual(combined['hold_reasons'], base['hold_reasons'] + [
+            'insufficient_cold_start_pinned_host_bytes',
+            'unresolved_cold_start_pinned_host_overlap',
+        ])
+
+    def test_malformed_counters_coverage_and_closed_fields_fail_closed(self):
+        sample, cap = record(), limits()
+        good_pin, good_cap = pinned_readings(), pinned_limits()
+
+        for bad_value in (True, False, -1, 1.5, '10', MAX_COUNTER + 1):
+            with self.subTest(bad_counter=bad_value):
+                bad_pin = deepcopy(good_pin)
+                bad_pin['cold_start']['pinned_host_bytes'] = bad_value
+                with self.assertRaises(Invalid):
+                    compare_with_pinned(sample, cap, bad_pin, good_cap)
+
+                bad_limit = deepcopy(good_cap)
+                bad_limit['max_steady_pinned_host_bytes'] = bad_value
+                with self.assertRaises(Invalid):
+                    compare_with_pinned(sample, cap, good_pin, bad_limit)
+
+        for bad_coverage in ('partial', EqualString('included'), True, 0):
+            with self.subTest(bad_coverage=bad_coverage):
+                bad_pin = deepcopy(good_pin)
+                bad_pin['steady_state']['covered_by_server_ram'] = bad_coverage
+                with self.assertRaises(Invalid) as raised:
+                    compare_with_pinned(sample, cap, bad_pin, good_cap)
+                self.assertEqual(str(raised.exception), 'invalid_pinned_coverage')
+
+        # Extra/private fields and EqualString keys fail closed without leaking sentinels.
+        private_pin = deepcopy(good_pin)
+        private_pin['cold_start']['private_pinned'] = 'sentinel-pinned'
+        with self.assertRaises(Invalid) as raised:
+            compare_with_pinned(sample, cap, private_pin, good_cap)
+        self.assertEqual(str(raised.exception), 'invalid_fields')
+        self.assertNotIn('sentinel-', str(raised.exception))
+
+        subclass_limit = dict(good_cap)
+        subclass_limit[EqualString('max_cold_pinned_host_bytes')] = subclass_limit.pop(
+            'max_cold_pinned_host_bytes')
+        with self.assertRaises(Invalid) as raised:
+            compare_with_pinned(sample, cap, good_pin, subclass_limit)
+        self.assertEqual(str(raised.exception), 'invalid_fields')
+
+        # Missing pinned readings still validates operator limits.
+        bad_limit = deepcopy(good_cap)
+        bad_limit['max_cold_pinned_host_bytes'] = None
+        with self.assertRaises(Invalid):
+            compare_with_pinned(sample, cap, None, bad_limit)
+
+    def test_control_fits_alone_but_simultaneous_staging_exceeds_shared_limit(self):
+        cap = limits()
+        shared_limit = 1_000_000_000
+
+        control = record()
+        control['fixture_id'] = 'synthetic-control'
+        control_pin = pinned_readings(cold_bytes=600_000_000, cold_coverage='included',
+                                      steady_bytes=0, steady_coverage='included')
+        control_cap = pinned_limits(max_cold=shared_limit, max_steady=shared_limit)
+
+        candidate = record()
+        candidate['fixture_id'] = 'synthetic-candidate'
+        candidate_pin = pinned_readings(cold_bytes=600_000_000, cold_coverage='disjoint',
+                                        steady_bytes=200_000_000, steady_coverage='disjoint')
+        candidate_cap = pinned_limits(max_cold=shared_limit, max_steady=shared_limit)
+
+        # Each fixture fits alone within the shared limit.
+        control_alone = compare_shared_pinned(
+            [(control, cap, control_pin, control_cap)], shared_limit)
+        candidate_alone = compare_shared_pinned(
+            [(candidate, cap, candidate_pin, candidate_cap)], shared_limit)
+        self.assertEqual(control_alone['status'], 'ready')
+        self.assertEqual(candidate_alone['status'], 'ready')
+
+        # Simultaneous cold staging exceeds the shared limit while steady state fits.
+        both = compare_shared_pinned(
+            [(control, cap, control_pin, control_cap),
+             (candidate, cap, candidate_pin, candidate_cap)],
+            shared_limit)
+        self.assertEqual(both['status'], 'hold')
+        self.assertEqual(both['total_pinned_host_bytes'], {
+            'cold_start': 1_200_000_000,
+            'steady_state': 200_000_000,
+        })
+        self.assertEqual(both['hold_reasons'], ['insufficient_shared_cold_start_pinned_host_bytes'])
+
+        # Missing pinned reading in one entry holds the shared check instead of treating it as zero.
+        unknown_candidate_pin = pinned_readings(
+            cold_bytes=None, cold_coverage='included',
+            steady_bytes=200_000_000, steady_coverage='disjoint')
+        with_missing = compare_shared_pinned(
+            [(control, cap, control_pin, control_cap),
+             (candidate, cap, unknown_candidate_pin, candidate_cap)],
+            shared_limit)
+        self.assertEqual(with_missing['status'], 'hold')
+        self.assertIsNone(with_missing['total_pinned_host_bytes']['cold_start'])
+        self.assertIn('missing_cold_start_pinned_host_bytes', with_missing['hold_reasons'])
+        self.assertIn('missing_shared_cold_start_pinned_host_bytes', with_missing['hold_reasons'])
+
+    def test_pinned_comparison_is_deterministic_and_does_not_mutate_inputs(self):
+        sample, cap = record(), limits()
+        pin, pin_cap = pinned_readings(), pinned_limits()
+        before = (deepcopy(sample), deepcopy(cap), deepcopy(pin), deepcopy(pin_cap))
+
+        first = compare_with_pinned(sample, cap, pin, pin_cap)
+        second = compare_with_pinned(deepcopy(sample), deepcopy(cap), deepcopy(pin), deepcopy(pin_cap))
+        self.assertEqual(first, second)
+        self.assertEqual(json.loads(json.dumps(first)), first)
+        self.assertEqual((sample, cap, pin, pin_cap), before)
 
 
 if __name__ == '__main__':
