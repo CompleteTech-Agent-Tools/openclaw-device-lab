@@ -868,7 +868,14 @@ class InstalledSourceCommitmentTests(unittest.TestCase):
 
 class MainWatchdogTests(unittest.TestCase):
     """Exercise main's watchdog and error envelope without process alarms."""
-    def run_main(self, args, stdin, stdout, *, prediction=False, prediction_exception=None):
+    @classmethod
+    def setUpClass(cls):
+        flags = type('Flags', (), {'isolated': 1, 'dont_write_bytecode': 1, 'optimize': 0})()
+        with patch.object(bench.sys, 'platform', 'linux'), patch.object(bench.sys, 'flags', flags):
+            cls.raw = wire.seal(bench.experiment('scan', BytesIO(), bench.initial_state()))
+
+    def run_main(self, args, stdin, stdout, *, prediction=False, prediction_exception=None,
+                 timer=(0, 0), inspect_error=None, arm_error=None, cleanup_error=None):
         stderr = BytesIO()
         old_handler = object()
         calls = []
@@ -877,11 +884,21 @@ class MainWatchdogTests(unittest.TestCase):
             return old_handler
         def timer_call(which, seconds):
             calls.append(('timer', which, seconds))
+            if seconds == 0 and cleanup_error is not None:
+                raise cleanup_error
+            if seconds != 0 and arm_error is not None:
+                raise arm_error
             return (0, 0)
+        def inspect_call(which):
+            calls.append(('inspect', which))
+            if inspect_error is not None:
+                raise inspect_error
+            return timer
         flags = type('Flags', (), {'isolated': 1, 'dont_write_bytecode': 1, 'optimize': 0})()
         with patch.object(bench.sys, 'platform', 'linux'), patch.object(bench.sys, 'flags', flags), \
              patch.object(bench.signal, 'signal', side_effect=signal_call), \
              patch.object(bench.signal, 'setitimer', side_effect=timer_call), \
+             patch.object(bench.signal, 'getitimer', side_effect=inspect_call), \
              patch.object(bench.sys, 'stdin', type('Input', (), {'buffer': stdin})()), \
              patch.object(bench.sys, 'stdout', type('Output', (), {'buffer': stdout})()), \
              patch.object(bench.sys, 'stderr', type('Error', (), {'buffer': stderr})()):
@@ -894,10 +911,85 @@ class MainWatchdogTests(unittest.TestCase):
         return code, stdout.getvalue(), stderr.getvalue(), calls, old_handler
 
     def assert_watchdog_restored(self, calls, old_handler):
-        self.assertEqual(calls, [('signal', bench.signal.SIGALRM, bench.deadline),
+        self.assertEqual(calls, [('inspect', bench.signal.ITIMER_REAL),
+                                 ('signal', bench.signal.SIGALRM, bench.deadline),
                                  ('timer', bench.signal.ITIMER_REAL, bench.LIMITS['wall_seconds']),
                                  ('timer', bench.signal.ITIMER_REAL, 0),
                                  ('signal', bench.signal.SIGALRM, old_handler)])
+
+    def test_timer_admission_refuses_occupied_periodic_or_one_shot_without_work(self):
+        for timer in ((0.25, 0), (0.25, 0.5)):
+            with self.subTest(timer=timer):
+                output, called = BytesIO(), []
+                with patch.object(bench, 'experiment', side_effect=lambda *a: called.append(a)):
+                    code, raw, err, calls, old = self.run_main(
+                        ['baseline'], BytesIO(), output, timer=timer)
+                self.assertEqual((code, raw), (2, b''))
+                self.assertEqual(called, [])
+                self.assertEqual(calls, [('inspect', bench.signal.ITIMER_REAL)])
+                error = json.loads(err)
+                self.assertEqual((error['outcome'], error['reason'], error['result'], error['grading']),
+                                 ('denied', 'realtime_timer_active', None, None))
+                self.assertLessEqual(len(err), 512)
+
+    def test_timer_inspection_and_arming_failures_do_not_start_experiment(self):
+        for kwargs, expected_calls, expected_reason in (
+                ({'inspect_error': OSError('private inspect detail')},
+                 [('inspect', bench.signal.ITIMER_REAL)], 'timer_state_unavailable'),
+                ({'arm_error': OSError('private arm detail')},
+                 [('inspect', bench.signal.ITIMER_REAL),
+                  ('signal', bench.signal.SIGALRM, bench.deadline),
+                  ('timer', bench.signal.ITIMER_REAL, bench.LIMITS['wall_seconds']),
+                  ('timer', bench.signal.ITIMER_REAL, 0),
+                  ('signal', bench.signal.SIGALRM, None)],
+                 'timer_setup_failed')):
+            with self.subTest(reason=expected_reason):
+                output, called = BytesIO(), []
+                with patch.object(bench, 'experiment', side_effect=lambda *a: called.append(a)):
+                    code, raw, err, calls, old = self.run_main(['baseline'], BytesIO(), output, **kwargs)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(raw, b'')
+                self.assertEqual(called, [])
+                if expected_reason == 'timer_setup_failed':
+                    expected_calls[-1] = ('signal', bench.signal.SIGALRM, old)
+                    self.assertEqual(calls, expected_calls)
+                else:
+                    self.assertEqual(calls, expected_calls)
+                error = json.loads(err)
+                self.assertEqual((error['reason'], error['result'], error['grading']),
+                                 (expected_reason, None, None))
+                self.assertNotIn(b'private', err)
+                self.assertLessEqual(len(err), 512)
+
+    def test_cleanup_failure_still_attempts_prior_handler_restoration(self):
+        output = BytesIO()
+        code, raw, err, calls, old = self.run_main(
+            ['baseline'], BytesIO(), output, cleanup_error=OSError('private cleanup detail'))
+        self.assertNotEqual(code, 0)
+        self.assertEqual(raw.count(b'\n'), 1)
+        self.assertEqual(calls[-1], ('signal', bench.signal.SIGALRM, old))
+        self.assertEqual(calls[-2][:2], ('timer', bench.signal.ITIMER_REAL))
+        error = json.loads(err)
+        self.assertIsNone(error['result'])
+        self.assertIsNone(error['grading'])
+        self.assertNotIn(b'private', err)
+        self.assertLessEqual(len(err), 512)
+
+    def test_interruption_restores_watchdog_and_inactive_timer_completes(self):
+        output = BytesIO()
+        with patch.object(bench, 'experiment', side_effect=KeyboardInterrupt()):
+            code, raw, err, calls, old = self.run_main(['baseline'], BytesIO(), output)
+        self.assertEqual(code, 130)
+        self.assertEqual(raw, b'')
+        self.assert_watchdog_restored(calls, old)
+        error = json.loads(err)
+        self.assertEqual((error['outcome'], error['result'], error['grading']),
+                         ('interrupted', None, None))
+
+        output = BytesIO()
+        code, raw, err, calls, old = self.run_main(['baseline'], BytesIO(), output)
+        self.assertEqual((code, err, raw.count(b'\n')), (0, b'', 1))
+        self.assert_watchdog_restored(calls, old)
 
     def run_with_peak(self, peak_at=None, peak=0):
         """Return a CLI result with deterministic traced peak readings."""
@@ -918,7 +1010,7 @@ class MainWatchdogTests(unittest.TestCase):
         out = BytesIO()
         with patch.object(bench.tracemalloc, 'get_traced_memory', side_effect=measured), \
              patch.object(nn.Index, '__init__', build), patch.object(nn.Index, 'predict', predict):
-            result = self.run_main(['compare', '--candidate', 'index'], BytesIO(CLITests.raw), out)
+            result = self.run_main(['compare', '--candidate', 'index'], BytesIO(self.raw), out)
         return result, out, reads, work
 
     def test_traced_peak_exact_cap_is_accepted_and_one_over_is_redacted(self):
@@ -1020,7 +1112,7 @@ class MainWatchdogTests(unittest.TestCase):
                      patch.object(nn.Index, 'predict', predict), \
                      patch.object(bench, 'grade', grade):
                     code, raw, err, _, _ = self.run_main(
-                        ['compare', '--candidate', 'index'], BytesIO(CLITests.raw), out)
+                        ['compare', '--candidate', 'index'], BytesIO(self.raw), out)
 
                 if name == 'peak_cap':
                     self.assertEqual((code, err), (0, b''))
@@ -1049,7 +1141,7 @@ class MainWatchdogTests(unittest.TestCase):
         try:
             out = BytesIO()
             code, raw, err, _, _ = self.run_main(['compare', '--candidate', 'index'],
-                                                  BytesIO(CLITests.raw), out)
+                                                  BytesIO(self.raw), out)
             error = json.loads(err)
             self.assertEqual((code, raw, out.getvalue()), (2, b'', b''))
             self.assertEqual((error['outcome'], error['reason'], error['action']),
