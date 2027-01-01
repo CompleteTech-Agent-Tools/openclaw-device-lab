@@ -58,6 +58,68 @@ def make_history(f, variant, count=7):
 
 
 class ProjectionPrivacyTests(Synthetic):
+    def test_cross_journal_reviews_are_bound_to_local_tip_and_confirmations(self):
+        left, right = self.new('live'), self.new('live')
+        # These independently created journals use the same public events and bytes.
+        # Their per-attempt event IDs are intentionally identical; distinct private
+        # journal identifiers make the record commitments and tips differ.
+        for f in (left, right):
+            f.complete(result=f.result(occupied_ns=4_000_000_000, peak_bytes=600),
+                       grading=grade(verified_positive=7))
+            f.complete(result=f.result(occupied_ns=2_000_000_000, peak_bytes=500),
+                       grading=grade(verified_positive=7))
+
+        left_records, right_records = left.j.records(), right.j.records()
+        left_tip, right_tip = left.j.verify(), right.j.verify()
+        self.assertNotEqual(left_tip, right_tip)
+        left_review, right_review = left.review(), right.review()
+        self.assertEqual(left.j.project(left_review), right.j.project(right_review))
+        self.assertEqual(json.loads(left.j.project(left_review))['confirmed_frontier'], [2])
+
+        # Swapping the complete snapshots fails at the independently bound tip.
+        self.assertEqual(json.loads(left.j.project(right_review))['confirmed_frontier'], [])
+        self.assertEqual(json.loads(right.j.project(left_review))['confirmed_frontier'], [])
+
+        # Hold the receiving journal's tip constant to isolate confirmation matching.
+        left_with_foreign_confirmation = replace(
+            right_review, tip=left_tip)
+        right_with_foreign_confirmation = replace(
+            left_review, tip=right_tip)
+        self.assertEqual(json.loads(left.j.project(left_with_foreign_confirmation))[
+            'confirmed_frontier'], [])
+        self.assertEqual(json.loads(right.j.project(right_with_foreign_confirmation))[
+            'confirmed_frontier'], [])
+
+        # A foreign confirmation for the stronger second point cannot dominate the
+        # approved local first point in a multi-point review.
+        left_confirmations = [record['digest'] for record in left_records
+                              if record['event']['kind'] == 'confirmation']
+        right_confirmations = [record['digest'] for record in right_records
+                               if record['event']['kind'] == 'confirmation']
+        left_first_confirmation, = left_confirmations[:1]
+        right_second_confirmation = right_confirmations[1]
+        mixed = replace(left_review,
+                        confirmations=frozenset({left_first_confirmation,
+                                                 right_second_confirmation}))
+        mixed_projection = left.j.project(mixed)
+        mixed_data = json.loads(mixed_projection)
+        self.assertEqual([row['eligible'] for row in mixed_data['history']], [True, False])
+        self.assertEqual(mixed_data['confirmed_frontier'], [1])
+
+        reopened_left = Journal(left.base, 'live')
+        reopened_right = Journal(right.base, 'live')
+        self.assertEqual(reopened_left.project(left_review), reopened_right.project(right_review))
+        self.assertEqual(reopened_left.records(), left_records)
+        self.assertEqual(reopened_right.records(), right_records)
+        journal_ids = {records[0]['journal_id']
+                       for records in (left_records, right_records)}
+        for exported in (mixed_projection, reopened_left.project(left_review),
+                         reopened_right.project(right_review)):
+            for journal_id in journal_ids:
+                self.assertNotIn(journal_id.encode(), exported)
+            for record in (*left_records, *right_records):
+                self.assertNotIn(record['digest'].encode(), exported)
+
     def test_interleaved_rows_keep_intent_ordinals_metrics_and_confirmation_frontier(self):
         f = self.new('live')
         # This earlier attempt remains open while the two later cohorts finish.
