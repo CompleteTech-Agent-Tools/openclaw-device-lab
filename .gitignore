@@ -108,5 +108,7 @@
 !/openclaw/skills/tests/test_host_trials.py
 !/openclaw/skills/tests/test_host_installed.py
 !/openclaw/skills/device-lab/HOST.md
+!/openclaw/skills/device-lab/STRATA_LOCAL_ROUTE.md
 !/openclaw/skills/device-lab/device-lab-controls.service
 !/openclaw/skills/device-lab/host-policy.template.json
+!/openclaw/skills/tests/test_strata_local_route.py
