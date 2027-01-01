@@ -1407,3 +1407,317 @@ class MetricTests(unittest.TestCase):
         history['fresh_minus_direct_vu_per_min_ratio'] = [-2 * numerator, 2 * denominator]
         with self.assertRaises(ValueError):
             encode_report(report)
+
+    def _disclosure_controls(self):
+        from .metrics import budget_history
+
+        direct_lane = summarize([
+            sample(ns=1_000, calls=1, tools=1),
+            sample(ns=1_200, positive=False, refused=True, calls=1, tools=0),
+        ])
+        fresh_lane = summarize([
+            sample(ns=2_500, calls=2, tools=1),
+            sample(ns=1_500, positive=False, refused=True, calls=1, tools=0),
+        ])
+        history = budget_history([
+            ('direct_tool', 80_000_000_000, None),
+            ('direct_tool', direct_lane['occupied_ns'], direct_lane['verified_positive']),
+            ('fresh_openclaw', fresh_lane['occupied_ns'], fresh_lane['verified_positive']),
+        ])
+        return (
+            ('development', 'development', comparison('development', direct_lane, fresh_lane)),
+            ('development_history', 'development',
+             comparison('development', direct_lane, fresh_lane) | {'comparison_history': history}),
+            ('confirmation', 'confirmation', comparison('confirmation', direct_lane, fresh_lane)),
+        )
+
+    def test_report_simulation_disclosures_are_closed_and_deterministic(self):
+        from copy import deepcopy
+        import json
+        from measurement import canonical
+        from .metrics import encode_report
+
+        marker = 'SYNTHETIC_PRIVATE_DISCLOSURE_MARKER'
+
+        def reverse_keys(value):
+            if type(value) is dict:
+                return {k: reverse_keys(v) for k, v in reversed(list(value.items()))}
+            if type(value) is list:
+                return [reverse_keys(item) for item in value]
+            return value
+
+        def rotate_keys(value):
+            if type(value) is dict:
+                items = list(value.items())
+                if len(items) > 1:
+                    items = items[1:] + items[:1]
+                return {k: rotate_keys(v) for k, v in items}
+            if type(value) is list:
+                return [rotate_keys(item) for item in value]
+            return value
+
+        def expected_disclosures(family):
+            return {
+                'schema': 'lab/useful-work/2.0.0',
+                'family': family,
+                'evidence': 'simulated',
+                'transport': 'scripted_local',
+                'selection': {'direct_tool': 'prescribed', 'fresh_openclaw': 'unknown'},
+                'blind_model_selection': None,
+                'device_evidence': None,
+                'live_measurements': {'direct_tool': None, 'fresh_openclaw': None},
+                'modalities': {
+                    'text': 'synthetic',
+                    'raster': 'synthetic',
+                    'audio': 'synthetic',
+                    'video': 'unsupported',
+                    'native_support': None,
+                },
+            }
+
+        def assert_numerical_results_intact(control, altered):
+            for key in ('direct_tool', 'fresh_openclaw', 'fresh_minus_direct_vu_per_min_ratio'):
+                self.assertEqual(altered[key], control[key])
+            if 'comparison_history' in control:
+                self.assertEqual(altered['comparison_history'], control['comparison_history'])
+            else:
+                self.assertNotIn('comparison_history', altered)
+
+        def assert_control_serializes_deterministically(label, control, family, expected_bytes):
+            encoded = encode_report(control)
+            self.assertEqual(encoded, expected_bytes)
+            self.assertEqual(encoded, canonical(control))
+            self.assertNotIn(marker.encode('ascii'), encoded)
+            decoded = json.loads(encoded.decode('ascii'))
+            expected_header = expected_disclosures(family)
+            for key, expected_value in expected_header.items():
+                self.assertEqual(decoded[key], expected_value)
+            self.assertIsNone(decoded['blind_model_selection'])
+            self.assertIsNone(decoded['device_evidence'])
+            self.assertIsNone(decoded['live_measurements']['direct_tool'])
+            self.assertIsNone(decoded['live_measurements']['fresh_openclaw'])
+            self.assertIsNone(decoded['modalities']['native_support'])
+            expected_top_keys = set(expected_header) | {
+                'direct_tool', 'fresh_openclaw', 'fresh_minus_direct_vu_per_min_ratio',
+            }
+            if 'comparison_history' in control:
+                expected_top_keys.add('comparison_history')
+            self.assertEqual(set(decoded), expected_top_keys)
+            self.assertEqual(set(decoded['selection']), {'direct_tool', 'fresh_openclaw'})
+            self.assertEqual(set(decoded['live_measurements']), {'direct_tool', 'fresh_openclaw'})
+            self.assertEqual(set(decoded['modalities']),
+                             {'text', 'raster', 'audio', 'video', 'native_support'})
+
+            for order_name, reorder in (('reversed', reverse_keys), ('rotated', rotate_keys)):
+                reordered = reorder(control)
+                self.assertNotEqual(list(reordered), list(control))
+                self.assertNotEqual(list(reordered['selection']), list(control['selection']))
+                self.assertNotEqual(list(reordered['live_measurements']),
+                                    list(control['live_measurements']))
+                self.assertNotEqual(list(reordered['modalities']), list(control['modalities']))
+                with self.subTest(control=label, order=order_name):
+                    self.assertEqual(encode_report(reordered), expected_bytes)
+
+        controls = self._disclosure_controls()
+        expected_encoded = {}
+        for label, family, control in controls:
+            expected_bytes = json.dumps(
+                control, sort_keys=True, separators=(',', ':'),
+                ensure_ascii=True, allow_nan=False,
+            ).encode('ascii')
+            expected_encoded[label] = expected_bytes
+            assert_control_serializes_deterministically(label, control, family, expected_bytes)
+
+        def mutate_top(key, value):
+            def apply(report):
+                report[key] = deepcopy(value)
+            return apply
+
+        def delete_top(key):
+            def apply(report):
+                del report[key]
+            return apply
+
+        def delete_nested(parent, key):
+            def apply(report):
+                del report[parent][key]
+            return apply
+
+        def set_nested(parent, key, value):
+            def apply(report):
+                report[parent][key] = deepcopy(value)
+            return apply
+
+        mutations = (
+            # Evidence and transport disclosures.
+            ('evidence measured', mutate_top('evidence', 'measured')),
+            ('evidence live marker', mutate_top('evidence', f'live:{marker}')),
+            ('evidence null', mutate_top('evidence', None)),
+            ('evidence missing', delete_top('evidence')),
+            ('transport live', mutate_top('transport', 'live_http')),
+            ('transport marker', mutate_top('transport', f'ssh:{marker}')),
+            ('transport null', mutate_top('transport', None)),
+            ('transport missing', delete_top('transport')),
+            # Selection labels, swapped labels, and nested shape.
+            ('selection swapped', mutate_top('selection', {
+                'direct_tool': 'unknown', 'fresh_openclaw': 'prescribed'})),
+            ('selection both prescribed', set_nested('selection', 'fresh_openclaw', 'prescribed')),
+            ('selection both unknown', set_nested('selection', 'direct_tool', 'unknown')),
+            ('selection direct marker', set_nested('selection', 'direct_tool', f'blind:{marker}')),
+            ('selection fresh marker', set_nested('selection', 'fresh_openclaw', f'blind:{marker}')),
+            ('selection missing direct', delete_nested('selection', 'direct_tool')),
+            ('selection missing fresh', delete_nested('selection', 'fresh_openclaw')),
+            ('selection extra value marker', set_nested('selection', 'extra', marker)),
+            ('selection extra key marker', set_nested('selection', marker, 'unknown')),
+            ('selection null', mutate_top('selection', None)),
+            ('selection missing', delete_top('selection')),
+            # Blind selection and device evidence must stay null.
+            ('blind selection true', mutate_top('blind_model_selection', True)),
+            ('blind selection false', mutate_top('blind_model_selection', False)),
+            ('blind selection label', mutate_top('blind_model_selection', 'blind')),
+            ('blind selection marker dict', mutate_top('blind_model_selection', {'mode': marker})),
+            ('blind selection missing', delete_top('blind_model_selection')),
+            ('device evidence true', mutate_top('device_evidence', True)),
+            ('device evidence false', mutate_top('device_evidence', False)),
+            ('device evidence string', mutate_top('device_evidence', 'gpu-0')),
+            ('device evidence marker dict', mutate_top('device_evidence', {'host': marker})),
+            ('device evidence missing', delete_top('device_evidence')),
+            # Live measurements must stay null for both lanes with exact keys.
+            ('live direct true', set_nested('live_measurements', 'direct_tool', True)),
+            ('live direct false', set_nested('live_measurements', 'direct_tool', False)),
+            ('live direct number', set_nested('live_measurements', 'direct_tool', 1)),
+            ('live direct marker', set_nested('live_measurements', 'direct_tool', {'run': marker})),
+            ('live fresh true', set_nested('live_measurements', 'fresh_openclaw', True)),
+            ('live fresh false', set_nested('live_measurements', 'fresh_openclaw', False)),
+            ('live fresh number', set_nested('live_measurements', 'fresh_openclaw', 1)),
+            ('live fresh marker', set_nested('live_measurements', 'fresh_openclaw', {'run': marker})),
+            ('live both marker', mutate_top('live_measurements', {
+                'direct_tool': marker, 'fresh_openclaw': marker})),
+            ('live missing direct', delete_nested('live_measurements', 'direct_tool')),
+            ('live missing fresh', delete_nested('live_measurements', 'fresh_openclaw')),
+            ('live extra null', set_nested('live_measurements', 'extra', None)),
+            ('live extra marker key', set_nested('live_measurements', marker, marker)),
+            ('live null', mutate_top('live_measurements', None)),
+            ('live missing', delete_top('live_measurements')),
+            # Extra top-level metadata keys must be rejected without leaking markers.
+            ('top extra marker value', mutate_top('disclosure_note', marker)),
+            ('top extra marker key', mutate_top(marker, None)),
+        )
+
+        for label, family, control in controls:
+            for reason, apply_mutation in mutations:
+                altered = deepcopy(control)
+                apply_mutation(altered)
+                assert_numerical_results_intact(control, altered)
+                with self.subTest(control=label, reason=reason):
+                    with self.assertRaises(ValueError) as caught:
+                        encode_report(altered)
+                    self.assertNotIn(marker, str(caught.exception))
+                    self.assertNotIn(marker, repr(caught.exception))
+            # Untouched controls remain valid and deterministic after every rejection.
+            assert_control_serializes_deterministically(
+                label, control, family, expected_encoded[label])
+
+    def test_report_modality_disclosures_reject_claims_and_shape_changes(self):
+        from copy import deepcopy
+        import json
+        from measurement import canonical
+        from .metrics import encode_report
+
+        marker = 'SYNTHETIC_PRIVATE_MODALITY_MARKER'
+
+        def reverse_keys(value):
+            if type(value) is dict:
+                return {k: reverse_keys(v) for k, v in reversed(list(value.items()))}
+            if type(value) is list:
+                return [reverse_keys(item) for item in value]
+            return value
+
+        def mutate_modality(key, value):
+            def apply(report):
+                report['modalities'][key] = deepcopy(value)
+            return apply
+
+        def delete_modality(key):
+            def apply(report):
+                del report['modalities'][key]
+            return apply
+
+        def replace_modalities(value):
+            def apply(report):
+                report['modalities'] = deepcopy(value)
+            return apply
+
+        def delete_modalities(report):
+            del report['modalities']
+
+        mutations = (
+            # Claiming native support.
+            ('native_support true', mutate_modality('native_support', True)),
+            ('native_support false', mutate_modality('native_support', False)),
+            ('native_support string', mutate_modality('native_support', 'native')),
+            ('native_support list', mutate_modality('native_support', ['text', 'audio'])),
+            ('native_support marker dict', mutate_modality('native_support', {'audio': marker})),
+            # Claiming live audio or supported video (and non-synthetic text/raster).
+            ('audio live', mutate_modality('audio', 'live')),
+            ('audio native', mutate_modality('audio', 'native')),
+            ('audio marker', mutate_modality('audio', f'live:{marker}')),
+            ('audio null', mutate_modality('audio', None)),
+            ('video supported', mutate_modality('video', 'supported')),
+            ('video synthetic', mutate_modality('video', 'synthetic')),
+            ('video live', mutate_modality('video', 'live')),
+            ('video marker', mutate_modality('video', f'supported:{marker}')),
+            ('video true', mutate_modality('video', True)),
+            ('video null', mutate_modality('video', None)),
+            ('text live', mutate_modality('text', 'live')),
+            ('text marker', mutate_modality('text', f'live:{marker}')),
+            ('raster live', mutate_modality('raster', 'live')),
+            ('raster marker', mutate_modality('raster', f'live:{marker}')),
+            # Missing nested keys.
+            ('missing text', delete_modality('text')),
+            ('missing raster', delete_modality('raster')),
+            ('missing audio', delete_modality('audio')),
+            ('missing video', delete_modality('video')),
+            ('missing native_support', delete_modality('native_support')),
+            # Extra nested keys.
+            ('extra nested synthetic', mutate_modality('depth', 'synthetic')),
+            ('extra nested marker value', mutate_modality('extra', marker)),
+            ('extra nested marker key', mutate_modality(marker, 'supported')),
+            # Missing or non-mapping modalities block.
+            ('modalities null', replace_modalities(None)),
+            ('modalities list', replace_modalities(['text', marker])),
+            ('modalities missing', delete_modalities),
+        )
+
+        expected_modalities = {
+            'text': 'synthetic',
+            'raster': 'synthetic',
+            'audio': 'synthetic',
+            'video': 'unsupported',
+            'native_support': None,
+        }
+
+        for label, _family, control in self._disclosure_controls():
+            expected_bytes = encode_report(control)
+            self.assertEqual(expected_bytes, canonical(control))
+            for reason, apply_mutation in mutations:
+                altered = deepcopy(control)
+                apply_mutation(altered)
+                for key in ('direct_tool', 'fresh_openclaw',
+                            'fresh_minus_direct_vu_per_min_ratio'):
+                    self.assertEqual(altered[key], control[key])
+                if 'comparison_history' in control:
+                    self.assertEqual(altered['comparison_history'],
+                                     control['comparison_history'])
+                with self.subTest(control=label, reason=reason):
+                    with self.assertRaises(ValueError) as caught:
+                        encode_report(altered)
+                    self.assertNotIn(marker, str(caught.exception))
+                    self.assertNotIn(marker, repr(caught.exception))
+
+            reordered = reverse_keys(control)
+            self.assertNotEqual(list(reordered['modalities']), list(control['modalities']))
+            self.assertEqual(encode_report(reordered), expected_bytes)
+            decoded = json.loads(encode_report(control).decode('ascii'))
+            self.assertEqual(decoded['modalities'], expected_modalities)
+            self.assertIsNone(decoded['modalities']['native_support'])
