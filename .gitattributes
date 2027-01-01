@@ -32,6 +32,7 @@
 /measurement/tests/test_portable_grading.py -export-ignore
 /measurement/tests/test_projection_privacy.py -export-ignore
 /measurement/tests/test_measurement.py -export-ignore
+/measurement/tests/test_server_compression.py -export-ignore
 /measurement/tests/test_server_recovery.py -export-ignore
 /measurement/tests/test_server_record.py -export-ignore
 /openclaw -export-ignore
