@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import tracemalloc
 import unittest
 from unittest.mock import patch
 
@@ -327,6 +328,159 @@ class ProfileRead(unittest.TestCase):
                 profiles.name(profile)
             name.assert_not_called()
             generated_plan.assert_not_called()
+
+
+class OneByteStream:
+    """Supply bytes one at a time without retaining a fragment list."""
+
+    def __init__(self, source, *, fail_at=None):
+        self._source = source
+        self._fail_at = fail_at
+        self.offset = 0
+        self.reads = 0
+        self.eof_reads = 0
+        self.max_allowance = 0
+        self.allowance_exceeded = False
+
+    def isatty(self):
+        return False
+
+    def read(self, size=-1):
+        self.reads += 1
+        if size > self.max_allowance:
+            self.max_allowance = size
+        if size > profiles.MAX_INPUT + 1 - self.offset:
+            self.allowance_exceeded = True
+        if self._fail_at is not None and self.offset == self._fail_at:
+            raise OSError('late read failed')
+        if size <= 0 or self.offset >= len(self._source):
+            self.eof_reads += 1
+            return b''
+        byte = self._source[self.offset:self.offset + 1]
+        self.offset += 1
+        return byte
+
+
+class ProfileReadFragmented(unittest.TestCase):
+    def _exact_manifest(self, marker='private-marker-value', text='café'):
+        # Leave leading whitespace so raw UTF-8 hits MAX_INPUT while escaped
+        # canonical JSON stays within MAX_INPUT.
+        body = f'{{"label":"{text}","padding":"'.encode('utf-8')
+        suffix = f'-{marker}","schema":"{profiles.LINEAR}"}}'.encode('utf-8')
+        lead = b' ' * 16
+        fill_len = profiles.MAX_INPUT - len(lead) - len(body) - len(suffix)
+        self.assertGreater(fill_len, 0)
+        return lead + body + b'x' * fill_len + suffix
+
+    def _no_dispatch_patches(self):
+        gguf = profiles.ADAPTERS['device-lab/gguf/1']
+        onnx = profiles.ADAPTERS['device-lab/onnx-classifier/1']
+        return (
+            patch.object(profiles, 'name', wraps=profiles.name),
+            patch.object(profiles.model, 'plan'),
+            patch.object(profiles.model, 'private_plan'),
+            patch.object(gguf, 'plan'),
+            patch.object(onnx, 'plan'),
+        )
+
+    def test_exact_limit_one_byte_stream_with_split_multibyte_text(self):
+        raw = self._exact_manifest(text='café-€')
+        self.assertEqual(len(raw), profiles.MAX_INPUT)
+        pin = sha256(raw).hexdigest()
+        stream = OneByteStream(raw)
+        data = profiles.read(stream, pin)
+        self.assertEqual(data['schema'], profiles.LINEAR)
+        self.assertEqual(data['label'], 'café-€')
+        self.assertEqual(stream.offset, profiles.MAX_INPUT)
+        self.assertEqual(stream.eof_reads, 1)
+        self.assertEqual(stream.reads, profiles.MAX_INPUT + 1)
+        self.assertFalse(stream.allowance_exceeded)
+
+    def test_one_byte_stream_oversized_suffix_and_wrong_pin_refuse_without_leak_or_dispatch(self):
+        marker = 'private-sentinel-xyz'
+        raw = self._exact_manifest(marker=marker)
+        over = raw + b' '
+        wrong_pin = '0' * 64
+        cases = (
+            ('oversized suffix', over, sha256(raw).hexdigest()),
+            ('wrong pin', raw, wrong_pin),
+        )
+        for label, payload, pin in cases:
+            with self.subTest(label=label):
+                stream = OneByteStream(payload)
+                patches = self._no_dispatch_patches()
+                with patches[0] as name, patches[1] as gen_plan, patches[2] as priv_plan, \
+                        patches[3] as gguf_plan, patches[4] as onnx_plan, \
+                        patch.object(profiles.json, 'loads', wraps=profiles.json.loads) as loads:
+                    with self.assertRaisesRegex(ValueError, '^manifest_mismatch$') as raised:
+                        profile = profiles.read(stream, pin)
+                        profiles.plan(profile, cuda=False)
+                self.assertNotIn(marker, str(raised.exception))
+                loads.assert_not_called()
+                self.assertFalse(stream.allowance_exceeded)
+                if label == 'oversized suffix':
+                    self.assertEqual(stream.offset, profiles.MAX_INPUT + 1)
+                    self.assertEqual(stream.eof_reads, 0)
+                else:
+                    self.assertEqual(stream.offset, profiles.MAX_INPUT)
+                    self.assertEqual(stream.eof_reads, 1)
+                for mock in (name, gen_plan, priv_plan, gguf_plan, onnx_plan):
+                    mock.assert_not_called()
+
+    def test_one_byte_stream_late_read_error_propagates_without_leak_or_dispatch(self):
+        marker = 'private-sentinel-late'
+        raw = self._exact_manifest(marker=marker)
+        pin = sha256(raw).hexdigest()
+        for fail_at in (profiles.MAX_INPUT - 1, profiles.MAX_INPUT):
+            with self.subTest(fail_at=fail_at):
+                stream = OneByteStream(raw, fail_at=fail_at)
+                patches = self._no_dispatch_patches()
+                with patches[0] as name, patches[1] as gen_plan, patches[2] as priv_plan, \
+                        patches[3] as gguf_plan, patches[4] as onnx_plan, \
+                        patch.object(profiles.json, 'loads', wraps=profiles.json.loads) as loads:
+                    with self.assertRaisesRegex(OSError, '^late read failed$') as raised:
+                        profile = profiles.read(stream, pin)
+                        profiles.plan(profile, cuda=False)
+                self.assertNotIn(marker, str(raised.exception))
+                self.assertEqual(stream.offset, fail_at)
+                self.assertFalse(stream.allowance_exceeded)
+                loads.assert_not_called()
+                for mock in (name, gen_plan, priv_plan, gguf_plan, onnx_plan):
+                    mock.assert_not_called()
+
+    def test_fragmented_collection_uses_bounded_allocation_before_parsing(self):
+        raw = self._exact_manifest(text='café')
+        pin = sha256(raw).hexdigest()
+        stream = OneByteStream(raw)
+        observed = {}
+
+        class StopAfterCollection(Exception):
+            pass
+
+        def isolated_hash(buffer):
+            observed['current'], observed['peak'] = tracemalloc.get_traced_memory()
+            raise StopAfterCollection()
+
+        was_tracing = tracemalloc.is_tracing()
+        if not was_tracing:
+            tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            with patch.object(profiles, 'sha256', side_effect=isolated_hash), \
+                    patch.object(profiles.json, 'loads') as loads:
+                with self.assertRaises(StopAfterCollection):
+                    profiles.read(stream, pin)
+        finally:
+            if not was_tracing:
+                tracemalloc.stop()
+
+        loads.assert_not_called()
+        self.assertIn('peak', observed)
+        self.assertEqual(stream.offset, profiles.MAX_INPUT)
+        self.assertEqual(stream.eof_reads, 1)
+        # Contiguous buffer stays well below 2x MAX_INPUT (a list of 524k
+        # one-byte fragments requires over 40 MiB).
+        self.assertLess(observed['peak'], 2 * profiles.MAX_INPUT)
 
 
 class ProfileVersions(unittest.TestCase):

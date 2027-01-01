@@ -36,17 +36,14 @@ def read(stream, pin):
         require(not _read_bytes(stream, 1), 'manifest_pin_required')
         return None
     require(re.fullmatch('[0-9a-f]{64}', pin), 'pin_invalid')
-    chunks = []
-    size = 0
-    while size <= MAX_INPUT:
-        allowance = MAX_INPUT + 1 - size
+    raw = bytearray()
+    while len(raw) <= MAX_INPUT:
+        allowance = MAX_INPUT + 1 - len(raw)
         chunk = _read_bytes(stream, allowance)
         if not chunk:
             break
-        chunks.append(chunk)
-        size += len(chunk)
-    require(size <= MAX_INPUT, 'manifest_mismatch')
-    raw = b''.join(chunks)
+        require(len(raw) + len(chunk) <= MAX_INPUT, 'manifest_mismatch')
+        raw.extend(chunk)
     require(hmac.compare_digest(sha256(raw).hexdigest(), pin), 'manifest_mismatch')
     data = json.loads(raw.decode('utf-8'), object_pairs_hook=_object)
     require(type(data) is dict and len(canonical(data)) <= MAX_INPUT, 'invalid_manifest')
