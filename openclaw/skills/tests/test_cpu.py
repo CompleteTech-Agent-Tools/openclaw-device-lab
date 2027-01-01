@@ -1286,5 +1286,203 @@ class ScriptedEvidenceStreamTests(MainWatchdogTests):
                     self.assert_watchdog_restored(calls, old)
 
 
+class LatencySummaryTests(unittest.TestCase):
+    """Verify hand-counted 48-sample latency summaries, reconciliation, and ceiling gates."""
+    # Hand-counted 48-sample distributions (sorted: p50 = rank 24 / idx 23, p95 = rank 46 / idx 45).
+    DIST_DISTINCT = (
+        [1_000] * 22 + [2_310, 2_400, 2_570] + [3_000] * 19 + [4_510, 4_600, 4_790, 500_000]
+    )
+    DIST_REPEATED = (
+        [500] * 21 + [1_100, 1_200, 1_300, 1_300, 1_400] + [2_000] * 18 + [3_100, 3_200, 3_200, 750_000]
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        cls.task = wire.prepare()
+        cls.contract = cls.task.context
+        cls.cases = cls.contract['cases']
+
+    def build_result(self, latencies, *, error=100, replace=None, peak=1024,
+                     start_ns=1_000_000, bookkeeping=40):
+        self.assertEqual(len(latencies), len(self.cases))
+        samples = [{'input_sha256': case['input_sha256'],
+                    'answer_sha256': case['expected_sha256'],
+                    'latency_ns': latency}
+                   for case, latency in zip(self.cases, latencies)]
+        for idx, answer in (replace or {}).items():
+            wrong_digest = core.digest(answer)
+            self.assertNotEqual(wrong_digest, self.cases[idx]['expected_sha256'])
+            samples[idx]['answer_sha256'] = wrong_digest
+        inference = sum(latencies)
+        phases = {name: 10 for name in wire.PHASES}
+        phases['inference'] = inference
+        phases['bookkeeping'] = bookkeeping
+        occupied = sum(phases.values())
+        pairs = nn.DOCUMENTS * len(self.cases)
+        result = {
+            'samples': samples,
+            'phases_ns': phases,
+            'occupied_ns': occupied,
+            'time_error_ns': error,
+            'peak_bytes': peak,
+            'signal': {
+                'document_splits': pairs,
+                'documents_examined': pairs,
+                'nonzero_matches': self.task.nonzero,
+                'possible_pairs': pairs,
+            },
+        }
+        return result, start_ns, start_ns + occupied
+
+    def reconcile_and_grade(self, latencies, *, error=100, replace=None, peak=1024, start_ns=1_000_000):
+        result, start, end = self.build_result(
+            latencies, error=error, replace=replace, peak=peak, start_ns=start_ns)
+        self.assertEqual([row['input_sha256'] for row in result['samples']],
+                         [case['input_sha256'] for case in self.cases])
+        wire.validate_timing(self.contract, result, start, end)
+        return result, wire.grade(self.contract, result)
+
+    def assign_slow_to_negative_and_tie(self, sorted_dist):
+        neg = [i for i, case in enumerate(self.cases) if case['kind'] == 'negative']
+        tie = [i for i, case in enumerate(self.cases) if case['kind'] == 'tie']
+        reg = [i for i, case in enumerate(self.cases) if case['kind'] == 'regular']
+        assigned = [0] * len(self.cases)
+        # Put the 4 slowest values on alternating negative and tie cases:
+        # rank 48 -> neg[0], rank 47 -> tie[0], rank 46 -> neg[1], rank 45 -> tie[1].
+        assigned[neg[0]] = sorted_dist[47]
+        assigned[tie[0]] = sorted_dist[46]
+        assigned[neg[1]] = sorted_dist[45]
+        assigned[tie[1]] = sorted_dist[44]
+        for idx, value in zip(neg[2:] + tie[2:], sorted_dist[32:44]):
+            assigned[idx] = value
+        for idx, value in zip(reg, sorted_dist[:32]):
+            assigned[idx] = value
+        return assigned, neg, tie, reg
+
+    def test_hand_counted_distributions_and_case_arrangements(self):
+        self.assertEqual(len(self.cases), 48)
+        self.assertEqual([sum(case['kind'] == kind for case in self.cases)
+                          for kind in ('regular', 'tie', 'negative')], [32, 8, 8])
+        distributions = (
+            ('distinct_gaps', self.DIST_DISTINCT,
+             {'samples': 48, 'p50_ns': 2_400, 'p95_ns': 4_600}, 500_000),
+            ('repeated_at_ranks', self.DIST_REPEATED,
+             {'samples': 48, 'p50_ns': 1_300, 'p95_ns': 3_200}, 750_000),
+        )
+        for dist_name, sorted_dist, expected_latency, expected_max in distributions:
+            self.assertEqual(len(sorted_dist), 48)
+            slow_neg_tie, _, _, _ = self.assign_slow_to_negative_and_tie(sorted_dist)
+            arrangements = (
+                ('ascending', list(sorted_dist)),
+                ('descending', list(reversed(sorted_dist))),
+                ('rotated_middle', sorted_dist[24:] + sorted_dist[:24]),
+                ('slow_on_negative_and_tie', slow_neg_tie),
+            )
+            for order_name, latencies in arrangements:
+                with self.subTest(distribution=dist_name, arrangement=order_name):
+                    self.assertEqual(sorted(latencies), sorted_dist)
+                    _, graded = self.reconcile_and_grade(latencies)
+                    self.assertEqual(graded['issues'], [])
+                    self.assertEqual(graded['samples'], 48)
+                    self.assertEqual(graded['latency'], expected_latency)
+                    self.assertEqual(graded['max_latency_ns'], expected_max)
+
+    def test_slow_negative_tie_and_incorrect_answers_remain_in_latency_summary(self):
+        latencies, neg, tie, _ = self.assign_slow_to_negative_and_tie(self.DIST_DISTINCT)
+        self.assertEqual((self.cases[neg[0]]['kind'], self.cases[neg[1]]['kind']), ('negative', 'negative'))
+        self.assertEqual((self.cases[tie[0]]['kind'], self.cases[tie[1]]['kind']), ('tie', 'tie'))
+        self.assertEqual((latencies[neg[0]], latencies[tie[0]], latencies[neg[1]], latencies[tie[1]]),
+                         (500_000, 4_790, 4_600, 4_510))
+        _, baseline = self.reconcile_and_grade(self.DIST_DISTINCT)
+        self.assertEqual(baseline['issues'], [])
+
+        wrong_tie_answer = {'ids': [], 'label': None}
+        wrong_negative_answer = {'ids': [0], 'label': 'wrong'}
+        subcases = (
+            ('wrong_slow_tie', {tie[0]: wrong_tie_answer}, (47, 39, 7, 0)),
+            ('wrong_slowest_negative', {neg[0]: wrong_negative_answer}, (47, 40, 8, 1)),
+            ('wrong_slow_tie_and_negative',
+             {tie[0]: wrong_tie_answer, neg[0]: wrong_negative_answer}, (46, 39, 7, 1)),
+        )
+        for name, replace, expected_counts in subcases:
+            with self.subTest(case=name):
+                _, graded = self.reconcile_and_grade(latencies, replace=replace)
+                self.assertEqual(graded['issues'], ['quality_failed'])
+                self.assertEqual(graded['samples'], 48)
+                self.assertEqual(graded['latency'], {'samples': 48, 'p50_ns': 2_400, 'p95_ns': 4_600})
+                self.assertEqual(graded['max_latency_ns'], 500_000)
+                self.assertEqual(
+                    (graded['correct'], graded['verified_positive'],
+                     graded['tie_correct'], graded['negative_failures']),
+                    expected_counts,
+                )
+                self.assertEqual(core.decision(baseline, graded),
+                                 {'choice': 'reject_candidate', 'reason': 'quality_failed'})
+
+    def test_validate_timing_rejects_unreconciled_inference_phases_and_span(self):
+        result, start, end = self.build_result(self.DIST_DISTINCT)
+        wire.validate_timing(self.contract, result, start, end)
+
+        for name, mutate, reason in (
+            ('inference_above_sample_sum',
+             lambda r, s, e: (r['phases_ns'].__setitem__('inference', r['phases_ns']['inference'] + 1),
+                              r['phases_ns'].__setitem__('bookkeeping', r['phases_ns']['bookkeeping'] - 1),
+                              (s, e))[2],
+             'unreconciled_phases'),
+            ('inference_below_sample_sum',
+             lambda r, s, e: (r['phases_ns'].__setitem__('inference', r['phases_ns']['inference'] - 1),
+                              r['phases_ns'].__setitem__('bookkeeping', r['phases_ns']['bookkeeping'] + 1),
+                              (s, e))[2],
+             'unreconciled_phases'),
+            ('phase_sum_exceeds_occupied',
+             lambda r, s, e: (r['phases_ns'].__setitem__('bookkeeping', r['phases_ns']['bookkeeping'] + 1),
+                              (s, e))[1],
+             'unreconciled_phases'),
+            ('span_longer_than_occupied', lambda r, s, e: (s, e + 1), 'invalid_span'),
+            ('span_shorter_than_occupied', lambda r, s, e: (s, e - 1), 'invalid_span'),
+        ):
+            with self.subTest(case=name):
+                changed = copy.deepcopy(result)
+                new_start, new_end = mutate(changed, start, end)
+                if name.startswith('inference_'):
+                    self.assertEqual(sum(changed['phases_ns'].values()), changed['occupied_ns'])
+                    self.assertNotEqual(changed['phases_ns']['inference'],
+                                        sum(row['latency_ns'] for row in changed['samples']))
+                with self.assertRaisesRegex(core.Invalid, reason):
+                    wire.validate_timing(self.contract, changed, new_start, new_end)
+
+    def test_latency_limit_ceiling_and_max_vs_p95(self):
+        limit = self.contract['limits']['max_latency_ns']
+        self.assertEqual(limit, 750_000_000)
+        error = 50_000_000
+        base_47 = self.DIST_DISTINCT[:47]
+        _, baseline = self.reconcile_and_grade(self.DIST_DISTINCT)
+        self.assertEqual(baseline['issues'], [])
+
+        reg_idx = next(i for i, case in enumerate(self.cases) if case['kind'] == 'regular')
+        neg_idx = next(i for i, case in enumerate(self.cases) if case['kind'] == 'negative')
+
+        boundaries = (
+            ('at_adjusted_ceiling', limit - error, []),
+            ('one_ns_over_adjusted_ceiling', limit - error + 1, ['latency_limit']),
+            ('one_ns_over_raw_limit', limit + 1, ['latency_limit']),
+            ('well_over_raw_limit', limit + 50_000_000, ['latency_limit']),
+        )
+        for placement_name, max_idx in (('regular', reg_idx), ('negative', neg_idx)):
+            for label, max_sample, expected_issues in boundaries:
+                with self.subTest(placement=placement_name, boundary=label):
+                    latencies = list(base_47)
+                    latencies.insert(max_idx, max_sample)
+                    result, graded = self.reconcile_and_grade(latencies, error=error)
+                    self.assertLessEqual(result['occupied_ns'] + error,
+                                         self.contract['limits']['max_occupied_ns'])
+                    self.assertEqual(graded['issues'], expected_issues)
+                    self.assertEqual(graded['max_latency_ns'], max_sample)
+                    self.assertEqual(graded['latency'], {'samples': 48, 'p50_ns': 2_400, 'p95_ns': 4_600})
+                    if expected_issues:
+                        self.assertEqual(core.decision(baseline, graded),
+                                         {'choice': 'reject_candidate', 'reason': 'latency_limit'})
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
