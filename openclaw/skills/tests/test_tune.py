@@ -1141,6 +1141,167 @@ def run_worker(*args):
         self.assertNotIn(sentinel.decode(), str(caught.exception))
         self.assertEqual(output, [])
 
+    def test_replay_distinguishes_confirmed_eof_from_invalid_reader_responses(self):
+        spec = importlib.util.spec_from_file_location('installed_tune_reader_test', self.script)
+        tune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tune)
+
+        class SubBytes(bytes):
+            pass
+
+        def runner(config, split, seed, _timeout):
+            return {'elapsed_ns': 10 if config['engine'] == 'sparse' else 1000,
+                    'correct': 4, 'total': 4, 'peak_bytes': 1024,
+                    'effective': dict(config),
+                    'case_digest': sha256(f'{split}:{seed}'.encode()).hexdigest(),
+                    'restored': True, 'details': {}}
+
+        tick = iter(range(100, 10000, 100))
+        report = tune.search.search(
+            {'engine': 'dense'}, {'engine': ['dense', 'sparse']}, runner,
+            max_trials=1, seconds=1, plateau=1, min_gain_pct=5,
+            max_peak_bytes=4096, strategy='coverage', clock=lambda: next(tick))
+        self.assertEqual(report['stop'], 'trial_limit')
+        self.assertEqual(report['incumbent'], {'engine': 'sparse'})
+
+        header = {'schema': tune.SCHEMA, 'plan': report['plan'],
+                  'hardware': {}, 'capability_sha256': 'a' * 64,
+                  'build': 'b' * 64, 'workload': 'generated-classifier/1',
+                  'route': {'selection': 'cpu'}, 'host': {'state': 'off'}}
+        outcome = {key: value for key, value in report.items() if key != 'events'}
+        rows = [{'kind': 'plan', 'data': header}]
+        rows.extend({'kind': 'event', 'data': event} for event in report['events'])
+        rows.append({'kind': 'outcome', 'data': outcome})
+        evidence, tip = self.rechained(rows)
+        lines = evidence.splitlines(keepends=True)
+        self.assertGreaterEqual(len(lines), 4)
+
+        class ScriptedReader:
+            def __init__(self, script_lines, fault_index=None, fault_factory=None):
+                self.lines = list(script_lines)
+                self.fault_index = fault_index
+                self.fault_factory = fault_factory
+                self.requests = []
+                self.calls = 0
+                self.polled_after_fault = False
+
+            def readline(self, size=-1):
+                if self.fault_index is not None and self.calls > self.fault_index:
+                    self.polled_after_fault = True
+                    raise AssertionError('reader polled after fault')
+                self.requests.append(size)
+                idx = self.calls
+                self.calls += 1
+                if self.fault_index is not None and idx == self.fault_index:
+                    return self.fault_factory(size)
+                if idx < len(self.lines):
+                    return self.lines[idx]
+                return b''
+
+        def replay_patches(emit_target):
+            return (
+                patch.object(tune, 'validate_campaign_header'),
+                patch.object(tune.admission, 'validate_route'),
+                patch.object(tune.hardware, 'validate_inventory'),
+                patch.object(tune.hardware, 'identity', return_value=header['capability_sha256']),
+                patch.object(tune, 'validate_workload'),
+                patch.object(tune, 'validate_linear_evidence'),
+                patch.object(tune.host_trials, 'verify'),
+                patch.object(tune, 'build_digest', return_value=header['build']),
+                patch.object(tune.admission, 'engine', return_value='cpu'),
+                patch.object(tune, 'emit', emit_target),
+            )
+
+        # Positive control: confirmed plain empty bytes EOF emits the recommendation.
+        emitted = []
+        valid_reader = ScriptedReader(lines)
+        p = replay_patches(emitted.append)
+        with p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9]:
+            self.assertEqual(tune.replay(valid_reader, tip), 0)
+        self.assertEqual(valid_reader.calls, len(lines) + 1)
+        self.assertEqual(emitted[0]['status'], 'replayed')
+        self.assertEqual(emitted[0]['recommendation'], {'engine': 'sparse'})
+
+        # Positive control: confirmed plain empty bytes EOF before outcome holds as incomplete.
+        emitted = []
+        incomplete_reader = ScriptedReader(lines[:2])
+        with patch.object(tune, 'emit', emitted.append):
+            self.assertEqual(tune.replay(incomplete_reader, None), 3)
+        self.assertEqual(incomplete_reader.calls, 3)
+        self.assertEqual(emitted[0]['status'], 'incomplete_hold')
+        self.assertIsNone(emitted[0]['recommendation'])
+
+        sentinel = 'private-reader-fault-detail-82a1'
+        positions = (
+            ('before_first_line', 0),
+            ('between_events', 2),
+            ('after_valid_outcome', len(lines)),
+        )
+
+        def raise_io(_limit):
+            raise OSError(sentinel)
+
+        faults = (
+            ('none', lambda _limit: None, tune.Invalid),
+            ('false', lambda _limit: False, tune.Invalid),
+            ('zero', lambda _limit: 0, tune.Invalid),
+            ('empty_str', lambda _limit: '', tune.Invalid),
+            ('empty_bytearray', lambda _limit: bytearray(), tune.Invalid),
+            ('empty_memoryview', lambda _limit: memoryview(b''), tune.Invalid),
+            ('empty_list', lambda _limit: [], tune.Invalid),
+            ('empty_dict', lambda _limit: {}, tune.Invalid),
+            ('empty_bytes_subclass', lambda _limit: SubBytes(b''), tune.Invalid),
+            ('nonempty_bytes_subclass', lambda _limit: SubBytes(lines[0]), tune.Invalid),
+            ('nonempty_bytearray', lambda _limit: bytearray(lines[0]), tune.Invalid),
+            ('nonempty_str', lambda _limit: lines[0].decode('ascii'), tune.Invalid),
+            ('oversized_bytes', lambda limit: b'x' * (limit + 1), tune.Invalid),
+            ('io_exception', raise_io, OSError),
+        )
+
+        for pos_label, fault_index in positions:
+            for fault_label, factory, expected_exc in faults:
+                with self.subTest(position=pos_label, fault=fault_label):
+                    reader = ScriptedReader(lines, fault_index=fault_index, fault_factory=factory)
+                    emitted = []
+                    p = replay_patches(emitted.append)
+                    with p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9]:
+                        with self.assertRaises(expected_exc) as caught:
+                            tune.replay(reader, tip)
+                    self.assertEqual(emitted, [])
+                    self.assertFalse(reader.polled_after_fault)
+                    self.assertEqual(reader.calls, fault_index + 1)
+                    if expected_exc is tune.Invalid:
+                        self.assertEqual(str(caught.exception), 'invalid_log')
+                        self.assertNotIn(sentinel, str(caught.exception))
+
+        # Verify main() translates read faults into fixed stderr diagnostics and exit 2.
+        for pos_label, fault_index in positions:
+            for fault_label, factory in (
+                ('none', lambda _limit: None),
+                ('oversized_bytes', lambda limit: b'x' * (limit + 1)),
+                ('io_exception', raise_io),
+            ):
+                with self.subTest(cli_position=pos_label, cli_fault=fault_label):
+                    reader = ScriptedReader(lines, fault_index=fault_index, fault_factory=factory)
+                    stdout = io.BytesIO()
+                    stderr = io.StringIO()
+                    p = replay_patches(lambda _data: (_ for _ in ()).throw(AssertionError('emit called')))
+                    with (p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8],
+                          patch.object(tune.sys, 'argv', ['tune.py', 'verify', '--tip', tip]),
+                          patch.object(tune.sys, 'stdin', type('Stdin', (), {'buffer': reader})()),
+                          patch.object(tune.sys, 'stdout', type('Stdout', (), {'buffer': stdout})()),
+                          patch.object(tune.sys, 'stderr', stderr)):
+                        code = tune.main()
+                    self.assertEqual(code, 2)
+                    self.assertEqual(stdout.getvalue(), b'')
+                    self.assertEqual(
+                        stderr.getvalue(),
+                        'Request or evidence refused. Check the skill instructions and input.\n',
+                    )
+                    self.assertNotIn(sentinel, stderr.getvalue())
+                    self.assertFalse(reader.polled_after_fault)
+                    self.assertEqual(reader.calls, fault_index + 1)
+
 
 if __name__ == '__main__':
     unittest.main()
