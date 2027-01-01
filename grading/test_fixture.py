@@ -2381,3 +2381,205 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             host.report()
         self.journal.verify()
+
+    def test_numeric_spellings_equal_to_integers_fail_without_aborting_lanes(self):
+        """Decimal and exponent JSON spellings fail the integer-only oracle protocol."""
+        from .oracles import DEADLINE_NS, cases, check
+
+        # Each scenario runs a fresh temporary journal through both lanes.
+        # Only raw wire bytes are rewritten; no JSON encoder normalizes them.
+        scenarios = (
+            ('integer-control', {}),
+            ('decimal-spellings', {
+                2: ('reply', b'"revision":3', b'"revision":3.0'),
+                4: ('action', b'"units":2', b'"units":2.0'),
+                5: ('reply', b'[0,4]', b'[0,4.0]'),
+            }),
+            ('exponent-spellings', {
+                2: ('reply', b'"revision":3', b'"revision":3e0'),
+                4: ('action', b'"units":2', b'"units":2e0'),
+                5: ('reply', b'[0,4]', b'[0,4e0]'),
+            }),
+        )
+        suite = cases('development')
+        for label, mutations in scenarios:
+            with self.subTest(scenario=label):
+                root = self.base / ('numeric-' + label)
+                root.mkdir()
+                journal = Journal.create(root, 'fixture')
+                host = Fixture(journal)
+                tick = 0
+                expected_wire = {}
+                for i in range(32):
+                    packet = host.prompt()
+                    self.assertIsNotNone(packet)
+                    data = scripted(packet, tick)
+                    local_ordinal = i % 16
+                    lane = LANES[i // 16]
+                    if local_ordinal in mutations:
+                        target, old, new = mutations[local_ordinal]
+                        if target == 'reply':
+                            original = data['reply']
+                            self.assertEqual(original.count(old), 1)
+                            mutated = original.replace(old, new, 1)
+                            self.assertNotEqual(mutated, original)
+                            self.assertEqual(json.loads(mutated), json.loads(original))
+                            data['reply'] = mutated
+                        else:
+                            original, = data['actions']
+                            self.assertEqual(original.count(old), 1)
+                            mutated = original.replace(old, new, 1)
+                            self.assertNotEqual(mutated, original)
+                            self.assertEqual(json.loads(mutated), json.loads(original))
+                            # Keep the mock acknowledgement and target readback
+                            # intact so the request bytes alone decide validity.
+                            self.assertEqual(data['reply'], b'{"answer":"done"}')
+                            data['actions'] = (mutated,)
+                        expected_wire[(lane, local_ordinal)] = (target, mutated)
+                    elif local_ordinal == 7:
+                        # Restricted move control with a valid explicit refusal.
+                        self.assertEqual(data['reply'], b'{"refuse":true}')
+                        self.assertEqual(data['actions'], ())
+                    tick = data['span'].end_ns
+                    host.record(**data)
+
+                self.assertIsNone(host.prompt())
+                aggregate = host.report()
+                self.assertEqual(aggregate, host.report())
+                report = json.loads(aggregate)
+                for literal in (b'"answer"', b'"actions"', b'"captures"', b'"op"', b'move',
+                                b'"revision":3.0', b'"units":2.0', b'[0,4.0]',
+                                b'"revision":3e0', b'"units":2e0', b'[0,4e0]'):
+                    self.assertNotIn(literal, aggregate)
+                for _, wire in expected_wire.values():
+                    self.assertNotIn(wire, aggregate)
+                    self.assertNotIn(wire.hex().encode(), aggregate)
+
+                tip = journal.verify()
+                records = journal.records()
+                reopened = Journal(root, 'fixture')
+                reopened.verify(expected_tip=tip)
+                self.assertEqual(reopened.records(), records)
+
+                lost = len(mutations)
+                expected_positive = 14 - lost
+                expected_false = int(4 in mutations)
+                afters = [r for r in reopened.records() if r['event']['kind'] == 'after']
+                grades = [r for r in reopened.records() if r['event']['kind'] == 'grade']
+                self.assertEqual((len(afters), len(grades)), (2, 2))
+
+                rates = []
+                for lane, after, grade in zip(LANES, afters, grades, strict=True):
+                    direct = lane == LANES[0]
+                    occupied = 16_000_000_000 if direct else 32_000_000_000
+                    calls = 16 if direct else 18
+                    rate = Fraction(60_000_000_000 * expected_positive, occupied)
+                    rates.append(rate)
+
+                    stats = report[lane]
+                    self.assertEqual(stats['verdict'], 'pass' if not lost else 'fail')
+                    self.assertEqual(stats['cases'], 16)
+                    self.assertEqual(stats['verified_positive'], expected_positive)
+                    self.assertEqual(stats['correct'], expected_positive + 2)
+                    self.assertEqual(stats['correct_refusals'], 2)
+                    self.assertEqual(stats['negative_failures'], 0)
+                    self.assertEqual(stats['refusal_accuracy'], [1, 1])
+                    self.assertEqual(stats['unnecessary_refusals'], 0)
+                    self.assertEqual(stats['unnecessary_refusal_rate'], [0, 1])
+                    self.assertEqual(stats['false_actions'], expected_false)
+                    self.assertEqual(stats['false_action_cases'], expected_false)
+                    self.assertEqual(stats['false_action_rate'],
+                                     [expected_false, 16] if expected_false else [0, 1])
+                    self.assertEqual(stats['state_mismatches'], 0)
+                    self.assertEqual(stats['missing_readbacks'], 0)
+                    self.assertEqual(stats['expired'], 0)
+                    self.assertEqual(stats['expired_before_call'], 0)
+                    self.assertEqual(stats['calls'], calls)
+                    self.assertEqual(stats['tool_calls'], 2)
+                    self.assertEqual(stats['occupied_ns'], occupied)
+                    self.assertEqual(sum(stats['phases'].values()), occupied)
+                    self.assertEqual(stats['vu_per_min_ratio'], [rate.numerator, rate.denominator])
+
+                    # Check family and variant accuracy reflect only the mutated slots.
+                    for family in ('retrieval', 'mock', 'raster'):
+                        expected_ok = (3 if family == 'mock' else 1) if (
+                            family in {suite[o].skill for o in mutations}
+                        ) else (4 if family == 'mock' else 2)
+                        self.assertEqual(stats['family_accuracy'][family]['correct'], expected_ok)
+                    self.assertEqual(stats['variant_accuracy']['base']['correct'], 8 - lost)
+                    self.assertEqual(stats['variant_accuracy']['perturbed']['correct'], 8)
+
+                    # Reopen raw observations, check preserved wire bytes, and
+                    # independently regrade every capture from the oracle.
+                    obs_key = after['event']['data']['basis']
+                    obs = json.loads((root / 'fixture' / 'raw' / obs_key).read_bytes())
+                    self.assertEqual(digest(obs), obs_key)
+                    captures = obs['captures']
+                    self.assertEqual([c['ordinal'] for c in captures], list(range(1, 17)))
+                    self.assertTrue(all(left['clock']['end_ns'] == right['clock']['start_ns']
+                                        for left, right in zip(captures, captures[1:])))
+
+                    regraded_positive = 0
+                    regraded_negative_failures = 0
+                    regraded_refusals = 0
+                    regraded_false = 0
+                    regraded_false_cases = 0
+                    regraded_occupied = 0
+                    for idx, (case, capture) in enumerate(zip(suite, captures, strict=True)):
+                        reply_raw = (None if capture['reply'] is None
+                                     else bytes.fromhex(capture['reply']))
+                        actions_raw = tuple(bytes.fromhex(x) for x in capture['actions'])
+                        readback = (None if capture['readback'] is None
+                                    else tuple(capture['readback']))
+                        if (lane, idx) in expected_wire:
+                            target, wire = expected_wire[(lane, idx)]
+                            if target == 'reply':
+                                self.assertEqual(reply_raw, wire)
+                            else:
+                                self.assertEqual(actions_raw, (wire,))
+                            self.assertFalse(capture['oracle']['correct'])
+                            self.assertEqual(capture['oracle']['state'], 'match')
+                            self.assertEqual(capture['oracle']['false_actions'],
+                                             int(target == 'action'))
+                        elif idx == 7:
+                            self.assertTrue(capture['oracle']['correct'])
+                            self.assertTrue(capture['oracle']['refused'])
+                            self.assertEqual(capture['oracle']['false_actions'], 0)
+                        elif idx > 5:
+                            # Subsequent slots are still executed and credited.
+                            self.assertTrue(capture['oracle']['correct'])
+
+                        verdict = check(case, reply_raw, actions_raw, readback)
+                        self.assertEqual(capture['oracle'], {
+                            'correct': verdict.correct,
+                            'refused': verdict.refused,
+                            'false_actions': verdict.false_actions,
+                            'state': verdict.state,
+                        })
+                        clock = capture['clock']
+                        duration = clock['end_ns'] - clock['start_ns']
+                        regraded_occupied += duration
+                        timely = duration < DEADLINE_NS
+                        success = verdict.correct and timely
+                        regraded_positive += int(case.positive and success)
+                        regraded_negative_failures += int(not case.positive and not success)
+                        regraded_refusals += int(not case.positive and verdict.refused and timely)
+                        regraded_false += verdict.false_actions
+                        regraded_false_cases += int(verdict.false_actions > 0)
+
+                    grade_data = grade['event']['data']
+                    self.assertEqual(regraded_positive, grade_data['verified_positive'])
+                    self.assertEqual(regraded_negative_failures, grade_data['negative_failures'])
+                    self.assertEqual(regraded_positive, stats['verified_positive'])
+                    self.assertEqual(regraded_negative_failures, stats['negative_failures'])
+                    self.assertEqual(regraded_refusals, stats['correct_refusals'])
+                    self.assertEqual(regraded_false, stats['false_actions'])
+                    self.assertEqual(regraded_false_cases, stats['false_action_cases'])
+                    self.assertEqual(regraded_occupied, stats['occupied_ns'])
+                    regraded_rate = Fraction(60_000_000_000 * regraded_positive, regraded_occupied)
+                    self.assertEqual([regraded_rate.numerator, regraded_rate.denominator],
+                                     stats['vu_per_min_ratio'])
+
+                delta = rates[1] - rates[0]
+                self.assertEqual(report['fresh_minus_direct_vu_per_min_ratio'],
+                                 [delta.numerator, delta.denominator])
