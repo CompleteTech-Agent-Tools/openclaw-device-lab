@@ -7,7 +7,7 @@ import re
 import unittest
 
 from measurement.schema import Invalid
-from measurement.tests.server_record import compare
+from measurement.tests.server_record import compare, compare_shared_storage
 
 
 class EqualString(str):
@@ -55,6 +55,43 @@ def limits():
         'allow_throttling': False,
         'required_placement': 'accelerator',
     }
+
+
+def control_record():
+    sample = record()
+    sample['fixture_id'] = 'synthetic-control'
+    sample['cold_start']['storage_read_bytes'] = 60_000_000
+    sample['cold_start']['storage_write_bytes'] = 500_000
+    sample['steady_state']['storage_read_bytes'] = 3_000_000
+    sample['steady_state']['storage_write_bytes'] = 2_000_000
+    return sample
+
+
+def candidate_record():
+    sample = record()
+    sample['fixture_id'] = 'synthetic-candidate'
+    sample['cold_start']['storage_read_bytes'] = 90_000_000
+    sample['cold_start']['storage_write_bytes'] = 1_000_000
+    sample['steady_state']['storage_read_bytes'] = 4_000_000
+    sample['steady_state']['storage_write_bytes'] = 5_000_000
+    return sample
+
+
+def shared_storage_limits():
+    return {
+        'max_cold_storage_read_bytes': 150_000_000,
+        'max_cold_storage_write_bytes': 1_500_000,
+        'max_steady_storage_read_bytes': 7_000_000,
+        'max_steady_storage_write_bytes': 7_000_000,
+    }
+
+
+SHARED_STORAGE_CHECKS = (
+    ('cold_start', 'storage_read_bytes', 'max_cold_storage_read_bytes'),
+    ('cold_start', 'storage_write_bytes', 'max_cold_storage_write_bytes'),
+    ('steady_state', 'storage_read_bytes', 'max_steady_storage_read_bytes'),
+    ('steady_state', 'storage_write_bytes', 'max_steady_storage_write_bytes'),
+)
 
 
 class ServerRecordTests(unittest.TestCase):
@@ -553,6 +590,552 @@ class ServerRecordTests(unittest.TestCase):
         self.assertEqual(sample, original_sample)
         self.assertEqual(cap, original_cap)
         self.assertEqual(compare(sample, cap), expected)
+
+
+class SharedStorageComparisonTests(unittest.TestCase):
+    def test_exact_fits_preserve_individual_summaries_and_closed_sanitized_output(self):
+        control, candidate = control_record(), candidate_record()
+        cap, shared = limits(), shared_storage_limits()
+
+        result = compare_shared_storage(control, candidate, cap, shared)
+        self.assertEqual(result['status'], 'ready')
+        self.assertEqual(result['hold_reasons'], [])
+        self.assertEqual(set(result), {'status', 'records', 'shared_storage', 'hold_reasons'})
+        self.assertEqual(set(result['records']), {'synthetic-control', 'synthetic-candidate'})
+        self.assertEqual(result['records']['synthetic-control'], compare(control, cap))
+        self.assertEqual(result['records']['synthetic-candidate'], compare(candidate, cap))
+        self.assertEqual(set(result['shared_storage']), {'cold_start', 'steady_state'})
+        self.assertEqual(result['shared_storage'], {
+            'cold_start': {
+                'storage_read_bytes': 150_000_000,
+                'storage_write_bytes': 1_500_000,
+            },
+            'steady_state': {
+                'storage_read_bytes': 7_000_000,
+                'storage_write_bytes': 7_000_000,
+            },
+        })
+        self.assertNotIn('promote', str(result).lower())
+        self.assertNotIn('worker_rss_bytes', str(result))
+
+        zero_control, zero_candidate = control_record(), candidate_record()
+        zero_shared = shared_storage_limits()
+        for phase, field, limit_name in SHARED_STORAGE_CHECKS:
+            zero_control[phase][field] = 0
+            zero_candidate[phase][field] = 0
+            zero_shared[limit_name] = 0
+
+        zero_result = compare_shared_storage(zero_control, zero_candidate, cap, zero_shared)
+        self.assertEqual(zero_result['status'], 'ready')
+        self.assertEqual(zero_result['hold_reasons'], [])
+        for phase, field, _ in SHARED_STORAGE_CHECKS:
+            total = zero_result['shared_storage'][phase][field]
+            self.assertIs(type(total), int)
+            self.assertEqual(total, 0)
+
+    def test_one_byte_excess_in_each_phase_and_direction_stays_separate(self):
+        expected_baseline = {
+            'cold_start': {
+                'storage_read_bytes': 150_000_000,
+                'storage_write_bytes': 1_500_000,
+            },
+            'steady_state': {
+                'storage_read_bytes': 7_000_000,
+                'storage_write_bytes': 7_000_000,
+            },
+        }
+        for phase, field, limit_name in SHARED_STORAGE_CHECKS:
+            for bumped_role in ('control', 'candidate'):
+                with self.subTest(phase=phase, field=field, bumped_role=bumped_role):
+                    control, candidate = control_record(), candidate_record()
+                    cap, shared = limits(), shared_storage_limits()
+                    target = control if bumped_role == 'control' else candidate
+                    target[phase][field] += 1
+
+                    result = compare_shared_storage(control, candidate, cap, shared)
+                    self.assertEqual(result['records']['synthetic-control']['status'], 'ready')
+                    self.assertEqual(result['records']['synthetic-control']['hold_reasons'], [])
+                    self.assertEqual(result['records']['synthetic-candidate']['status'], 'ready')
+                    self.assertEqual(result['records']['synthetic-candidate']['hold_reasons'], [])
+                    self.assertEqual(result['status'], 'hold')
+                    self.assertEqual(result['hold_reasons'], [f'insufficient_shared_{phase}_{field}'])
+                    for other_phase, other_field, _ in SHARED_STORAGE_CHECKS:
+                        expected_total = expected_baseline[other_phase][other_field]
+                        if (other_phase, other_field) == (phase, field):
+                            expected_total = shared[limit_name] + 1
+                        self.assertEqual(result['shared_storage'][other_phase][other_field], expected_total)
+
+    def test_simultaneous_breaches_across_multiple_phases_and_directions(self):
+        control, candidate = control_record(), candidate_record()
+        cap, shared = limits(), shared_storage_limits()
+        control['cold_start']['storage_read_bytes'] += 1
+        candidate['steady_state']['storage_write_bytes'] += 1
+        partial = compare_shared_storage(control, candidate, cap, shared)
+        self.assertEqual(partial['status'], 'hold')
+        self.assertEqual(partial['records']['synthetic-control']['status'], 'ready')
+        self.assertEqual(partial['records']['synthetic-candidate']['status'], 'ready')
+        self.assertEqual(partial['hold_reasons'], [
+            'insufficient_shared_cold_start_storage_read_bytes',
+            'insufficient_shared_steady_state_storage_write_bytes',
+        ])
+        self.assertEqual(partial['shared_storage'], {
+            'cold_start': {
+                'storage_read_bytes': 150_000_001,
+                'storage_write_bytes': 1_500_000,
+            },
+            'steady_state': {
+                'storage_read_bytes': 7_000_000,
+                'storage_write_bytes': 7_000_001,
+            },
+        })
+
+        control, candidate = control_record(), candidate_record()
+        for phase, field, _ in SHARED_STORAGE_CHECKS:
+            control[phase][field] += 1
+        all_four = compare_shared_storage(control, candidate, cap, shared)
+        self.assertEqual(all_four['status'], 'hold')
+        self.assertEqual(all_four['records']['synthetic-control']['status'], 'ready')
+        self.assertEqual(all_four['records']['synthetic-candidate']['status'], 'ready')
+        self.assertEqual(all_four['hold_reasons'], [
+            'insufficient_shared_cold_start_storage_read_bytes',
+            'insufficient_shared_cold_start_storage_write_bytes',
+            'insufficient_shared_steady_state_storage_read_bytes',
+            'insufficient_shared_steady_state_storage_write_bytes',
+        ])
+        self.assertEqual(all_four['shared_storage'], {
+            'cold_start': {
+                'storage_read_bytes': 150_000_001,
+                'storage_write_bytes': 1_500_001,
+            },
+            'steady_state': {
+                'storage_read_bytes': 7_000_001,
+                'storage_write_bytes': 7_000_001,
+            },
+        })
+
+    def test_zero_versus_missing_keeps_unknown_separate_and_cannot_be_relaxed(self):
+        maximum = 2**64 - 1
+        expected_baseline = {
+            'cold_start': {
+                'storage_read_bytes': 150_000_000,
+                'storage_write_bytes': 1_500_000,
+            },
+            'steady_state': {
+                'storage_read_bytes': 7_000_000,
+                'storage_write_bytes': 7_000_000,
+            },
+        }
+        missing_cases = (
+            (0, None, ['candidate_record_held']),
+            (None, 0, ['control_record_held']),
+            (1234, None, ['candidate_record_held']),
+            (None, 1234, ['control_record_held']),
+            (None, None, ['control_record_held', 'candidate_record_held']),
+        )
+        for phase, field, limit_name in SHARED_STORAGE_CHECKS:
+            with self.subTest(phase=phase, field=field, case='zero_plus_zero'):
+                control, candidate = control_record(), candidate_record()
+                cap, shared = limits(), shared_storage_limits()
+                control[phase][field] = 0
+                candidate[phase][field] = 0
+                shared[limit_name] = 0
+                result = compare_shared_storage(control, candidate, cap, shared)
+                self.assertEqual(result['status'], 'ready')
+                self.assertEqual(result['hold_reasons'], [])
+                self.assertIs(type(result['shared_storage'][phase][field]), int)
+                self.assertEqual(result['shared_storage'][phase][field], 0)
+
+            for control_value, candidate_value, lane_reasons in missing_cases:
+                for relaxed in (False, True):
+                    with self.subTest(phase=phase, field=field, control_value=control_value,
+                                      candidate_value=candidate_value, relaxed=relaxed):
+                        control, candidate = control_record(), candidate_record()
+                        cap, shared = limits(), shared_storage_limits()
+                        control[phase][field] = control_value
+                        candidate[phase][field] = candidate_value
+                        if relaxed:
+                            shared[limit_name] = maximum
+                            cap[limit_name] = maximum
+                        result = compare_shared_storage(control, candidate, cap, shared)
+                        self.assertEqual(result['status'], 'hold')
+                        self.assertIsNone(result['shared_storage'][phase][field])
+                        self.assertEqual(result['hold_reasons'],
+                                         [f'missing_shared_{phase}_{field}', *lane_reasons])
+                        self.assertEqual(
+                            result['records']['synthetic-control'][phase][field],
+                            control_value)
+                        self.assertEqual(
+                            result['records']['synthetic-candidate'][phase][field],
+                            candidate_value)
+                        for other_phase, other_field, _ in SHARED_STORAGE_CHECKS:
+                            if (other_phase, other_field) != (phase, field):
+                                self.assertEqual(
+                                    result['shared_storage'][other_phase][other_field],
+                                    expected_baseline[other_phase][other_field])
+
+    def test_sums_at_and_beyond_single_counter_maximum(self):
+        maximum = 2**64 - 1
+        for phase, field, limit_name in SHARED_STORAGE_CHECKS:
+            with self.subTest(phase=phase, field=field, case='exact_max'):
+                control, candidate = control_record(), candidate_record()
+                cap, shared = limits(), shared_storage_limits()
+                cap[limit_name] = maximum
+                shared[limit_name] = maximum
+                control[phase][field] = maximum - 1
+                candidate[phase][field] = 1
+                result = compare_shared_storage(control, candidate, cap, shared)
+                self.assertEqual(result['status'], 'ready')
+                self.assertEqual(result['hold_reasons'], [])
+                self.assertEqual(result['records']['synthetic-control']['status'], 'ready')
+                self.assertEqual(result['records']['synthetic-candidate']['status'], 'ready')
+                self.assertEqual(result['shared_storage'][phase][field], maximum)
+
+            with self.subTest(phase=phase, field=field, case='one_over_max'):
+                control, candidate = control_record(), candidate_record()
+                cap, shared = limits(), shared_storage_limits()
+                cap[limit_name] = maximum
+                shared[limit_name] = maximum
+                control[phase][field] = maximum - 1
+                candidate[phase][field] = 2
+                result = compare_shared_storage(control, candidate, cap, shared)
+                self.assertEqual(result['status'], 'hold')
+                self.assertEqual(result['hold_reasons'], [f'insufficient_shared_{phase}_{field}'])
+                self.assertEqual(result['records']['synthetic-control']['status'], 'ready')
+                self.assertEqual(result['records']['synthetic-candidate']['status'], 'ready')
+                self.assertEqual(result['shared_storage'][phase][field], 2**64)
+
+            with self.subTest(phase=phase, field=field, case='double_max'):
+                control, candidate = control_record(), candidate_record()
+                cap, shared = limits(), shared_storage_limits()
+                cap[limit_name] = maximum
+                shared[limit_name] = maximum
+                control[phase][field] = maximum
+                candidate[phase][field] = maximum
+                result = compare_shared_storage(control, candidate, cap, shared)
+                self.assertEqual(result['status'], 'hold')
+                self.assertEqual(result['hold_reasons'], [f'insufficient_shared_{phase}_{field}'])
+                self.assertEqual(result['records']['synthetic-control']['status'], 'ready')
+                self.assertEqual(result['records']['synthetic-candidate']['status'], 'ready')
+                self.assertEqual(result['shared_storage'][phase][field], 2 * maximum)
+                self.assertEqual(json.loads(json.dumps(result)), result)
+
+    def test_invalid_shared_storage_limits_fail_closed(self):
+        maximum = 2**64 - 1
+        bad_counters = (-1, maximum + 1, True, False, None, 0.0, '10')
+        for _, _, limit_name in SHARED_STORAGE_CHECKS:
+            for bad_value in bad_counters:
+                with self.subTest(limit_name=limit_name, bad_value=bad_value):
+                    shared = shared_storage_limits()
+                    shared[limit_name] = bad_value
+                    with self.assertRaises(Invalid) as raised:
+                        compare_shared_storage(control_record(), candidate_record(), limits(), shared)
+                    self.assertEqual(str(raised.exception), 'invalid_counter')
+                    self.assertNotIn(limit_name, str(raised.exception))
+
+            with self.subTest(limit_name=limit_name, case='missing'):
+                shared = shared_storage_limits()
+                del shared[limit_name]
+                with self.assertRaises(Invalid) as raised:
+                    compare_shared_storage(control_record(), candidate_record(), limits(), shared)
+                self.assertEqual(str(raised.exception), 'invalid_fields')
+                self.assertNotIn(limit_name, str(raised.exception))
+
+            with self.subTest(limit_name=limit_name, case='equal_string_key'):
+                shared = shared_storage_limits()
+                shared[EqualString(limit_name)] = shared.pop(limit_name)
+                with self.assertRaises(Invalid) as raised:
+                    compare_shared_storage(control_record(), candidate_record(), limits(), shared)
+                self.assertEqual(str(raised.exception), 'invalid_fields')
+                self.assertNotIn(limit_name, str(raised.exception))
+
+        shared = shared_storage_limits()
+        shared['private_shared'] = 'sentinel-shared'
+        with self.assertRaises(Invalid) as raised:
+            compare_shared_storage(control_record(), candidate_record(), limits(), shared)
+        self.assertEqual(str(raised.exception), 'invalid_fields')
+        self.assertNotIn('sentinel-shared', str(raised.exception))
+        self.assertNotIn('private_shared', str(raised.exception))
+
+        for bad_shared in (None, list(shared_storage_limits().items())):
+            with self.subTest(bad_shared=type(bad_shared).__name__):
+                with self.assertRaises(Invalid) as raised:
+                    compare_shared_storage(control_record(), candidate_record(), limits(), bad_shared)
+                self.assertEqual(str(raised.exception), 'invalid_fields')
+
+    def test_invalid_per_record_limits_fail_closed_before_records_and_shared_limits(self):
+        record_pairs = (
+            ('valid_pair', control_record, candidate_record),
+            ('missing_records', lambda: None, lambda: None),
+            ('duplicate_roles', control_record, control_record),
+        )
+        for pair_name, make_first, make_second in record_pairs:
+            with self.subTest(pair=pair_name, case='bad_counter'):
+                cap = limits()
+                cap['max_cold_start_ms'] = True
+                with self.assertRaises(Invalid) as raised:
+                    compare_shared_storage(make_first(), make_second(), cap, None)
+                self.assertEqual(str(raised.exception), 'invalid_counter')
+
+            with self.subTest(pair=pair_name, case='extra_field'):
+                cap = limits()
+                cap['private_limits'] = 'sentinel-limits'
+                with self.assertRaises(Invalid) as raised:
+                    compare_shared_storage(make_first(), make_second(), cap, None)
+                self.assertEqual(str(raised.exception), 'invalid_fields')
+                self.assertNotIn('sentinel-limits', str(raised.exception))
+
+            with self.subTest(pair=pair_name, case='equal_string_key'):
+                cap = limits()
+                cap[EqualString('max_cold_start_ms')] = cap.pop('max_cold_start_ms')
+                with self.assertRaises(Invalid) as raised:
+                    compare_shared_storage(make_first(), make_second(), cap, None)
+                self.assertEqual(str(raised.exception), 'invalid_fields')
+                self.assertNotIn('max_cold_start_ms', str(raised.exception))
+
+        bad_shared = shared_storage_limits()
+        bad_shared['max_cold_storage_read_bytes'] = -1
+        with self.assertRaises(Invalid) as raised:
+            compare_shared_storage(None, None, limits(), bad_shared)
+        self.assertEqual(str(raised.exception), 'invalid_counter')
+
+    def test_missing_duplicate_and_malformed_records_fail_closed(self):
+        for name, first, second in (
+                ('first_missing', None, candidate_record()),
+                ('second_missing', control_record(), None),
+                ('both_missing', None, None)):
+            with self.subTest(case=name):
+                with self.assertRaises(Invalid) as raised:
+                    compare_shared_storage(first, second, limits(), shared_storage_limits())
+                self.assertEqual(str(raised.exception), 'server_record_missing')
+
+        for name, first, second in (
+                ('duplicate_control', control_record(), control_record()),
+                ('duplicate_candidate', candidate_record(), candidate_record())):
+            with self.subTest(case=name):
+                with self.assertRaises(Invalid) as raised:
+                    compare_shared_storage(first, second, limits(), shared_storage_limits())
+                self.assertEqual(str(raised.exception), 'distinct_fixture_roles_required')
+
+        def with_private_field(sample):
+            sample['private_field'] = 'sentinel-record'
+            return sample
+
+        def with_bad_schema(sample):
+            sample['schema'] = 'lab/server-record/sentinel-schema'
+            return sample
+
+        def with_unexpected_fixture(sample):
+            sample['fixture_id'] = 'sentinel-host-id'
+            return sample
+
+        malformed_cases = (
+            ('private_field', with_private_field, 'invalid_fields', 'sentinel-record'),
+            ('bad_schema', with_bad_schema, 'unsupported_schema', 'sentinel-schema'),
+            ('unexpected_fixture', with_unexpected_fixture, 'unexpected_fixture_id', 'sentinel-host-id'),
+        )
+        for case_name, mutate, expected_reason, sentinel in malformed_cases:
+            for position in ('first', 'second'):
+                with self.subTest(case=case_name, position=position):
+                    control, candidate = control_record(), candidate_record()
+                    if position == 'first':
+                        first, second = mutate(control), candidate
+                    else:
+                        first, second = control, mutate(candidate)
+                    with self.assertRaises(Invalid) as raised:
+                        compare_shared_storage(first, second, limits(), shared_storage_limits())
+                    self.assertEqual(str(raised.exception), expected_reason)
+                    self.assertNotIn(sentinel, str(raised.exception))
+
+    def test_reversed_input_order_produces_identical_results(self):
+        scenarios = []
+
+        scenarios.append(('ready', control_record(), candidate_record(),
+                          limits(), shared_storage_limits()))
+
+        c_over, k_over = control_record(), candidate_record()
+        c_over['cold_start']['storage_read_bytes'] += 1
+        k_over['steady_state']['storage_write_bytes'] += 1
+        scenarios.append(('shared_exceeded', c_over, k_over, limits(), shared_storage_limits()))
+
+        c_unk, k_unk = control_record(), candidate_record()
+        k_unk['cold_start']['storage_write_bytes'] = None
+        scenarios.append(('unknown_one_lane', c_unk, k_unk, limits(), shared_storage_limits()))
+
+        c_held, k_ok = control_record(), candidate_record()
+        c_held['steady_state']['throttling'] = True
+        scenarios.append(('control_individually_held', c_held, k_ok,
+                          limits(), shared_storage_limits()))
+
+        c_ok, k_held = control_record(), candidate_record()
+        cap_k, shared_k = limits(), shared_storage_limits()
+        k_held['cold_start']['storage_read_bytes'] = cap_k['max_cold_storage_read_bytes'] + 1
+        shared_k['max_cold_storage_read_bytes'] = 300_000_000
+        scenarios.append(('candidate_individually_held', c_ok, k_held, cap_k, shared_k))
+
+        for name, control, candidate, cap, shared in scenarios:
+            with self.subTest(scenario=name):
+                forward = compare_shared_storage(control, candidate, cap, shared)
+                reversed_result = compare_shared_storage(candidate, control, cap, shared)
+                self.assertEqual(forward, reversed_result)
+
+    def test_individually_held_control_holds_shared_comparison_while_preserving_totals(self):
+        cases = (
+            ('throttled', lambda sample: sample['steady_state'].__setitem__('throttling', True),
+             ['steady_state_throttled']),
+            ('contradictory_placement',
+             lambda sample: sample.__setitem__('placement', {'configured': 'none', 'observed': 'accelerator'}),
+             ['contradictory_placement']),
+        )
+        for name, mutate, expected_control_reasons in cases:
+            with self.subTest(case=name):
+                control, candidate = control_record(), candidate_record()
+                cap, shared = limits(), shared_storage_limits()
+                mutate(control)
+                result = compare_shared_storage(control, candidate, cap, shared)
+                self.assertEqual(result['status'], 'hold')
+                self.assertEqual(result['hold_reasons'], ['control_record_held'])
+                self.assertEqual(result['records']['synthetic-control'], compare(control, cap))
+                self.assertEqual(result['records']['synthetic-control']['status'], 'hold')
+                self.assertEqual(result['records']['synthetic-control']['hold_reasons'],
+                                 expected_control_reasons)
+                self.assertEqual(result['records']['synthetic-candidate'], compare(candidate, cap))
+                self.assertEqual(result['records']['synthetic-candidate']['status'], 'ready')
+                self.assertEqual(result['shared_storage'], {
+                    'cold_start': {
+                        'storage_read_bytes': 150_000_000,
+                        'storage_write_bytes': 1_500_000,
+                    },
+                    'steady_state': {
+                        'storage_read_bytes': 7_000_000,
+                        'storage_write_bytes': 7_000_000,
+                    },
+                })
+
+    def test_individually_held_candidate_for_storage_limit_holds_even_when_shared_fits(self):
+        control, candidate = control_record(), candidate_record()
+        cap, shared = limits(), shared_storage_limits()
+        control['cold_start']['storage_read_bytes'] = 10_000_000
+        candidate['cold_start']['storage_read_bytes'] = cap['max_cold_storage_read_bytes'] + 1
+        shared['max_cold_storage_read_bytes'] = 200_000_000
+
+        result = compare_shared_storage(control, candidate, cap, shared)
+        self.assertEqual(result['status'], 'hold')
+        self.assertEqual(result['hold_reasons'], ['candidate_record_held'])
+        self.assertEqual(result['records']['synthetic-control']['status'], 'ready')
+        self.assertEqual(result['records']['synthetic-candidate']['status'], 'hold')
+        self.assertEqual(result['records']['synthetic-candidate']['hold_reasons'],
+                         ['insufficient_cold_start_storage_read_bytes'])
+        self.assertEqual(result['shared_storage']['cold_start']['storage_read_bytes'],
+                         110_000_001)
+
+    def test_both_lanes_individually_held_and_shared_breach_reason_order(self):
+        control, candidate = control_record(), candidate_record()
+        cap, shared = limits(), shared_storage_limits()
+        control['cold_start']['throttling'] = True
+        candidate['steady_state']['throttling'] = True
+        both_held = compare_shared_storage(control, candidate, cap, shared)
+        self.assertEqual(both_held['status'], 'hold')
+        self.assertEqual(both_held['hold_reasons'], [
+            'control_record_held',
+            'candidate_record_held',
+        ])
+
+        control['cold_start']['storage_read_bytes'] += 1
+        candidate['steady_state']['storage_read_bytes'] = None
+        combined = compare_shared_storage(control, candidate, cap, shared)
+        self.assertEqual(combined['status'], 'hold')
+        self.assertEqual(combined['hold_reasons'], [
+            'insufficient_shared_cold_start_storage_read_bytes',
+            'missing_shared_steady_state_storage_read_bytes',
+            'control_record_held',
+            'candidate_record_held',
+        ])
+        self.assertEqual(combined['shared_storage']['cold_start']['storage_read_bytes'], 150_000_001)
+        self.assertIsNone(combined['shared_storage']['steady_state']['storage_read_bytes'])
+
+    def test_inputs_unchanged_across_ready_held_and_invalid_calls(self):
+        control, candidate = control_record(), candidate_record()
+        cap, shared = limits(), shared_storage_limits()
+        orig = (deepcopy(control), deepcopy(candidate), deepcopy(cap), deepcopy(shared))
+        compare_shared_storage(control, candidate, cap, shared)
+        self.assertEqual((control, candidate, cap, shared), orig)
+
+        control_held, candidate_held = control_record(), candidate_record()
+        control_held['cold_start']['storage_read_bytes'] += 1
+        candidate_held['steady_state']['throttling'] = True
+        orig_held = (deepcopy(control_held), deepcopy(candidate_held), deepcopy(cap), deepcopy(shared))
+        compare_shared_storage(control_held, candidate_held, cap, shared)
+        self.assertEqual((control_held, candidate_held, cap, shared), orig_held)
+
+        bad_shared = shared_storage_limits()
+        bad_shared['max_cold_storage_read_bytes'] = -1
+        orig_bad_shared = (deepcopy(control), deepcopy(candidate), deepcopy(cap), deepcopy(bad_shared))
+        with self.assertRaises(Invalid):
+            compare_shared_storage(control, candidate, cap, bad_shared)
+        self.assertEqual((control, candidate, cap, bad_shared), orig_bad_shared)
+
+        dup_first, dup_second = control_record(), control_record()
+        orig_dup = (deepcopy(dup_first), deepcopy(dup_second), deepcopy(cap), deepcopy(shared))
+        with self.assertRaises(Invalid):
+            compare_shared_storage(dup_first, dup_second, cap, shared)
+        self.assertEqual((dup_first, dup_second, cap, shared), orig_dup)
+
+    def test_returned_summary_mutation_does_not_change_inputs_or_comparisons(self):
+        control, candidate = control_record(), candidate_record()
+        cap, shared = limits(), shared_storage_limits()
+        orig = (deepcopy(control), deepcopy(candidate), deepcopy(cap), deepcopy(shared))
+
+        baseline = compare_shared_storage(control, candidate, cap, shared)
+        expected = deepcopy(baseline)
+
+        baseline['records']['synthetic-control']['placement']['observed'] = 'cpu'
+        baseline['records']['synthetic-control']['cold_start']['storage_read_bytes'] = 999
+        baseline['records']['synthetic-control']['steady_state']['storage_write_bytes'] = 999
+        baseline['records']['synthetic-control']['hold_reasons'].append('sentinel-control')
+        baseline['records']['synthetic-candidate']['cold_start']['duration_ms'] = 999
+        baseline['records']['synthetic-candidate']['hold_reasons'].append('sentinel-candidate')
+        baseline['shared_storage']['cold_start']['storage_read_bytes'] = 999
+        baseline['shared_storage']['steady_state']['storage_write_bytes'] = 999
+        baseline['hold_reasons'].append('sentinel-shared')
+
+        self.assertEqual((control, candidate, cap, shared), orig)
+        self.assertEqual(compare_shared_storage(control, candidate, cap, shared), expected)
+
+    def test_json_roundtrip_preserves_ready_held_unknown_zero_and_large_totals(self):
+        maximum = 2**64 - 1
+
+        c_zero, k_zero = control_record(), candidate_record()
+        shared_zero = shared_storage_limits()
+        for phase, field, limit_name in SHARED_STORAGE_CHECKS:
+            c_zero[phase][field] = 0
+            k_zero[phase][field] = 0
+            shared_zero[limit_name] = 0
+
+        c_held, k_held = control_record(), candidate_record()
+        c_held['cold_start']['storage_read_bytes'] += 1
+
+        c_unk, k_unk = control_record(), candidate_record()
+        k_unk['steady_state']['storage_write_bytes'] = None
+
+        c_big, k_big = control_record(), candidate_record()
+        cap_big, shared_big = limits(), shared_storage_limits()
+        cap_big['max_cold_storage_read_bytes'] = maximum
+        shared_big['max_cold_storage_read_bytes'] = maximum
+        c_big['cold_start']['storage_read_bytes'] = maximum
+        k_big['cold_start']['storage_read_bytes'] = maximum
+
+        cases = (
+            ('ready', control_record(), candidate_record(), limits(), shared_storage_limits()),
+            ('zero', c_zero, k_zero, limits(), shared_zero),
+            ('held', c_held, k_held, limits(), shared_storage_limits()),
+            ('unknown', c_unk, k_unk, limits(), shared_storage_limits()),
+            ('beyond_max_counter', c_big, k_big, cap_big, shared_big),
+        )
+        for name, control, candidate, cap, shared in cases:
+            with self.subTest(case=name):
+                summary = compare_shared_storage(control, candidate, cap, shared)
+                restored = json.loads(json.dumps(summary))
+                self.assertEqual(restored, summary)
 
 
 if __name__ == '__main__':
