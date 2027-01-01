@@ -88,6 +88,8 @@
 !/openclaw/skills/tests/test_engines.py
 !/openclaw/skills/tests/test_profiles.py
 !/openclaw/skills/device-lab/MODELS.md
+!/openclaw/skills/device-lab/STRATA_WRITES.md
+!/openclaw/skills/tests/test_strata_writes.py
 !/openclaw/skills/device-lab/scripts/hardware.py
 !/openclaw/skills/device-lab/scripts/routing.py
 !/openclaw/skills/device-lab/scripts/admission.py
