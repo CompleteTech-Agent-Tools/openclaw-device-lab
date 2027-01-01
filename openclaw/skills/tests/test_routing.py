@@ -14,8 +14,8 @@ from search import search, verify_report
 R = 768 * 1024 * 1024
 
 
-def probe(name, free=2 * R):
-    return {'backend': name, 'device_key': 'a' * 64, 'free_bytes': free,
+def probe(name, free=2 * R, device_key='a' * 64):
+    return {'backend': name, 'device_key': device_key, 'free_bytes': free,
             'total_bytes': 4 * R, 'reserve_bytes': R}
 
 
@@ -41,6 +41,23 @@ class RecordingRunner:
                        'cuda-128': 2, 'rocm-64': 1, 'rocm-128': 2}
         elapsed = 100 - engine_rank.get(config.get('engine'), 0) * 20
         elapsed -= 20 if config.get('batch') == 32 else 0
+        return {'elapsed_ns': elapsed, 'correct': 4, 'total': 4,
+                'peak_bytes': 100, 'effective': copy.deepcopy(config),
+                'case_digest': digest, 'restored': True, 'details': {}}
+
+
+class ScriptedRunner:
+    """In-memory runner assigning deterministic elapsed times by engine and split."""
+    def __init__(self, elapsed_by_engine, *, confirm_overrides=None):
+        self.elapsed_by_engine = dict(elapsed_by_engine)
+        self.confirm_overrides = dict(confirm_overrides or {})
+        self.calls = []
+
+    def __call__(self, config, split, seed, timeout_s):
+        self.calls.append((copy.deepcopy(config), split, seed))
+        digest = hashlib.sha256(f'{split}:{seed}'.encode()).hexdigest()
+        engine = config['engine']
+        elapsed = self.confirm_overrides.get((split, engine), self.elapsed_by_engine[engine])
         return {'elapsed_ns': elapsed, 'correct': 4, 'total': 4,
                 'peak_bytes': 100, 'effective': copy.deepcopy(config),
                 'case_digest': digest, 'restored': True, 'details': {}}
@@ -351,6 +368,217 @@ class RoutingTests(unittest.TestCase):
                             for call in runner.calls))
         self.assertEqual(report['plan']['base'], base)
         self.assertEqual(report['plan']['space'], space)
+        self.assert_replayable_roundtrip(report)
+
+    def _trace_calls(self, report):
+        return [(e['trial'], e['split'], e['seed'], e['lane'], e['config']['engine'])
+                for e in report['events'] if e.get('kind') == 'before']
+
+    def test_auto_dual_eligible_families_move_incumbent_and_preserve_on_failed_confirm(self):
+        offered_base = {'engine': 'sparse', 'batch': 1}
+        offered_space = {'engine': ['cuda-128', 'dense', 'rocm-128', 'sparse',
+                                    'rocm-64', 'cuda-64'], 'batch': [1]}
+        probes = {
+            'cuda': probe('cuda', device_key='1' * 64),
+            'rocm': probe('rocm', device_key='2' * 64),
+        }
+        before = copy.deepcopy((offered_base, offered_space, probes))
+
+        base, space, selection = routing.choose(
+            offered_base, offered_space, 'auto', probes)
+        self.assertEqual((offered_base, offered_space, probes), before)
+        self.assertEqual(base, {'engine': 'sparse', 'batch': 1})
+        self.assertEqual(space['engine'], ['sparse', 'cuda-128', 'rocm-128',
+                                           'rocm-64', 'cuda-64', 'dense'])
+        self.assertEqual(selection['probe_backends'], ['cuda', 'rocm'])
+        self.assertEqual(selection['permitted_backends'], ['cpu', 'cuda', 'rocm'])
+        self.assertEqual(selection['reasons'], {'cuda': 'eligible', 'rocm': 'eligible'})
+        self.assertFalse(selection['provisional'])
+
+        # Synthetic timings: cpu(100) -> cuda-128(80) -> rocm-128(60);
+        # rocm-64(40 on dev, 60 on confirm-3) fails confirmation leaving rocm-128;
+        # cuda-64(50) then beats rocm-128; dense(110) is rejected against cuda-64.
+        runner = ScriptedRunner(
+            {'sparse': 100, 'dense': 110, 'cuda-128': 80,
+             'rocm-128': 60, 'rocm-64': 40, 'cuda-64': 50},
+            confirm_overrides={('confirm-3', 'rocm-64'): 60},
+        )
+        report = search(base, space, runner, strategy='coverage',
+                        clock=ScriptedClock(), max_trials=8, plateau=8)
+
+        expected_trace = [
+            (0, 'baseline', 17, 'baseline', 'sparse'),
+            # Trial 1: sparse (cpu) -> cuda-128 (cuda), promoted.
+            (1, 'dev', 17, 'incumbent', 'sparse'),
+            (1, 'dev', 17, 'candidate', 'cuda-128'),
+            (1, 'dev', 29, 'candidate', 'cuda-128'),
+            (1, 'dev', 29, 'incumbent', 'sparse'),
+            (1, 'dev', 43, 'incumbent', 'sparse'),
+            (1, 'dev', 43, 'candidate', 'cuda-128'),
+            (1, 'confirm-1', 101, 'candidate', 'cuda-128'),
+            (1, 'confirm-1', 101, 'incumbent', 'sparse'),
+            # Trial 2: cuda-128 (cuda) -> rocm-128 (rocm), promoted.
+            (2, 'dev', 17, 'incumbent', 'cuda-128'),
+            (2, 'dev', 17, 'candidate', 'rocm-128'),
+            (2, 'dev', 29, 'candidate', 'rocm-128'),
+            (2, 'dev', 29, 'incumbent', 'cuda-128'),
+            (2, 'dev', 43, 'incumbent', 'cuda-128'),
+            (2, 'dev', 43, 'candidate', 'rocm-128'),
+            (2, 'confirm-2', 101, 'candidate', 'rocm-128'),
+            (2, 'confirm-2', 101, 'incumbent', 'cuda-128'),
+            # Trial 3: rocm-128 (rocm) -> rocm-64 (rocm), fails reversed confirm.
+            (3, 'dev', 17, 'incumbent', 'rocm-128'),
+            (3, 'dev', 17, 'candidate', 'rocm-64'),
+            (3, 'dev', 29, 'candidate', 'rocm-64'),
+            (3, 'dev', 29, 'incumbent', 'rocm-128'),
+            (3, 'dev', 43, 'incumbent', 'rocm-128'),
+            (3, 'dev', 43, 'candidate', 'rocm-64'),
+            (3, 'confirm-3', 101, 'candidate', 'rocm-64'),
+            (3, 'confirm-3', 101, 'incumbent', 'rocm-128'),
+            # Trial 4: preserved rocm-128 (rocm) -> cuda-64 (cuda), promoted.
+            (4, 'dev', 17, 'incumbent', 'rocm-128'),
+            (4, 'dev', 17, 'candidate', 'cuda-64'),
+            (4, 'dev', 29, 'candidate', 'cuda-64'),
+            (4, 'dev', 29, 'incumbent', 'rocm-128'),
+            (4, 'dev', 43, 'incumbent', 'rocm-128'),
+            (4, 'dev', 43, 'candidate', 'cuda-64'),
+            (4, 'confirm-4', 101, 'candidate', 'cuda-64'),
+            (4, 'confirm-4', 101, 'incumbent', 'rocm-128'),
+            # Trial 5: promoted cuda-64 (cuda) -> dense (cpu), rejected on dev.
+            (5, 'dev', 17, 'incumbent', 'cuda-64'),
+            (5, 'dev', 17, 'candidate', 'dense'),
+        ]
+        self.assertEqual(self._trace_calls(report), expected_trace)
+        self.assertEqual(
+            [(t['before']['engine'], t['candidate']['engine'],
+              t['decision'], t['reason'], t['after']['engine'])
+             for t in report['trials']],
+            [
+                ('sparse', 'cuda-128', 'promote', 'confirmed_gain', 'cuda-128'),
+                ('cuda-128', 'rocm-128', 'promote', 'confirmed_gain', 'rocm-128'),
+                ('rocm-128', 'rocm-64', 'reject', 'insufficient_gain', 'rocm-128'),
+                ('rocm-128', 'cuda-64', 'promote', 'confirmed_gain', 'cuda-64'),
+                ('cuda-64', 'dense', 'reject', 'insufficient_gain', 'cuda-64'),
+            ],
+        )
+        self.assertEqual(report['incumbent'], {'engine': 'cuda-64', 'batch': 1})
+        self.assertEqual(report['stop'], 'space_exhausted')
+        self.assertEqual(report['plan']['base'], base)
+        self.assertEqual(report['plan']['space'], space)
+        self.assertEqual((offered_base, offered_space, probes), before)
+        self.assert_replayable_roundtrip(report)
+
+    def test_auto_dual_eligible_families_rocm_wins_when_cuda_does_not_beat_incumbent(self):
+        offered_base = {'engine': 'dense', 'batch': 1}
+        offered_space = {'engine': ['rocm-128', 'cuda-128', 'sparse',
+                                    'cuda-64', 'dense', 'rocm-64'], 'batch': [1]}
+        probes = {
+            'cuda': probe('cuda', device_key='3' * 64),
+            'rocm': probe('rocm', device_key='4' * 64),
+        }
+        before = copy.deepcopy((offered_base, offered_space, probes))
+
+        base, space, selection = routing.choose(
+            offered_base, offered_space, 'auto', probes)
+        self.assertEqual((offered_base, offered_space, probes), before)
+        self.assertEqual(base, {'engine': 'dense', 'batch': 1})
+        self.assertEqual(space['engine'], ['dense', 'rocm-128', 'cuda-128',
+                                           'cuda-64', 'rocm-64', 'sparse'])
+        self.assertEqual(selection['probe_backends'], ['cuda', 'rocm'])
+        self.assertEqual(selection['permitted_backends'], ['cpu', 'cuda', 'rocm'])
+
+        # Synthetic timings make ROCm win and remain incumbent after CUDA fails.
+        runner = ScriptedRunner(
+            {'dense': 100, 'sparse': 110, 'rocm-128': 70,
+             'cuda-128': 90, 'cuda-64': 60, 'rocm-64': 80},
+            confirm_overrides={('confirm-3', 'cuda-64'): 70},
+        )
+        report = search(base, space, runner, strategy='coverage',
+                        clock=ScriptedClock(), max_trials=8, plateau=8)
+
+        self.assertEqual(
+            self._trace_calls(report)[:10],
+            [
+                (0, 'baseline', 17, 'baseline', 'dense'),
+                (1, 'dev', 17, 'incumbent', 'dense'),
+                (1, 'dev', 17, 'candidate', 'rocm-128'),
+                (1, 'dev', 29, 'candidate', 'rocm-128'),
+                (1, 'dev', 29, 'incumbent', 'dense'),
+                (1, 'dev', 43, 'incumbent', 'dense'),
+                (1, 'dev', 43, 'candidate', 'rocm-128'),
+                (1, 'confirm-1', 101, 'candidate', 'rocm-128'),
+                (1, 'confirm-1', 101, 'incumbent', 'dense'),
+                (2, 'dev', 17, 'incumbent', 'rocm-128'),
+            ],
+        )
+        self.assertEqual(
+            [(t['before']['engine'], t['candidate']['engine'],
+              t['decision'], t['reason'], t['after']['engine'])
+             for t in report['trials']],
+            [
+                ('dense', 'rocm-128', 'promote', 'confirmed_gain', 'rocm-128'),
+                ('rocm-128', 'cuda-128', 'reject', 'insufficient_gain', 'rocm-128'),
+                ('rocm-128', 'cuda-64', 'reject', 'insufficient_gain', 'rocm-128'),
+                ('rocm-128', 'rocm-64', 'reject', 'insufficient_gain', 'rocm-128'),
+                ('rocm-128', 'sparse', 'reject', 'insufficient_gain', 'rocm-128'),
+            ],
+        )
+        self.assertEqual(report['incumbent'], {'engine': 'rocm-128', 'batch': 1})
+        self.assertEqual(report['plan']['base'], base)
+        self.assertEqual(report['plan']['space'], space)
+        self.assertEqual((offered_base, offered_space, probes), before)
+        self.assert_replayable_roundtrip(report)
+
+    def test_auto_cuda_with_eligible_rocm_family_never_requests_or_dispatches_rocm(self):
+        offered_base = {'engine': 'sparse', 'batch': 1}
+        offered_space = {'engine': ['rocm-128', 'cuda-128', 'dense',
+                                    'rocm-64', 'sparse', 'cuda-64'], 'batch': [1]}
+        cuda_only_probes = {'cuda': probe('cuda', device_key='5' * 64)}
+        both_probes = {
+            'cuda': probe('cuda', device_key='5' * 64),
+            'rocm': probe('rocm', device_key='6' * 64),
+        }
+        before = copy.deepcopy((offered_base, offered_space, cuda_only_probes, both_probes))
+
+        # auto-cuda must refuse an unsolicited ROCm probe and leave inputs intact.
+        with self.assertRaisesRegex(routing.RoutingError, '^invalid_probes$'):
+            routing.choose(offered_base, offered_space, 'auto-cuda', both_probes)
+        self.assertEqual((offered_base, offered_space, cuda_only_probes, both_probes), before)
+
+        base, space, selection = routing.choose(
+            offered_base, offered_space, 'auto-cuda', cuda_only_probes)
+        self.assertEqual(selection['probe_backends'], ['cuda'])
+        self.assertEqual(selection['permitted_backends'], ['cpu', 'cuda'])
+        self.assertEqual(selection['reasons'], {'cuda': 'eligible'})
+        self.assertEqual(base, {'engine': 'sparse', 'batch': 1})
+        self.assertEqual(space['engine'], ['sparse', 'cuda-128', 'cuda-64', 'dense'])
+        self.assertNotIn('rocm', selection['probe_backends'])
+        self.assertNotIn('rocm', selection['permitted_backends'])
+        self.assertNotIn('rocm', selection['reasons'])
+
+        runner = ScriptedRunner(
+            {'sparse': 100, 'cuda-128': 80, 'cuda-64': 60, 'dense': 110})
+        report = search(base, space, runner, strategy='coverage',
+                        clock=ScriptedClock(), max_trials=6, plateau=6)
+
+        self.assertEqual(runner.calls[0][0], base)
+        self.assertEqual(runner.calls[0][1], 'baseline')
+        dispatched_engines = [config['engine'] for config, _, _ in runner.calls]
+        self.assertTrue(all(routing.backend(e) in ('cpu', 'cuda') for e in dispatched_engines))
+        self.assertTrue(all(routing.backend(e) != 'rocm' for e in dispatched_engines))
+        self.assertEqual(
+            [(t['before']['engine'], t['candidate']['engine'],
+              t['decision'], t['reason'], t['after']['engine'])
+             for t in report['trials']],
+            [
+                ('sparse', 'cuda-128', 'promote', 'confirmed_gain', 'cuda-128'),
+                ('cuda-128', 'cuda-64', 'promote', 'confirmed_gain', 'cuda-64'),
+                ('cuda-64', 'dense', 'reject', 'insufficient_gain', 'cuda-64'),
+            ],
+        )
+        self.assertEqual(report['plan']['base'], base)
+        self.assertEqual(report['plan']['space'], space)
+        self.assertEqual((offered_base, offered_space, cuda_only_probes, both_probes), before)
         self.assert_replayable_roundtrip(report)
 
 
