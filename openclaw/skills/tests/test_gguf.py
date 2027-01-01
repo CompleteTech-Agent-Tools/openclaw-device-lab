@@ -1102,6 +1102,107 @@ class GGUFTests(unittest.TestCase):
         with self.assertRaisesRegex(gguf.GGUFError, '^invalid_artifact$'):
             self.measure()
 
+    def test_eval_token_list_mutations_are_rejected_without_partial_result(self):
+        original = self.manifest['cases']
+        baseline_tokens = [0, 1]
+        expected_digest = hashlib.sha256(
+            json.dumps([[baseline_tokens, 2]], separators=(',', ':')).encode('ascii')
+        ).hexdigest()
+
+        class GuardedScores:
+            def __len__(self):
+                raise AssertionError('scores accessed after eval token mutation')
+
+            def __getitem__(self, index):
+                raise AssertionError('scores accessed after eval token mutation')
+
+        mutations = (
+            ('replace', lambda tokens: tokens.__setitem__(1, 2)),
+            ('reorder', lambda tokens: tokens.reverse()),
+            ('append', lambda tokens: tokens.append(2)),
+            ('remove', lambda tokens: tokens.pop()),
+            ('bool_for_equal_int_zero', lambda tokens: tokens.__setitem__(0, False)),
+            ('bool_for_equal_int_one', lambda tokens: tokens.__setitem__(1, True)),
+        )
+        for label, mutate in mutations:
+            with self.subTest(mutation=label):
+                FakeLlama.instances = []
+                FakeLlama.evaluated = []
+
+                def install_mutating_eval(model, mutate=mutate):
+                    def evaluate(tokens):
+                        original_len = len(tokens)
+                        FakeLlama.evaluated.append(tuple(tokens))
+                        mutate(tokens)
+                        model.n_tokens = original_len
+                        model.scores = GuardedScores()
+                    model.eval = evaluate
+
+                FakeLlama.mutation = staticmethod(install_mutating_eval)
+                with self.assertRaisesRegex(gguf.GGUFError, '^unsupported_options$') as caught:
+                    self.measure()
+                self.assertEqual(str(caught.exception), 'unsupported_options')
+                self.assertNotIn('secret prompt', str(caught.exception))
+                self.assertNotIn(self.path, str(caught.exception))
+                self.assertEqual(FakeLlama.evaluated, [(0, 1)])
+                self.assertEqual(len(FakeLlama.instances), 1)
+                self.assertTrue(FakeLlama.instances[0].closed)
+                self.assertEqual(FakeLlama.instances[0].close_count, 1)
+
+        # Control: unchanged inputs succeed and preserve the expected case digest.
+        FakeLlama.instances = []
+        FakeLlama.evaluated = []
+        FakeLlama.mutation = None
+        control = self.measure()
+        self.assertEqual((control['correct'], control['total']), (1, 1))
+        self.assertEqual(control['case_digest'], expected_digest)
+        self.assertEqual(FakeLlama.evaluated, [(0, 1)])
+
+        # Mutation on a later case stops before evaluating subsequent cases and
+        # returns no partial result.
+        self.manifest['cases'] = {
+            'baseline': [{'prompt': 'a first secret', 'expected_token': 2},
+                         {'prompt': 'a second secret', 'expected_token': 2},
+                         {'prompt': 'a third secret', 'expected_token': 2}],
+            'dev': [{'prompt': 'dev only', 'expected_token': 1}],
+            'confirm-1': [{'prompt': 'confirm only', 'expected_token': 2}],
+        }
+        tokens_map = {
+            b'a first secret': [0, 1],
+            b'a second secret': [0, 2],
+            b'a third secret': [0, 3],
+            b'dev only': [1, 0],
+            b'confirm only': [1, 1],
+        }
+        try:
+            FakeLlama.instances = []
+            FakeLlama.evaluated = []
+
+            def install_later_mutating_eval(model):
+                def evaluate(tokens):
+                    original_len = len(tokens)
+                    FakeLlama.evaluated.append(tuple(tokens))
+                    model.n_tokens = original_len
+                    if len(FakeLlama.evaluated) == 2:
+                        tokens[1] = True if tokens[1] == 1 else 1
+                        model.scores = GuardedScores()
+                model.eval = evaluate
+
+            FakeLlama.mutation = staticmethod(install_later_mutating_eval)
+            with mock.patch.object(FakeLlama, 'tokenize', autospec=True,
+                                   side_effect=lambda model, raw, **kwargs: list(tokens_map[raw])):
+                with self.assertRaisesRegex(gguf.GGUFError, '^unsupported_options$') as caught:
+                    self.measure()
+            self.assertEqual(str(caught.exception), 'unsupported_options')
+            self.assertNotIn('secret', str(caught.exception))
+            self.assertNotIn(self.path, str(caught.exception))
+            self.assertEqual(FakeLlama.evaluated, [(0, 1), (0, 2)])
+            self.assertEqual(len(FakeLlama.instances), 1)
+            self.assertTrue(FakeLlama.instances[0].closed)
+            self.assertEqual(FakeLlama.instances[0].close_count, 1)
+        finally:
+            self.manifest['cases'] = original
+
     def test_inference_errors_are_sanitized(self):
         def fail(model):
             raise RuntimeError('private path and prompt')
