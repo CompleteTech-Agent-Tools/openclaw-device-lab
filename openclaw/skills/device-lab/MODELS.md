@@ -415,6 +415,163 @@ or substituting inputs. Hardware-derived unknowns remain unknown for either
 output, including effective memory availability, GPU placement, and backend
 readiness; this record comparison supplies none of those observations.
 
+### Synthetic Nix runtime closure after transfer
+
+After transferring a selected optional Nix output such as `nix-a`
+(`<synthetic-output-nix>`), checking only the build input list and the
+executable's own digest cannot establish that every referenced runtime output
+arrived intact offline. Record the destination inventory privately and compare
+the expected runtime closure rooted at the selected output against the observed
+references and digests at the destination.
+
+The synthetic graph below uses placeholder references only. No real path, Nix
+invocation, copy, download, build claim, or service activity is part of this
+check. Both `<synthetic-output-lib-a>` and `<synthetic-output-lib-b>` depend on
+the shared indirect runtime output `<synthetic-output-shared>`. The build-only
+tool `<synthetic-output-build-tool>` appears in `build_inputs` but is not
+reachable from `<synthetic-output-nix>`. The output
+`<synthetic-output-unrelated>` is neither a build input nor reachable from the
+selected output.
+
+```json
+{
+  "root_output_ref": "<synthetic-output-nix>",
+  "build_inputs": [
+    "<synthetic-output-build-tool>",
+    "<synthetic-output-lib-a>",
+    "<synthetic-output-lib-b>"
+  ],
+  "graph": {
+    "<synthetic-output-nix>": {
+      "role": "selected_output",
+      "bytes_hex": "4e49582d4255494c44",
+      "sha256": "4905d3ec7b17cc8d4b26fbf9494179f3a9655522a61bd34e9d63e2ef77759198",
+      "references": [
+        "<synthetic-output-lib-a>",
+        "<synthetic-output-lib-b>"
+      ]
+    },
+    "<synthetic-output-lib-a>": {
+      "role": "direct_runtime_dep",
+      "bytes_hex": "73796e7468657469632d6c69622d612d7631",
+      "sha256": "4823b35d9ab59315378b08a1bc541f629d879533b275ade4452432d2a6b368e8",
+      "references": [
+        "<synthetic-output-shared>"
+      ]
+    },
+    "<synthetic-output-lib-b>": {
+      "role": "direct_runtime_dep",
+      "bytes_hex": "73796e7468657469632d6c69622d622d7631",
+      "sha256": "c58ba75dd31167dfdd14264373f701483408c7182df7e86f6f7a9e437d7d30dd",
+      "references": [
+        "<synthetic-output-shared>"
+      ]
+    },
+    "<synthetic-output-shared>": {
+      "role": "shared_indirect_dep",
+      "bytes_hex": "73796e7468657469632d7368617265642d72756e74696d652d7631",
+      "sha256": "e00af842d53481342e6529566124d598377fcd12b9cea8f660f533d662331385",
+      "references": []
+    },
+    "<synthetic-output-build-tool>": {
+      "role": "build_only_tool",
+      "bytes_hex": "73796e7468657469632d6275696c642d746f6f6c2d7631",
+      "sha256": "c3601906d7ab6703cd9c700f3fa09ebc959a69c178d137fa7ee8bf67df9cfbc0",
+      "references": []
+    },
+    "<synthetic-output-unrelated>": {
+      "role": "unrelated_output",
+      "bytes_hex": "73796e7468657469632d756e72656c617465642d7631",
+      "sha256": "14e7f351467b51d85015804d0d4f221c11491e1aba6f00fb3c6c0f822a819dc7",
+      "references": []
+    }
+  },
+  "expected_runtime_closure": [
+    "<synthetic-output-nix>",
+    "<synthetic-output-lib-a>",
+    "<synthetic-output-lib-b>",
+    "<synthetic-output-shared>"
+  ],
+  "cases": {
+    "complete": {
+      "reference_evidence_available": true,
+      "destination_inventory": {
+        "<synthetic-output-nix>": "4905d3ec7b17cc8d4b26fbf9494179f3a9655522a61bd34e9d63e2ef77759198",
+        "<synthetic-output-lib-a>": "4823b35d9ab59315378b08a1bc541f629d879533b275ade4452432d2a6b368e8",
+        "<synthetic-output-lib-b>": "c58ba75dd31167dfdd14264373f701483408c7182df7e86f6f7a9e437d7d30dd",
+        "<synthetic-output-shared>": "e00af842d53481342e6529566124d598377fcd12b9cea8f660f533d662331385",
+        "<synthetic-output-unrelated>": "14e7f351467b51d85015804d0d4f221c11491e1aba6f00fb3c6c0f822a819dc7"
+      },
+      "missing": [],
+      "mismatched": [],
+      "expected_outcome": "closure-complete",
+      "reason": "all reachable runtime outputs arrived with matching pins; build-only tool is not required at runtime and unrelated output is ignored"
+    },
+    "missing_indirect_dependency": {
+      "reference_evidence_available": true,
+      "destination_inventory": {
+        "<synthetic-output-nix>": "4905d3ec7b17cc8d4b26fbf9494179f3a9655522a61bd34e9d63e2ef77759198",
+        "<synthetic-output-lib-a>": "4823b35d9ab59315378b08a1bc541f629d879533b275ade4452432d2a6b368e8",
+        "<synthetic-output-lib-b>": "c58ba75dd31167dfdd14264373f701483408c7182df7e86f6f7a9e437d7d30dd",
+        "<synthetic-output-build-tool>": "c3601906d7ab6703cd9c700f3fa09ebc959a69c178d137fa7ee8bf67df9cfbc0"
+      },
+      "missing": [
+        "<synthetic-output-shared>"
+      ],
+      "mismatched": [],
+      "expected_outcome": "hold",
+      "reason": "shared indirect dependency is missing from destination inventory even though the selected output and direct dependencies match; build-only tool does not satisfy it"
+    },
+    "substituted_content": {
+      "reference_evidence_available": true,
+      "destination_inventory": {
+        "<synthetic-output-nix>": "4905d3ec7b17cc8d4b26fbf9494179f3a9655522a61bd34e9d63e2ef77759198",
+        "<synthetic-output-lib-a>": "4823b35d9ab59315378b08a1bc541f629d879533b275ade4452432d2a6b368e8",
+        "<synthetic-output-lib-b>": "c58ba75dd31167dfdd14264373f701483408c7182df7e86f6f7a9e437d7d30dd",
+        "<synthetic-output-shared>": "06ac0632dce5f88637aa452c83c67cb6c3532f737a87c99e1f81eefa634d0162"
+      },
+      "missing": [],
+      "mismatched": [
+        "<synthetic-output-shared>"
+      ],
+      "expected_outcome": "hold",
+      "reason": "shared indirect dependency digest differs from the pinned value even though every reference name arrived and the selected output digest matches"
+    },
+    "unavailable_reference_evidence": {
+      "reference_evidence_available": false,
+      "destination_inventory": {
+        "<synthetic-output-nix>": "4905d3ec7b17cc8d4b26fbf9494179f3a9655522a61bd34e9d63e2ef77759198"
+      },
+      "missing": [],
+      "mismatched": [],
+      "expected_outcome": "hold",
+      "reason": "reference evidence is unavailable so reachability cannot be verified from the executable digest alone"
+    }
+  },
+  "nix_availability_distinction": {
+    "nix_unavailable": "record Nix unavailable and follow the native path only when Nix tooling or pinned Nix build instructions are absent",
+    "closure_hold": "hold the optional Nix path when the output is pinned but destination runtime closure evidence is missing, substituted, or unavailable; do not label a hold as Nix unavailable or fetch replacements"
+  },
+  "inventory_decisions": {
+    "x86_64": "provisional native target to investigate; hold the 8K decision because effective available memory is unknown",
+    "aarch64": "provisional native target to research; hold the 8K decision because memory and accelerator placement evidence are missing"
+  }
+}
+```
+
+In `complete`, every output reachable from `<synthetic-output-nix>` is present
+in the private destination inventory with a matching SHA-256 pin. The
+build-only tool is absent because it is not part of the runtime closure, and
+the unrelated output does not change the result. In
+`missing_indirect_dependency`, both the executable digest and the direct
+dependencies match, yet the transfer still holds because the shared indirect
+dependency is absent. In `substituted_content`, every expected name is
+present, yet the transfer holds because the shared indirect dependency has
+different bytes. In `unavailable_reference_evidence`, the executable digest
+matches, yet the closure cannot be walked and the transfer holds. None of
+these holds means `Nix unavailable`, and none resolves the separate `x86_64`
+and `aarch64` inventory holds.
+
 ### Synthetic artifact byte comparison
 
 This example checks comparison mechanics only. It is not a Strata binary or

@@ -1013,6 +1013,178 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertNotEqual(conclusion(bad_output), conclusion(selected))
         self.assertEqual(conclusion(bad_output), "inconsistent")
 
+    def test_strata_synthetic_nix_runtime_closure_after_transfer(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        selection_heading = "### Synthetic native and Nix output selection"
+        selection_section = models.split(selection_heading, 1)[1].split("\n### ", 1)[0]
+        selection_block = re.findall(r"```json\s*([\s\S]*?)\s*```", selection_section)[0]
+        selection_data = json.loads(selection_block, object_pairs_hook=_unique_object)
+        nix_build = next(b for b in selection_data["builds"] if b["id"].startswith("nix"))
+
+        heading = "### Synthetic Nix runtime closure after transfer"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0], object_pairs_hook=_unique_object)
+
+        self.assertEqual(set(example), {
+            "root_output_ref", "build_inputs", "graph", "expected_runtime_closure",
+            "cases", "nix_availability_distinction", "inventory_decisions",
+        })
+
+        root = example["root_output_ref"]
+        graph = example["graph"]
+        self.assertEqual(root, nix_build["output_ref"])
+        self.assertEqual(graph[root]["bytes_hex"], nix_build["output_bytes_hex"])
+        self.assertEqual(graph[root]["sha256"], nix_build["output_sha256"])
+
+        # All references must remain private synthetic placeholders.
+        for ref, node in graph.items():
+            self.assertRegex(ref, r"^<synthetic-output-[a-z0-9-]+>$")
+            self.assertEqual(set(node), {"role", "bytes_hex", "sha256", "references"})
+            self.assertRegex(node["sha256"], r"^[0-9a-f]{64}$")
+            self.assertEqual(
+                hashlib.sha256(bytes.fromhex(node["bytes_hex"])).hexdigest(),
+                node["sha256"],
+                ref,
+            )
+            for target in node["references"]:
+                self.assertIn(target, graph, f"{ref} -> {target}")
+
+        def walk_closure(start, adj):
+            visited = set()
+            stack = [start]
+            while stack:
+                current = stack.pop()
+                if current in visited:
+                    continue
+                visited.add(current)
+                stack.extend(adj[current]["references"])
+            return visited
+
+        walked = walk_closure(root, graph)
+        expected_closure = set(example["expected_runtime_closure"])
+        self.assertEqual(len(example["expected_runtime_closure"]), len(expected_closure))
+        self.assertEqual(walked, expected_closure)
+
+        # Verify graph topology: shared indirect dep, build-only tool, unrelated output.
+        roles = {ref: node["role"] for ref, node in graph.items()}
+        direct_deps = set(graph[root]["references"])
+        shared_deps = [ref for ref, role in roles.items() if role == "shared_indirect_dep"]
+        build_tools = [ref for ref, role in roles.items() if role == "build_only_tool"]
+        unrelated = [ref for ref, role in roles.items() if role == "unrelated_output"]
+        self.assertEqual(len(shared_deps), 1)
+        self.assertEqual(len(build_tools), 1)
+        self.assertEqual(len(unrelated), 1)
+        shared_dep = shared_deps[0]
+        build_tool = build_tools[0]
+        unrelated_ref = unrelated[0]
+        self.assertNotIn(shared_dep, direct_deps)
+        self.assertGreaterEqual(
+            sum(1 for dep in direct_deps if shared_dep in graph[dep]["references"]), 2,
+        )
+        self.assertIn(shared_dep, walked)
+        self.assertIn(build_tool, example["build_inputs"])
+        self.assertNotIn(build_tool, walked)
+        self.assertNotIn(unrelated_ref, example["build_inputs"])
+        self.assertNotIn(unrelated_ref, walked)
+
+        def evaluate_case(case, adj, closure_start):
+            if not case["reference_evidence_available"]:
+                return ("hold", [], [])
+            closure = walk_closure(closure_start, adj)
+            inventory = case["destination_inventory"]
+            missing = sorted(ref for ref in closure if ref not in inventory)
+            mismatched = sorted(
+                ref for ref in closure
+                if ref in inventory and inventory[ref] != adj[ref]["sha256"]
+            )
+            outcome = "closure-complete" if not missing and not mismatched else "hold"
+            return (outcome, missing, mismatched)
+
+        cases = example["cases"]
+        self.assertEqual(set(cases), {
+            "complete", "missing_indirect_dependency",
+            "substituted_content", "unavailable_reference_evidence",
+        })
+        for name, case in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(set(case), {
+                    "reference_evidence_available", "destination_inventory",
+                    "missing", "mismatched", "expected_outcome", "reason",
+                })
+                self.assertIs(type(case["reference_evidence_available"]), bool)
+                for ref in case["destination_inventory"]:
+                    self.assertRegex(ref, r"^<synthetic-output-[a-z0-9-]+>$")
+                outcome, missing, mismatched = evaluate_case(case, graph, root)
+                self.assertEqual(outcome, case["expected_outcome"], name)
+                self.assertEqual(missing, sorted(case["missing"]), name)
+                self.assertEqual(mismatched, sorted(case["mismatched"]), name)
+
+        self.assertEqual(cases["complete"]["expected_outcome"], "closure-complete")
+        self.assertNotIn(build_tool, cases["complete"]["destination_inventory"])
+        self.assertEqual(cases["missing_indirect_dependency"]["missing"], [shared_dep])
+        self.assertIn(build_tool, cases["missing_indirect_dependency"]["destination_inventory"])
+        self.assertEqual(cases["substituted_content"]["mismatched"], [shared_dep])
+        self.assertEqual(
+            cases["substituted_content"]["destination_inventory"][root],
+            graph[root]["sha256"],
+        )
+        self.assertFalse(cases["unavailable_reference_evidence"]["reference_evidence_available"])
+        self.assertEqual(cases["unavailable_reference_evidence"]["expected_outcome"], "hold")
+
+        # Mutation checks: removed edge and changed pin must be caught.
+        removed_edge = copy.deepcopy(graph)
+        first_direct = sorted(direct_deps)[0]
+        removed_edge[first_direct]["references"] = [
+            ref for ref in removed_edge[first_direct]["references"] if ref != shared_dep
+        ]
+        # Removing only one edge still keeps the shared dep reachable via the other direct dep;
+        # removing all edges to the shared dep shrinks the walked closure.
+        removed_all = copy.deepcopy(graph)
+        for dep in direct_deps:
+            removed_all[dep]["references"] = [
+                ref for ref in removed_all[dep]["references"] if ref != shared_dep
+            ]
+        self.assertNotEqual(walk_closure(root, removed_all), expected_closure)
+        self.assertNotIn(shared_dep, walk_closure(root, removed_all))
+        self.assertIn(shared_dep, walk_closure(root, removed_edge))
+        removed_root_edge = copy.deepcopy(graph)
+        removed_root_edge[root]["references"] = [
+            ref for ref in removed_root_edge[root]["references"] if ref != first_direct
+        ]
+        self.assertNotEqual(walk_closure(root, removed_root_edge), expected_closure)
+        self.assertNotIn(first_direct, walk_closure(root, removed_root_edge))
+
+        changed_pin = copy.deepcopy(graph)
+        changed_pin[shared_dep]["sha256"] = "f" * 64
+        outcome_changed, _, mismatched_changed = evaluate_case(
+            cases["complete"], changed_pin, root,
+        )
+        self.assertEqual(outcome_changed, "hold")
+        self.assertEqual(mismatched_changed, [shared_dep])
+
+        # Distinction between hold and Nix unavailable, plus both inventory decisions preserved.
+        distinction = example["nix_availability_distinction"]
+        self.assertEqual(set(distinction), {"nix_unavailable", "closure_hold"})
+        self.assertIn("nix unavailable", distinction["nix_unavailable"].lower())
+        self.assertIn("hold", distinction["closure_hold"].lower())
+        self.assertIn("not label", distinction["closure_hold"].lower())
+
+        decisions = example["inventory_decisions"]
+        self.assertEqual(set(decisions), {"x86_64", "aarch64"})
+        self.assertIn("investigate", decisions["x86_64"].lower())
+        self.assertIn("hold", decisions["x86_64"].lower())
+        self.assertIn("research", decisions["aarch64"].lower())
+        self.assertIn("hold", decisions["aarch64"].lower())
+        self.assertIn("accelerator", decisions["aarch64"].lower())
+
+        normalized = " ".join(section.split()).lower()
+        for phrase in ("build input list", "executable", "runtime closure", "private",
+                       "nix unavailable", "no real path"):
+            self.assertIn(phrase, normalized)
+
     def test_strata_offline_relocation_worksheet(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
         heading = "### Worked offline relocation"
