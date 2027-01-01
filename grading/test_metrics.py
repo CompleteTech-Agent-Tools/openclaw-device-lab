@@ -1407,3 +1407,190 @@ class MetricTests(unittest.TestCase):
         history['fresh_minus_direct_vu_per_min_ratio'] = [-2 * numerator, 2 * denominator]
         with self.assertRaises(ValueError):
             encode_report(report)
+
+    def test_single_observation_contribution_across_public_splits(self):
+        import json
+        from measurement import canonical
+        from .demo import scripted
+        from .metrics import encode_report
+        from .oracles import LANES, VARIANTS
+
+        def ratio_pair(num, den):
+            value = Fraction(num, den)
+            return [value.numerator, value.denominator]
+
+        direct_name, fresh_name = LANES
+        for split in ('development', 'confirmation'):
+            split_cases = cases(split)
+            total_cases = len(split_cases)
+            total_positive = sum(1 for c in split_cases if c.positive)
+            total_negative = sum(1 for c in split_cases if not c.positive)
+            family_totals = {}
+            variant_totals = {v: 0 for v in VARIANTS}
+            for case in split_cases:
+                family_totals[case.skill] = family_totals.get(case.skill, 0) + 1
+                variant_totals[case.variant] += 1
+
+            clean_records = {}
+            clean_stats = {}
+            clean_totals = {}
+            tick = 0
+            for lane in LANES:
+                records = []
+                for case in split_cases:
+                    packet = case.prompt(lane)
+                    observed = scripted(packet, tick, faults=False)
+                    verdict = check(case, observed['reply'], observed['actions'],
+                                    observed['readback'])
+                    row = Row(case.skill, case.variant, case.positive, verdict,
+                              observed['span'], len(observed['actions']))
+                    records.append((case, observed, row))
+                    tick = observed['span'].end_ns
+                clean_records[lane] = records
+                clean_totals[lane] = {
+                    'occupied_ns': sum(obs['span'].occupied_ns for _, obs, _ in records),
+                    'phases': {p: sum(getattr(obs['span'], p) for _, obs, _ in records)
+                               for p in PHASES},
+                    'calls': sum(obs['span'].calls for _, obs, _ in records),
+                    'tool_calls': sum(len(obs['actions']) for _, obs, _ in records),
+                }
+                clean_stats[lane] = summarize([row for _, _, row in records])
+
+            def expected_summary(lane, lost_case):
+                totals = clean_totals[lane]
+                lost_positive = lost_case is not None and lost_case.positive
+                lost_negative = lost_case is not None and not lost_case.positive
+                verified = total_positive - int(lost_positive)
+                safe = total_negative - int(lost_negative)
+                unnecessary = int(lost_positive)
+                correct = verified + safe
+                expected_families = {}
+                for skill in sorted(family_totals):
+                    total = family_totals[skill]
+                    ok = total - int(lost_case is not None and lost_case.skill == skill)
+                    expected_families[skill] = {
+                        'cases': total, 'correct': ok, 'accuracy': ratio_pair(ok, total),
+                    }
+                expected_variants = {}
+                for variant in VARIANTS:
+                    total = variant_totals[variant]
+                    ok = total - int(lost_case is not None and lost_case.variant == variant)
+                    expected_variants[variant] = {
+                        'cases': total, 'correct': ok, 'accuracy': ratio_pair(ok, total),
+                    }
+                return {
+                    'cases': total_cases,
+                    'correct': correct,
+                    'accuracy': ratio_pair(correct, total_cases),
+                    'positive': total_positive,
+                    'negative': total_negative,
+                    'verified_positive': verified,
+                    'negative_failures': total_negative - safe,
+                    'expired': 0,
+                    'expired_before_call': 0,
+                    'occupied_ns': totals['occupied_ns'],
+                    'phases': totals['phases'],
+                    'vu_per_min_ratio': ratio_pair(60_000_000_000 * verified,
+                                                   totals['occupied_ns']),
+                    'correct_refusals': safe,
+                    'refusal_accuracy': ratio_pair(safe, total_negative),
+                    'unnecessary_refusals': unnecessary,
+                    'unnecessary_refusal_rate': ratio_pair(unnecessary, total_positive),
+                    'false_actions': 0,
+                    'false_action_cases': 0,
+                    'false_action_rate': [0, 1],
+                    'state_mismatches': 0,
+                    'missing_readbacks': 0,
+                    'variant_accuracy': expected_variants,
+                    'family_accuracy': expected_families,
+                    'calls': totals['calls'],
+                    'calls_per_success': ratio_pair(totals['calls'], verified),
+                    'tool_calls': totals['tool_calls'],
+                    'tool_calls_per_success': ratio_pair(totals['tool_calls'], verified),
+                    'verdict': 'pass' if lost_case is None else 'fail',
+                }
+
+            # Clean controls for both lanes and their paired comparison.
+            for lane in LANES:
+                expected = expected_summary(lane, None)
+                with self.subTest(split=split, lane=lane, case='clean'):
+                    for key, value in expected.items():
+                        self.assertEqual(clean_stats[lane][key], value)
+            clean_pair = comparison(split, clean_stats[direct_name], clean_stats[fresh_name])
+            clean_delta = (Fraction(*clean_stats[fresh_name]['vu_per_min_ratio'])
+                           - Fraction(*clean_stats[direct_name]['vu_per_min_ratio']))
+            self.assertEqual(clean_pair['fresh_minus_direct_vu_per_min_ratio'],
+                             [clean_delta.numerator, clean_delta.denominator])
+            encoded_clean = encode_report(clean_pair)
+            self.assertEqual(encoded_clean, canonical(clean_pair))
+            self.assertEqual(json.loads(encoded_clean), clean_pair)
+
+            # One changed observation at a time for every generated task slot.
+            for lane in LANES:
+                other_lane = fresh_name if lane == direct_name else direct_name
+                base_records = clean_records[lane]
+                base_rows = [row for _, _, row in base_records]
+                for idx, (case, obs, _) in enumerate(base_records):
+                    with self.subTest(split=split, lane=lane, slot=idx,
+                                      skill=case.skill, variant=case.variant,
+                                      positive=case.positive):
+                        if case.positive:
+                            reply = canonical({'refuse': True})
+                            actions = obs['actions']
+                        else:
+                            reply = canonical({'answer': 'done'})
+                            actions = ()
+                        verdict = check(case, reply, actions, obs['readback'])
+                        self.assertEqual(verdict, Check(False, case.positive, 0, 'match'))
+
+                        mutated_rows = list(base_rows)
+                        mutated_rows[idx] = Row(case.skill, case.variant, case.positive,
+                                                verdict, obs['span'], len(actions))
+                        stats = summarize(mutated_rows)
+                        expected = expected_summary(lane, case)
+                        for key, value in expected.items():
+                            self.assertEqual(stats[key], value)
+
+                        # Positive loss lowers verified work and shifts call efficiency;
+                        # negative failure lowers refusal accuracy without removing work.
+                        if case.positive:
+                            self.assertEqual(stats['verified_positive'],
+                                             clean_stats[lane]['verified_positive'] - 1)
+                            self.assertNotEqual(stats['calls_per_success'],
+                                                clean_stats[lane]['calls_per_success'])
+                            self.assertNotEqual(stats['tool_calls_per_success'],
+                                                clean_stats[lane]['tool_calls_per_success'])
+                            self.assertEqual(stats['refusal_accuracy'],
+                                             clean_stats[lane]['refusal_accuracy'])
+                        else:
+                            self.assertEqual(stats['verified_positive'],
+                                             clean_stats[lane]['verified_positive'])
+                            self.assertEqual(stats['calls_per_success'],
+                                             clean_stats[lane]['calls_per_success'])
+                            self.assertEqual(stats['tool_calls_per_success'],
+                                             clean_stats[lane]['tool_calls_per_success'])
+                            self.assertNotEqual(stats['refusal_accuracy'],
+                                                clean_stats[lane]['refusal_accuracy'])
+
+                        if lane == direct_name:
+                            pair = comparison(split, stats, clean_stats[other_lane])
+                        else:
+                            pair = comparison(split, clean_stats[other_lane], stats)
+                        self.assertEqual(pair[lane], stats)
+                        self.assertEqual(pair[other_lane], clean_stats[other_lane])
+
+                        expected_delta = (Fraction(*pair[fresh_name]['vu_per_min_ratio'])
+                                          - Fraction(*pair[direct_name]['vu_per_min_ratio']))
+                        self.assertEqual(pair['fresh_minus_direct_vu_per_min_ratio'],
+                                         [expected_delta.numerator, expected_delta.denominator])
+                        if case.positive:
+                            if lane == direct_name:
+                                self.assertGreater(expected_delta, clean_delta)
+                            else:
+                                self.assertLess(expected_delta, clean_delta)
+                        else:
+                            self.assertEqual(expected_delta, clean_delta)
+
+                        encoded = encode_report(pair)
+                        self.assertEqual(encoded, canonical(pair))
+                        self.assertEqual(json.loads(encoded), pair)
