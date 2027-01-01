@@ -1109,6 +1109,245 @@ class GGUFTests(unittest.TestCase):
         with self.assertRaisesRegex(gguf.GGUFError, '^inference_failed$'):
             self.measure()
 
+    def _assert_reader_rejected(self, responses, expected_code, data=b'operator artifact', pin_bytes=None):
+        with open(self.path, 'wb') as f:
+            f.write(data)
+        digest_source = data if pin_bytes is None else pin_bytes
+        self.manifest['model']['variants'][0]['sha256'] = hashlib.sha256(digest_source).hexdigest()
+
+        FakeLlama.instances = []
+        FakeLlama.evaluated = []
+        requests = []
+        closed_fds = []
+        real_close = os.close
+        real_import = __import__
+        seq = iter(responses)
+
+        class ScriptedReader:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, size=-1):
+                requests.append(size)
+                item = next(seq)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+        def track_close(fd):
+            closed_fds.append(fd)
+            return real_close(fd)
+
+        def forbid_runtime_import(name, *args, **kwargs):
+            if name == 'llama_cpp':
+                raise AssertionError('runtime imported during artifact verification')
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch.object(gguf.os, 'fdopen', return_value=ScriptedReader()), \
+                mock.patch.object(gguf.os, 'close', side_effect=track_close), \
+                mock.patch('builtins.__import__', side_effect=forbid_runtime_import):
+            with self.assertRaisesRegex(gguf.GGUFError, '^' + expected_code + '$') as caught:
+                self.measure()
+
+        self.assertEqual(str(caught.exception), expected_code)
+        self.assertNotIn(self.path, str(caught.exception))
+        self.assertNotIn('secret prompt', str(caught.exception))
+        self.assertEqual(len(closed_fds), 1)
+        self.assertEqual(FakeLlama.instances, [])
+        self.assertEqual(FakeLlama.evaluated, [])
+        return requests
+
+    def test_verify_file_bounds_requests_across_fragmented_reads(self):
+        chunk_size = 1024 * 1024
+        fragment_sizes = (500_000, 548_576, 400_000, 648_576, 17)
+        data = b'x' * sum(fragment_sizes)
+        offset = 0
+        fragments = []
+        for size in fragment_sizes:
+            fragments.append(data[offset:offset + size])
+            offset += size
+        fragments.append(b'')
+
+        with open(self.path, 'wb') as f:
+            f.write(data)
+        self.manifest['model']['variants'][0]['sha256'] = hashlib.sha256(data).hexdigest()
+
+        requests = []
+        closed_fds = []
+        real_close = os.close
+        seq = iter(fragments)
+
+        class FragmentedReader:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, size=-1):
+                requests.append(size)
+                return next(seq)
+
+        def track_close(fd):
+            closed_fds.append(fd)
+            return real_close(fd)
+
+        with mock.patch.object(gguf.os, 'fdopen', return_value=FragmentedReader()), \
+                mock.patch.object(gguf.os, 'close', side_effect=track_close):
+            result = self.measure()
+
+        self.assertEqual((result['correct'], result['total']), (1, 1))
+        self.assertEqual(len(closed_fds), 1)
+        self.assertEqual(requests, [
+            chunk_size,
+            chunk_size,
+            chunk_size,
+            648_576 + 17,
+            17,
+            1,
+        ])
+        self.assertTrue(all(1 <= size <= chunk_size for size in requests))
+
+    def test_verify_file_exact_chunk_boundaries(self):
+        chunk_size = 1024 * 1024
+        cases = (
+            (0, [1]),
+            (chunk_size, [chunk_size, 1]),
+            (chunk_size + 1, [chunk_size, 1, 1]),
+            (2 * chunk_size, [chunk_size, chunk_size, 1]),
+        )
+        for total_size, expected_requests in cases:
+            with self.subTest(total_size=total_size):
+                data = b'b' * total_size
+                with open(self.path, 'wb') as f:
+                    f.write(data)
+                self.manifest['model']['variants'][0]['sha256'] = hashlib.sha256(data).hexdigest()
+
+                requests = []
+                closed_fds = []
+                real_close = os.close
+                real_fdopen = os.fdopen
+
+                class RecordingReader:
+                    def __init__(self, inner):
+                        self._inner = inner
+
+                    def __enter__(self):
+                        self._inner.__enter__()
+                        return self
+
+                    def __exit__(self, exc_type, exc, tb):
+                        return self._inner.__exit__(exc_type, exc, tb)
+
+                    def read(self, size=-1):
+                        requests.append(size)
+                        return self._inner.read(size)
+
+                def wrap_fdopen(fd, *args, **kwargs):
+                    return RecordingReader(real_fdopen(fd, *args, **kwargs))
+
+                def track_close(fd):
+                    closed_fds.append(fd)
+                    return real_close(fd)
+
+                with mock.patch.object(gguf.os, 'fdopen', side_effect=wrap_fdopen), \
+                        mock.patch.object(gguf.os, 'close', side_effect=track_close):
+                    result = self.measure()
+
+                self.assertEqual((result['correct'], result['total']), (1, 1))
+                self.assertEqual(len(closed_fds), 1)
+                self.assertEqual(requests, expected_requests)
+
+    def test_verify_file_rejects_short_prefix_matching_pin_with_full_fstat_size(self):
+        prefix = b'prefix'
+        full = prefix + b'suffix'
+        requests = self._assert_reader_rejected(
+            [prefix, b''], 'artifact_changed', data=full, pin_bytes=prefix)
+        self.assertEqual(requests, [len(full), len(full) - len(prefix)])
+
+    def test_verify_file_rejects_extra_data_and_oversized_reads(self):
+        data = b'operator artifact'
+        with self.subTest(case='extra_data_after_expected_size'):
+            requests = self._assert_reader_rejected([data, b'!'], 'artifact_changed', data=data)
+            self.assertEqual(requests, [len(data), 1])
+
+        with self.subTest(case='oversized_chunk'):
+            requests = self._assert_reader_rejected([data + b'!'], 'artifact_changed', data=data)
+            self.assertEqual(requests, [len(data)])
+
+        with self.subTest(case='growth_between_fstat_checks'):
+            with open(self.path, 'wb') as f:
+                f.write(data)
+            self.manifest['model']['variants'][0]['sha256'] = hashlib.sha256(data).hexdigest()
+            real_fstat = os.fstat
+            fstat_calls = 0
+            closed_fds = []
+            real_close = os.close
+            real_import = __import__
+
+            def grow_before_second_fstat(fd):
+                nonlocal fstat_calls
+                fstat_calls += 1
+                if fstat_calls == 2:
+                    with open(self.path, 'ab') as target:
+                        target.write(b'!')
+                return real_fstat(fd)
+
+            def track_close(fd):
+                closed_fds.append(fd)
+                return real_close(fd)
+
+            def forbid_runtime_import(name, *args, **kwargs):
+                if name == 'llama_cpp':
+                    raise AssertionError('runtime imported during artifact verification')
+                return real_import(name, *args, **kwargs)
+
+            FakeLlama.instances = []
+            FakeLlama.evaluated = []
+            with mock.patch.object(gguf.os, 'fstat', side_effect=grow_before_second_fstat), \
+                    mock.patch.object(gguf.os, 'close', side_effect=track_close), \
+                    mock.patch('builtins.__import__', side_effect=forbid_runtime_import):
+                with self.assertRaisesRegex(gguf.GGUFError, '^artifact_changed$') as caught:
+                    self.measure()
+            self.assertEqual(str(caught.exception), 'artifact_changed')
+            self.assertNotIn(self.path, str(caught.exception))
+            self.assertEqual(len(closed_fds), 1)
+            self.assertEqual(FakeLlama.instances, [])
+            self.assertEqual(FakeLlama.evaluated, [])
+
+    def test_verify_file_rejects_invalid_reader_responses(self):
+        data = b'operator artifact'
+        for label, responses in (
+            ('body_none', [None]),
+            ('body_str', ['operator artifact']),
+            ('body_bytearray', [bytearray(data)]),
+            ('body_memoryview', [memoryview(data)]),
+            ('body_int', [42]),
+            ('eof_none', [data, None]),
+            ('eof_str', [data, '']),
+            ('eof_bytearray', [data, bytearray()]),
+        ):
+            with self.subTest(case=label):
+                self._assert_reader_rejected(responses, 'invalid_artifact', data=data)
+
+    def test_verify_file_rejects_read_failures_and_cleans_up_fd(self):
+        data = b'operator artifact'
+        for label, responses in (
+            ('body_oserror', [OSError(f'failed reading {self.path}')]),
+            ('body_valueerror', [ValueError(f'bad fd for {self.path}')]),
+            ('eof_oserror', [data, OSError(f'eof failed for {self.path}')]),
+        ):
+            with self.subTest(case=label):
+                self._assert_reader_rejected(responses, 'invalid_artifact', data=data)
+
+    def test_verify_file_digest_mismatch_for_complete_read_before_runtime(self):
+        data = b'operator artifact'
+        self._assert_reader_rejected(
+            [data, b''], 'sha256_mismatch', data=data, pin_bytes=b'different content')
+
 
 if __name__ == '__main__':
     unittest.main()

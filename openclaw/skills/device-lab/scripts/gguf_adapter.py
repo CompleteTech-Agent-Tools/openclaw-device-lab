@@ -123,19 +123,34 @@ def plan(manifest):
 
 def _verify_file(path, expected):
     flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    chunk_size = 1024 * 1024
     try:
         fd = os.open(path, flags)
         try:
             before = os.fstat(fd)
             _need(stat.S_ISREG(before.st_mode), 'invalid_artifact')
+            expected_size = before.st_size
+            _need(type(expected_size) is int and expected_size >= 0, 'invalid_artifact')
             digest = hashlib.sha256()
+            consumed = 0
             with os.fdopen(fd, 'rb', closefd=False) as source:
-                for chunk in iter(lambda: source.read(1024 * 1024), b''):
+                while consumed < expected_size:
+                    to_read = min(chunk_size, expected_size - consumed)
+                    chunk = source.read(to_read)
+                    _need(type(chunk) is bytes, 'invalid_artifact')
+                    if not chunk:
+                        raise GGUFError('artifact_changed')
+                    _need(len(chunk) <= to_read, 'artifact_changed')
                     digest.update(chunk)
+                    consumed += len(chunk)
+                trailing = source.read(1)
+                _need(type(trailing) is bytes, 'invalid_artifact')
+                _need(trailing == b'', 'artifact_changed')
             after = os.fstat(fd)
             current = os.stat(path, follow_symlinks=False)
             identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
             _need(identity(before) == identity(after) == identity(current), 'artifact_changed')
+            _need(consumed == expected_size, 'artifact_changed')
             _need(digest.hexdigest() == expected, 'sha256_mismatch')
             return identity(after)
         finally:
