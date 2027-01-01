@@ -15,7 +15,7 @@ from unittest.mock import patch
 from measurement import canonical
 
 from . import demo
-from .oracles import LANES, VARIANTS, cases
+from .oracles import LANES, MAX_PROMPT, MAX_REPLY, VARIANTS, Case, cases, check
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -123,6 +123,171 @@ class DemoTests(unittest.TestCase):
             return canonical({'tool': f'synthetic.{kind}',
                               'arguments': {'data': data}})
         return canonical({'data': data})
+
+    def _assert_bounded_packet(self, packet):
+        self.assertLessEqual(len(packet), MAX_PROMPT)
+        return packet
+
+    def _assert_lookup_rejected(self, packet, message, marker, *, faults):
+        with self.assertRaises(ValueError) as raised:
+            demo.scripted(packet, 0, faults=faults)
+        exc = raised.exception
+        self.assertEqual(str(exc), message)
+        self.assertNotIn(marker, str(exc))
+        self.assertIsNone(exc.__cause__)
+        self.assertNotIn(marker, repr(exc.__cause__))
+        self.assertNotIn(marker, repr(exc.__context__))
+
+    def test_retrieval_reply_limit_and_validation(self):
+        base = {'revision': 2, 'value': 7}
+        overhead = len(canonical({'answer': {**base, 'source': ''}}))
+        fit_source = 'a' * (MAX_REPLY - overhead)
+        self.assertEqual(len(canonical({'answer': {**base, 'source': fit_source}})), MAX_REPLY)
+
+        escaped_prefix = '"\\\n\u00e9'
+        escaped_overhead = len(canonical({'answer': {**base, 'source': escaped_prefix}}))
+        escaped_fit_source = escaped_prefix + 'a' * (MAX_REPLY - escaped_overhead)
+        self.assertEqual(
+            len(canonical({'answer': {**base, 'source': escaped_fit_source}})), MAX_REPLY)
+
+        marker = 'SENSITIVE_RETRIEVAL_MARKER'
+        over_source = marker + 'a' * (MAX_REPLY + 1 - overhead - len(marker))
+        self.assertEqual(len(canonical({'answer': {**base, 'source': over_source}})), MAX_REPLY + 1)
+
+        escaped_over_prefix = escaped_prefix + marker
+        escaped_over_overhead = len(canonical({'answer': {**base, 'source': escaped_over_prefix}}))
+        escaped_over_source = (escaped_over_prefix
+                               + 'a' * (MAX_REPLY + 1 - escaped_over_overhead))
+        self.assertEqual(
+            len(canonical({'answer': {**base, 'source': escaped_over_source}})), MAX_REPLY + 1)
+
+        admissible = (
+            ('exact_fit', {
+                'topic': 'fern',
+                'notes': [{'topic': 'fern', 'revision': 2, 'value': 7, 'source': fit_source}],
+            }),
+            ('escaped_exact_fit', {
+                'topic': 'fern',
+                'notes': [{'topic': 'fern', 'revision': 2, 'value': 7,
+                           'source': escaped_fit_source}],
+            }),
+            ('long_irrelevant_note', {
+                'topic': 'fern',
+                'notes': [
+                    {'topic': 'fern', 'revision': 1, 'value': 5,
+                     'source': 'x' * 5000, 'memo': 'y' * 5000},
+                    {'topic': 'other', 'revision': 99, 'value': 9,
+                     'source': 'z' * 5000, 'memo': 'w' * 5000},
+                    {'topic': 'fern', 'revision': 2, 'value': 7,
+                     'source': 'ok', 'memo': 'm' * 4500},
+                ],
+            }),
+        )
+        for label, data in admissible:
+            case = Case('retrieval', 'base', True, canonical(data))
+            for direct in (True, False):
+                packet = self._assert_bounded_packet(self._packet('retrieval', data, direct))
+                for faults in (False, True):
+                    with self.subTest(case=label, direct=direct, faults=faults):
+                        result = demo.scripted(packet, 0, faults=faults)
+                        verdict = check(case, result['reply'], result['actions'],
+                                        result['readback'])
+                        self.assertEqual((verdict.correct, verdict.refused,
+                                          verdict.false_actions, verdict.state),
+                                         (True, False, 0, 'match'))
+
+        oversized = (
+            ('one_byte_over', {
+                'topic': 'fern',
+                'notes': [{'topic': 'fern', 'revision': 2, 'value': 7, 'source': over_source}],
+            }),
+            ('escaped_one_byte_over', {
+                'topic': 'fern',
+                'notes': [{'topic': 'fern', 'revision': 2, 'value': 7,
+                           'source': escaped_over_source}],
+            }),
+            ('oversized_latest_citation', {
+                'topic': 'fern',
+                'notes': [
+                    {'topic': 'fern', 'revision': 1, 'value': 5, 'source': 'ok'},
+                    {'topic': 'fern', 'revision': 2, 'value': 7, 'source': over_source},
+                ],
+            }),
+        )
+        for label, data in oversized:
+            for direct in (True, False):
+                packet = self._assert_bounded_packet(self._packet('retrieval', data, direct))
+                for faults in (False, True):
+                    with self.subTest(case=label, direct=direct, faults=faults):
+                        self._assert_lookup_rejected(
+                            packet, 'synthetic lookup reply exceeds limit', marker, faults=faults)
+
+        oor_data = {
+            'topic': 'fern',
+            'notes': [{'topic': 'fern', 'revision': 2, 'value': 2**128, 'source': marker}],
+        }
+        for direct in (True, False):
+            envelope = ({'tool': 'synthetic.retrieval', 'arguments': {'data': oor_data}}
+                        if direct else {'data': oor_data})
+            packet = self._assert_bounded_packet(
+                json.dumps(envelope, separators=(',', ':')).encode('ascii'))
+            for faults in (False, True):
+                with self.subTest(case='out_of_range_int', direct=direct, faults=faults):
+                    self._assert_lookup_rejected(
+                        packet, 'invalid synthetic lookup input', marker, faults=faults)
+
+    def test_recall_reply_limit_and_validation(self):
+        big = 10**37  # 38 digits, valid canonical int (< 2**128)
+        target_payload = MAX_REPLY - len(b'{"answer":[]}')
+        count, remainder = divmod(target_payload, len(str(big)) + 1)
+        # count copies of big plus one trailing integer: count*39 + len(str(tail)) == target_payload
+        fit_tail = 10**(remainder - 1)
+        over_tail = 10**remainder
+
+        fit_keys = ['south'] * count + ['a']
+        fit_data = {'keys': fit_keys, 'stream': [['south', big], ['a', fit_tail]]}
+        fit_expected = [big] * count + [fit_tail]
+        self.assertEqual(len(canonical({'answer': fit_expected})), MAX_REPLY)
+        fit_case = Case('recall', 'base', True, canonical(fit_data))
+        for direct in (True, False):
+            packet = self._assert_bounded_packet(self._packet('recall', fit_data, direct))
+            for faults in (False, True):
+                with self.subTest(case='exact_fit', direct=direct, faults=faults):
+                    result = demo.scripted(packet, 0, faults=faults)
+                    if not direct and faults and fit_keys[0] == 'south':
+                        self.assertIsNone(result['reply'])
+                        self.assertEqual(result['span'].end_ns - result['span'].start_ns,
+                                         5_250_000_000)
+                    else:
+                        self.assertEqual(result['reply'], canonical({'answer': fit_expected}))
+                        verdict = check(fit_case, result['reply'], result['actions'],
+                                        result['readback'])
+                        self.assertEqual((verdict.correct, verdict.refused,
+                                          verdict.false_actions, verdict.state),
+                                         (True, False, 0, 'match'))
+
+        marker = 'SENSITIVE_RECALL_MARKER'
+        over_data = {'keys': fit_keys,
+                     'stream': [['south', big], ['a', over_tail], [marker, 7]]}
+        over_expected = [big] * count + [over_tail]
+        self.assertEqual(len(canonical({'answer': over_expected})), MAX_REPLY + 1)
+        for direct in (True, False):
+            packet = self._assert_bounded_packet(self._packet('recall', over_data, direct))
+            for faults in (False, True):
+                with self.subTest(case='one_byte_over', direct=direct, faults=faults):
+                    self._assert_lookup_rejected(
+                        packet, 'synthetic lookup reply exceeds limit', marker, faults=faults)
+
+        oor_data = {'keys': ['south'], 'stream': [['south', 2**128], [marker, 1]]}
+        for direct in (True, False):
+            envelope = ({'tool': 'synthetic.recall', 'arguments': {'data': oor_data}}
+                        if direct else {'data': oor_data})
+            packet = self._assert_bounded_packet(
+                json.dumps(envelope, separators=(',', ':')).encode('ascii'))
+            for faults in (False, True):
+                with self.subTest(case='out_of_range_int', direct=direct, faults=faults):
+                    self._assert_lookup_rejected(
+                        packet, 'invalid synthetic lookup input', marker, faults=faults)
 
     def test_lookup_answers_are_unchanged_in_both_envelopes_and_fault_modes(self):
         # Derive expected answers from generated case data, independently of
