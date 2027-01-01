@@ -353,6 +353,148 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(report['plan']['space'], space)
         self.assert_replayable_roundtrip(report)
 
+    def test_provisional_plan_finalizes_from_original_with_actual_probe_subset(self):
+        original_base = {'engine': 'sparse', 'batch': 7,
+                         'options': {'labels': ['x']}, 'temperature': 0.1}
+        original_space = {
+            'engine': ['cuda-128', 'dense', 'rocm-128', 'sparse',
+                       'rocm-64', 'cuda-64'],
+            'batch': [7, 19], 'options': [{'labels': ['x']}],
+            'temperature': [0.1, 0.2],
+        }
+        original = copy.deepcopy((original_base, original_space))
+        replies = {'cuda': probe('cuda'), 'rocm': {'error': 'device_busy'}}
+
+        for mode, expected_probe_names, expected_engines in (
+                ('auto', ['cuda', 'rocm'], ['sparse', 'cuda-128', 'cuda-64', 'dense']),
+                ('auto-cuda', ['cuda'], ['sparse', 'cuda-128', 'cuda-64', 'dense']),
+                ('cuda', ['cuda'], ['cuda-128', 'cuda-64']),
+                ('rocm', ['rocm'], None)):
+            with self.subTest(mode=mode):
+                provisional_base, provisional_space, provisional = routing.choose(
+                    original_base, original_space, mode)
+                requests = {name: {'kind': 'probe', 'backend': name}
+                            for name in provisional['probe_backends']}
+                self.assertEqual(list(requests), expected_probe_names)
+                observations = {name: replies[name] for name in requests}
+                if mode == 'rocm':
+                    with self.assertRaisesRegex(routing.RoutingError, '^device_busy$'):
+                        routing.choose(original_base, original_space, mode, observations)
+                    self.assertEqual((original_base, original_space), original)
+                    continue
+
+                final_base, final_space, final = routing.choose(
+                    original_base, original_space, mode, observations)
+                self.assertFalse(final['provisional'])
+                self.assertEqual(final['probe_backends'], expected_probe_names)
+                self.assertEqual(final_space['engine'], expected_engines)
+                self.assertEqual(final_base['engine'], 'sparse' if mode != 'cuda' else 'cuda-128')
+                self.assertEqual(final_space['batch'], original_space['batch'])
+                self.assertEqual(final_space['temperature'], original_space['temperature'])
+                self.assertEqual((original_base, original_space), original)
+                self.assertEqual(provisional_space['engine'],
+                                 ['sparse', 'cuda-128', 'rocm-128', 'rocm-64', 'cuda-64', 'dense']
+                                 if mode == 'auto' else
+                                 ['sparse', 'cuda-128', 'cuda-64', 'dense'] if mode == 'auto-cuda'
+                                 else ['cuda-128', 'cuda-64'])
+                self.assertTrue(provisional['provisional'])
+                self.assertEqual(json.loads(json.dumps([final_base, final_space, final])),
+                                 [final_base, final_space, final])
+
+    def test_finalizations_are_independent_of_probe_insertion_order_and_mutation(self):
+        base = {'engine': 'dense', 'batch': 3, 'nested': {'flags': ['keep']}}
+        space = {'engine': ['rocm-64', 'dense', 'cuda-128', 'sparse', 'cuda-64'],
+                 'batch': [3, 9], 'nested': [{'flags': ['keep']}]}
+        snapshot = copy.deepcopy((base, space))
+        provisional = routing.choose(base, space, 'auto')[2]
+        forward = {'cuda': probe('cuda'), 'rocm': probe('rocm')}
+        reverse = dict(reversed(list(forward.items())))
+        first = routing.choose(base, space, 'auto', forward)
+        second = routing.choose(base, space, 'auto', reverse)
+        self.assertEqual(first, second)
+
+        first[0]['nested']['flags'].append('changed')
+        first[1]['engine'].clear()
+        first[1]['nested'][0]['flags'].append('changed')
+        first[2]['permitted_backends'].clear()
+        first[2]['reasons']['cuda'] = 'changed'
+        forward['cuda']['device_key'] = 'b' * 64
+
+        later = routing.choose(base, space, 'auto', reverse)
+        self.assertEqual(later[1]['engine'], ['dense', 'rocm-64', 'cuda-128', 'cuda-64', 'sparse'])
+        self.assertEqual(later[2]['permitted_backends'], ['cpu', 'cuda', 'rocm'])
+        self.assertEqual(later[2]['reasons'], {'cuda': 'eligible', 'rocm': 'eligible'})
+        self.assertEqual(base, snapshot[0])
+        self.assertEqual(space, snapshot[1])
+        self.assertEqual(provisional['probe_backends'], ['cuda', 'rocm'])
+
+    def test_same_original_plan_finalizes_for_different_backend_availability(self):
+        base = {'engine': 'sparse', 'batch': 5}
+        space = {'engine': ['cuda-128', 'dense', 'rocm-128', 'sparse',
+                            'rocm-64', 'cuda-64'], 'batch': [5, 10]}
+        original = copy.deepcopy((base, space))
+        provisional = routing.choose(base, space, 'auto')[2]
+        self.assertTrue(provisional['provisional'])
+
+        cases = (
+            ({'cuda': probe('cuda'), 'rocm': probe('rocm')},
+             ['sparse', 'cuda-128', 'rocm-128', 'rocm-64', 'cuda-64', 'dense'],
+             {'cuda': 'eligible', 'rocm': 'eligible'}, ['cpu', 'cuda', 'rocm']),
+            ({'cuda': probe('cuda'), 'rocm': {'error': 'device_busy'}},
+             ['sparse', 'cuda-128', 'cuda-64', 'dense'],
+             {'cuda': 'eligible', 'rocm': 'device_busy'}, ['cpu', 'cuda']),
+            ({'cuda': {'error': 'driver_missing'}, 'rocm': {'error': 'device_busy'}},
+             ['sparse', 'dense'],
+             {'cuda': 'driver_missing', 'rocm': 'device_busy'}, ['cpu']),
+        )
+        for observations, expected_engines, expected_reasons, expected_permitted in cases:
+            with self.subTest(reasons=expected_reasons):
+                selected, filtered, decision = routing.choose(base, space, 'auto', observations)
+                self.assertEqual(selected['engine'], 'sparse')
+                self.assertEqual(filtered['engine'], expected_engines)
+                self.assertEqual(decision['reasons'], expected_reasons)
+                self.assertEqual(decision['permitted_backends'], expected_permitted)
+                self.assertFalse(decision['provisional'])
+                self.assertEqual((base, space), original)
+
+    def test_both_explicit_pins_finalize_or_refuse_without_mutating_plan(self):
+        base = {'engine': 'dense', 'batch': 4}
+        space = {'engine': ['rocm-128', 'dense', 'cuda-64', 'sparse', 'rocm-64'],
+                 'batch': [4, 8]}
+        original = copy.deepcopy((base, space))
+        for mode, backend_name, expected in (
+                ('cuda', 'cuda', ['cuda-64']),
+                ('rocm', 'rocm', ['rocm-128', 'rocm-64'])):
+            selected, filtered, decision = routing.choose(
+                base, space, mode, {backend_name: probe(backend_name)})
+            self.assertEqual(selected['engine'], expected[0])
+            self.assertEqual(filtered['engine'], expected)
+            self.assertEqual(decision['permitted_backends'], [backend_name])
+            self.assertFalse(decision['provisional'])
+            self.assertEqual((base, space), original)
+
+        refused = {'cuda': {'error': 'device_busy'}}
+        before_refusal = copy.deepcopy((base, space, refused))
+        with self.assertRaisesRegex(routing.RoutingError, '^device_busy$'):
+            routing.choose(base, space, 'cuda', refused)
+        self.assertEqual((base, space, refused), before_refusal)
+
+    def test_cpu_only_and_engine_less_plans_need_no_probe_evidence(self):
+        cpu_base = {'engine': 'sparse', 'batch': 2}
+        cpu_space = {'engine': ['dense', 'sparse'], 'batch': [2, 4]}
+        for mode in ('cpu', 'auto', 'auto-cuda'):
+            selected, filtered, decision = routing.choose(cpu_base, cpu_space, mode)
+            self.assertFalse(decision['provisional'])
+            self.assertEqual(decision['probe_backends'], [])
+            self.assertEqual(filtered['engine'], ['sparse', 'dense'])
+            self.assertEqual(selected['engine'], 'sparse')
+
+        base, space, decision = routing.choose({'variant': 'q'}, {'variant': ['q']}, 'auto')
+        self.assertEqual((base, space), ({'variant': 'q'}, {'variant': ['q']}))
+        self.assertFalse(decision['provisional'])
+        self.assertEqual(decision['probe_backends'], [])
+        self.assertEqual(decision['permitted_backends'], ['cpu'])
+
 
 if __name__ == '__main__':
     unittest.main()
