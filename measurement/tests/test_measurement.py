@@ -415,6 +415,149 @@ class ContractTests(Synthetic):
         self.assertEqual([row['ordinal'] for row in projection], [1, 2])
         self.assertEqual([row['attempt_ns'] for row in projection], [6_000_000_000, 6_000_000_000])
 
+    def test_cross_journal_receipt_isolation_at_append_time(self):
+        # Two independent fixture journals with identical raw objects, intent IDs,
+        # event IDs, and payloads still produce distinct record digests because
+        # each journal is created with its own genesis header.
+        a = self.new('fixture')
+        b = self.new('fixture')
+
+        def raw_names(flow):
+            return {path.name for path in (flow.path / 'raw').iterdir()}
+
+        def tip_body(flow):
+            return json.loads((flow.path / 'tip.json').read_bytes())['body']
+
+        def assert_rejected_no_write(flow, event, pattern):
+            validate(event)
+            tip = flow.j.verify()
+            records = flow.j.records()
+            projection = flow.j.project()
+            tip_bytes = (flow.path / 'tip.json').read_bytes()
+            log_bytes = (flow.path / 'events.jsonl').read_bytes()
+            self.assertIsNone(tip_body(flow)['pending'])
+            with self.assertRaisesRegex(Invalid, pattern):
+                flow.j.append(event)
+            self.assertFalse((flow.path / '.next').exists())
+            self.assertIsNone(tip_body(flow)['pending'])
+            self.assertEqual((flow.path / 'tip.json').read_bytes(), tip_bytes)
+            self.assertEqual((flow.path / 'events.jsonl').read_bytes(), log_bytes)
+            self.assertEqual(flow.j.verify(expected_tip=tip), tip)
+            self.assertEqual(flow.j.records(), records)
+            self.assertEqual(flow.j.project(), projection)
+
+        self.assertEqual(raw_names(a), raw_names(b))
+        self.assertNotEqual(tip_body(a)['header']['journal_id'],
+                            tip_body(b)['header']['journal_id'])
+
+        a_before = a.begin()
+        b_before = b.begin()
+        self.assertEqual(a.j.records()[0]['event'], b.j.records()[0]['event'])
+        self.assertEqual(a.j.records()[0]['payload_sha256'],
+                         b.j.records()[0]['payload_sha256'])
+        self.assertNotEqual(a.j.records()[0]['previous'], b.j.records()[0]['previous'])
+        self.assertNotEqual(a_before, b_before)
+
+        # Decision with the foreign journal's before receipt as cause fails;
+        # reusing the same event ID with the local cause succeeds.
+        for local, foreign, local_before, foreign_before in (
+                (a, b, a_before, b_before), (b, a, b_before, a_before)):
+            decision_id = f'e{local.n}'
+            bad_decision = local.event('decision', decision('measure_once', local_before),
+                                       event_id=decision_id, cause=foreign_before)
+            assert_rejected_no_write(local, bad_decision, 'stale or unrelated cause')
+            local.send('decision', decision('measure_once', local_before),
+                       event_id=decision_id, cause=local_before)
+
+        # Advance both histories legitimately through grade with matching events.
+        for flow in (a, b):
+            flow.send('authority', {'status': 'granted', 'proof': h('grant')})
+            flow.lease()
+            flow.arm_snapshot()
+            flow.action()
+            flow.send('after', flow.result())
+            flow.restore()
+            flow.send('grade', grade())
+
+        a_grade, b_grade = a.last, b.last
+        self.assertEqual(a.j.records()[-1]['event']['event_id'],
+                         b.j.records()[-1]['event']['event_id'])
+        self.assertEqual(a.j.records()[-1]['payload_sha256'],
+                         b.j.records()[-1]['payload_sha256'])
+        self.assertNotEqual(a_grade, b_grade)
+
+        # Correction with the local cause but foreign grade receipt in supersedes
+        # fails; reusing the same event ID with the local grade receipt succeeds.
+        for local, local_grade, foreign_grade in (
+                (a, a_grade, b_grade), (b, b_grade, a_grade)):
+            correction_id = f'e{local.n}'
+            bad_correction = local.event(
+                'correction',
+                {'reason': 'regrade', 'supersedes': foreign_grade,
+                 'grade': grade(proof=h('corrected'))},
+                event_id=correction_id, cause=local_grade)
+            assert_rejected_no_write(local, bad_correction, 'stale grade correction')
+            local.send(
+                'correction',
+                {'reason': 'regrade', 'supersedes': local_grade,
+                 'grade': grade(proof=h('corrected'))},
+                event_id=correction_id, cause=local_grade)
+
+        a_corrected, b_corrected = a.last, b.last
+        self.assertNotEqual(a_corrected, b_corrected)
+
+        # Confirmation referring to the foreign current grade fails; reusing the
+        # same event ID with the local current grade succeeds.
+        for local, local_current, foreign_current in (
+                (a, a_corrected, b_corrected), (b, b_corrected, a_corrected)):
+            confirm_id = f'e{local.n}'
+            bad_confirmation = local.event(
+                'confirmation',
+                {'grade': foreign_current, 'status': 'confirmed',
+                 'long_run': h('long_run'), 'proof': h('confirm')},
+                event_id=confirm_id, cause=local_current)
+            assert_rejected_no_write(local, bad_confirmation,
+                                     'confirmation must bind current grade')
+            local.send(
+                'confirmation',
+                {'grade': local_current, 'status': 'confirmed',
+                 'long_run': h('long_run'), 'proof': h('confirm')},
+                event_id=confirm_id, cause=local_current)
+
+        # Reopen both journals and verify independent histories and exact retries.
+        reopened_a = Journal(a.base, 'fixture')
+        reopened_b = Journal(b.base, 'fixture')
+        a_records = reopened_a.records()
+        b_records = reopened_b.records()
+        self.assertEqual(len(a_records), len(b_records))
+        self.assertNotEqual(reopened_a.verify(), reopened_b.verify())
+        self.assertNotEqual(tip_body(a)['header']['journal_id'],
+                            tip_body(b)['header']['journal_id'])
+
+        for rec_a, rec_b in zip(a_records, b_records, strict=True):
+            self.assertEqual(rec_a['event']['event_id'], rec_b['event']['event_id'])
+            self.assertEqual(rec_a['event']['measurement_id'], rec_b['event']['measurement_id'])
+            if rec_a['event']['kind'] not in ('decision', 'correction', 'confirmation'):
+                self.assertEqual(rec_a['event']['data'], rec_b['event']['data'])
+                self.assertEqual(rec_a['payload_sha256'], rec_b['payload_sha256'])
+            self.assertNotEqual(rec_a['digest'], rec_b['digest'])
+            self.assertNotEqual(rec_a['previous'], rec_b['previous'])
+
+        for reopened, flow, records in (
+                (reopened_a, a, a_records), (reopened_b, b, b_records)):
+            self.assertEqual([r['previous'] for r in records[1:]],
+                             [r['digest'] for r in records[:-1]])
+            self.assertEqual([r['event']['cause'] for r in records[1:]],
+                             [r['digest'] for r in records[:-1]])
+            tip = reopened.verify()
+            log_bytes = (flow.path / 'events.jsonl').read_bytes()
+            tip_bytes = (flow.path / 'tip.json').read_bytes()
+            for record in records:
+                self.assertEqual(reopened.append(record['event']), record['digest'])
+            self.assertEqual(reopened.verify(), tip)
+            self.assertEqual((flow.path / 'events.jsonl').read_bytes(), log_bytes)
+            self.assertEqual((flow.path / 'tip.json').read_bytes(), tip_bytes)
+
     def test_no_run_and_denial_have_no_numbers(self):
         for status, outcome in (('denied', 'denied'), ('missing', 'no_run'), (None, 'no_run')):
             f = self.new()
