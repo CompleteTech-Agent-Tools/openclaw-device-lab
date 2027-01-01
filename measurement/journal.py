@@ -150,16 +150,27 @@ def _load(root, realm, recovering=False):
 
 def _present(path, key):
     try:
-        with _file(path / key) as fd:
+        fd = os.open(path / key, _SAFE, 0o600)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise IntegrityError('unsafe private object') from exc
+
+    try:
+        try:
+            _check_file(fd)
             h = sha256()
             while block := os.read(fd, 65536):
                 h.update(block)
             _ensure(h.hexdigest() == key)
             return True
-    except FileNotFoundError:
-        return False
-    except OSError as exc:
-        raise IntegrityError('unsafe private object') from exc
+        except OSError as exc:
+            raise IntegrityError('unsafe private object') from exc
+    finally:
+        try:
+            os.close(fd)
+        except OSError as exc:
+            raise IntegrityError('unsafe private object') from exc
 
 
 def _missing(root, history):
