@@ -1439,5 +1439,280 @@ class SearchTests(unittest.TestCase):
                          if event['kind'] == 'after' and event['result'] == expected)['status'] = 'runner_error'
                     self.assertFalse(verify_report(contradicted))
 
+    def test_coverage_wide_plan_rotation_limits_and_replay(self):
+        # Sixteen axes at the supported plan width, mixing fixed axes, short
+        # axes that exhaust before the ceiling, and 32-value axes with the
+        # incumbent value in the middle of each list.
+        declared_order = (
+            'engine',
+            'model', 'variant',
+            'precision', 'quantization',
+            'context',
+            'memory',
+            'alpha_axis', 'beta_axis', 'zeta_axis',
+            'sched_autogroup_enabled', 'vm_swappiness',
+            'address_mib', 'affinity', 'nice_delta', 'scheduler',
+        )
+        space = {
+            'engine': [10, 20, 30, 40],
+            'model': list(range(32)),
+            'variant': ['fixed'],
+            'precision': list(range(32)),
+            'quantization': [1, 2, 3],
+            'context': list(range(32)),
+            'memory': [1024],
+            'alpha_axis': list(range(32)),
+            'beta_axis': [0, 1, 2, 3, 4],
+            'zeta_axis': list(range(32)),
+            'sched_autogroup_enabled': [0, 1],
+            'vm_swappiness': list(range(32)),
+            'address_mib': [128, 256, 512],
+            'affinity': list(range(32)),
+            'nice_delta': [-2, -1, 0, 1],
+            'scheduler': list(range(32)),
+        }
+        base = {axis: values[len(values) // 2] for axis, values in space.items()}
+        self.assertEqual(len(space), 16)
+        self.assertEqual(max(len(values) for values in space.values()), 32)
+        for axis in ('engine', 'model', 'precision', 'quantization', 'context',
+                     'alpha_axis', 'beta_axis', 'zeta_axis', 'vm_swappiness',
+                     'address_mib', 'affinity', 'nice_delta', 'scheduler'):
+            idx = space[axis].index(base[axis])
+            self.assertTrue(0 < idx < len(space[axis]) - 1, axis)
+
+        def expected_rotation(count):
+            # Independent round-robin derivation from declared priorities and
+            # value order, starting with the incumbent value excluded.
+            remaining = {axis: [v for v in space[axis] if v != base[axis]]
+                         for axis in declared_order}
+            proposals = []
+            cursor = 0
+            while len(proposals) < count:
+                picked = False
+                for offset in range(len(declared_order)):
+                    idx = (cursor + offset) % len(declared_order)
+                    axis = declared_order[idx]
+                    if remaining[axis]:
+                        value = remaining[axis].pop(0)
+                        candidate = dict(base)
+                        candidate[axis] = value
+                        proposals.append((axis, value, candidate))
+                        cursor = (idx + 1) % len(declared_order)
+                        picked = True
+                        break
+                if not picked:
+                    break
+            return proposals
+
+        def tie_runner_factory():
+            calls = []
+
+            def run(config, split, seed, timeout):
+                calls.append((copy.deepcopy(config), split, seed))
+                return dict(elapsed_ns=100, correct=1, total=1, peak_bytes=1,
+                            effective=config,
+                            case_digest=hashlib.sha256(f'{split}:{seed}'.encode()).hexdigest(),
+                            restored=True, details={})
+
+            return run, calls
+
+        def reorder(mapping, keys):
+            return {key: copy.deepcopy(mapping[key]) for key in keys}
+
+        full_expected = expected_rotation(128)
+        self.assertEqual(len(full_expected), 128)
+
+        # Equal-priority axes supplied in reversed and interleaved insertion
+        # orders must produce the exact same report and proposal sequence.
+        reversed_keys = list(reversed(declared_order))
+        interleaved_keys = (
+            'scheduler', 'zeta_axis', 'vm_swappiness', 'variant', 'quantization',
+            'nice_delta', 'model', 'memory', 'engine', 'context', 'beta_axis',
+            'alpha_axis', 'affinity', 'address_mib', 'sched_autogroup_enabled',
+            'precision',
+        )
+        full_runner, full_calls = tie_runner_factory()
+        full_report = search(reorder(base, reversed_keys), reorder(space, reversed_keys),
+                             full_runner, strategy='coverage', max_trials=128,
+                             plateau=128, clock=Ticks())
+        interleaved_runner, interleaved_calls = tie_runner_factory()
+        interleaved_report = search(reorder(base, interleaved_keys),
+                                    reorder(space, interleaved_keys),
+                                    interleaved_runner, strategy='coverage',
+                                    max_trials=128, plateau=128, clock=Ticks())
+
+        full_json = json.dumps(full_report, sort_keys=True)
+        self.assertEqual(full_json, json.dumps(interleaved_report, sort_keys=True))
+        self.assertEqual(full_calls, interleaved_calls)
+        # When max_trials and plateau are both 128 and every trial ties,
+        # misses reaches plateau on trial 128, so plateau wins the tie.
+        self.assertEqual(full_report['stop'], 'plateau')
+        self.assertEqual(len(full_report['trials']), 128)
+        self.assertEqual(full_report['incumbent'], base)
+
+        # Verify exact proposal prefix, no baseline repeats, and early stop on
+        # the first tied development pair.
+        seen_candidates = set()
+        self.assertEqual(full_calls[0], (base, 'baseline', 17))
+        for index, ((axis, value, expected_cand), trial) in enumerate(
+                zip(full_expected, full_report['trials'])):
+            self.assertEqual(trial['before'], base)
+            self.assertEqual(trial['candidate'], expected_cand)
+            self.assertNotEqual(trial['candidate'], base)
+            self.assertEqual(trial['decision'], 'reject')
+            self.assertEqual(trial['reason'], 'insufficient_gain')
+            self.assertEqual(trial['after'], base)
+            self.assertEqual(len(trial['samples']), 2)
+            self.assertEqual([(s['split'], s['seed'], s['lane']) for s in trial['samples']],
+                             [('dev', 17, 'incumbent'), ('dev', 17, 'candidate')])
+            pair_calls = full_calls[1 + 2 * index:3 + 2 * index]
+            self.assertEqual(pair_calls, [(base, 'dev', 17), (expected_cand, 'dev', 17)])
+            key = tuple(sorted(expected_cand.items()))
+            self.assertNotIn(key, seen_candidates)
+            seen_candidates.add(key)
+
+        # Verify per-axis counts, attempted values, and remaining deferred
+        # values with stop reason.
+        expected_attempted = {axis: [] for axis in declared_order}
+        for axis, value, _ in full_expected:
+            expected_attempted[axis].append(value)
+        for axis in declared_order:
+            entry = full_report['coverage'][axis]
+            is_fixed = len(space[axis]) == 1
+            self.assertEqual(entry['fixed'], is_fixed)
+            self.assertEqual(entry['attempted'], expected_attempted[axis])
+            self.assertEqual(entry['candidate_count'], len(expected_attempted[axis]))
+            expected_deferred = [
+                {'value': v, 'reason': 'plateau'}
+                for v in space[axis]
+                if v != base[axis] and v not in expected_attempted[axis]
+            ]
+            self.assertEqual(entry['deferred'], expected_deferred)
+        # Confirm fixed axes stayed empty and short axes exhausted completely.
+        for axis in ('variant', 'memory'):
+            self.assertTrue(full_report['coverage'][axis]['fixed'])
+            self.assertEqual(full_report['coverage'][axis]['candidate_count'], 0)
+            self.assertEqual(full_report['coverage'][axis]['deferred'], [])
+        for axis in ('engine', 'quantization', 'beta_axis',
+                     'sched_autogroup_enabled', 'address_mib', 'nice_delta'):
+            self.assertEqual(full_report['coverage'][axis]['deferred'], [])
+            self.assertEqual(full_report['coverage'][axis]['candidate_count'],
+                             len(space[axis]) - 1)
+        for axis in ('model', 'precision', 'context', 'alpha_axis', 'zeta_axis',
+                     'vm_swappiness', 'affinity', 'scheduler'):
+            self.assertGreater(len(full_report['coverage'][axis]['deferred']), 0)
+            # Middle incumbent ensured values both before and after it were tried.
+            attempted_vals = full_report['coverage'][axis]['attempted']
+            self.assertIn(0, attempted_vals)
+            self.assertTrue(all(v != base[axis] for v in attempted_vals))
+
+        # Run a trial_limit-bounded search (max_trials=127, plateau=128) and a
+        # shorter plateau search (max_trials=128, plateau=23) on the same space.
+        limit_runner, limit_calls = tie_runner_factory()
+        limit_report = search(reorder(base, interleaved_keys),
+                              reorder(space, interleaved_keys),
+                              limit_runner, strategy='coverage', max_trials=127,
+                              plateau=128, clock=Ticks())
+        self.assertEqual(limit_report['stop'], 'trial_limit')
+        self.assertEqual(len(limit_report['trials']), 127)
+        self.assertEqual(limit_report['trials'], full_report['trials'][:127])
+        self.assertEqual(limit_calls, full_calls[:1 + 2 * 127])
+        limit_attempted = {axis: [] for axis in declared_order}
+        for axis, value, _ in full_expected[:127]:
+            limit_attempted[axis].append(value)
+        for axis in declared_order:
+            entry = limit_report['coverage'][axis]
+            self.assertEqual(entry['attempted'], limit_attempted[axis])
+            self.assertEqual(entry['candidate_count'], len(limit_attempted[axis]))
+            self.assertEqual(entry['deferred'], [
+                {'value': v, 'reason': 'trial_limit'}
+                for v in space[axis]
+                if v != base[axis] and v not in limit_attempted[axis]
+            ])
+
+        short_plateau = 23
+        short_runner, short_calls = tie_runner_factory()
+        short_report = search(reorder(base, interleaved_keys),
+                              reorder(space, interleaved_keys),
+                              short_runner, strategy='coverage', max_trials=128,
+                              plateau=short_plateau, clock=Ticks())
+        self.assertEqual(short_report['stop'], 'plateau')
+        self.assertEqual(len(short_report['trials']), short_plateau)
+        self.assertEqual(short_report['trials'], full_report['trials'][:short_plateau])
+        self.assertEqual(short_calls, full_calls[:1 + 2 * short_plateau])
+
+        short_attempted = {axis: [] for axis in declared_order}
+        for axis, value, _ in full_expected[:short_plateau]:
+            short_attempted[axis].append(value)
+        for axis in declared_order:
+            entry = short_report['coverage'][axis]
+            self.assertEqual(entry['attempted'], short_attempted[axis])
+            self.assertEqual(entry['candidate_count'], len(short_attempted[axis]))
+            self.assertEqual(entry['deferred'], [
+                {'value': v, 'reason': 'plateau'}
+                for v in space[axis]
+                if v != base[axis] and v not in short_attempted[axis]
+            ])
+        self.assertEqual(short_report['coverage']['sched_autogroup_enabled']['deferred'], [])
+        self.assertGreater(len(short_report['coverage']['engine']['deferred']), 0)
+
+        # Replay each JSON round trip and reject tampered deferred values.
+        full_replayed = json.loads(full_json)
+        limit_replayed = json.loads(json.dumps(limit_report, sort_keys=True))
+        short_replayed = json.loads(json.dumps(short_report, sort_keys=True))
+        self.assertTrue(verify_report(full_replayed))
+        self.assertTrue(verify_report(limit_replayed))
+        self.assertTrue(verify_report(short_replayed))
+
+        for label, report in (('trial_limit', limit_replayed), ('plateau', short_replayed)):
+            with self.subTest(stop=label):
+                tampered_drop = copy.deepcopy(report)
+                tampered_drop['coverage']['model']['deferred'].pop()
+                self.assertFalse(verify_report(tampered_drop))
+
+                tampered_value = copy.deepcopy(report)
+                tampered_value['coverage']['model']['deferred'][0]['value'] = base['model']
+                self.assertFalse(verify_report(tampered_value))
+
+                tampered_reason = copy.deepcopy(report)
+                wrong_reason = 'plateau' if label == 'trial_limit' else 'trial_limit'
+                tampered_reason['coverage']['model']['deferred'][0]['reason'] = wrong_reason
+                self.assertFalse(verify_report(tampered_reason))
+
+                tampered_extra = copy.deepcopy(report)
+                tampered_extra['coverage']['engine']['deferred'].append(
+                    {'value': base['engine'], 'reason': label})
+                self.assertFalse(verify_report(tampered_extra))
+
+                tampered_order = copy.deepcopy(report)
+                deferred = tampered_order['coverage']['model']['deferred']
+                deferred[0], deferred[1] = deferred[1], deferred[0]
+                self.assertFalse(verify_report(tampered_order))
+
+    def test_coverage_rejects_out_of_range_plans_without_dispatch(self):
+        base_16 = {f'axis_{i:02d}': 0 for i in range(16)}
+        space_16 = {key: [0, 1] for key in base_16}
+        cases = (
+            ('seventeen_axes', {**base_16, 'axis_16': 0}, {**space_16, 'axis_16': [0, 1]},
+             dict(max_trials=1, plateau=1)),
+            ('thirty_three_values', {'x': 0}, {'x': list(range(33))},
+             dict(max_trials=1, plateau=1)),
+            ('max_trials_over_limit', {'x': 0}, {'x': [0, 1]},
+             dict(max_trials=129, plateau=1)),
+            ('max_trials_negative', {'x': 0}, {'x': [0, 1]},
+             dict(max_trials=-1, plateau=1)),
+            ('plateau_over_limit', {'x': 0}, {'x': [0, 1]},
+             dict(max_trials=1, plateau=129)),
+            ('plateau_zero', {'x': 0}, {'x': [0, 1]},
+             dict(max_trials=1, plateau=0)),
+        )
+        for name, base, space, limits in cases:
+            with self.subTest(case=name):
+                measured = CountingRunner()
+                with self.assertRaises(ValueError):
+                    search(base, space, measured, strategy='coverage',
+                           clock=Ticks(), **limits)
+                self.assertEqual(measured.calls, [])
+
 if __name__ == '__main__':
     unittest.main()
