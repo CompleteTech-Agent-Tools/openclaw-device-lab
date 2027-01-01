@@ -517,10 +517,21 @@ def campaign(args):
 
 def execute(args, profile, mode, plan, missing, build, state, masks, inventory, capability,
             evidence, start, lane, host):
+    def check_visibility():
+        require(masks and system.visibility_digest() == masks, 'drift')
+
+    def run_probe(payload, timeout_s):
+        # Even a failed probe can change which backends admission permits.
+        check_visibility()
+        try:
+            return system.run_worker(payload, timeout_s)
+        finally:
+            check_visibility()
+
     search.validate_plan(**plan)
     plan['base'], plan['space'], route = admission.prepare(
         plan['base'], plan['space'], mode, args.device_index,
-        run=None if args.action == 'plan' else system.run_worker, emit=evidence.send,
+        run=None if args.action == 'plan' else run_probe, emit=evidence.send,
         deadline=start + plan['seconds'] * 1_000_000_000, build=build, state=state)
     route['runtime_engine_options'] = (list(profile['space']['engine'])
                                        if profile is not None and
