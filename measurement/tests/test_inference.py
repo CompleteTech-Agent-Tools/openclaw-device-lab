@@ -1257,6 +1257,204 @@ class PairTests(unittest.TestCase):
         assert_fixture_verdict(result, 'prefer_candidate', ['bounded_correct_work_gain'])
         self.assertEqual(set(result['metrics']), {'baseline', 'candidate'})
 
+    def rename_commitments(self, packet, *, salt='renamed', reverse_order=False):
+        """Return (renamed_packet, opaque_mapping) with derived seals rebuilt.
+
+        Preserves intentional equalities, mismatches and null markers across all
+        opaque identifiers, then rebuilds contract, profile, capability and
+        baseline references in dependency order.
+        """
+        def opaque_slots(doc):
+            c, cap = doc['contract'], doc['capability']
+            for key in ('context_sha256', 'workload_sha256', 'model_sha256', 'rubric_sha256'):
+                yield c, key
+            for row in c['cases']:
+                yield row, 'input_sha256'
+                yield row, 'expected_sha256'
+            for key in ('machine_sha256', 'environment_sha256'):
+                yield cap, key
+            for profile in cap['profiles']:
+                for key in ('target_sha256', 'runtime_sha256',
+                            'probe_capture_sha256', 'probe_answer_sha256'):
+                    if profile[key] is not None:
+                        yield profile, key
+            for run in (doc['baseline'], doc['candidate']['run']):
+                if run['result'] is None:
+                    continue
+                result = run['result']
+                yield result, 'capture_sha256'
+                for sample in result['samples']:
+                    yield sample, 'input_sha256'
+                    if sample['answer_sha256'] is not None:
+                        yield sample, 'answer_sha256'
+
+        original_profile_digests = {digest(row) for row in packet['capability']['profiles']}
+        old_values = []
+        seen = set()
+        for owner, key in opaque_slots(packet):
+            val = owner[key]
+            if val not in seen:
+                seen.add(val)
+                old_values.append(val)
+        for run in (packet['baseline'], packet['candidate']['run']):
+            result = run['result']
+            if result is not None and result['profile_sha256'] not in original_profile_digests:
+                val = result['profile_sha256']
+                if val not in seen:
+                    seen.add(val)
+                    old_values.append(val)
+
+        if reverse_order:
+            ordered_old = sorted(old_values)
+            replacements = sorted(h(f'{salt}:rev:{i}') for i in range(len(ordered_old)))
+            mapping = dict(zip(ordered_old, reversed(replacements)))
+        else:
+            mapping = {val: h(f'{salt}:{i}') for i, val in enumerate(old_values)}
+
+        out = deepcopy(packet)
+        profile_map = {}
+        for old_prof, new_prof in zip(packet['capability']['profiles'], out['capability']['profiles']):
+            old_prof_digest = digest(old_prof)
+            for key in ('target_sha256', 'runtime_sha256',
+                        'probe_capture_sha256', 'probe_answer_sha256'):
+                if new_prof[key] is not None:
+                    new_prof[key] = mapping[new_prof[key]]
+            profile_map[old_prof_digest] = digest(new_prof)
+
+        for owner, key in opaque_slots(out):
+            if owner in out['capability']['profiles']:
+                continue
+            owner[key] = mapping[owner[key]]
+
+        contract_sha = digest(out['contract'])
+        out['capability']['contract_sha256'] = contract_sha
+        cap_sha = digest(out['capability'])
+        for run in (out['baseline'], out['candidate']['run']):
+            run['contract_sha256'] = contract_sha
+            run['capability_sha256'] = cap_sha
+            if run['result'] is not None:
+                old_ref = run['result']['profile_sha256']
+                run['result']['profile_sha256'] = profile_map.get(old_ref, mapping.get(old_ref, old_ref))
+        out['candidate']['baseline_sha256'] = digest(out['baseline'])
+        return out, mapping
+
+    def test_commitment_renaming_preserves_complete_verdicts_and_hides_identifiers(self):
+        scenarios = []
+
+        scenarios.append(('qualified_candidate', fixture(),
+                          ('prefer_candidate', ['bounded_correct_work_gain'])))
+
+        fallback = fixture(requested='cuda', accelerator=None, observed='cpu')
+        self.rebind(fallback, candidate_setting=('cpu', 2))
+        scenarios.append(('cpu_fallback', fallback,
+                          ('prefer_candidate', ['bounded_correct_work_gain'])))
+
+        wrong_neg = fixture()
+        wrong_neg['candidate']['run']['result']['samples'][1]['answer_sha256'] = h('wrong negative')
+        self.rebind(wrong_neg, candidate_setting=('cuda', 2))
+        scenarios.append(('wrong_negative_answer', wrong_neg,
+                          ('reject_candidate', ['candidate_quality_failed'])))
+
+        missing_ans = fixture()
+        missing_ans['candidate']['run']['result']['samples'][0]['answer_sha256'] = None
+        self.rebind(missing_ans, candidate_setting=('cuda', 2))
+        scenarios.append(('missing_answer', missing_ans,
+                          ('reject_candidate', ['candidate_quality_failed'])))
+
+        shared = fixture()
+        cpu_two = next(row for row in shared['capability']['profiles']
+                       if (row['backend'], row['batch']) == ('cpu', 2))
+        cuda_two = next(row for row in shared['capability']['profiles']
+                        if (row['backend'], row['batch']) == ('cuda', 2))
+        cpu_two['probe_capture_sha256'] = cuda_two['probe_capture_sha256']
+        self.rebind(shared, candidate_setting=('cuda', 2))
+        scenarios.append(('shared_capture_hold', shared,
+                          ('hold', ['candidate_profile_shared_probe_capture'])))
+
+        for label, packet, expected_outcome in scenarios:
+            with self.subTest(scenario=label):
+                saved = deepcopy(packet)
+                before = verify(packet)
+                self.assertEqual((before['decision'], before['reasons']), expected_outcome)
+
+                renamed, mapping = self.rename_commitments(packet, salt='alpha')
+                renamed_again, mapping_again = self.rename_commitments(packet, salt='alpha')
+                self.assertEqual(canonical(renamed), canonical(renamed_again))
+                self.assertEqual(mapping, mapping_again)
+                self.assertEqual(packet, saved)
+                self.assertNotEqual(renamed, saved)
+
+                after = verify(renamed)
+                self.assertEqual(after, before)
+
+                encoded = json.dumps(after)
+                for old_id, new_id in mapping.items():
+                    self.assertNotEqual(old_id, new_id)
+                    self.assertNotIn(old_id, encoded)
+                    self.assertNotIn(new_id, encoded)
+                for derived in (digest(packet['contract']), digest(renamed['contract']),
+                                digest(packet['capability']), digest(renamed['capability']),
+                                digest(packet['baseline']), digest(renamed['baseline'])):
+                    self.assertNotIn(derived, encoded)
+
+    def test_commitment_renaming_with_reversed_lexical_order_preserves_verdict(self):
+        packet = fixture()
+        saved = deepcopy(packet)
+        before = verify(packet)
+
+        reversed_packet, mapping = self.rename_commitments(packet, salt='lexical', reverse_order=True)
+        self.assertEqual(packet, saved)
+        self.assertEqual(len(mapping), len(set(mapping.values())))
+
+        ordered_old = sorted(mapping)
+        for left, right in zip(ordered_old, ordered_old[1:]):
+            self.assertLess(left, right)
+            self.assertGreater(mapping[left], mapping[right])
+
+        after = verify(reversed_packet)
+        self.assertEqual(after, before)
+        encoded = json.dumps(after)
+        for old_id, new_id in mapping.items():
+            self.assertNotIn(old_id, encoded)
+            self.assertNotIn(new_id, encoded)
+
+    def test_stale_input_and_profile_controls_reach_specific_mismatches(self):
+        # Leave one sample input stale while updating unrelated seals.
+        original = fixture()
+        saved = deepcopy(original)
+        stale_input, mapping = self.rename_commitments(original, salt='ctrl-input')
+        old_input = original['candidate']['run']['result']['samples'][0]['input_sha256']
+        stale_input['candidate']['run']['result']['samples'][0]['input_sha256'] = old_input
+        stale_input['capability']['contract_sha256'] = digest(stale_input['contract'])
+        cap_sha = digest(stale_input['capability'])
+        contract_sha = digest(stale_input['contract'])
+        for run in (stale_input['baseline'], stale_input['candidate']['run']):
+            run['contract_sha256'] = contract_sha
+            run['capability_sha256'] = cap_sha
+        stale_input['candidate']['baseline_sha256'] = digest(stale_input['baseline'])
+        input_verdict = self.held(stale_input, 'candidate_input_manifest_mismatch')
+        self.assertEqual(original, saved)
+        for old_id, new_id in mapping.items():
+            self.assertNotIn(old_id, json.dumps(input_verdict))
+            self.assertNotIn(new_id, json.dumps(input_verdict))
+
+        # Leave one observed profile reference stale while updating unrelated seals.
+        stale_profile, mapping = self.rename_commitments(original, salt='ctrl-profile')
+        old_profile_ref = original['candidate']['run']['result']['profile_sha256']
+        stale_profile['candidate']['run']['result']['profile_sha256'] = old_profile_ref
+        stale_profile['capability']['contract_sha256'] = digest(stale_profile['contract'])
+        cap_sha = digest(stale_profile['capability'])
+        contract_sha = digest(stale_profile['contract'])
+        for run in (stale_profile['baseline'], stale_profile['candidate']['run']):
+            run['contract_sha256'] = contract_sha
+            run['capability_sha256'] = cap_sha
+        stale_profile['candidate']['baseline_sha256'] = digest(stale_profile['baseline'])
+        profile_verdict = self.held(stale_profile, 'candidate_observed_profile_mismatch')
+        self.assertEqual(original, saved)
+        for old_id, new_id in mapping.items():
+            self.assertNotIn(old_id, json.dumps(profile_verdict))
+            self.assertNotIn(new_id, json.dumps(profile_verdict))
+
 
 class CliTests(Synthetic):
     def test_output_delivery_handles_short_writes_and_flushes_each_document(self):
