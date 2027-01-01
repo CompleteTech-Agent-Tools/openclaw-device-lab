@@ -771,6 +771,193 @@ os._exit(73)'''
         with journal(self.db, head=self.head) as log:
             self.assertEqual(log.records[later_fix]['parentOC'], review2)
 
+    def test_interleaved_correction_histories_bind_distinct_root_plans(self):
+        def reserve_and_complete(tag, kind, plan, reserve_ts, end_ts, *, parent=None):
+            reviewer = kind == 'review'
+            req = request(tag, kind, parent) | {'plan': plan, 'utc': reserve_ts}
+            rec_id = self.append('reserve', req)
+            res = outcome(tag, reviewer=reviewer)
+            res['native']['start'] = res['native']['end'] = end_ts
+            self.append('outcome', dict(id=rec_id, value=res))
+            expected_entries.append(dict(
+                position=len(expected_entries) + 1,
+                kind=kind,
+                state='completed',
+                prompt='recorded',
+            ))
+            self.assertNotIn(plan, used_plans)
+            used_plans.add(plan)
+            return rec_id, res['native']['response_sha256']
+
+        def record_decision(branch, review_id, target_id, target_digest, review_digest,
+                            verdict_label, decision_ts):
+            verdict = dict(
+                target=target_id,
+                digest=target_digest,
+                review=review_id,
+                reviewDigest=review_digest,
+                verdict=verdict_label,
+                appliesTo=branch['root_plan'],
+                operatorChecks='synthetic interleaved review',
+                time=decision_ts,
+            )
+            self.append('decision', dict(id=review_id, value=verdict))
+            expected_decisions[int(review_id[3:])] = dict(
+                boundPlan=branch['root_plan'],
+                target=target_id,
+                verdict=verdict,
+            )
+            return verdict
+
+        def check_refusals(review_id, valid_verdict, cases):
+            for label, override in cases:
+                with self.subTest(review=review_id, refused=label):
+                    checkpoint = self.head
+                    with journal(self.db, head=checkpoint) as log:
+                        prior_seq = log.seq
+                        prior_index = encode(log.index())
+                        self.assertNotIn('verdict', log.records[review_id])
+                    with self.assertRaisesRegex(Hold, 'review not bound to exact response'):
+                        self.append('decision', dict(id=review_id, value=valid_verdict | override))
+                    self.assertEqual(self.head, checkpoint)
+                    with journal(self.db, head=checkpoint) as log:
+                        self.assertEqual(log.head, checkpoint)
+                        self.assertEqual(log.seq, prior_seq)
+                        self.assertNotIn('verdict', log.records[review_id])
+                        self.assertEqual(encode(log.index()), prior_index)
+                        log.compare(self.data, self.pin)
+                    with closing(sqlite3.connect(self.db)) as connection:
+                        self.assertEqual(
+                            connection.execute('SELECT COUNT(*) FROM events').fetchone()[0],
+                            prior_seq,
+                        )
+
+        with journal(self.db, head=self.head) as log:
+            expected_entries = list(log.index()['entries'])
+        used_plans = set()
+        expected_decisions = {}
+        branch_a = dict(root_plan='Z10', target_digests=[], review_digests=[])
+        branch_b = dict(root_plan='Z20', target_digests=[], review_digests=[])
+
+        # Branch A root and first review decision (CHANGES REQUIRED).
+        a_root, a_root_digest = reserve_and_complete(
+            'interleaved-a-root', 'turn', 'Z10',
+            '2001-01-01T00:00:01Z', '2001-01-01T00:00:02Z')
+        branch_a['target_digests'].append(a_root_digest)
+        a_rev1, a_rev1_digest = reserve_and_complete(
+            'interleaved-a-review-1', 'review', 'Z11',
+            '2001-01-01T00:00:03Z', '2001-01-01T00:00:04Z', parent=a_root)
+        branch_a['review_digests'].append(a_rev1_digest)
+        record_decision(branch_a, a_rev1, a_root, a_root_digest, a_rev1_digest,
+                        'CHANGES REQUIRED', '2001-01-01T00:00:05Z')
+
+        # Branch B root advances while Branch A awaits its first fix.
+        b_root, b_root_digest = reserve_and_complete(
+            'interleaved-b-root', 'turn', 'Z20',
+            '2001-01-01T00:00:06Z', '2001-01-01T00:00:07Z')
+        branch_b['target_digests'].append(b_root_digest)
+
+        # Branch A first fix, interleaved with Branch B's first review and decision.
+        a_fix1, a_fix1_digest = reserve_and_complete(
+            'interleaved-a-fix-1', 'correction', 'Z12',
+            '2001-01-01T00:00:08Z', '2001-01-01T00:00:09Z', parent=a_rev1)
+        branch_a['target_digests'].append(a_fix1_digest)
+        b_rev1, b_rev1_digest = reserve_and_complete(
+            'interleaved-b-review-1', 'review', 'Z21',
+            '2001-01-01T00:00:10Z', '2001-01-01T00:00:11Z', parent=b_root)
+        branch_b['review_digests'].append(b_rev1_digest)
+        record_decision(branch_b, b_rev1, b_root, b_root_digest, b_rev1_digest,
+                        'CHANGES REQUIRED', '2001-01-01T00:00:12Z')
+
+        # Branch A second review requests another fix; Branch B applies its fix.
+        a_rev2, a_rev2_digest = reserve_and_complete(
+            'interleaved-a-review-2', 'review', 'Z13',
+            '2001-01-01T00:00:14Z', '2001-01-01T00:00:15Z', parent=a_fix1)
+        branch_a['review_digests'].append(a_rev2_digest)
+        record_decision(branch_a, a_rev2, a_fix1, a_fix1_digest, a_rev2_digest,
+                        'CHANGES REQUIRED', '2001-01-01T00:00:16Z')
+        b_fix1, b_fix1_digest = reserve_and_complete(
+            'interleaved-b-fix-1', 'correction', 'Z22',
+            '2001-01-01T00:00:17Z', '2001-01-01T00:00:18Z', parent=b_rev1)
+        branch_b['target_digests'].append(b_fix1_digest)
+
+        # Branch A applies its second fix; Branch B finishes its final review.
+        a_fix2, a_fix2_digest = reserve_and_complete(
+            'interleaved-a-fix-2', 'correction', 'Z14',
+            '2001-01-01T00:00:20Z', '2001-01-01T00:00:21Z', parent=a_rev2)
+        branch_a['target_digests'].append(a_fix2_digest)
+        b_rev2, b_rev2_digest = reserve_and_complete(
+            'interleaved-b-review-2', 'review', 'Z23',
+            '2001-01-01T00:00:22Z', '2001-01-01T00:00:23Z', parent=b_fix1)
+        branch_b['review_digests'].append(b_rev2_digest)
+
+        b_final_verdict = dict(
+            target=b_fix1,
+            digest=b_fix1_digest,
+            review=b_rev2,
+            reviewDigest=b_rev2_digest,
+            verdict='ACCEPT',
+            appliesTo=branch_b['root_plan'],
+            operatorChecks='synthetic interleaved review',
+            time='2001-01-01T00:00:24Z',
+        )
+        check_refusals(b_rev2, b_final_verdict, (
+            ('sibling-root-plan', {'appliesTo': branch_a['root_plan']}),
+            ('latest-fix-plan', {'appliesTo': 'Z22'}),
+            ('earlier-target-response', {'digest': b_root_digest}),
+            ('earlier-review-response', {'reviewDigest': b_rev1_digest}),
+        ))
+        record_decision(branch_b, b_rev2, b_fix1, b_fix1_digest, b_rev2_digest,
+                        'ACCEPT', '2001-01-01T00:00:24Z')
+
+        # Branch A final review tests refusals before accepting.
+        a_rev3, a_rev3_digest = reserve_and_complete(
+            'interleaved-a-review-3', 'review', 'Z15',
+            '2001-01-01T00:00:25Z', '2001-01-01T00:00:26Z', parent=a_fix2)
+        branch_a['review_digests'].append(a_rev3_digest)
+        a_final_verdict = dict(
+            target=a_fix2,
+            digest=a_fix2_digest,
+            review=a_rev3,
+            reviewDigest=a_rev3_digest,
+            verdict='ACCEPT',
+            appliesTo=branch_a['root_plan'],
+            operatorChecks='synthetic interleaved review',
+            time='2001-01-01T00:00:27Z',
+        )
+        check_refusals(a_rev3, a_final_verdict, (
+            ('sibling-root-plan', {'appliesTo': branch_b['root_plan']}),
+            ('latest-fix-plan', {'appliesTo': 'Z14'}),
+            ('root-response-from-chain', {'digest': a_root_digest}),
+            ('earlier-fix-response-from-chain', {'digest': a_fix1_digest}),
+            ('earlier-review-response-from-chain', {'reviewDigest': a_rev2_digest}),
+        ))
+        record_decision(branch_a, a_rev3, a_fix2, a_fix2_digest, a_rev3_digest,
+                        'ACCEPT', '2001-01-01T00:00:27Z')
+
+        # Verify persisted boundPlan, review targets, and projected entries on reopen.
+        with closing(sqlite3.connect(self.db)) as connection:
+            rows = connection.execute(
+                "SELECT ref, body FROM events WHERE op='decision' ORDER BY seq"
+            ).fetchall()
+        self.assertEqual([ref for ref, _ in rows], list(expected_decisions))
+        for ref, raw in rows:
+            stored = decode(raw.encode())
+            expected = expected_decisions[ref]
+            self.assertEqual(stored['format'], 'bound-decision-v1')
+            self.assertEqual(stored['boundPlan'], expected['boundPlan'])
+            self.assertEqual(stored['decision'], expected['verdict'])
+
+        with journal(self.db, head=self.head) as log:
+            self.assertEqual(log.index()['entries'], expected_entries)
+            for ref, expected in expected_decisions.items():
+                rec = log.records[number(ref)]
+                self.assertEqual(rec['parentOC'], expected['target'])
+                self.assertEqual(rec['verdict'], expected['verdict'])
+                self.assertEqual(rec['verdict']['appliesTo'], expected['boundPlan'])
+            log.compare(self.data, self.pin)
+        self.assertEqual(len(used_plans), 10)
+
     def test_legacy_inferred_correction_import_checks_decision_time(self):
         child = request('legacy-child') | {'id': number(1), 'utc': '2001-01-01T00:00:01Z'}
         child.update(outcome('legacy-child'))
