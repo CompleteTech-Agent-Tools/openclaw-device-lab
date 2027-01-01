@@ -11,9 +11,12 @@ from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'device-lab' / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
+import profiles
+import search
 import system_tuning as tuning
+import tune
 import worker
-from core import canonical
+from core import canonical, digest
 
 
 @unittest.skipUnless(sys.platform == 'linux', 'Linux controls')
@@ -445,6 +448,131 @@ print(json.dumps({'received':len(payload['v']), 'private':os.getcwd()==os.enviro
         r = self.invoke_fake("print('x' * 2000000)")
         self.assertTrue(r['restored'], r)
         self.assertEqual(r['error'], 'output_limit')
+
+    def _arm_payload(self, state):
+        profile = {'format': 'synthetic'}
+        return {
+            'build': 'build-pin',
+            'controls': digest(state),
+            'backend': 'cpu',
+            'device_index': None,
+            'kind': 'arm',
+            'config': {'affinity': 'inherit', 'scheduler': 'inherit',
+                       'nice_delta': 0, 'address_mib': 0, 'batch': 4},
+            'split': 'baseline',
+            'seed': 7,
+            'device_key': None,
+            'profile': profile,
+            'binding': digest(profile),
+            'runtimes': {'stub': '1.0'},
+        }
+
+    def test_worker_measure_samples_peak_after_final_build_digest(self):
+        state = {'nice': 0, 'affinity_cpus': [0]}
+        payload = self._arm_payload(state)
+        settings = {k: payload['config'][k] for k in
+                    ('affinity', 'scheduler', 'nice_delta', 'address_mib')}
+        applied = {**settings, **state}
+        events = []
+        rss_kib = [10]
+
+        def fake_build_digest():
+            events.append('build_digest')
+            if events.count('build_digest') == 2:
+                # Simulate RSS rising only during the final source-file digest read.
+                rss_kib[0] = 11
+            return 'build-pin'
+
+        def fake_parent_state():
+            events.append('parent_state')
+            return dict(state)
+
+        def fake_versions(_profile):
+            events.append('versions')
+            return {'stub': '1.0'}
+
+        def fake_measure(_profile, _config, _split, _seed):
+            events.append('measure')
+            return {
+                'elapsed_ns': 1000,
+                'correct': 4,
+                'total': 4,
+                'case_digest': '0' * 64,
+                'effective': {'batch': 4},
+                'details': {},
+                'peak_bytes': 0,
+            }
+
+        def fake_getrusage(who):
+            self.assertEqual(who, __import__('resource').RUSAGE_SELF)
+            events.append('getrusage')
+            return SimpleNamespace(ru_maxrss=rss_kib[0])
+
+        with patch.object(worker.system, 'parent_state', side_effect=fake_parent_state), \
+             patch.object(worker.system, 'control_space', return_value=(settings, {})), \
+             patch.object(worker.system, 'apply_controls', return_value=applied), \
+             patch.object(profiles, 'versions', side_effect=fake_versions), \
+             patch.object(profiles, 'measure', side_effect=fake_measure), \
+             patch.object(tune, 'build_digest', side_effect=fake_build_digest), \
+             patch('resource.getrusage', side_effect=fake_getrusage):
+            measured = worker.measure(payload)
+
+        self.assertEqual(events, [
+            'build_digest', 'parent_state', 'versions', 'measure',
+            'parent_state', 'versions', 'build_digest', 'getrusage',
+        ])
+        self.assertEqual(measured['peak_bytes'], 11 * 1024)
+        full = {**measured, 'restored': True}
+        self.assertEqual(search._result(full, payload['config'], 10 * 1024), 'peak_limit')
+        self.assertEqual(search._result(full, payload['config'], 11 * 1024), 'ok')
+
+    def test_worker_measure_build_drift_prevents_result_and_peak_sample(self):
+        state = {'nice': 0, 'affinity_cpus': [0]}
+        payload = self._arm_payload(state)
+        settings = {k: payload['config'][k] for k in
+                    ('affinity', 'scheduler', 'nice_delta', 'address_mib')}
+        applied = {**settings, **state}
+        measured_result = {
+            'elapsed_ns': 1000,
+            'correct': 4,
+            'total': 4,
+            'case_digest': '0' * 64,
+            'effective': {'batch': 4},
+            'details': {},
+            'peak_bytes': 0,
+        }
+
+        with patch.object(worker.system, 'parent_state', return_value=state), \
+             patch.object(worker.system, 'control_space', return_value=(settings, {})), \
+             patch.object(worker.system, 'apply_controls', return_value=applied), \
+             patch.object(profiles, 'versions', return_value={'stub': '1.0'}), \
+             patch.object(profiles, 'measure', return_value=measured_result), \
+             patch.object(tune, 'build_digest', side_effect=['build-pin', 'drifted-build']), \
+             patch('resource.getrusage') as getrusage:
+            with self.assertRaisesRegex(ValueError, '^build_changed$'):
+                worker.measure(payload)
+        getrusage.assert_not_called()
+
+    def test_worker_probe_reply_unchanged_and_does_not_sample_rss(self):
+        state = {'nice': 0, 'affinity_cpus': [0]}
+        payload = {
+            'build': 'build-pin',
+            'controls': digest(state),
+            'backend': 'cuda',
+            'device_index': 0,
+            'kind': 'probe',
+        }
+        probe_reply = {'backend': 'cuda', 'device_key': 'dev-0', 'free_bytes': 1024}
+        with patch.object(worker.system, 'parent_state', return_value=state), \
+             patch.object(tune, 'build_digest', side_effect=['build-pin', 'build-pin']) as build, \
+             patch('kernels.probe', return_value=probe_reply) as probe, \
+             patch('resource.getrusage') as getrusage:
+            result = worker.measure(payload)
+        self.assertEqual(result, {'probe': probe_reply})
+        self.assertNotIn('peak_bytes', result)
+        self.assertEqual(build.call_count, 2)
+        probe.assert_called_once_with('cuda')
+        getrusage.assert_not_called()
 
 
 if __name__ == '__main__':
