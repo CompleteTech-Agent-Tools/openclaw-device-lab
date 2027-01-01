@@ -421,6 +421,202 @@ python3.13 -B -m doctest measurement/README.md && python3.13 -B -m unittest meas
 The fixture uses only in-memory state and synthetic observations. It starts no service,
 measures no recovery time and provides no automatic restart behavior.
 
+## Paired capacity dry run (shared reserve)
+
+The runnable doctest below combines `server_record.compare`, `ScriptedService` and
+`choose_baseline_only` with fresh synthetic inputs. All values are invented; the
+`lab/server-record/1.0.0` format is unchanged.
+
+For a single shared RAM pool, derive the usable shared RAM budget once from a common
+ceiling, unrelated resident bytes, and one shared free-space floor:
+
+```text
+usable_shared_ram_budget = common_ceiling - unrelated_resident - shared_floor
+```
+
+Do not add two services' `available_headroom_bytes` values: they are two views of the
+same free pool, so summing them double-counts free memory. Because
+`usable_shared_ram_budget` is already net of `shared_floor` and `unrelated_resident`,
+do not subtract `shared_floor` a second time when passing the budget to
+`choose_baseline_only`.
+
+```pycon
+>>> from measurement.tests.server_record import compare
+>>> from measurement.tests.test_server_recovery import (
+...     ScriptedService, choose_baseline_only,
+... )
+>>> common_ceiling = 16_000_000_000
+>>> unrelated_resident = 3_000_000_000
+>>> shared_floor = 2_000_000_000
+>>> usable_budget = common_ceiling - unrelated_resident - shared_floor
+>>> usable_budget == 11_000_000_000
+True
+>>> shared_limits = {
+...     'max_cold_start_ms': 2000,
+...     'max_cold_server_ram_bytes': 12_000_000_000,
+...     'max_cold_accelerator_memory_bytes': 12_000_000_000,
+...     'min_cold_headroom_bytes': shared_floor,
+...     'max_cold_storage_read_bytes': 10_000_000,
+...     'max_cold_storage_write_bytes': 10_000_000,
+...     'max_steady_server_ram_bytes': 12_000_000_000,
+...     'max_steady_accelerator_memory_bytes': 12_000_000_000,
+...     'min_steady_headroom_bytes': shared_floor,
+...     'max_steady_storage_read_bytes': 10_000_000,
+...     'max_steady_storage_write_bytes': 10_000_000,
+...     'allow_throttling': False,
+...     'required_placement': 'accelerator',
+... }
+>>> def make_record(fixture_id, ram_bytes):
+...     free = common_ceiling - unrelated_resident - ram_bytes
+...     return {
+...         'schema': 'lab/server-record/1.0.0',
+...         'fixture_id': fixture_id,
+...         'placement': {'configured': 'full', 'observed': 'accelerator'},
+...         'cold_start': {
+...             'duration_ms': 100, 'server_ram_bytes': ram_bytes,
+...             'accelerator_memory_bytes': ram_bytes,
+...             'available_headroom_bytes': free,
+...             'storage_read_bytes': 0, 'storage_write_bytes': 0,
+...             'throttling': False,
+...         },
+...         'steady_state': {
+...             'server_ram_bytes': ram_bytes,
+...             'accelerator_memory_bytes': ram_bytes,
+...             'available_headroom_bytes': free,
+...             'storage_read_bytes': 0, 'storage_write_bytes': 0,
+...             'throttling': False,
+...         },
+...     }
+>>> def make_service(record, **kwargs):
+...     return ScriptedService(record=record, operator_limits=shared_limits, **kwargs)
+>>> # Each service separately meets shared_floor, yet together they consume the reserve.
+>>> ctrl_rec = make_record('synthetic-control', 6_000_000_000)
+>>> cand_rec = make_record('synthetic-candidate', 6_000_000_000)
+>>> compare(ctrl_rec, shared_limits)['status'] == 'ready'
+True
+>>> compare(cand_rec, shared_limits)['status'] == 'ready'
+True
+>>> ctrl_rec['steady_state']['available_headroom_bytes'] == 7_000_000_000
+True
+>>> cand_rec['steady_state']['available_headroom_bytes'] == 7_000_000_000
+True
+>>> ctrl = make_service(ctrl_rec)
+>>> cand = make_service(cand_rec)
+>>> res = choose_baseline_only(ctrl, cand, usable_budget)
+>>> res == {
+...     'history': [('control', {'status': 'complete'})],
+...     'decision': 'baseline_only',
+...     'reason': 'combined_shared_ram_exceeds_budget',
+...     'paired_result': None,
+... }
+True
+>>> (ctrl.requests, cand.requests) == (1, 0)
+True
+>>> # Exact boundary: sum equals usable_budget, leaving exactly shared_floor free.
+>>> edge_ctrl = make_service(make_record('synthetic-control', 5_000_000_000))
+>>> edge_cand = make_service(make_record('synthetic-candidate', 6_000_000_000))
+>>> edge_res = choose_baseline_only(edge_ctrl, edge_cand, usable_budget)
+>>> edge_res == {
+...     'history': [('control', {'status': 'complete'}),
+...                 ('candidate', {'status': 'complete'})],
+...     'decision': 'paired',
+...     'reason': None,
+...     'paired_result': ('complete', 'complete'),
+... }
+True
+>>> (edge_ctrl.requests, edge_cand.requests) == (1, 1)
+True
+>>> # Subtracting shared_floor again would falsely reject the exact-fit pair.
+>>> dbl_ctrl = make_service(make_record('synthetic-control', 5_000_000_000))
+>>> dbl_cand = make_service(make_record('synthetic-candidate', 6_000_000_000))
+>>> choose_baseline_only(dbl_ctrl, dbl_cand, usable_budget - shared_floor)['decision']
+'baseline_only'
+>>> # One byte over: both still pass compare separately, yet paired run falls back.
+>>> over_ctrl_rec = make_record('synthetic-control', 5_000_000_000)
+>>> over_cand_rec = make_record('synthetic-candidate', 6_000_000_001)
+>>> compare(over_ctrl_rec, shared_limits)['status'] == 'ready'
+True
+>>> compare(over_cand_rec, shared_limits)['status'] == 'ready'
+True
+>>> over_ctrl = make_service(over_ctrl_rec)
+>>> over_cand = make_service(over_cand_rec)
+>>> over_res = choose_baseline_only(over_ctrl, over_cand, usable_budget)
+>>> over_res == {
+...     'history': [('control', {'status': 'complete'})],
+...     'decision': 'baseline_only',
+...     'reason': 'combined_shared_ram_exceeds_budget',
+...     'paired_result': None,
+... }
+True
+>>> (over_ctrl.requests, over_cand.requests) == (1, 0)
+True
+>>> # Control alone threatens the reserve: stop before dispatch.
+>>> big_ctrl_rec = make_record('synthetic-control', 11_000_000_001)
+>>> compare(big_ctrl_rec, shared_limits)['hold_reasons'] == [
+...     'insufficient_cold_start_available_headroom_bytes',
+...     'insufficient_steady_state_available_headroom_bytes',
+... ]
+True
+>>> big_ctrl = make_service(big_ctrl_rec)
+>>> big_cand = make_service(make_record('synthetic-candidate', 1_000_000_000))
+>>> big_res = choose_baseline_only(big_ctrl, big_cand, usable_budget)
+>>> big_res == {
+...     'history': [],
+...     'decision': 'hold',
+...     'reason': 'control_not_ready:insufficient_cold_start_available_headroom_bytes',
+...     'paired_result': None,
+... }
+True
+>>> (big_ctrl.requests, big_cand.requests) == (0, 0)
+True
+>>> # Unknown outside use leaves usable budget unknown: stop before dispatch.
+>>> unknown_outside = None
+>>> unknown_budget = (None if unknown_outside is None
+...                   else common_ceiling - unknown_outside - shared_floor)
+>>> unk_ctrl = make_service(make_record('synthetic-control', 5_000_000_000))
+>>> unk_cand = make_service(make_record('synthetic-candidate', 5_000_000_000))
+>>> unk_res = choose_baseline_only(unk_ctrl, unk_cand, unknown_budget)
+>>> unk_res == {
+...     'history': [],
+...     'decision': 'hold',
+...     'reason': 'invalid_shared_ram_budget',
+...     'paired_result': None,
+... }
+True
+>>> (unk_ctrl.requests, unk_cand.requests) == (0, 0)
+True
+>>> # Baseline interruption followed by an explicit idle check preserves the hold.
+>>> int_ctrl = make_service(ctrl_rec, operator_observation=dict(expected, idle=False))
+>>> int_cand = make_service(cand_rec)
+>>> int_res = choose_baseline_only(int_ctrl, int_cand, usable_budget,
+...                                control_interrupt=True)
+>>> int_res == {
+...     'history': [('control', {'status': 'held_interrupted'})],
+...     'decision': 'hold',
+...     'reason': 'control_request_held:held_interrupted',
+...     'paired_result': None,
+... }
+True
+>>> int_ctrl.operator_recheck()
+False
+>>> int_ctrl.observations['operator'] = dict(expected)
+>>> int_ctrl.operator_recheck()
+True
+>>> int_res['decision'] == 'hold' and int_res['paired_result'] is None
+True
+>>> (int_ctrl.requests, int_cand.requests) == (1, 0)
+True
+
+```
+
+Run the README doctest and recovery suite serially from the repository root:
+
+```sh
+python3.13 -B -m doctest measurement/README.md && python3.13 -B -m unittest measurement.tests.test_server_recovery -v
+```
+
+No live readings, retries or performance claims are produced by this dry run.
+
 ## Offline inference comparison
 
 `measurement.inference.verify(packet, *, pins=None)` returns a verdict; malformed input
