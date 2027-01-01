@@ -92,6 +92,102 @@ class ContractTests(unittest.TestCase):
         self.assertEqual((a['correct'], a['total'], wrong['correct']), (1, 1, 0))
         self.assertEqual(b['effective']['padding'], 'bucket')
 
+    def test_predictor_cannot_relabel_or_replace_remaining_work(self):
+        for change in ('none', 'label', 'replace', 'edit', 'remove'):
+            with self.subTest(change=change):
+                m = manifest()
+                rows = m['cases']['baseline']
+                rows.append({'input_ids': [9, 10], 'expected': 0})
+                encoded = json.dumps(rows, sort_keys=True, separators=(',', ':')).encode('ascii')
+                observed = []
+
+                def predict(ids, mask):
+                    observed.append((ids, mask))
+                    if len(observed) == 1:
+                        if change == 'label':
+                            rows[0]['expected'] = 0
+                        elif change == 'replace':
+                            rows[1]['input_ids'] = [11]
+                        elif change == 'edit':
+                            rows[1]['input_ids'][0] = 11
+                        elif change == 'remove':
+                            rows.pop()
+                    # Class zero is wrong for the first case and right for the second.
+                    return Logits([[1.0, 0.0]])
+
+                with patch.object(engines, '_artifact', return_value=b'model'), \
+                        patch.object(engines, '_open', return_value=predict):
+                    result = engines.measure(m, m['baseline'], 'baseline', 1)
+                self.assertEqual(observed, [([1, 2, 3, 7], [1, 1, 1, 0]),
+                                            ([9, 10, 7, 7], [1, 1, 0, 0])])
+                self.assertEqual((result['correct'], result['total']), (1, 2))
+                self.assertEqual(result['details']['cases'], 2)
+                self.assertEqual(result['case_digest'], sha256(encoded).hexdigest())
+
+    def test_artifact_loader_cannot_switch_workload_or_evidence(self):
+        m = manifest()
+        cfg = m['baseline']
+        original = dict(cfg)
+        model = dict(m['models']['fp32'])
+        encoded = json.dumps(m['cases']['baseline'], sort_keys=True, separators=(',', ':')).encode('ascii')
+        observed = []
+
+        def load(spec):
+            m['models']['fp32'].update(m['models']['int8'])
+            cfg.update(engine='openvino', model='int8', memory='optimized', context=8, padding='bucket')
+            m['pad_id'] = 99
+            m['cases']['baseline'][0].update(input_ids=[12], expected=0)
+            self.assertEqual(spec, model)
+            return b'model'
+
+        def predict(ids, mask):
+            observed.append((ids, mask))
+            return Logits([[1.0, 0.0]])
+
+        with patch.object(engines, '_artifact', side_effect=load), \
+                patch.object(engines, '_open', return_value=predict) as open_runtime:
+            result = engines.measure(m, cfg, 'baseline', 1)
+        open_runtime.assert_called_once_with('onnxruntime', b'model', 'default')
+        self.assertEqual(observed, [([1, 2, 3, 7], [1, 1, 1, 0])])
+        self.assertEqual(result, {
+            'correct': 0, 'total': 1, 'effective': original,
+            'case_digest': sha256(encoded).hexdigest(),
+            'details': {'cases': 1, 'artifact_sha256': model['sha256'], 'runtime': 'onnxruntime',
+                        'padded_min': 4, 'padded_max': 4},
+        })
+
+    def test_cuda_dispatch_and_cleanup_survive_engine_change(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                m = manifest()
+                m['space']['engine'].append('onnxruntime-cuda')
+                cfg = {**m['baseline'], 'engine': 'onnxruntime-cuda'}
+                original = dict(cfg)
+                finished = []
+
+                class Predictor:
+                    def __call__(self, ids, mask):
+                        cfg['engine'] = 'onnxruntime'
+                        if fail:
+                            raise RuntimeError('prediction failed')
+                        return Logits([[0.0, 1.0]])
+
+                    def finish(self, verify=True):
+                        finished.append(verify)
+                        return {'dispatch_verified': verify}
+
+                with patch.object(engines, '_artifact', return_value=b'model'), \
+                        patch.object(engines, '_open', return_value=Predictor()):
+                    if fail:
+                        with self.assertRaisesRegex(engines.EngineError, '^inference_failed$'):
+                            engines.measure(m, cfg, 'baseline', 1)
+                    else:
+                        result = engines.measure(m, cfg, 'baseline', 1)
+                        self.assertEqual(result['effective'], original)
+                        self.assertEqual(result['details']['runtime'], 'onnxruntime-cuda')
+                        self.assertEqual(result['details']['dispatch'], {'dispatch_verified': True})
+                self.assertEqual(finished, [not fail])
+
     def test_mixed_length_padding_preserves_order_digest_and_score(self):
         m = manifest()
         m['pad_id'] = 11
