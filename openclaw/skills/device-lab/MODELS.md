@@ -1235,3 +1235,264 @@ does not change the allowlisted summary. The first inventory's `x86_64` target
 is only a target to investigate; the second's `aarch64` target is only a target
 to research. Both retain their 8K hold. The mismatch and missing evidence
 remain explicit blocks after sanitization.
+
+### Worked prompt processing memory
+
+One serving slot and an 8192-token context do not specify how many prompt
+tokens the selected build processes together. Prompt processing can allocate
+temporary workspace alongside weights, runtime, context cache, other
+allocations, and the safety reserve. Keep the control text-only with drafting
+disabled on loopback, offline, with strict model matching and overlong-input
+rejection.
+
+The placeholder record below uses invented build evidence for
+`<synthetic-build-a>` and its supported prompt chunk sizes, effective chunk
+setting, and temporary workspace figures. It invents no upstream option names
+and asserts no universal memory formula: each workspace figure belongs strictly
+to the named build and chunk size. Do not scale one chunk size's workspace
+estimate to infer another.
+
+Both existing synthetic inventories retain their unknown limits. The probe
+leaves `effective_available_bytes` unknown for `x86_64` and `aarch64`, and
+leaves `total_bytes` and `available_bytes` unknown for `aarch64`. The `x86_64`
+arithmetic below uses a separate hypothetical budget record of 6 GiB
+(6,442,450,944 bytes), not the synthetic probe's 8 MiB total or 6,000,000-byte
+address limit. The `aarch64` cases stay on hold because no separate budget
+evidence is supplied.
+
+```json
+{
+  "control": {
+    "text_slots": 1,
+    "context_tokens": 8192,
+    "text_only": true,
+    "drafting": false,
+    "bind_scope": "loopback",
+    "offline": true,
+    "strict_model": true,
+    "reject_overlong_input": true
+  },
+  "selected_build": {
+    "build_id": "<synthetic-build-a>",
+    "source_revision": "<synthetic-source-r1>",
+    "supported_prompt_chunk_sizes": [512, 2048],
+    "evidence_ref": "<synthetic-build-a-chunk-record>",
+    "chunk_support_note": "placeholder build evidence; no upstream option names or universal memory formula implied"
+  },
+  "other_build_record": {
+    "build_id": "<synthetic-build-b>",
+    "prompt_chunk_tokens": 512,
+    "temporary_workspace_bytes": 536870912,
+    "evidence_ref": "<synthetic-build-b-workspace-record>"
+  },
+  "base_allocations_bytes": {
+    "weights": 3221225472,
+    "runtime": 536870912,
+    "context_cache": 1073741824,
+    "other_allocations": 268435456,
+    "safety_reserve": 805306368
+  },
+  "base_subtotal_bytes": 5905580032,
+  "inventories": {
+    "x86_64": {
+      "probe_effective_available_bytes": null,
+      "probe_total_bytes": 8388608,
+      "probe_address_limit_bytes": 6000000,
+      "separate_budget_evidence_bytes": 6442450944
+    },
+    "aarch64": {
+      "probe_effective_available_bytes": null,
+      "probe_total_bytes": null,
+      "probe_available_bytes": null,
+      "separate_budget_evidence_bytes": null
+    }
+  },
+  "cases": {
+    "x86_largest_chunk_shortfall": {
+      "inventory": "x86_64",
+      "build_id": "<synthetic-build-a>",
+      "effective_prompt_chunk_tokens": 2048,
+      "workspace_source_build_id": "<synthetic-build-a>",
+      "workspace_source_chunk_tokens": 2048,
+      "temporary_workspace_bytes": 536870913,
+      "simultaneous_allocations_bytes": {
+        "weights": 3221225472,
+        "runtime": 536870912,
+        "context_cache": 1073741824,
+        "other_allocations": 268435456,
+        "safety_reserve": 805306368,
+        "temporary_workspace": 536870913
+      },
+      "peak_bytes": 6442450945,
+      "available_bytes": 6442450944,
+      "context_tokens": 8192,
+      "decision": "shortfall",
+      "reason": "weights and context cache fit, but temporary workspace for the 2048-token chunk exceeds the separate budget by 1 byte"
+    },
+    "x86_smaller_chunk_exact_fit": {
+      "inventory": "x86_64",
+      "build_id": "<synthetic-build-a>",
+      "effective_prompt_chunk_tokens": 512,
+      "workspace_source_build_id": "<synthetic-build-a>",
+      "workspace_source_chunk_tokens": 512,
+      "temporary_workspace_bytes": 536870912,
+      "simultaneous_allocations_bytes": {
+        "weights": 3221225472,
+        "runtime": 536870912,
+        "context_cache": 1073741824,
+        "other_allocations": 268435456,
+        "safety_reserve": 805306368,
+        "temporary_workspace": 536870912
+      },
+      "peak_bytes": 6442450944,
+      "available_bytes": 6442450944,
+      "context_tokens": 8192,
+      "decision": "fit",
+      "reason": "independently supported 512-token chunk preserves the 8192-token context with peak bytes equal to the separate budget"
+    },
+    "x86_missing_effective_setting": {
+      "inventory": "x86_64",
+      "build_id": "<synthetic-build-a>",
+      "effective_prompt_chunk_tokens": null,
+      "workspace_source_build_id": "<synthetic-build-a>",
+      "workspace_source_chunk_tokens": 512,
+      "temporary_workspace_bytes": 536870912,
+      "simultaneous_allocations_bytes": {
+        "weights": 3221225472,
+        "runtime": 536870912,
+        "context_cache": 1073741824,
+        "other_allocations": 268435456,
+        "safety_reserve": 805306368,
+        "temporary_workspace": 536870912
+      },
+      "peak_bytes": 6442450944,
+      "available_bytes": 6442450944,
+      "context_tokens": 8192,
+      "decision": "hold",
+      "reason": "effective prompt chunk setting is missing; cannot confirm which chunk size runs"
+    },
+    "x86_missing_workspace_bytes": {
+      "inventory": "x86_64",
+      "build_id": "<synthetic-build-a>",
+      "effective_prompt_chunk_tokens": 512,
+      "workspace_source_build_id": "<synthetic-build-a>",
+      "workspace_source_chunk_tokens": 512,
+      "temporary_workspace_bytes": null,
+      "simultaneous_allocations_bytes": {
+        "weights": 3221225472,
+        "runtime": 536870912,
+        "context_cache": 1073741824,
+        "other_allocations": 268435456,
+        "safety_reserve": 805306368,
+        "temporary_workspace": null
+      },
+      "peak_bytes": null,
+      "available_bytes": 6442450944,
+      "context_tokens": 8192,
+      "decision": "hold",
+      "reason": "temporary workspace requirement is missing for the selected build and chunk size"
+    },
+    "x86_mismatched_workspace_build": {
+      "inventory": "x86_64",
+      "build_id": "<synthetic-build-a>",
+      "effective_prompt_chunk_tokens": 512,
+      "workspace_source_build_id": "<synthetic-build-b>",
+      "workspace_source_chunk_tokens": 512,
+      "temporary_workspace_bytes": 536870912,
+      "simultaneous_allocations_bytes": {
+        "weights": 3221225472,
+        "runtime": 536870912,
+        "context_cache": 1073741824,
+        "other_allocations": 268435456,
+        "safety_reserve": 805306368,
+        "temporary_workspace": 536870912
+      },
+      "peak_bytes": 6442450944,
+      "available_bytes": 6442450944,
+      "context_tokens": 8192,
+      "decision": "reject",
+      "reason": "temporary workspace figure comes from another build record"
+    },
+    "x86_mismatched_workspace_chunk": {
+      "inventory": "x86_64",
+      "build_id": "<synthetic-build-a>",
+      "effective_prompt_chunk_tokens": 2048,
+      "workspace_source_build_id": "<synthetic-build-a>",
+      "workspace_source_chunk_tokens": 512,
+      "temporary_workspace_bytes": 536870912,
+      "simultaneous_allocations_bytes": {
+        "weights": 3221225472,
+        "runtime": 536870912,
+        "context_cache": 1073741824,
+        "other_allocations": 268435456,
+        "safety_reserve": 805306368,
+        "temporary_workspace": 536870912
+      },
+      "peak_bytes": 6442450944,
+      "available_bytes": 6442450944,
+      "context_tokens": 8192,
+      "decision": "reject",
+      "reason": "temporary workspace figure comes from chunk size 512 instead of effective chunk size 2048"
+    },
+    "arm_largest_chunk_hold": {
+      "inventory": "aarch64",
+      "build_id": "<synthetic-build-a>",
+      "effective_prompt_chunk_tokens": 2048,
+      "workspace_source_build_id": "<synthetic-build-a>",
+      "workspace_source_chunk_tokens": 2048,
+      "temporary_workspace_bytes": 536870913,
+      "simultaneous_allocations_bytes": {
+        "weights": 3221225472,
+        "runtime": 536870912,
+        "context_cache": 1073741824,
+        "other_allocations": 268435456,
+        "safety_reserve": 805306368,
+        "temporary_workspace": 536870913
+      },
+      "peak_bytes": 6442450945,
+      "available_bytes": null,
+      "context_tokens": 8192,
+      "decision": "hold",
+      "reason": "effective available memory and separate budget remain unknown for the synthetic aarch64 inventory"
+    },
+    "arm_smaller_chunk_still_hold": {
+      "inventory": "aarch64",
+      "build_id": "<synthetic-build-a>",
+      "effective_prompt_chunk_tokens": 512,
+      "workspace_source_build_id": "<synthetic-build-a>",
+      "workspace_source_chunk_tokens": 512,
+      "temporary_workspace_bytes": 536870912,
+      "simultaneous_allocations_bytes": {
+        "weights": 3221225472,
+        "runtime": 536870912,
+        "context_cache": 1073741824,
+        "other_allocations": 268435456,
+        "safety_reserve": 805306368,
+        "temporary_workspace": 536870912
+      },
+      "peak_bytes": 6442450944,
+      "available_bytes": null,
+      "context_tokens": 8192,
+      "decision": "hold",
+      "reason": "lowering the prompt chunk reduces workspace, but missing inventory memory limits still require a hold"
+    }
+  }
+}
+```
+
+Sum all declared simultaneous allocations to obtain `peak_bytes`: the five base
+allocations (`weights`, `runtime`, `context_cache`, `other_allocations`, and
+`safety_reserve`) total 5,905,580,032 bytes, leaving 536,870,912 bytes under
+the hypothetical 6 GiB `x86_64` budget. With the 2048-token prompt chunk,
+`temporary_workspace` requires 536,870,913 bytes, producing a 1-byte shortfall
+even though weights and context cache fit. Switching to the independently
+supported 512-token chunk brings `temporary_workspace` to 536,870,912 bytes
+for an exact fit at 6,442,450,944 bytes while keeping the 8192-token context.
+
+If the effective prompt chunk setting or the temporary workspace figure is
+missing, hold. If the workspace figure comes from a different build or a
+different chunk size, reject it and do not use it to approve a run. For the
+synthetic `aarch64` inventory, both chunk sizes remain on hold because memory
+limits and a separate service budget are unknown. Before any authorized run,
+the operator must still verify the selected build's effective setting,
+supported options, and fresh service identity on the target host.

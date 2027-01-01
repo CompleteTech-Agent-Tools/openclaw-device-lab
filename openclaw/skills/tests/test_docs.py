@@ -1058,3 +1058,212 @@ class DocumentationLinkTests(unittest.TestCase):
             ["git", "check-attr", "export-ignore", "--", path], cwd=repo,
             capture_output=True, text=True, check=True)
         self.assertEqual(exported.stdout.strip(), f"{path}: export-ignore: unset")
+
+
+class StrataPrefillWorkspaceFitTests(unittest.TestCase):
+    HEADING = "### Worked prompt processing memory"
+    ALLOCATION_KEYS = {
+        "weights",
+        "runtime",
+        "context_cache",
+        "other_allocations",
+        "safety_reserve",
+        "temporary_workspace",
+    }
+    BASE_KEYS = ALLOCATION_KEYS - {"temporary_workspace"}
+
+    def _load_section_and_example(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        self.assertIn(self.HEADING, models)
+        section = models.split(self.HEADING, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0], object_pairs_hook=_unique_object)
+        return models, section, example
+
+    def _load_published_inventories(self, models):
+        dry_run = models.split("### Offline synthetic hardware dry run", 1)[1]
+        dry_run = dry_run.split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", dry_run)
+        self.assertEqual(len(blocks), 2)
+        parsed = [json.loads(block, object_pairs_hook=_unique_object) for block in blocks]
+        return {item["platform"]["architecture"]: item for item in parsed}
+
+    @classmethod
+    def _evaluate_case(cls, example, case):
+        selected_build = example["selected_build"]
+        build_id = case["build_id"]
+        effective_chunk = case["effective_prompt_chunk_tokens"]
+        workspace_build = case["workspace_source_build_id"]
+        workspace_chunk = case["workspace_source_chunk_tokens"]
+        workspace_bytes = case["temporary_workspace_bytes"]
+        available = case["available_bytes"]
+
+        if workspace_build is not None and workspace_build != build_id:
+            return "reject"
+        if (
+            effective_chunk is not None
+            and workspace_chunk is not None
+            and workspace_chunk != effective_chunk
+        ):
+            return "reject"
+        if effective_chunk is None or workspace_build is None or workspace_chunk is None:
+            return "hold"
+        if effective_chunk not in selected_build["supported_prompt_chunk_sizes"]:
+            return "reject"
+        if workspace_bytes is None or available is None:
+            return "hold"
+
+        peak = sum(case["simultaneous_allocations_bytes"].values())
+        return "fit" if peak <= available else "shortfall"
+
+    def test_control_and_build_evidence_keep_unknown_inventory_limits(self):
+        models, section, example = self._load_section_and_example()
+        self.assertEqual(set(example), {
+            "control",
+            "selected_build",
+            "other_build_record",
+            "base_allocations_bytes",
+            "base_subtotal_bytes",
+            "inventories",
+            "cases",
+        })
+
+        control = example["control"]
+        self.assertEqual(control, {
+            "text_slots": 1,
+            "context_tokens": 8192,
+            "text_only": True,
+            "drafting": False,
+            "bind_scope": "loopback",
+            "offline": True,
+            "strict_model": True,
+            "reject_overlong_input": True,
+        })
+
+        selected = example["selected_build"]
+        other = example["other_build_record"]
+        self.assertNotEqual(selected["build_id"], other["build_id"])
+        self.assertEqual(selected["supported_prompt_chunk_sizes"], [512, 2048])
+        self.assertTrue(selected["build_id"].startswith("<synthetic-"))
+        self.assertTrue(selected["evidence_ref"].startswith("<synthetic-"))
+        self.assertTrue(other["build_id"].startswith("<synthetic-"))
+        self.assertTrue(other["evidence_ref"].startswith("<synthetic-"))
+
+        base = example["base_allocations_bytes"]
+        self.assertEqual(set(base), self.BASE_KEYS)
+        self.assertTrue(all(type(v) is int and v >= 0 for v in base.values()))
+        self.assertEqual(sum(base.values()), example["base_subtotal_bytes"])
+
+        published = self._load_published_inventories(models)
+        inventories = example["inventories"]
+        self.assertEqual(set(inventories), {"x86_64", "aarch64"})
+        for arch in ("x86_64", "aarch64"):
+            self.assertIsNone(published[arch]["memory"]["effective_available_bytes"])
+            self.assertIsNone(inventories[arch]["probe_effective_available_bytes"])
+            self.assertEqual(
+                inventories[arch]["probe_total_bytes"],
+                published[arch]["memory"]["total_bytes"],
+            )
+        self.assertEqual(
+            inventories["x86_64"]["probe_address_limit_bytes"],
+            published["x86_64"]["memory"]["address_limit_bytes"],
+        )
+        self.assertEqual(
+            inventories["aarch64"]["probe_available_bytes"],
+            published["aarch64"]["memory"]["available_bytes"],
+        )
+        self.assertIsNone(inventories["aarch64"]["separate_budget_evidence_bytes"])
+        self.assertEqual(inventories["x86_64"]["separate_budget_evidence_bytes"], 6 * 1024 ** 3)
+        self.assertLess(
+            example["base_subtotal_bytes"],
+            inventories["x86_64"]["separate_budget_evidence_bytes"],
+        )
+
+        normalized = " ".join(section.split()).lower()
+        for phrase in (
+            "do not specify how many prompt tokens",
+            "universal memory formula",
+            "text-only",
+            "drafting disabled",
+            "no upstream",
+            "unknown",
+        ):
+            self.assertIn(phrase, normalized)
+
+    def test_recomputes_peak_bytes_boundaries_and_rejects_mismatched_workspace(self):
+        _, _, example = self._load_section_and_example()
+        base = example["base_allocations_bytes"]
+        budget = example["inventories"]["x86_64"]["separate_budget_evidence_bytes"]
+        cases = example["cases"]
+
+        expected_decisions = {
+            "x86_largest_chunk_shortfall": "shortfall",
+            "x86_smaller_chunk_exact_fit": "fit",
+            "x86_missing_effective_setting": "hold",
+            "x86_missing_workspace_bytes": "hold",
+            "x86_mismatched_workspace_build": "reject",
+            "x86_mismatched_workspace_chunk": "reject",
+            "arm_largest_chunk_hold": "hold",
+            "arm_smaller_chunk_still_hold": "hold",
+        }
+        self.assertEqual(set(cases), set(expected_decisions))
+
+        for name, expected in expected_decisions.items():
+            with self.subTest(case=name):
+                case = cases[name]
+                self.assertEqual(case["context_tokens"], 8192)
+                self.assertEqual(case["build_id"], example["selected_build"]["build_id"])
+                inv = case["inventory"]
+                self.assertEqual(
+                    case["available_bytes"],
+                    example["inventories"][inv]["separate_budget_evidence_bytes"],
+                )
+                allocations = case["simultaneous_allocations_bytes"]
+                self.assertEqual(set(allocations), self.ALLOCATION_KEYS)
+                for key in self.BASE_KEYS:
+                    self.assertEqual(allocations[key], base[key], key)
+                self.assertEqual(
+                    allocations["temporary_workspace"],
+                    case["temporary_workspace_bytes"],
+                )
+                if case["temporary_workspace_bytes"] is None:
+                    self.assertIsNone(case["peak_bytes"])
+                else:
+                    self.assertTrue(all(type(v) is int and v >= 0 for v in allocations.values()))
+                    recomputed_peak = sum(allocations.values())
+                    self.assertEqual(case["peak_bytes"], recomputed_peak)
+                self.assertEqual(self._evaluate_case(example, case), expected)
+                self.assertEqual(case["decision"], expected)
+
+        shortfall = cases["x86_largest_chunk_shortfall"]
+        exact_fit = cases["x86_smaller_chunk_exact_fit"]
+        self.assertEqual(shortfall["effective_prompt_chunk_tokens"], 2048)
+        self.assertEqual(exact_fit["effective_prompt_chunk_tokens"], 512)
+        self.assertEqual(shortfall["peak_bytes"], budget + 1)
+        self.assertEqual(exact_fit["peak_bytes"], budget)
+        self.assertEqual(shortfall["peak_bytes"] - exact_fit["peak_bytes"], 1)
+
+        # Flipping one byte or one provenance label must change the decision.
+        one_byte_over = copy.deepcopy(exact_fit)
+        one_byte_over["temporary_workspace_bytes"] += 1
+        one_byte_over["simultaneous_allocations_bytes"]["temporary_workspace"] += 1
+        self.assertEqual(self._evaluate_case(example, one_byte_over), "shortfall")
+
+        wrong_build = copy.deepcopy(exact_fit)
+        wrong_build["workspace_source_build_id"] = example["other_build_record"]["build_id"]
+        self.assertEqual(self._evaluate_case(example, wrong_build), "reject")
+
+        wrong_chunk = copy.deepcopy(exact_fit)
+        wrong_chunk["workspace_source_chunk_tokens"] = 2048
+        self.assertEqual(self._evaluate_case(example, wrong_chunk), "reject")
+
+        # Keep workspace estimates non-proportional to chunk size so no formula is implied.
+        self.assertNotEqual(
+            shortfall["temporary_workspace_bytes"],
+            exact_fit["temporary_workspace_bytes"] * (
+                shortfall["effective_prompt_chunk_tokens"]
+                // exact_fit["effective_prompt_chunk_tokens"]
+            ),
+        )
+
