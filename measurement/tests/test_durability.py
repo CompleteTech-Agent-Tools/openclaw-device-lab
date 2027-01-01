@@ -1891,6 +1891,139 @@ class DurabilityTests(Synthetic):
                 self.assertEqual(reopened.records()[-1]['event']['data']['fence'], 2)
                 self.assertEqual(reopened.verify(expected_tip=tip), tip)
 
+    def test_second_attempt_before_crash_preserves_first_attempt_and_lease(self):
+        # Interrupt the first before record of a second attempt while attempt 1
+        # already owns a committed unresolved lease. This does not recover a
+        # pending lease or action itself.
+        for stage in ('prepared', 'partial', 'synced'):
+            with self.subTest(stage=stage):
+                f = self.new()
+                f.begin()
+                f.request()
+                f.lease()
+                first_arm, first_head = f.arm, f.last
+                pre_crash_records = f.j.records()
+                pre_crash_count = len(pre_crash_records)
+                pre_crash_digests = tuple(r['digest'] for r in pre_crash_records)
+
+                f.arm += 1
+                second_arm = f.arm
+                f.last = None
+                second_before = f.event('before', {**context(),
+                                                   'request_id': 'synthetic-request-2'})
+                self.child(_CRASH, f.base, stage, stdin=canonical(second_before), expected=73)
+
+                cold = Journal(f.base, f.realm)
+                interrupted = files(f.path)
+                for operation in (cold.verify, cold.records, cold.project):
+                    with self.assertRaises(Interrupted):
+                        operation()
+                    self.assertEqual(files(f.path), interrupted)
+
+                recovered = cold.recover()
+                self.assertNotEqual(recovered, first_head)
+                self.assertEqual(cold.recover(), recovered)
+
+                records = cold.records()
+                self.assertEqual(len(records), pre_crash_count + 1)
+                self.assertEqual(tuple(r['digest'] for r in records[:-1]), pre_crash_digests)
+                self.assertEqual(records[-1]['event'], second_before)
+                self.assertEqual(sum(r['event']['kind'] == 'before' for r in records), 2)
+                self.assertEqual(
+                    sum(r['event']['kind'] == 'before'
+                        and r['event']['measurement_id'] == f'm{second_arm}' for r in records),
+                    1)
+                self.assertEqual(
+                    [r['digest'] for r in records
+                     if r['event']['measurement_id'] == f'm{first_arm}'][-1],
+                    first_head)
+
+                view = json.loads(cold.project())
+                self.assertEqual([row['ordinal'] for row in view['history']], [1, 2])
+                self.assertEqual(view['history'][0]['stage'], 'leased')
+                self.assertEqual(view['history'][1]['stage'], 'intent')
+
+                # Identical retry is idempotent.
+                durable_files = files(f.path)
+                durable_log = (f.path / 'events.jsonl').read_bytes()
+                self.assertEqual(cold.append(second_before), recovered)
+                self.assertEqual(files(f.path), durable_files)
+                self.assertEqual((f.path / 'events.jsonl').read_bytes(), durable_log)
+                self.assertEqual(len(cold.records()), pre_crash_count + 1)
+
+                # Recovered event_id cannot be reused with changed content.
+                changed_event = {**second_before,
+                                 'data': {**second_before['data'],
+                                          'request_id': 'synthetic-changed'}}
+                with self.assertRaisesRegex(Invalid, 'conflicting retry'):
+                    cold.append(changed_event)
+                self.assertEqual(files(f.path), durable_files)
+
+                # Recovered measurement_id cannot be reused for a new intent.
+                f.n += 1
+                reused_mid = {**second_before, 'event_id': f'e{f.n}',
+                              'data': {**second_before['data'],
+                                       'request_id': 'synthetic-reused-mid'}}
+                with self.assertRaisesRegex(Invalid, 'duplicate intent'):
+                    cold.append(reused_mid)
+                self.assertEqual(files(f.path), durable_files)
+
+                # A decision citing the other attempt's causal head fails
+                # without changing committed bytes.
+                cross_cause = f.event('decision', decision('measure_once', first_head),
+                                      measurement_id=f'm{second_arm}', cause=first_head)
+                with self.assertRaisesRegex(Invalid, 'stale or unrelated cause'):
+                    cold.append(cross_cause)
+                self.assertEqual(files(f.path), durable_files)
+
+                # Continue both attempts using their own causal heads.
+                f.j = cold
+                f.arm, f.last = second_arm, recovered
+                f.request()
+                second_head = f.last
+
+                f.arm, f.last = first_arm, first_head
+                f.arm_snapshot()
+                f.action()
+                f.send('after', f.result())
+                f.restore('match')
+                first_restored = f.last
+
+                # The second attempt cannot acquire a conflicting lease before
+                # the first attempt records its disposition.
+                f.arm, f.last = second_arm, second_head
+                before_conflict = files(f.path)
+                with self.assertRaisesRegex(Invalid, 'unreconciled lease'):
+                    f.lease(fence=2)
+                self.assertEqual(files(f.path), before_conflict)
+
+                # Disposing the first attempt releases the reservation, but the
+                # new lease still requires an advancing fence.
+                f.arm, f.last = first_arm, first_restored
+                f.close('next_candidate')
+
+                f.arm, f.last = second_arm, second_head
+                before_fence = files(f.path)
+                with self.assertRaisesRegex(Invalid, 'lease or fence reuse'):
+                    f.lease(fence=1)
+                self.assertEqual(files(f.path), before_fence)
+                f.lease(fence=2)
+
+                warm_tip = cold.verify()
+                warm_records = cold.records()
+                warm_projection = cold.project()
+
+                reopened = Journal(f.base, f.realm)
+                self.assertEqual(reopened.verify(expected_tip=warm_tip), warm_tip)
+                self.assertEqual(reopened.records(), warm_records)
+                self.assertEqual(reopened.project(), warm_projection)
+                final = json.loads(reopened.project())
+                self.assertEqual([row['ordinal'] for row in final['history']], [1, 2])
+                self.assertEqual(final['history'][0]['stage'], 'closed')
+                self.assertEqual(final['history'][0]['next_decision'], 'next_candidate')
+                self.assertEqual(final['history'][1]['stage'], 'leased')
+                self.assertEqual(reopened.records()[-1]['event']['data']['fence'], 2)
+
     def test_damaged_prepared_record_with_empty_tail_is_integrity_failure(self):
         # Each mutation is made after a real durable prepare and before any
         # bytes of that record reach the committed log. Re-sealing the tip
