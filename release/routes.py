@@ -23,6 +23,7 @@ SIMPLE = {
 SPECIAL = {'combine', 'promotion', 'retention', 'platform', 'certificate', 'readiness', 'execution'}
 STAGES = ('pre', 'certify', 'ready', 'execute', 'post')
 EARLIEST = datetime.min.replace(tzinfo=UTC)
+_END = object()
 
 # Route checks that consume authority evidence are declared semantically; the
 # receipt key itself is caller-controlled and cannot establish this role.
@@ -134,18 +135,24 @@ class Routes:
 def ordered(graph, roots):
     """Topological closure; no dependency levels or implied numeric order."""
     done, active = {}, set()
-
-    def visit(k):
-        require(k in graph and k not in active, 'missing route or cycle')
-        if k not in done:
-            active.add(k)
-            for parent in graph[k]:
-                visit(parent)
-            active.remove(k)
-            done[k] = None
-
     for root in roots:
-        visit(root)
+        require(root in graph and root not in active, 'missing route or cycle')
+        if root in done:
+            continue
+        active.add(root)
+        stack = [(root, iter(graph[root]))]
+        while stack:
+            node, parents = stack[-1]
+            parent = next(parents, _END)
+            if parent is _END:
+                stack.pop()
+                active.remove(node)
+                done[node] = None
+                continue
+            require(parent in graph and parent not in active, 'missing route or cycle')
+            if parent not in done:
+                active.add(parent)
+                stack.append((parent, iter(graph[parent])))
     return list(done)
 
 
@@ -220,25 +227,34 @@ class Gate:
         return max(self.p.need(prefix + '/' + tag, after=after, authority=tag in authority)
                    for tag in names.split())
 
-    def condition(self, task, start):
+    def _condition_plan(self, task):
         r, s = self.r, self.s
         role = r.role.get(task)
         prefix = 'check/' + task
         if task not in r.conditions:
-            return start
+            return (), lambda start: start
         if role in SIMPLE:
-            if role in ('package', 'installation') and s['variant'] == 'plugin':
-                start = max(start, *(self.task(k) for k in r.plugin_tasks))
-                start = self.p.need(prefix + '/plugin-specific', after=start)
+            deps = ()
+            plugin_specific = role in ('package', 'installation') and s['variant'] == 'plugin'
+            if plugin_specific:
+                deps = tuple(r.plugin_tasks)
             if role in ('enrollment', 'provision', 'baselineCheck', 'baseline', 'operation'):
                 require(self.devices and s['release'], 'missing active device binding')
-            if role == 'operation':
-                return max(self.checks(prefix + '/' + d, SIMPLE[role], start,
-                                       SIMPLE_AUTHORITY.get(role, ())) for d in self.devices)
-            return self.checks(prefix, SIMPLE[role], start, SIMPLE_AUTHORITY.get(role, ()))
+            authority = SIMPLE_AUTHORITY.get(role, ())
+
+            def finish(start):
+                if plugin_specific:
+                    start = self.p.need(prefix + '/plugin-specific', after=start)
+                if role == 'operation':
+                    return max(self.checks(prefix + '/' + d, SIMPLE[role], start, authority)
+                               for d in self.devices)
+                return self.checks(prefix, SIMPLE[role], start, authority)
+
+            return deps, finish
         require(role not in ('certificate', 'readiness', 'execution'), 'use the named stage')
         require(self.devices and s['release'], 'missing live subject')
         authority = set()
+        deps = ()
         if role == 'platform':
             require(len(self.devices) >= 2)
             needs = 'enrolled independent-platform-proof'
@@ -246,17 +262,17 @@ class Gate:
             require(self.classes, 'no advertised class')
             if role == 'combine':
                 require(len(self.classes) >= r.minimum, 'insufficient distinct classes')
-                start = max(start, *(self.task(r.classes[c]) for c in self.classes))
+                deps = tuple(r.classes[c] for c in self.classes)
                 needs = 'actual-compatible-treatments sustained-proof fresh-grant fenced-lease'
                 authority = {'fresh-grant', 'fenced-lease'}
             elif role == 'promotion':
                 require(s['source'] in r.sources, 'no matching source')
-                start = max(start, self.task(s['source']))
+                deps = (s['source'],)
                 needs = 'actual-matching-source fresh-confirmation scientific-decision verified-promotion'
             elif role == 'retention':
                 if s['variant'] == 'reboot':
                     require(r.boot in self.classes)
-                    start = max(start, self.task(r.classes[r.boot]))
+                    deps = (r.classes[r.boot],)
                 needs = 'signed-winner verified-winner matching-readback'
             else:
                 require(task in [r.classes[c] for c in self.classes], 'class outside selected claims')
@@ -265,22 +281,58 @@ class Gate:
                 authority = {'fresh-grant', 'fenced-lease'}
                 if task == r.classes[r.boot]:
                     needs += ' boot-inverse'
-        return max(self.checks(prefix + '/' + d, needs, start, authority) for d in self.devices)
+
+        def finish(start):
+            return max(self.checks(prefix + '/' + d, needs, start, authority) for d in self.devices)
+
+        return deps, finish
+
+    def condition(self, task, start):
+        deps, finish = self._condition_plan(task)
+        for dep in deps:
+            start = max(start, self.task(dep))
+        return finish(start)
 
     def task(self, task):
         if task in self.done:
             return self.done[task]
         require(task in self.r.graph and task not in self.active, 'missing or cyclic task')
+        deps_iter = iter(self.r.graph[task])
         self.active.add(task)
+        stack = [[task, 'graph', deps_iter, EARLIEST, None]]
         try:
-            start = max((self.task(t) for t in self.r.graph[task]), default=EARLIEST)
-            rule = self.r.alias.get(task, task)
-            start = self.condition(rule, start)
-            end = self.p.need('task/' + task, 'ACCEPT', start)
+            while stack:
+                frame = stack[-1]
+                name, phase, deps_iter, start, finish = frame
+                dep = next(deps_iter, _END)
+                if dep is not _END:
+                    if dep in self.done:
+                        frame[3] = max(start, self.done[dep])
+                    else:
+                        require(dep in self.r.graph and dep not in self.active,
+                                'missing or cyclic task')
+                        child_iter = iter(self.r.graph[dep])
+                        self.active.add(dep)
+                        stack.append([dep, 'graph', child_iter, EARLIEST, None])
+                    continue
+                if phase == 'graph':
+                    cond_deps, finish = self._condition_plan(self.r.alias.get(name, name))
+                    frame[1] = 'condition'
+                    frame[2] = iter(cond_deps)
+                    frame[4] = finish
+                    continue
+                start = finish(start)
+                end = self.p.need('task/' + name, 'ACCEPT', start)
+                stack.pop()
+                self.active.remove(name)
+                self.done[name] = end
+                if stack:
+                    stack[-1][3] = max(stack[-1][3], end)
+                else:
+                    return end
         finally:
-            self.active.remove(task)
-        self.done[task] = end
-        return end
+            while stack:
+                self.active.remove(stack.pop()[0])
 
     def evidence(self, tags):
         for tag in tags:
@@ -298,23 +350,37 @@ class Gate:
         if scope in self.scopes_done:
             return
         require(scope not in self.scopes_active, 'missing route or cycle')
+        parents_iter = iter(self.r.scopes[scope]['parents'])
         self.scopes_active.add(scope)
-        spec = self.r.scopes[scope]
+        stack = [(scope, parents_iter)]
         try:
-            for parent in spec['parents']:
-                self.scope(parent)
-            for task in spec['tasks']:
-                self.task(task)
-            self.evidence(spec['evidence'])
-            if scope == self.r.production:
-                require(self.classes and self.devices, 'empty production claim')
-                for c in self.classes:
-                    self.task(self.r.classes[c])
-                if len(self.devices) > 1:
-                    self.task(self.r.roles['platform'])
-            self.scopes_done.add(scope)
+            while stack:
+                name, parents = stack[-1]
+                parent = next(parents, _END)
+                if parent is not _END:
+                    require(parent in self.r.scopes, 'unknown scope')
+                    if parent not in self.scopes_done:
+                        require(parent not in self.scopes_active, 'missing route or cycle')
+                        child_parents = iter(self.r.scopes[parent]['parents'])
+                        self.scopes_active.add(parent)
+                        stack.append((parent, child_parents))
+                    continue
+                spec = self.r.scopes[name]
+                for task in spec['tasks']:
+                    self.task(task)
+                self.evidence(spec['evidence'])
+                if name == self.r.production:
+                    require(self.classes and self.devices, 'empty production claim')
+                    for c in self.classes:
+                        self.task(self.r.classes[c])
+                    if len(self.devices) > 1:
+                        self.task(self.r.roles['platform'])
+                stack.pop()
+                self.scopes_active.remove(name)
+                self.scopes_done.add(name)
         finally:
-            self.scopes_active.remove(scope)
+            while stack:
+                self.scopes_active.remove(stack.pop()[0])
 
     def stage(self, role):
         task = self.r.roles[role]
