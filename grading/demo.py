@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from measurement import Journal, canonical
 
 from . import Fixture, Span
+from .oracles import MAX_REPLY
 
 
 _INPUT = {'synthetic.coding': 'a', 'synthetic.reasoning': 'edges',
@@ -17,6 +18,16 @@ _INPUT = {'synthetic.coding': 'a', 'synthetic.reasoning': 'edges',
           'synthetic.mock': 'bins', 'synthetic.raster': 'gray8', 'synthetic.audio': 'pcm16le'}
 
 _INVALID_LOOKUP = 'invalid synthetic lookup input'
+_LOOKUP_REPLY_LIMIT = 'synthetic lookup reply exceeds limit'
+
+
+def _check_lookup_reply(answer):
+    try:
+        encoded = canonical({'answer': answer})
+    except ValueError:
+        raise ValueError(_INVALID_LOOKUP) from None
+    if len(encoded) > MAX_REPLY:
+        raise ValueError(_LOOKUP_REPLY_LIMIT)
 
 
 def _lookup_data(data, selector):
@@ -35,6 +46,7 @@ def _lookup_data(data, selector):
             latest[entry[0]] = entry[1]
         if any(key not in latest for key in keys):
             raise ValueError(_INVALID_LOOKUP)
+        _check_lookup_reply([latest[key] for key in keys])
     elif selector == 'synthetic.retrieval':
         topic, notes = data.get('topic'), data.get('notes')
         if type(topic) is not str or type(notes) is not list:
@@ -54,6 +66,8 @@ def _lookup_data(data, selector):
                    if note['revision'] == highest}
         if len(winners) != 1:
             raise ValueError(_INVALID_LOOKUP)
+        source, value = next(iter(winners))
+        _check_lookup_reply({'source': source, 'value': value, 'revision': highest})
 
 
 _MEDIA_FAILURE = 'invalid synthetic media packet'
