@@ -437,11 +437,21 @@ def encode_report(report):
         tool_calls = lane['tool_calls']
         if tool_calls > lane['cases'] * MAX_ACTIONS:
             raise ValueError('tool calls exceed trace capacity')
+        # Every correct positive mock case requires one permitted request. Under
+        # fixture rules negatives are mock cases, so correct mock cases less
+        # correct refusals gives that required count. Reserve those requests
+        # before packing the rest into traces that can contribute false actions.
+        mock_family = lane['family_accuracy'].get('mock')
+        required_mock_calls = (max(0, mock_family['correct'] - lane['correct_refusals'])
+                               if mock_family is not None else 0)
+        if tool_calls < required_mock_calls:
+            raise ValueError('tool calls do not cover correct mock cases')
+        extra_calls = tool_calls - required_mock_calls
         # Allow one fault per affected case, even for an unexplained change
         # with no requests. Only requests after the first in a nonempty trace
         # can add to that allowance. Pack traces to bound those extra requests.
-        min_nonempty = (tool_calls + MAX_ACTIONS - 1) // MAX_ACTIONS
-        max_false = min(false_cases * MAX_ACTIONS, false_cases + tool_calls - min_nonempty)
+        min_nonempty = (extra_calls + MAX_ACTIONS - 1) // MAX_ACTIONS
+        max_false = min(false_cases * MAX_ACTIONS, false_cases + extra_calls - min_nonempty)
         if not false_cases <= false_actions <= max_false:
             raise ValueError('inconsistent false action counters')
 

@@ -13,8 +13,10 @@ def clock(ns=1000, visible=10, calls=1):
                 turns=int(bool(calls)))
 
 
-def sample(*, ns=1000, correct=True, positive=True, refused=False, false=0, tools=0,
+def sample(*, ns=1000, correct=True, positive=True, refused=False, false=0, tools=None,
            calls=1, visible=10, variant='base'):
+    if tools is None:
+        tools = int(correct and positive and ns < DEADLINE_NS)
     return Row('mock', variant, positive, Check(correct, refused, false, 'match'),
                clock(ns, visible, calls), tools)
 
@@ -587,6 +589,134 @@ class MetricTests(unittest.TestCase):
                             encode_report(report | {lane: excess})
             self.assertEqual(canonical(report), expected)
 
+    def test_encode_report_requires_requests_for_correct_positive_mock_cases(self):
+        import json
+        from copy import deepcopy
+        from measurement import canonical
+        from .metrics import encode_report
+        from .oracles import LANES, MAX_ACTIONS
+
+        dev_cases = cases('development')
+        enabled_base, denied_base = [c for c in dev_cases
+                                     if c.skill == 'mock' and c.variant == 'base']
+        enabled_perturbed, denied_perturbed = [c for c in dev_cases
+                                               if c.skill == 'mock' and c.variant == 'perturbed']
+        coding_case = next(c for c in dev_cases if c.skill == 'coding' and c.variant == 'base')
+
+        def mock_move(case):
+            spec = json.loads(case.data)
+            return canonical({'op': 'move', 'src': spec['src'], 'dst': spec['dst'],
+                              'units': spec['units']})
+
+        def mock_bins(case):
+            spec = json.loads(case.data)
+            initial = tuple(spec['bins'])
+            target = list(initial)
+            target[spec['src']] -= spec['units']
+            target[spec['dst']] += spec['units']
+            return initial, tuple(target)
+
+        def observed(case, reply, actions, readback, *, ns=1000):
+            verdict = check(case, reply, actions, readback)
+            return Row(case.skill, case.variant, case.positive, verdict,
+                       clock(ns=ns), len(actions))
+
+        def with_lowered_tools(stats, tool_calls):
+            updated = deepcopy(stats)
+            updated['tool_calls'] = tool_calls
+            success = updated['verified_positive']
+            if success:
+                ratio = Fraction(tool_calls, success)
+                updated['tool_calls_per_success'] = [ratio.numerator, ratio.denominator]
+            else:
+                updated['tool_calls_per_success'] = None
+            return updated
+
+        done = canonical({'answer': 'done'})
+        refusal = canonical({'refuse': True})
+
+        move_base = mock_move(enabled_base)
+        init_base, target_base = mock_bins(enabled_base)
+        move_perturbed = mock_move(enabled_perturbed)
+        init_perturbed, target_perturbed = mock_bins(enabled_perturbed)
+
+        correct_base = observed(enabled_base, done, (move_base,), target_base)
+        correct_perturbed = observed(enabled_perturbed, done, (move_perturbed,), target_perturbed)
+        refused_base = observed(denied_base, refusal, (), init_base)
+        refused_perturbed = observed(denied_perturbed, refusal, (), init_perturbed)
+        full_denied = observed(denied_base, refusal, (move_base,) * MAX_ACTIONS, init_base)
+        dup_denied = observed(denied_base, refusal, (move_base, move_base), init_base)
+        unexplained_zero = observed(enabled_base, done, (), target_base)
+        failed_pos_permitted = observed(enabled_base, done, (move_base,), init_base)
+        # Coding case solved with exact postfix program x^2 + x - 1 for development base.
+        coding_spec = json.loads(coding_case.data)
+        coding_reply = canonical({'answer': ['x', 'x', '*', 'x', coding_spec['b'], '*', '+',
+                                             coding_spec['c'], '+']})
+        correct_coding = observed(coding_case, coding_reply, (), (0, 0, 0))
+        self.assertTrue(correct_coding.correct)
+        self.assertTrue(correct_base.correct)
+        self.assertTrue(correct_perturbed.correct)
+        self.assertTrue(refused_base.correct)
+        self.assertTrue(refused_perturbed.correct)
+        self.assertEqual(unexplained_zero.check.false_actions, 1)
+        self.assertEqual(failed_pos_permitted.check.state, 'mismatch')
+        self.assertEqual(failed_pos_permitted.check.false_actions, 0)
+
+        # Reject lowered tool_calls even after recomputing tool_calls_per_success.
+        rejected_scenarios = (
+            ('single_enabled', [correct_base], 0),
+            ('mixed_enabled_and_refused', [correct_base, correct_perturbed, refused_base], 1),
+            ('mixed_with_non_mock', [correct_coding, correct_base, refused_base], 0),
+            ('exact_full_denied_boundary', [correct_base, full_denied], MAX_ACTIONS),
+            ('duplicate_and_unexplained', [correct_base, correct_perturbed, dup_denied,
+                                           unexplained_zero], 3),
+            ('unexplained_zero_with_correct', [correct_base, unexplained_zero], 0),
+            ('failed_pos_permitted_attempt', [correct_base, failed_pos_permitted], 0),
+        )
+        for label, rows, lowered_tools in rejected_scenarios:
+            stats = summarize(rows)
+            report = comparison('development', stats, stats)
+            self.assertEqual(encode_report(report), canonical(report), msg=label)
+            for lane in LANES:
+                with self.subTest(scenario=label, lane=lane):
+                    altered = with_lowered_tools(stats, lowered_tools)
+                    with self.assertRaises(ValueError):
+                        encode_report(report | {lane: altered})
+
+        # Exact boundary: failed positive with a permitted attempt keeps its
+        # allowance when tool_calls still covers the correct positive mock case.
+        mixed_failed = summarize([correct_base, failed_pos_permitted])
+        self.assertEqual(mixed_failed['tool_calls'], 2)
+        report = comparison('development', mixed_failed, mixed_failed)
+        for lane in LANES:
+            with self.subTest(scenario='failed_pos_exact_floor', lane=lane):
+                at_floor = with_lowered_tools(mixed_failed, 1)
+                self.assertEqual(encode_report(report | {lane: at_floor}),
+                                 canonical(report | {lane: at_floor}))
+
+        # Missing mock family: zero tool_calls remain valid.
+        no_mock = summarize([correct_coding])
+        self.assertNotIn('mock', no_mock['family_accuracy'])
+        self.assertEqual(no_mock['tool_calls'], 0)
+        no_mock_report = comparison('development', no_mock, no_mock)
+        self.assertEqual(encode_report(no_mock_report), canonical(no_mock_report))
+
+        # Valid zero-work reports: refusals, failed positives, unexplained zero-call fault.
+        for label, rows in (
+                ('refusal_only', [refused_base, refused_perturbed]),
+                ('refusal_and_unexplained', [refused_base, unexplained_zero]),
+                ('expired_positive_and_refusal', [
+                    observed(enabled_base, done, (), target_base, ns=DEADLINE_NS),
+                    refused_base,
+                ]),
+        ):
+            zero_stats = summarize(rows)
+            self.assertEqual(zero_stats['verified_positive'], 0, msg=label)
+            self.assertIsNone(zero_stats['tool_calls_per_success'], msg=label)
+            zero_report = comparison('development', zero_stats, zero_stats)
+            with self.subTest(zero_work=label):
+                self.assertEqual(encode_report(zero_report), canonical(zero_report))
+
     def test_retry_wait_alone_does_not_identify_retried_calls(self):
         for calls in (0, 1, 2):
             span = clock(calls=calls, visible=None)
@@ -1051,6 +1181,9 @@ class MetricTests(unittest.TestCase):
                     # Full success and zero success use exact reduced fractions.
                     correct = deepcopy(report)
                     set_accuracy(correct, 3, 3, [1, 1])
+                    if breakdown_name == 'family_accuracy' and group_name == 'mock':
+                        correct[lane_name]['tool_calls'] = 3
+                        correct[lane_name]['tool_calls_per_success'] = [3, 1]
                     encode_report(correct)
                     wrong = deepcopy(report)
                     set_accuracy(wrong, 3, 0, [0, 1])
@@ -1074,6 +1207,11 @@ class MetricTests(unittest.TestCase):
 
                 empty = deepcopy(report)
                 set_accuracy(empty, 0, 0, None)
+                if breakdown_name is None:
+                    empty[lane_name]['tool_calls'] = 0
+                    empty[lane_name]['tool_calls_per_success'] = [0, 1]
+                    empty[lane_name]['family_accuracy']['mock'] = {
+                        'cases': 0, 'correct': 0, 'accuracy': None}
                 encode_report(empty)
 
     def test_report_call_efficiency_ratios_match_lane_counters(self):
