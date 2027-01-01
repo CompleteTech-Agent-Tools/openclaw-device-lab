@@ -36,6 +36,18 @@ def _integer(value, low, high):
     return type(value) is int and low <= value <= high
 
 
+def _need_providers(actual, expected):
+    """Accept only an unambiguous ordered sequence of plain provider names."""
+    _need(not isinstance(actual, (Mapping, Set, bytes, bytearray, str)), 'provider_drift')
+    try:
+        items = tuple(islice(iter(actual), len(expected) + 1))
+    except Exception:
+        raise EngineError('provider_drift') from None
+    _need(len(items) == len(expected) and
+          all(type(item) is str and item == name for item, name in zip(items, expected)),
+          'provider_drift')
+
+
 def _single_ort_output(result):
     """Accept only ORT's ordered one-output result list."""
     _need(type(result) is list and len(result) == 1, 'invalid_output')
@@ -200,7 +212,7 @@ class _CudaPredictor:
         self.runs = 0
 
     def _check(self):
-        _need(self.session.get_providers() == ['CUDAExecutionProvider', 'CPUExecutionProvider'], 'provider_drift')
+        _need_providers(self.session.get_providers(), ('CUDAExecutionProvider', 'CPUExecutionProvider'))
         options = self.session.get_provider_options()
         _need(options.get('CUDAExecutionProvider', {}).get('device_id') == '0', 'provider_drift')
         actual = self.session.get_session_options()
@@ -307,18 +319,18 @@ def _open(engine, raw, memory):
                     providers=[('CUDAExecutionProvider', {'device_id': 0})] if cuda else ['CPUExecutionProvider'])
                 if cuda:
                     session.disable_fallback()
-                    _need(session.get_providers() == ['CUDAExecutionProvider', 'CPUExecutionProvider'], 'provider_drift')
+                    _need_providers(session.get_providers(), ('CUDAExecutionProvider', 'CPUExecutionProvider'))
                     _need(session.get_provider_options().get('CUDAExecutionProvider', {}).get('device_id') == '0', 'provider_drift')
                 else:
-                    _need(session.get_providers() == ['CPUExecutionProvider'], 'provider_drift')
+                    _need_providers(session.get_providers(), ('CPUExecutionProvider',))
             except Exception:
                 if scratch is not None:
                     scratch.cleanup()
                 raise
             def check_ort_state():
-                expected_providers = (['CUDAExecutionProvider', 'CPUExecutionProvider'] if cuda
-                                      else ['CPUExecutionProvider'])
-                _need(session.get_providers() == expected_providers, 'provider_drift')
+                expected_providers = (('CUDAExecutionProvider', 'CPUExecutionProvider') if cuda
+                                      else ('CPUExecutionProvider',))
+                _need_providers(session.get_providers(), expected_providers)
                 if cuda:
                     _need(session.get_provider_options().get('CUDAExecutionProvider', {}).get('device_id') == '0',
                           'provider_drift')
@@ -366,7 +378,7 @@ def _open(engine, raw, memory):
         model = core.read_model(model=raw)
         compiled = core.compile_model(model, 'CPU', {'INFERENCE_NUM_THREADS': '1'})
         def check_openvino_state():
-            _need(list(compiled.get_property('EXECUTION_DEVICES')) == ['CPU'], 'provider_drift')
+            _need_providers(compiled.get_property('EXECUTION_DEVICES'), ('CPU',))
             threads = compiled.get_property('INFERENCE_NUM_THREADS')
             _need((type(threads) is int and threads == 1) or
                   (type(threads) is str and threads == '1'), 'profile_mismatch')

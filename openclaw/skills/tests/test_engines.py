@@ -1664,6 +1664,345 @@ class ContractTests(unittest.TestCase):
                     self.assertEqual(Compiled.run_calls, expected_runs)
                     self.assertEqual(Compiled.thread_reads, drift_at)
 
+    def test_device_readback_requires_bounded_ordered_plain_names(self):
+        class StrLookalike(str):
+            def __eq__(self, other):
+                return True
+
+        class ObjLookalike:
+            def __eq__(self, other):
+                return True
+
+        class EqualList(list):
+            def __eq__(self, other):
+                return True
+
+        class EqualContainer:
+            def __eq__(self, other):
+                return True
+
+        class GuardedEndlessSource:
+            def __init__(self, prefix):
+                self.prefix = tuple(prefix)
+                self.reads = 0
+            def __iter__(self):
+                return self
+            def __next__(self):
+                self.reads += 1
+                if self.reads <= len(self.prefix):
+                    return self.prefix[self.reads - 1]
+                raise AssertionError('read past expected entries plus one surplus')
+
+        class Port:
+            def __init__(self, name):
+                self.name = name
+                self.type = 'tensor(int64)'
+                self.shape = [1, None]
+                self.element_type = 'i64'
+                self.partial_shape = [1, None]
+            def get_any_name(self):
+                return self.name
+
+        class Options:
+            def __init__(self):
+                self.enable_mem_pattern = False
+                self.enable_cpu_mem_arena = False
+                self.intra_op_num_threads = 1
+                self.inter_op_num_threads = 1
+                self.enable_profiling = False
+                self.profile_file_prefix = None
+                self.entries = {}
+            def add_session_config_entry(self, key, value):
+                self.entries[key] = value
+            def get_session_config_entry(self, key):
+                return self.entries[key]
+
+        numpy = types.SimpleNamespace(asarray=lambda value, **kwargs: value,
+                                      zeros=lambda shape, **kwargs: [[0] * shape[1]],
+                                      int64=object())
+
+        def run_open(engine, factory, device_id='0'):
+            if engine in ('onnxruntime', 'onnxruntime-cuda'):
+                cuda = engine == 'onnxruntime-cuda'
+                state = {'profile_dir': None, 'run_calls': 0}
+
+                class Session:
+                    def __init__(self, raw, sess_options, providers):
+                        self.options = sess_options
+                        if cuda:
+                            state['profile_dir'] = os.path.dirname(sess_options.profile_file_prefix)
+                    def disable_fallback(self):
+                        pass
+                    def get_providers(self):
+                        return factory()
+                    def get_provider_options(self):
+                        return {'CUDAExecutionProvider': {'device_id': device_id}}
+                    def get_session_options(self):
+                        return self.options
+                    def get_inputs(self):
+                        return [Port('input_ids'), Port('attention_mask')]
+                    def get_outputs(self):
+                        return [object()]
+                    def run(self, _, feed):
+                        state['run_calls'] += 1
+                        return [Logits([[0, 1]])]
+                    def end_profiling(self):
+                        return ''
+
+                ort = types.SimpleNamespace(
+                    SessionOptions=Options,
+                    InferenceSession=Session,
+                    get_available_providers=lambda: ['CPUExecutionProvider', 'CUDAExecutionProvider'],
+                )
+                with patch.dict(sys.modules, {'onnxruntime': ort, 'numpy': numpy}):
+                    return engines._open(engine, b'model', 'default'), state
+
+            state = {'profile_dir': None, 'run_calls': 0}
+
+            class Compiled:
+                inputs = [Port('input_ids'), Port('attention_mask')]
+                outputs = [object()]
+                def get_property(self, name):
+                    return factory() if name == 'EXECUTION_DEVICES' else '1'
+                def __call__(self, feed):
+                    state['run_calls'] += 1
+                    return {'scores': Logits([[0, 1]])}
+                def output(self, index):
+                    return 'scores'
+
+            class Core:
+                def read_model(self, model):
+                    return model
+                def compile_model(self, model, device, properties):
+                    return Compiled()
+
+            with patch.dict(sys.modules, {'openvino': types.SimpleNamespace(Core=Core), 'numpy': numpy}):
+                return engines._open(engine, b'model', 'default'), state
+
+        engines_expected = [
+            ('onnxruntime', ('CPUExecutionProvider',)),
+            ('onnxruntime-cuda', ('CUDAExecutionProvider', 'CPUExecutionProvider')),
+            ('openvino', ('CPU',)),
+        ]
+
+        orig_mkdtemp = engines.tempfile.TemporaryDirectory
+
+        for engine, expected in engines_expected:
+            # Valid return shapes: list, tuple, and finite ordered iterator.
+            for shape_name, factory in (
+                ('list', lambda e=expected: list(e)),
+                ('tuple', lambda e=expected: tuple(e)),
+                ('generator', lambda e=expected: (name for name in e)),
+            ):
+                with self.subTest(engine=engine, valid=shape_name):
+                    predict, state = run_open(engine, factory)
+                    if engine == 'onnxruntime-cuda':
+                        predict.finish(verify=False)
+                        self.assertFalse(os.path.exists(state['profile_dir']))
+
+            # Invalid readbacks must raise sanitized provider_drift and clean up profiler scratch.
+            guarded_holder = []
+
+            def make_guarded(e=expected):
+                src = GuardedEndlessSource((*e, 'private-surplus'))
+                guarded_holder.append(src)
+                return src
+
+            invalid_factories = [
+                ('mapping', lambda e=expected: {name: 'private-val' for name in e}),
+                ('mapping_proxy', lambda e=expected: types.MappingProxyType({name: 'private' for name in e})),
+                ('set', lambda e=expected: set(e)),
+                ('frozenset', lambda e=expected: frozenset(e)),
+                ('string', lambda e=expected: e[0]),
+                ('bytes', lambda e=expected: e[0].encode('ascii')),
+                ('bytearray', lambda e=expected: bytearray(e[0].encode('ascii'))),
+                ('str_subclass', lambda e=expected: [StrLookalike('private') for _ in e]),
+                ('obj_lookalike', lambda e=expected: [ObjLookalike() for _ in e]),
+                ('equal_list_wrong', lambda e=expected: EqualList(['private-wrong'])),
+                ('equal_container', lambda: EqualContainer()),
+                ('surplus_entry', lambda e=expected: [*e, 'private-surplus']),
+                ('surplus_duplicate', lambda e=expected: [*e, e[0]]),
+                ('empty', lambda: []),
+                ('wrong_case', lambda e=expected: [name.lower() for name in e]),
+                ('guarded_endless', make_guarded),
+            ]
+            if len(expected) == 2:
+                invalid_factories.extend([
+                    ('reversed_order', lambda e=expected: [e[1], e[0]]),
+                    ('missing_fallback', lambda e=expected: [e[0]]),
+                ])
+
+            for label, factory in invalid_factories:
+                with self.subTest(engine=engine, invalid=label):
+                    guarded_holder.clear()
+                    captured_dir = []
+                    if engine == 'onnxruntime-cuda':
+                        def tracking_tmpdir(*args, **kwargs):
+                            tmp = orig_mkdtemp(*args, **kwargs)
+                            captured_dir.append(tmp.name)
+                            return tmp
+                        with patch.object(engines.tempfile, 'TemporaryDirectory', side_effect=tracking_tmpdir), \
+                                self.assertRaises(engines.EngineError) as caught:
+                            run_open(engine, factory)
+                        self.assertTrue(captured_dir)
+                        self.assertFalse(os.path.exists(captured_dir[0]))
+                    else:
+                        with self.assertRaises(engines.EngineError) as caught:
+                            run_open(engine, factory)
+                    self.assertEqual(caught.exception.args, ('provider_drift',))
+                    self.assertNotIn('private', str(caught.exception))
+                    if label == 'guarded_endless':
+                        self.assertEqual(guarded_holder[0].reads, len(expected) + 1)
+
+        # Preserve existing CUDA device_id check on open.
+        captured_dir = []
+        def tracking_tmpdir(*args, **kwargs):
+            tmp = orig_mkdtemp(*args, **kwargs)
+            captured_dir.append(tmp.name)
+            return tmp
+        with patch.object(engines.tempfile, 'TemporaryDirectory', side_effect=tracking_tmpdir), \
+                self.assertRaises(engines.EngineError) as caught:
+            run_open('onnxruntime-cuda', lambda: ['CUDAExecutionProvider', 'CPUExecutionProvider'], device_id='1')
+        self.assertEqual(caught.exception.args, ('provider_drift',))
+        self.assertTrue(captured_dir)
+        self.assertFalse(os.path.exists(captured_dir[0]))
+
+    def test_device_readback_drift_after_later_call_has_no_partial_score(self):
+        class Port:
+            def __init__(self, name):
+                self.name = name
+                self.type = 'tensor(int64)'
+                self.shape = [1, None]
+                self.element_type = 'i64'
+                self.partial_shape = [1, None]
+            def get_any_name(self):
+                return self.name
+
+        class Options:
+            def __init__(self):
+                self.enable_mem_pattern = False
+                self.enable_cpu_mem_arena = False
+                self.intra_op_num_threads = 1
+                self.inter_op_num_threads = 1
+                self.enable_profiling = False
+                self.profile_file_prefix = None
+                self.entries = {}
+            def add_session_config_entry(self, key, value):
+                self.entries[key] = value
+            def get_session_config_entry(self, key):
+                return self.entries[key]
+
+        class GuardedEndlessSource:
+            def __init__(self, prefix):
+                self.prefix = tuple(prefix)
+                self.reads = 0
+            def __iter__(self):
+                return self
+            def __next__(self):
+                self.reads += 1
+                if self.reads <= len(self.prefix):
+                    return self.prefix[self.reads - 1]
+                raise AssertionError('read past expected entries plus one surplus')
+
+        numpy = types.SimpleNamespace(asarray=lambda value, **kwargs: value,
+                                      zeros=lambda shape, **kwargs: [[0] * shape[1]],
+                                      int64=object())
+        m = manifest()
+        m['space']['engine'].append('onnxruntime-cuda')
+        m['cases']['baseline'] = [
+            {'input_ids': [1], 'expected': 1},
+            {'input_ids': [2], 'expected': 1},
+        ]
+
+        scenarios = [
+            ('onnxruntime', ('CPUExecutionProvider',), 5),
+            ('onnxruntime-cuda', ('CUDAExecutionProvider', 'CPUExecutionProvider'), 5),
+            ('openvino', ('CPU',), 4),
+        ]
+
+        for engine, expected, drift_at in scenarios:
+            for kind in ('mapping', 'guarded_endless'):
+                with self.subTest(engine=engine, kind=kind):
+                    cfg = {**m['baseline'], 'engine': engine, 'memory': 'default'}
+                    state = {'reads': 0, 'runs': 0, 'profile_dir': None, 'guarded': None}
+
+                    def next_devices(e=expected, k=kind, s=state, target=drift_at):
+                        s['reads'] += 1
+                        if s['reads'] == target:
+                            if k == 'mapping':
+                                return {name: 'private-val' for name in e}
+                            src = GuardedEndlessSource((*e, 'private-surplus'))
+                            s['guarded'] = src
+                            return src
+                        return list(e)
+
+                    if engine in ('onnxruntime', 'onnxruntime-cuda'):
+                        cuda = engine == 'onnxruntime-cuda'
+
+                        class Session:
+                            def __init__(self, raw, sess_options, providers):
+                                self.options = sess_options
+                                if cuda:
+                                    state['profile_dir'] = os.path.dirname(sess_options.profile_file_prefix)
+                            def disable_fallback(self):
+                                pass
+                            def get_providers(self):
+                                return next_devices()
+                            def get_provider_options(self):
+                                return {'CUDAExecutionProvider': {'device_id': '0'}}
+                            def get_session_options(self):
+                                return self.options
+                            def get_inputs(self):
+                                return [Port('input_ids'), Port('attention_mask')]
+                            def get_outputs(self):
+                                return [object()]
+                            def run(self, _, feed):
+                                state['runs'] += 1
+                                return [Logits([[0, 1]])]
+                            def end_profiling(self):
+                                return ''
+
+                        ort = types.SimpleNamespace(
+                            SessionOptions=Options,
+                            InferenceSession=Session,
+                            get_available_providers=lambda: ['CPUExecutionProvider', 'CUDAExecutionProvider'],
+                        )
+                        with patch.dict(sys.modules, {'onnxruntime': ort, 'numpy': numpy}), \
+                                patch.object(engines, '_artifact', return_value=b'model'), \
+                                self.assertRaises(engines.EngineError) as caught:
+                            engines.measure(m, cfg, 'baseline', 1)
+                    else:
+                        class Compiled:
+                            inputs = [Port('input_ids'), Port('attention_mask')]
+                            outputs = [object()]
+                            def get_property(self, name):
+                                return next_devices() if name == 'EXECUTION_DEVICES' else '1'
+                            def __call__(self, feed):
+                                state['runs'] += 1
+                                return {'scores': Logits([[0, 1]])}
+                            def output(self, index):
+                                return 'scores'
+
+                        class Core:
+                            def read_model(self, model):
+                                return model
+                            def compile_model(self, model, device, properties):
+                                return Compiled()
+
+                        with patch.dict(sys.modules, {'openvino': types.SimpleNamespace(Core=Core), 'numpy': numpy}), \
+                                patch.object(engines, '_artifact', return_value=b'model'), \
+                                self.assertRaises(engines.EngineError) as caught:
+                            engines.measure(m, cfg, 'baseline', 1)
+
+                    self.assertEqual(caught.exception.args, ('provider_drift',))
+                    self.assertNotIn('private', str(caught.exception))
+                    self.assertEqual(state['runs'], 1)
+                    if kind == 'guarded_endless':
+                        self.assertEqual(state['guarded'].reads, len(expected) + 1)
+                    if engine == 'onnxruntime-cuda':
+                        self.assertIsNotNone(state['profile_dir'])
+                        self.assertFalse(os.path.exists(state['profile_dir']))
+
 
 if __name__ == '__main__':
     unittest.main()
