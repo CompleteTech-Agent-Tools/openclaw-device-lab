@@ -1139,6 +1139,81 @@ class DocumentationLinkTests(unittest.TestCase):
             self.assertNotIn(str(scratch), result.stdout + result.stderr)
             self.assertNotRegex(result.stdout + result.stderr, r"/[A-Za-z0-9 _.-]+/")
 
+    def test_strata_address_space_mapping_fit_is_independent_of_resident_memory(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Worked address-space fit decision"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0], object_pairs_hook=_unique_object)
+        self.assertEqual(set(example), {"address_limit_bytes", "cases"})
+        address_limit = example["address_limit_bytes"]
+        self.assertIs(type(address_limit), int)
+        self.assertGreater(address_limit, 0)
+
+        cases = example["cases"]
+        self.assertEqual(set(cases), {
+            "exact_fit", "one_byte_short", "missing_service_evidence", "lower_context",
+        })
+        fields = {
+            "worker_limit_bytes", "resident_bytes", "service_limit_bytes",
+            "existing_mappings_bytes", "additional_mapped_ranges_bytes",
+            "reserved_address_bytes", "decision",
+        }
+        totals = {}
+        for name, case in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(set(case), fields)
+                for key in ("worker_limit_bytes", "resident_bytes", "existing_mappings_bytes",
+                            "reserved_address_bytes"):
+                    self.assertIs(type(case[key]), int, key)
+                    self.assertGreaterEqual(case[key], 0, key)
+                self.assertIs(type(case["additional_mapped_ranges_bytes"]), list)
+                self.assertTrue(case["additional_mapped_ranges_bytes"])
+                self.assertTrue(all(type(value) is int and value >= 0
+                                    for value in case["additional_mapped_ranges_bytes"]))
+                service_limit = case["service_limit_bytes"]
+                self.assertTrue(service_limit is None or
+                                (type(service_limit) is int and service_limit >= 0))
+                total = (case["existing_mappings_bytes"]
+                         + sum(case["additional_mapped_ranges_bytes"])
+                         + case["reserved_address_bytes"])
+                totals[name] = total
+                recomputed = ("missing_evidence" if service_limit is None else
+                              "fit" if total <= service_limit else "cannot_map")
+                self.assertEqual(case["decision"], recomputed, name)
+
+        exact = cases["exact_fit"]
+        short = cases["one_byte_short"]
+        self.assertEqual(exact["service_limit_bytes"], totals["exact_fit"])
+        self.assertEqual(short["service_limit_bytes"], totals["one_byte_short"] - 1)
+        for field in fields - {"service_limit_bytes", "decision"}:
+            self.assertEqual(exact[field], short[field], field)
+        self.assertEqual(exact["decision"], "fit")
+        self.assertEqual(short["decision"], "cannot_map")
+        self.assertEqual(cases["missing_service_evidence"]["decision"], "missing_evidence")
+        self.assertIsNone(cases["missing_service_evidence"]["service_limit_bytes"])
+
+        lower = cases["lower_context"]
+        self.assertLess(lower["resident_bytes"], exact["resident_bytes"])
+        self.assertEqual(lower["existing_mappings_bytes"], exact["existing_mappings_bytes"])
+        self.assertEqual(lower["additional_mapped_ranges_bytes"],
+                         exact["additional_mapped_ranges_bytes"])
+        self.assertEqual(lower["reserved_address_bytes"], exact["reserved_address_bytes"])
+        self.assertEqual(lower["service_limit_bytes"], short["service_limit_bytes"])
+        self.assertEqual(lower["decision"], "cannot_map")
+        self.assertTrue(all(case["worker_limit_bytes"] != case["service_limit_bytes"]
+                            for case in cases.values() if case["service_limit_bytes"] is not None))
+
+        normalized = " ".join(section.split()).lower()
+        for phrase in ("worker", "external service", "independent", "ram", "storage",
+                       "accelerator", "paper exercise", "do not allocate", "do not map",
+                       "nonoverlapping"):
+            self.assertIn(phrase, normalized)
+        self.assertIn("address_limit_bytes", normalized)
+        self.assertIn("both original inventory holds", normalized)
+
     def test_this_test_is_included_in_source_archives(self):
         repo = SKILL_DIR.parents[2]
         if not (repo / ".git").exists():
