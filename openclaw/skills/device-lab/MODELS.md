@@ -986,6 +986,194 @@ calculation with the separately supplied budget; it does not authorize a
 smaller context. If support is absent or unknown, or the new observation
 still reports 8192, stop without prompts.
 
+### Worked mapped artifact range check
+
+Apply this conditional check only when the locally documented build selects a
+memory-mapped loader. It does not assume a Strata mapping strategy, infer page
+size from CPU architecture, map any files, or claim platform support.
+
+The examples reuse the two synthetic inventory cases above (`x86_64` and
+`aarch64`) while supplying separate placeholder evidence for
+`mapping_granularity_bytes`, shard `file_length_bytes`, required byte ranges
+(`offset_bytes` and `length_bytes`), `artifact_digest`, and `loader_rule`.
+An identical `artifact_digest` and enough total address space (such as the
+synthetic `x86_64` `address_limit_bytes` of `6000000` bytes) do not answer
+whether a selected loader can map an offset that starts between page
+boundaries. For each shard range, compute:
+
+- `aligned_base_bytes = (offset_bytes // mapping_granularity_bytes) * mapping_granularity_bytes`
+- `leading_bytes = offset_bytes - aligned_base_bytes`
+- `required_span_bytes = leading_bytes + length_bytes`
+- `range_end_bytes = aligned_base_bytes + required_span_bytes` (equal to `offset_bytes + length_bytes`)
+
+A loader documented as `adjusts_base` accepts an unaligned `offset_bytes` by
+mapping from `aligned_base_bytes` across `required_span_bytes`, provided every
+range fits within its shard's `file_length_bytes` and the total required span
+fits within `address_space_limit_bytes`. A loader documented as
+`requires_aligned_offset` holds whenever `leading_bytes` is nonzero. An
+`unknown` loader rule always holds.
+
+Passing this conditional range check does not clear either existing inventory
+hold: the `x86_64` inventory still has `effective_available_bytes: null` and
+unknown target support/build flags, and the `aarch64` inventory still has
+unknown memory limits, unknown accelerator placement, and unknown upstream
+prerequisites.
+
+```json
+{
+  "cases": {
+    "unaligned_adjusts_base": {
+      "inventory": "<synthetic-x86-inventory>",
+      "inventory_hold_retained": true,
+      "artifact_digest": "<synthetic-shard-bundle-sha256>",
+      "mapping_granularity_bytes": 4096,
+      "granularity_source": "<separate-placeholder-documentation>",
+      "address_space_limit_bytes": 6000000,
+      "address_space_source": "inventory.memory.address_limit_bytes",
+      "loader_rule": "adjusts_base",
+      "shards": [
+        {
+          "id": "shard-0",
+          "file_length_bytes": 12288,
+          "offset_bytes": 4200,
+          "length_bytes": 5000,
+          "aligned_base_bytes": 4096,
+          "leading_bytes": 104,
+          "required_span_bytes": 5104,
+          "range_end_bytes": 9200
+        }
+      ],
+      "total_required_span_bytes": 5104,
+      "range_decision": "pass_conditional",
+      "hold_reason": null
+    },
+    "unaligned_requires_aligned": {
+      "inventory": "<synthetic-x86-inventory>",
+      "inventory_hold_retained": true,
+      "artifact_digest": "<synthetic-shard-bundle-sha256>",
+      "mapping_granularity_bytes": 4096,
+      "granularity_source": "<separate-placeholder-documentation>",
+      "address_space_limit_bytes": 6000000,
+      "address_space_source": "inventory.memory.address_limit_bytes",
+      "loader_rule": "requires_aligned_offset",
+      "shards": [
+        {
+          "id": "shard-0",
+          "file_length_bytes": 12288,
+          "offset_bytes": 4200,
+          "length_bytes": 5000,
+          "aligned_base_bytes": 4096,
+          "leading_bytes": 104,
+          "required_span_bytes": 5104,
+          "range_end_bytes": 9200
+        }
+      ],
+      "total_required_span_bytes": 5104,
+      "range_decision": "hold",
+      "hold_reason": "unaligned_offset"
+    },
+    "exact_eof_fit": {
+      "inventory": "<synthetic-arm-inventory>",
+      "inventory_hold_retained": true,
+      "artifact_digest": "<synthetic-arm-shard-sha256>",
+      "mapping_granularity_bytes": 16384,
+      "granularity_source": "<separate-placeholder-documentation>",
+      "address_space_limit_bytes": 6000000,
+      "address_space_source": "<separate-placeholder-documentation>",
+      "loader_rule": "requires_aligned_offset",
+      "shards": [
+        {
+          "id": "shard-0",
+          "file_length_bytes": 32768,
+          "offset_bytes": 16384,
+          "length_bytes": 16384,
+          "aligned_base_bytes": 16384,
+          "leading_bytes": 0,
+          "required_span_bytes": 16384,
+          "range_end_bytes": 32768
+        }
+      ],
+      "total_required_span_bytes": 16384,
+      "range_decision": "pass_conditional",
+      "hold_reason": null
+    },
+    "truncated_second_shard": {
+      "inventory": "<synthetic-x86-inventory>",
+      "inventory_hold_retained": true,
+      "artifact_digest": "<synthetic-two-shard-sha256>",
+      "mapping_granularity_bytes": 4096,
+      "granularity_source": "<separate-placeholder-documentation>",
+      "address_space_limit_bytes": 6000000,
+      "address_space_source": "inventory.memory.address_limit_bytes",
+      "loader_rule": "adjusts_base",
+      "shards": [
+        {
+          "id": "shard-0",
+          "file_length_bytes": 12288,
+          "offset_bytes": 4096,
+          "length_bytes": 4096,
+          "aligned_base_bytes": 4096,
+          "leading_bytes": 0,
+          "required_span_bytes": 4096,
+          "range_end_bytes": 8192
+        },
+        {
+          "id": "shard-1",
+          "file_length_bytes": 8191,
+          "offset_bytes": 4096,
+          "length_bytes": 4096,
+          "aligned_base_bytes": 4096,
+          "leading_bytes": 0,
+          "required_span_bytes": 4096,
+          "range_end_bytes": 8192
+        }
+      ],
+      "total_required_span_bytes": 8192,
+      "range_decision": "hold",
+      "hold_reason": "truncated_shard"
+    },
+    "unknown_loader_rule": {
+      "inventory": "<synthetic-arm-inventory>",
+      "inventory_hold_retained": true,
+      "artifact_digest": "<synthetic-arm-shard-sha256>",
+      "mapping_granularity_bytes": 16384,
+      "granularity_source": "<separate-placeholder-documentation>",
+      "address_space_limit_bytes": 6000000,
+      "address_space_source": "<separate-placeholder-documentation>",
+      "loader_rule": "unknown",
+      "shards": [
+        {
+          "id": "shard-0",
+          "file_length_bytes": 32768,
+          "offset_bytes": 16384,
+          "length_bytes": 16384,
+          "aligned_base_bytes": 16384,
+          "leading_bytes": 0,
+          "required_span_bytes": 16384,
+          "range_end_bytes": 32768
+        }
+      ],
+      "total_required_span_bytes": 16384,
+      "range_decision": "hold",
+      "hold_reason": "unknown_loader_rule"
+    }
+  }
+}
+```
+
+The first two cases share the exact same `artifact_digest`, placeholder
+`mapping_granularity_bytes`, shard length, unaligned offset `4200`, required
+length `5000`, and `6000000`-byte address space limit. Adjusting the base maps
+`5104` bytes from `4096` through `9200` (with `104` leading bytes) and passes
+the range check conditionally; requiring aligned offsets holds on
+`unaligned_offset`. The `exact_eof_fit` case uses a separate `16384`-byte
+placeholder granularity on the `aarch64` inventory (not inferred from the
+architecture) and ends exactly at byte `32768`. The `truncated_second_shard`
+case fits `shard-0` but stops one byte short on `shard-1` (`8192 > 8191`).
+The `unknown_loader_rule` case holds even though its range is aligned and fits
+within the file and placeholder address space. All five cases retain their
+existing inventory holds.
+
 ### Worked service closeout
 
 Closeout applies only to the instance admitted by the pre-prompt check. Keep
