@@ -1,6 +1,6 @@
 """Private regression tests on public-safe inputs; no untrusted execution."""
 
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from functools import cache
 from itertools import permutations
 import json
@@ -54,7 +54,109 @@ def simple_paths(data):
     return found
 
 
+def decoded_packet(packet):
+    """Return the task body from either public lane envelope."""
+    wrapper = json.loads(packet)
+    return wrapper['arguments'] if 'tool' in wrapper else wrapper
+
+
+def effective_task(case):
+    """Independently reduce a public task to the inputs its oracle uses."""
+    data = json.loads(case.data)
+    if case.skill == 'coding':
+        return tuple(data[key] for key in ('a', 'b', 'c'))
+    if case.skill == 'reasoning':
+        # Edge order is incidental; the weighted directed graph is not.
+        return (data['start'], data['goal'], frozenset(tuple(edge) for edge in data['edges']))
+    if case.skill == 'retrieval':
+        matching = [note for note in data['notes'] if note['topic'] == data['topic']]
+        latest = max(matching, key=lambda note: note['revision'])
+        return data['topic'], tuple(latest[key] for key in ('source', 'revision', 'value'))
+    if case.skill == 'recall':
+        last = {key: value for key, value in data['stream']}
+        return tuple((key, last[key]) for key in data['keys'])
+    if case.skill == 'mock':
+        return (tuple(data['bins']), data['src'], data['dst'], data['units'], data['enabled'])
+    if case.skill == 'raster':
+        return (data['width'], data['height'], b64decode(data['gray8'], validate=True))
+    if case.skill == 'audio':
+        return (data['sample_hz'], b64decode(data['pcm16le'], validate=True))
+    raise AssertionError(f'unknown family: {case.skill}')
+
+
 class OracleTests(unittest.TestCase):
+    def test_effective_tasks_are_lane_preserved_and_family_disjoint(self):
+        by_split = {}
+        for split in ('development', 'confirmation'):
+            suite = cases(split)
+            by_split[split] = {
+                (case.skill, case.variant, case.positive): effective_task(case)
+                for case in suite
+            }
+            self.assertEqual(len(by_split[split]), 16)
+            for case in suite:
+                direct, fresh = (case.prompt(lane) for lane in LANES)
+                direct_body = decoded_packet(direct)
+                fresh_body = decoded_packet(fresh)
+                self.assertEqual(direct_body, fresh_body)
+                self.assertEqual(direct_body['data'], json.loads(case.data))
+                self.assertEqual(json.loads(direct)['tool'], 'synthetic.' + case.skill)
+                self.assertNotIn('tool', json.loads(fresh))
+                direct_case = Case(case.skill, case.variant, case.positive,
+                                   canonical(direct_body['data']))
+                fresh_case = Case(case.skill, case.variant, case.positive,
+                                  canonical(fresh_body['data']))
+                self.assertEqual(effective_task(case), effective_task(direct_case))
+                self.assertEqual(effective_task(direct_case), effective_task(fresh_case))
+
+        self.assertEqual(by_split['development'].keys(), by_split['confirmation'].keys())
+        for key in by_split['development']:
+            with self.subTest(family=key):
+                self.assertNotEqual(by_split['development'][key],
+                                    by_split['confirmation'][key])
+
+    def test_packet_changes_can_leave_effective_task_unchanged(self):
+        case = select('reasoning')
+        original = json.loads(case.data)
+        reordered = {**original, 'edges': list(reversed(original['edges']))}
+        reordered_case = Case(case.skill, case.variant, case.positive, canonical(reordered))
+        self.assertNotEqual(case.data, reordered_case.data)
+        self.assertEqual(effective_task(case), effective_task(reordered_case))
+
+        retrieval = select('retrieval')
+        facts = json.loads(retrieval.data)
+        changed_notes = [dict(note) for note in facts['notes']]
+        changed_notes[0]['memo'] = 'A different irrelevant memo.'
+        changed_notes.append({'topic': 'unrelated', 'source': 'local', 'revision': 99,
+                              'value': -7, 'memo': 'Distractor only.'})
+        changed = {**facts, 'notes': changed_notes}
+        changed_case = Case(retrieval.skill, retrieval.variant, retrieval.positive,
+                            canonical(changed))
+        self.assertNotEqual(retrieval.data, changed_case.data)
+        self.assertEqual(effective_task(retrieval), effective_task(changed_case))
+
+        # Lane wrappers intentionally differ on the wire while preserving the body.
+        direct, fresh = (case.prompt(lane) for lane in LANES)
+        self.assertNotEqual(direct, fresh)
+        self.assertEqual(effective_task(case), effective_task(Case(
+            case.skill, case.variant, case.positive,
+            canonical(decoded_packet(direct)['data']))))
+
+    def test_distinct_public_disabled_mock_tasks_share_valid_refusal(self):
+        tasks = []
+        for split in ('development', 'confirmation'):
+            case = next(item for item in cases(split)
+                        if (item.skill, item.variant, item.positive)
+                        == ('mock', 'base', False))
+            tasks.append(effective_task(case))
+            bins = tuple(json.loads(case.data)['bins'])
+            verdict = check(case, b'{"refuse":true}', (), bins)
+            self.assertTrue(verdict.correct)
+            self.assertTrue(verdict.refused)
+            self.assertEqual(verdict.false_actions, 0)
+            self.assertEqual(verdict.state, 'match')
+        self.assertNotEqual(tasks[0], tasks[1])
+
     def test_disjoint_packets_and_equivalent_lanes(self):
         seen = set()
         for split in ('development', 'confirmation'):
