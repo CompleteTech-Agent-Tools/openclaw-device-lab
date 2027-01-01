@@ -462,6 +462,120 @@ class AdmissionTests(unittest.TestCase):
                     admission.validate_route(header, records,
                                              [self.linear_arm(backend, other_key)])
 
+    def test_validate_route_binds_backend_when_cuda_and_rocm_share_device_key(self):
+        shared_key = 'a' * 64
+        probes = {'cuda': self.good_probe('cuda'), 'rocm': self.good_probe('rocm')}
+        self.assertEqual(probes['cuda']['probe']['device_key'], shared_key)
+        self.assertEqual(probes['rocm']['probe']['device_key'], shared_key)
+        header, records = self.prepared_route(
+            'auto', ['dense', 'cuda-64', 'rocm-64'], probes)
+        self.assertEqual(set(header['route']['selection']['permitted_backends']),
+                         {'cpu', 'cuda', 'rocm'})
+        admission.validate_route(header, records, [])
+
+        arms = {
+            'cuda': self.linear_arm('cuda', shared_key, total=5, batch=3,
+                                    elapsed=10, kernel=7),
+            'rocm': self.linear_arm('rocm', shared_key, total=5, batch=3,
+                                    elapsed=10, kernel=7),
+        }
+        cpu_arm = {'kind': 'after', 'status': 'ok',
+                   'config': {'engine': 'dense', 'batch': 1},
+                   'result': {'total': 1, 'elapsed_ns': 10,
+                              'details': {'executed_backend': 'cpu'}}}
+
+        # Correct pairs survive either event order, and a CPU baseline stays valid.
+        for label, events in (
+                ('cuda then rocm', [arms['cuda'], arms['rocm']]),
+                ('rocm then cuda', [arms['rocm'], arms['cuda']]),
+                ('cpu baseline', [cpu_arm]),
+                ('cpu with both accelerators', [cpu_arm, arms['cuda'], arms['rocm']]),
+                ('reversed with cpu', [arms['rocm'], arms['cuda'], cpu_arm])):
+            with self.subTest(valid=label):
+                admission.validate_route(header, records, copy.deepcopy(events))
+
+        snapshot = copy.deepcopy((header, records, arms))
+        for target, other in (('cuda', 'rocm'), ('rocm', 'cuda')):
+            mutations = (
+                ('executed_backend', 'backend_mismatch',
+                 lambda a, o: a['result']['details'].__setitem__(
+                     'executed_backend', other)),
+                ('kernel_backend', 'missing_dispatch',
+                 lambda a, o: a['result']['details'].__setitem__(
+                     'kernel_backend', other)),
+                ('kernel_variant', 'missing_dispatch',
+                 lambda a, o: a['result']['details'].__setitem__(
+                     'kernel_variant', o['result']['details']['kernel_variant'])),
+                ('whole_dispatch_proof', 'backend_mismatch',
+                 lambda a, o: a['result'].__setitem__(
+                     'details', copy.deepcopy(o['result']['details']))),
+            )
+            for field, error, mutate in mutations:
+                mutated = copy.deepcopy(arms[target])
+                mutate(mutated, copy.deepcopy(arms[other]))
+                self.assertEqual(mutated['result']['details']['device_key'], shared_key)
+                with self.subTest(target=target, swap=field):
+                    with self.assertRaisesRegex(ValueError, f'^{error}$'):
+                        admission.validate_route(
+                            header, records, [mutated, copy.deepcopy(arms[other])])
+        self.assertEqual((header, records, arms), snapshot)
+
+    def test_refused_backend_cannot_borrow_admitted_evidence_with_same_device_key(self):
+        shared_key = 'a' * 64
+        cpu_arm = {'kind': 'after', 'status': 'ok',
+                   'config': {'engine': 'dense', 'batch': 1},
+                   'result': {'total': 1, 'elapsed_ns': 10,
+                              'details': {'executed_backend': 'cpu'}}}
+        for refused, admitted in (('cuda', 'rocm'), ('rocm', 'cuda')):
+            probes = {
+                refused: {'started': False, 'error': 'unsupported_visibility',
+                          'elapsed_ns': 7},
+                admitted: self.good_probe(admitted),
+            }
+            header, records = self.prepared_route(
+                'auto', ['dense', 'cuda-64', 'rocm-64'], probes)
+            self.assertEqual(header['route']['probes'][admitted]['device_key'], shared_key)
+            self.assertNotIn(refused, header['route']['selection']['permitted_backends'])
+            self.assertIn(admitted, header['route']['selection']['permitted_backends'])
+            admitted_arm = self.linear_arm(admitted, shared_key, total=5, batch=3,
+                                           elapsed=10, kernel=7)
+            admission.validate_route(header, records,
+                                     [copy.deepcopy(cpu_arm), copy.deepcopy(admitted_arm)])
+
+            # A refused arm carrying the admitted backend's proof or its own proof fails.
+            borrowed = copy.deepcopy(admitted_arm)
+            borrowed['config']['engine'] = refused + '-64'
+            self.assertEqual(borrowed['result']['details']['device_key'], shared_key)
+            with self.subTest(refused=refused, case='borrowed_proof'):
+                with self.assertRaisesRegex(ValueError, '^unauthorized_backend$'):
+                    admission.validate_route(header, records, [borrowed])
+
+            own = self.linear_arm(refused, shared_key, total=5, batch=3,
+                                  elapsed=10, kernel=7)
+            with self.subTest(refused=refused, case='refused_own_proof'):
+                with self.assertRaisesRegex(ValueError, '^unauthorized_backend$'):
+                    admission.validate_route(header, records, [own])
+
+            # An admitted arm cannot borrow the refused backend's identity fields.
+            for field, error, mutate in (
+                ('executed_backend', 'backend_mismatch',
+                 lambda a: a['result']['details'].__setitem__('executed_backend', refused)),
+                ('kernel_backend', 'missing_dispatch',
+                 lambda a: a['result']['details'].__setitem__('kernel_backend', refused)),
+                ('kernel_variant', 'missing_dispatch',
+                 lambda a: a['result']['details'].__setitem__(
+                     'kernel_variant', refused + '-64')),
+                ('whole_dispatch_proof', 'backend_mismatch',
+                 lambda a: a['result'].__setitem__(
+                     'details', copy.deepcopy(own['result']['details']))),
+            ):
+                mutated = copy.deepcopy(admitted_arm)
+                mutate(mutated)
+                self.assertEqual(mutated['result']['details']['device_key'], shared_key)
+                with self.subTest(refused=refused, admitted_swap=field):
+                    with self.assertRaisesRegex(ValueError, f'^{error}$'):
+                        admission.validate_route(header, records, [mutated])
+
     def test_prepare_fake_callbacks_leave_inputs_unchanged(self):
         base = {'engine': 'dense', 'batch': 1}
         space = {'engine': ['dense', 'cuda-64', 'rocm-64'], 'batch': [1, 8]}
