@@ -159,9 +159,7 @@ class Repo:
         current(proof)
         self.isolated(dest['clone_url'], parent)
         self.signing()
-        for role in ('AUTHOR', 'COMMITTER'):
-            ident = self.git('var', 'GIT_' + role + '_IDENT').rstrip(b'\n').rsplit(b' ', 2)
-            require(len(ident) == 3 and sha(ident[0]) == intent['identity'], 'identity mismatch')
+        self.identity(intent)
         # Trust the external, offline signer check, never a repository-supplied verifier.
         local = self.git('config', '--local', '--includes', '--name-only', '--list').lower().splitlines()
         require(not any(k.startswith(b'gpg.') and k.endswith(b'program') for k in local),
@@ -298,8 +296,10 @@ class Repo:
             if not stage:
                 self.hooks(intent['hooks'], manifest['files'])
         # Staging and index comparison can take time. Recheck the local
-        # isolation boundary before accepting either tree, including the
-        # effective fetch and push destinations.
+        # authorization and isolation boundaries before accepting either tree.
+        self.signing()
+        if parent:
+            self.identity(intent)
         self.isolated(intent['recheck']['destination']['clone_url'], parent)
         if parent:
             current(self.proof)
@@ -308,6 +308,11 @@ class Repo:
     def signing(self):
         require(self.git('config', '--bool', '--get', 'commit.gpgSign') == b'true\n',
                 'signed commits must be enabled')
+
+    def identity(self, intent):
+        for role in ('AUTHOR', 'COMMITTER'):
+            ident = self.git('var', 'GIT_' + role + '_IDENT').rstrip(b'\n').rsplit(b' ', 2)
+            require(len(ident) == 3 and sha(ident[0]) == intent['identity'], 'identity mismatch')
 
 
 class _PrivateArgumentParser(argparse.ArgumentParser):

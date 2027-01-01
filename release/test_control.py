@@ -1035,6 +1035,7 @@ class Staging(unittest.TestCase):
         url = 'https://github.com/synthetic-example/fixture.git'
         self.repo.git('init', '-b', 'main', '--template=')
         self.repo.git('remote', 'add', 'origin', url)
+        self.repo.git('config', 'commit.gpgsign', 'true')
         self.doc = self.root / 'README.md'
         self.doc.write_bytes(b'synthetic fixture\n')
         self.doc.chmod(0o644)
@@ -1186,6 +1187,40 @@ class Staging(unittest.TestCase):
                          'https://example.invalid/drift.git')
         self.assertEqual(self.repo.git('show', ':README.md'), b'synthetic fixture\n')
         self.assertFalse(any(args and args[0] in ('fetch', 'push', 'ls-remote') for args in calls))
+
+    def test_unborn_signing_drift_after_index_comparison_holds(self):
+        for setting in ('missing', 'disabled'):
+            for stage in (True, False):
+                with self.subTest(setting=setting, stage=stage):
+                    self.repo.git('read-tree', '--empty')
+                    self.repo.git('config', '--replace-all', 'commit.gpgsign', 'true')
+                    if not stage:
+                        self.repo.git('add', '--', self.doc.name)
+                    original = self.repo.git
+                    injected = False
+
+                    def git(*args):
+                        nonlocal injected
+                        result = original(*args)
+                        if not injected and args[:2] == ('diff', '--cached'):
+                            injected = True
+                            self.repo.git = original
+                            if setting == 'missing':
+                                original('config', '--unset', 'commit.gpgsign')
+                            else:
+                                original('config', 'commit.gpgsign', 'false')
+                            self.repo.git = git
+                        return result
+
+                    self.repo.git = git
+                    try:
+                        with self.assertRaises(Hold):
+                            self.repo.check(self.intent, self.pin, self.manifest, stage=stage)
+                    finally:
+                        self.repo.git = original
+                    self.assertTrue(injected)
+                    self.assertEqual(encode(self.repo.blobs()), encode(self.manifest['files']))
+                    self.assertEqual(self.repo.git('symbolic-ref', 'HEAD'), b'refs/heads/main\n')
 
     def test_byte_drift_and_signing_setting(self):
         self.doc.write_bytes(b'changed\n')
@@ -1695,6 +1730,64 @@ class OfflineGate(unittest.TestCase):
                 if label == 'extra remote':
                     self.assertIn(b'backup', self.repo.git('remote'))
                 self.assertFalse(any(args and args[0] in ('fetch', 'push', 'ls-remote') for args in seen))
+
+    def test_signing_and_effective_identity_drift_after_index_comparison_holds(self):
+        self.prepare()
+        manifest = self.snapshot()
+        expected = encode(manifest['files'])
+        drifts = (
+            ('missing signing', ('config', '--unset', 'commit.gpgsign'), None),
+            ('disabled signing', ('config', 'commit.gpgsign', 'false'), None),
+            ('author identity', None, ('GIT_AUTHOR_EMAIL', 'other@example.invalid')),
+            ('committer identity', None, ('GIT_COMMITTER_EMAIL', 'other@example.invalid')),
+        )
+        for label, config, environment in drifts:
+            for stage in (True, False):
+                with self.subTest(drift=label, stage=stage):
+                    self.git('reset', '--hard', self.parent)
+                    self.write({p: self.source[p] for p in self.intent['changes']})
+                    self.git('config', '--replace-all', 'commit.gpgsign', 'true')
+                    if not stage:
+                        self.git('add', '--', *self.intent['changes'])
+                    original = self.repo.git
+                    injected = False
+
+                    def git(*args):
+                        nonlocal injected
+                        result = original(*args)
+                        if not injected and args[:2] == ('diff', '--cached'):
+                            injected = True
+                            self.repo.git = original
+                            if config:
+                                original('config', '--replace-all', 'commit.gpgsign', 'true')
+                                original(*config)
+                            else:
+                                os.environ[environment[0]] = environment[1]
+                            self.repo.git = git
+                        return result
+
+                    self.repo.git = git
+                    prior_environment = os.environ.get(environment[0]) if environment else None
+                    try:
+                        with self.assertRaises(Hold):
+                            self.repo.check(self.intent, self.pin, manifest, stage=stage)
+                    finally:
+                        self.repo.git = original
+                        if environment and prior_environment is not None:
+                            os.environ[environment[0]] = prior_environment
+                    self.assertTrue(injected)
+                    self.assertEqual(encode(self.repo.blobs()), expected)
+                    # A refused check never returns the successful operation result.
+                    self.assertEqual(self.repo.git('rev-parse', '--verify', 'HEAD').decode().strip(),
+                                     self.parent)
+
+        # Stable signing and identities still allow both staging and checking
+        # the already staged index.
+        self.git('reset', '--hard', self.parent)
+        self.write({p: self.source[p] for p in self.intent['changes']})
+        self.git('config', '--replace-all', 'commit.gpgsign', 'true')
+        self.repo.check(self.intent, self.pin, manifest, stage=True)
+        self.repo.check(self.intent, self.pin, manifest, stage=False)
 
     def test_external_transition_at_same_path(self):
         self.prepare(external=True)
