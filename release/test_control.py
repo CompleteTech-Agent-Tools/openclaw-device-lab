@@ -1010,6 +1010,87 @@ class HistoricalBootstrap(unittest.TestCase):
             with self.subTest(verdict=verdict), self.assertRaises(Hold):
                 evidence.bootstrap(routes, data, intent, self.reservation_kinds(data))
 
+    def test_review_ambiguity_is_independent_of_reservation_order(self):
+        def three_reviews(decisions):
+            routes, data, intent = self.fixture()
+            original, _old_review, identity, identity_review, old_turn = data['records']
+            reviews = []
+            for index, (reserved, decided) in enumerate(zip(
+                    ('00:01:00Z', '00:02:00Z', '00:03:00Z'), decisions), start=2):
+                review = dict(id=oc(index), plan='work', parentOC=original['id'],
+                              actor='reviewer', utc='2001-01-01T' + reserved,
+                              model='review-model', effort='fixture', paths=[],
+                              scope='bootstrap', base_revision=None)
+                receipt = 'review-receipt-' + str(index)
+                review['native'] = dict(
+                    sessionId='synthetic', session_key='synthetic', **{RUN_ID: receipt},
+                    model='review-model', effort='fixture',
+                    start=review['utc'], end='2001-01-01T00:%02d:00Z' % index,
+                    requestCount=1, history_sha256=sha(receipt.encode()),
+                    response_sha256=sha((receipt + '-response').encode()),
+                    terminalStop='stop', client_sha256=sha((receipt + '-client').encode()),
+                    finalLFomitted=True, costType='unknown')
+                review['verdict'] = dict(
+                    review=review['id'], target=original['id'],
+                    digest=original['native']['response_sha256'],
+                    reviewDigest=review['native']['response_sha256'], verdict='ACCEPT',
+                    appliesTo='work', operatorChecks='synthetic', time=decided)
+                reviews.append(review)
+
+            identity['utc'] = '2001-01-01T00:11:00Z'
+            identity['native'] = identity['native'] | {
+                'start': identity['utc'], 'end': '2001-01-01T00:12:00Z'}
+            identity_review['utc'] = '2001-01-01T00:12:00Z'
+            identity_review['native'] = identity_review['native'] | {
+                'start': identity_review['utc'], 'end': '2001-01-01T00:13:00Z'}
+            identity_review['verdict']['time'] = '2001-01-01T00:13:30Z'
+            turn = old_turn | {'id': oc(5), 'utc': '2001-01-01T00:14:00Z'}
+            data['records'] = [original, *reviews, identity, identity_review, turn]
+            data['current'] = turn['id']
+            latest = max(range(len(reviews)), key=lambda i: evidence.utc(decisions[i]))
+            data['prerequisites']['work'] = reviews[latest]['verdict']
+            intent['oc'] = turn['id']
+            intent['recorded'] = '2001-01-01T00:15:00Z'
+            return routes, data, intent, reviews
+
+        # The latest acceptance is reserved first. The older equal instants
+        # use different UTC spellings and distinct native review receipts.
+        equal = ('2001-01-01T00:10:00Z', '2001-01-01T00:09:00.000000Z',
+                 '2001-01-01T00:09:00.000000+00:00')
+        for ordering in (equal, (equal[1], equal[0], equal[2]),
+                         (equal[1], equal[2], equal[0])):
+            routes, data, intent, reviews = three_reviews(ordering)
+            self.assertEqual(len({r['native'][RUN_ID] for r in reviews}), 3)
+            with self.subTest(ordering=ordering), self.assertRaises(Hold):
+                evidence.bootstrap(routes, data, intent, self.reservation_kinds(data))
+
+        # Distinct decision instants remain valid even when their reservation
+        # order is independent of decision order.
+        routes, data, intent, _reviews = three_reviews((
+            '2001-01-01T00:10:00Z', '2001-01-01T00:08:00Z', '2001-01-01T00:09:00Z'))
+        self.assertEqual(evidence.bootstrap(routes, data, intent, self.reservation_kinds(data)), 2)
+
+        # A delayed latest rejection supersedes the earlier acceptance without
+        # becoming ambiguous when all three decisions have distinct instants.
+        routes, data, intent, reviews = three_reviews((
+            '2001-01-01T00:08:00Z', '2001-01-01T00:09:00Z', '2001-01-01T00:10:00Z'))
+        reviews[-1]['verdict']['verdict'] = 'CHANGES REQUIRED'
+        data['prerequisites']['work'] = reviews[-1]['verdict']
+        with self.assertRaises(Hold):
+            evidence.bootstrap(routes, data, intent, self.reservation_kinds(data))
+
+        # Equal instants on separate plans do not collide.
+        routes, data, intent, _reviews = three_reviews((
+            '2001-01-01T00:13:30Z', '2001-01-01T00:12:00Z', '2001-01-01T00:13:00Z'))
+        identity, identity_review = data['records'][4:6]
+        identity['utc'] = identity_review['utc'] = '2001-01-01T00:13:30Z'
+        identity['native'] = identity['native'] | {
+            'start': identity['utc'], 'end': identity['utc']}
+        identity_review['native'] = identity_review['native'] | {
+            'start': identity_review['utc'], 'end': identity_review['utc']}
+        identity_review['verdict']['time'] = '2001-01-01T00:13:30+00:00'
+        self.assertEqual(evidence.bootstrap(routes, data, intent, self.reservation_kinds(data)), 2)
+
     def test_rejects_shared_reviewer_model(self):
         routes, data, intent = self.fixture()
         data['records'][1]['model'] = 'writer-model'
