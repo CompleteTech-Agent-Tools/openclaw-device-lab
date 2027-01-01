@@ -779,6 +779,133 @@ class PairTests(unittest.TestCase):
                         self.assertEqual(Fraction(*v['metrics'][lane]['vu_per_min_ratio']),
                                          Fraction(60*SECOND, result['occupied_ns']))
 
+    def test_peak_byte_ceiling_sweep_and_stale_binding_control(self):
+        # Synthetic worker peak_bytes only; server memory stays separate in server_record.py.
+        low_peak, high_peak = 4096, 8192
+        peak_pairs = (
+            ('baseline_below_candidate', low_peak, high_peak),
+            ('baseline_above_candidate', high_peak, low_peak),
+            ('equal_peaks', low_peak, low_peak),
+        )
+        scenarios = (
+            ('winning', SECOND, SECOND // 4),
+            ('slower', 3 * SECOND, SECOND // 2),
+        )
+        base_occupied, base_latency = 2 * SECOND, SECOND // 2
+        observed_outcomes = set()
+
+        for scenario, cand_occupied, cand_latency in scenarios:
+            for ordering, base_peak, cand_peak in peak_pairs:
+                template = fixture(occupied_limit=4 * SECOND)
+                template['baseline']['result'].update(
+                    peak_bytes=base_peak, occupied_ns=base_occupied, time_error_ns=0)
+                for sample in template['baseline']['result']['samples']:
+                    sample['latency_ns'] = base_latency
+                template['candidate']['run']['result'].update(
+                    peak_bytes=cand_peak, occupied_ns=cand_occupied, time_error_ns=0)
+                for sample in template['candidate']['run']['result']['samples']:
+                    sample['latency_ns'] = cand_latency
+                self.rebind(template, baseline_setting=('cpu', 1), candidate_setting=('cuda', 2))
+
+                distinct = sorted({base_peak, cand_peak})
+                thresholds = sorted({peak + delta for peak in distinct for delta in (-1, 0, 1)})
+                base_rate = Fraction(60 * SECOND, base_occupied)
+                cand_rate = Fraction(60 * SECOND, cand_occupied)
+                reference_metrics = None
+
+                for ceiling in thresholds:
+                    with self.subTest(scenario=scenario, ordering=ordering, ceiling=ceiling):
+                        packet = deepcopy(template)
+                        packet['contract']['max_peak_bytes'] = ceiling
+                        self.rebind(packet, baseline_setting=('cpu', 1),
+                                    candidate_setting=('cuda', 2))
+
+                        # Only max_peak_bytes may differ in the contract across the sweep.
+                        contract_diff = {k for k in packet['contract']
+                                         if packet['contract'][k] != template['contract'][k]}
+                        self.assertLessEqual(contract_diff, {'max_peak_bytes'})
+
+                        base_fits = base_peak <= ceiling
+                        cand_fits = cand_peak <= ceiling
+                        if not base_fits:
+                            expected = ('hold', ['baseline_resource_limit'])
+                        elif not cand_fits:
+                            expected = ('reject_candidate', ['candidate_resource_limit'])
+                        elif cand_rate <= base_rate:
+                            expected = ('keep_incumbent', ['no_useful_rate_gain'])
+                        else:
+                            expected = ('prefer_candidate', ['bounded_correct_work_gain'])
+
+                        verdict = verify(packet)
+                        self.assertEqual((verdict['decision'], verdict['reasons']), expected)
+                        self.assertEqual(verdict['benchmark_admissibility'], 'fixture_only')
+                        self.assertEqual((verdict['action'], verdict['device_authority'],
+                                          verdict['restoration'], verdict['confirmation']),
+                                         ('none', 'none', 'not_verified', 'not_verified'))
+
+                        metrics = verdict['metrics']
+                        self.assertIsNotNone(metrics)
+                        if reference_metrics is None:
+                            reference_metrics = deepcopy(metrics)
+                        self.assertEqual(metrics, reference_metrics)
+                        self.assertEqual(metrics['baseline']['peak_bytes'], base_peak)
+                        self.assertEqual(metrics['candidate']['peak_bytes'], cand_peak)
+                        self.assertEqual(metrics['baseline']['max_latency_ns'], base_latency)
+                        self.assertEqual(metrics['candidate']['max_latency_ns'], cand_latency)
+                        self.assertEqual(metrics['baseline']['verified_positive'], 1)
+                        self.assertEqual(metrics['candidate']['verified_positive'], 1)
+                        self.assertEqual(Fraction(*metrics['baseline']['vu_per_min_ratio']),
+                                         base_rate)
+                        self.assertEqual(Fraction(*metrics['candidate']['vu_per_min_ratio']),
+                                         cand_rate)
+
+                        if not base_fits and cand_fits:
+                            self.assertEqual(expected, ('hold', ['baseline_resource_limit']))
+                            observed_outcomes.add('incumbent_over_limit_candidate_fits')
+                        if base_fits and not cand_fits:
+                            self.assertEqual(expected, ('reject_candidate',
+                                                        ['candidate_resource_limit']))
+                            observed_outcomes.add('isolated_candidate_breach')
+                        if scenario == 'slower' and base_fits and cand_fits:
+                            self.assertEqual(expected, ('keep_incumbent', ['no_useful_rate_gain']))
+                            observed_outcomes.add('slower_still_kept_when_relaxed')
+                        if scenario == 'winning' and base_fits and cand_fits:
+                            observed_outcomes.add('winning_preferred_when_both_fit')
+
+        self.assertEqual(observed_outcomes, {
+            'incumbent_over_limit_candidate_fits',
+            'isolated_candidate_breach',
+            'slower_still_kept_when_relaxed',
+            'winning_preferred_when_both_fit',
+        })
+
+        # Stale binding control: changing max_peak_bytes without rebuilding links
+        # holds on context/contract mismatch instead of reaching grading.
+        stale = fixture(occupied_limit=4 * SECOND)
+        stale['baseline']['result'].update(peak_bytes=low_peak, occupied_ns=base_occupied, time_error_ns=0)
+        stale['candidate']['run']['result'].update(peak_bytes=high_peak, occupied_ns=SECOND, time_error_ns=0)
+        self.rebind(stale, baseline_setting=('cpu', 1), candidate_setting=('cuda', 2))
+
+        stale_cap = deepcopy(stale)
+        stale_cap['contract']['max_peak_bytes'] = low_peak
+        self.held(stale_cap, 'capability_contract_mismatch')
+
+        stale_base = deepcopy(stale_cap)
+        stale_base['capability']['contract_sha256'] = digest(stale_base['contract'])
+        stale_base['candidate']['run'].update(
+            contract_sha256=digest(stale_base['contract']),
+            capability_sha256=digest(stale_base['capability']))
+        self.held(stale_base, 'baseline_context_mismatch')
+
+        rebound = deepcopy(stale_cap)
+        self.rebind(rebound, baseline_setting=('cpu', 1), candidate_setting=('cuda', 2))
+        graded = verify(rebound)
+        self.assertEqual((graded['decision'], graded['reasons']),
+                         ('reject_candidate', ['candidate_resource_limit']))
+        self.assertEqual(graded['benchmark_admissibility'], 'fixture_only')
+        self.assertEqual(graded['metrics']['baseline']['peak_bytes'], low_peak)
+        self.assertEqual(graded['metrics']['candidate']['peak_bytes'], high_peak)
+
     def test_one_tick_gain_above_float_resolution_remains_exact(self):
         p = fixture(occupied_limit=2**63+1)
         p['baseline']['result']['occupied_ns'] = 2**63+1
