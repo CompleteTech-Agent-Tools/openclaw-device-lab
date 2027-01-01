@@ -271,6 +271,103 @@ class SearchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_search(max_trials=True)
 
+    def test_result_event_deadline_collision_preserves_status_priority_and_replay(self):
+        # Calls 4, 10 and 25 are the result-time clock checks for baseline,
+        # first development candidate and reversed confirmation candidate.
+        # Every other tick stays below the one-second deadline.
+        for location, result_status, strategy, edge, tick in (
+                (location, result_status, strategy, edge, tick)
+                for location, tick in (('baseline', 4), ('dev_candidate', 10),
+                                       ('reversed_confirmation', 25))
+                for result_status in ('unrestored', 'runner_error', 'quality_failed')
+                for strategy in ('classic', 'coverage')
+                for edge in ('before', 'at', 'beyond')):
+            with self.subTest(location=location, result_status=result_status,
+                              strategy=strategy, edge=edge):
+                # The first clock value is 1, so the absolute deadline is
+                # 1_000_000_001 rather than exactly one billion.
+                deadline_tick = {'before': 1_000_000_000, 'at': 1_000_000_001,
+                                 'beyond': 1_000_000_002}[edge]
+
+                class CollisionClock:
+                    def __init__(self):
+                        self.calls = 0
+
+                    def __call__(self):
+                        self.calls += 1
+                        if self.calls >= tick:
+                            return deadline_tick
+                        return self.calls
+
+                calls = []
+
+                def measured(config, split, seed, timeout):
+                    calls.append((config['x'], split, seed))
+                    result = runner(config, split, seed, timeout)
+                    if location == 'baseline' and split == 'baseline':
+                        target = True
+                    elif location == 'dev_candidate' and split == 'dev' and config['x'] == 2:
+                        target = True
+                    elif (location == 'reversed_confirmation' and split == 'confirm-1'
+                          and config['x'] == 2):
+                        target = True
+                    else:
+                        target = False
+                    if target:
+                        if result_status == 'unrestored':
+                            return {'error': 'unavailable', 'restored': False}
+                        if result_status == 'runner_error':
+                            return {'error': 'unavailable', 'restored': True}
+                        result['correct'] = 3
+                    return result
+
+                clock = CollisionClock()
+                report = search({'x': 1}, {'x': [1, 2]}, measured,
+                                strategy=strategy, clock=clock, seconds=1)
+                expected_status = ('quarantine' if result_status == 'unrestored' else
+                                   result_status)
+                expected_stop = (expected_status if result_status == 'unrestored'
+                                 or location == 'baseline' else 'space_exhausted')
+                if result_status != 'unrestored' and edge != 'before':
+                    expected_stop = 'budget_exhausted'
+                self.assertEqual(report['stop'], expected_stop)
+                self.assertEqual(report['incumbent'], {'x': 1})
+
+                after_events = [event for event in report['events'] if event['kind'] == 'after']
+                target_after = next(event for event in after_events
+                                    if ((location == 'baseline' and event['split'] == 'baseline')
+                                        or (location == 'dev_candidate' and event['split'] == 'dev'
+                                            and event['lane'] == 'candidate')
+                                        or (location == 'reversed_confirmation'
+                                            and event['split'] == 'confirm-1'
+                                            and event['lane'] == 'candidate')))
+                self.assertEqual(target_after['status'], expected_status)
+                self.assertIsNotNone(target_after['result'])
+                self.assertEqual(target_after['result']['restored'], result_status != 'unrestored')
+                self.assertEqual(len(calls), {'baseline': 1, 'dev_candidate': 3,
+                                              'reversed_confirmation': 8}[location])
+                if strategy == 'coverage':
+                    self.assertEqual(report['coverage']['x']['attempted'],
+                                     [] if location == 'baseline' else [2])
+                else:
+                    self.assertNotIn('coverage', report)
+                    self.assertNotIn('strategy', report['plan'])
+                if location != 'baseline':
+                    self.assertEqual(calls[-1], (2, 'dev' if location == 'dev_candidate'
+                                                 else 'confirm-1',
+                                                 17 if location == 'dev_candidate' else 101))
+                encoded = json.loads(json.dumps(report, sort_keys=True))
+                self.assertTrue(verify_report(encoded))
+                changed = copy.deepcopy(encoded)
+                next(event for event in changed['events'] if event['kind'] == 'after'
+                     and event['split'] == target_after['split']
+                     and event['lane'] == target_after['lane'])['status'] = 'ok'
+                self.assertFalse(verify_report(changed))
+                changed = copy.deepcopy(encoded)
+                changed['stop'] = 'trial_limit'
+                self.assertFalse(verify_report(changed))
+
+
     def test_coverage_fairness_early_rejection_and_replay(self):
         base = {'engine': 0, 'model': 0, 'vm_swappiness': 0,
                 'sched_autogroup_enabled': 0, 'affinity': 0, 'fixed': 0}
