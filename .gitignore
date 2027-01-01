@@ -14,6 +14,7 @@
 !/release/control.py
 !/release/test_ledger.py
 !/release/test_routes.py
+!/release/test_route_retry_cli.py
 !/release/test_control.py
 !/release/test_common.py
 !/release/hooks/
