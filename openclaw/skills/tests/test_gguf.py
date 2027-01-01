@@ -27,6 +27,7 @@ class FakeLlama:
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
+        self.metadata = self.metadata.copy()
         self.n_batch = kwargs['n_batch']
         self.model_params = types.SimpleNamespace(n_gpu_layers=kwargs['n_gpu_layers'], use_mmap=kwargs['use_mmap'])
         self.context_params = types.SimpleNamespace(**{k: kwargs[k] for k in ('n_ctx', 'n_batch', 'n_threads', 'n_threads_batch')})
@@ -872,6 +873,97 @@ class GGUFTests(unittest.TestCase):
             FakeLlama.mutation = staticmethod(mutate)
             with self.subTest(code=code), self.assertRaisesRegex(gguf.GGUFError, '^' + code + '$'):
                 self.measure()
+
+    def test_metadata_drift_during_unselected_tokenization_stops_preflight(self):
+        prompts = []
+        reset = mock.Mock()
+
+        def change_on_dev(model, prompt):
+            prompts.append(prompt)
+            if prompt == b'dev prompt':
+                model.metadata['general.architecture'] = 'private architecture'
+
+        FakeLlama.phase_mutations = {'tokenize': change_on_dev, 'reset': reset}
+        with self.assertRaises(gguf.GGUFError) as caught:
+            self.measure()
+        self.assertEqual(caught.exception.args, ('metadata_mismatch',))
+        self.assertEqual(prompts, [b'a secret prompt', b'dev prompt'])
+        reset.assert_not_called()
+        self.assertEqual(FakeLlama.evaluated, [])
+        self.assertEqual(FakeLlama.instances[0].close_count, 1)
+
+    def test_metadata_drift_stops_before_evaluation_or_score_access(self):
+        cases = self.manifest['cases']
+        cases['baseline'].extend(cases.pop('confirm-1'))
+        inputs = [(0, 1), (0, 3)]
+        for phase, case, key, value, code in (
+            ('reset', 1, 'general.version', 'private revision', 'metadata_mismatch'),
+            ('reset', 2, 'tokenizer.ggml.model', 'private tokenizer', 'metadata_mismatch'),
+            ('eval', 1, 'general.file_type', 'private type', 'metadata_mismatch'),
+            ('eval', 2, 'general.version', 'private revision', 'metadata_mismatch'),
+            ('eval', 2, 'split.count', '2', 'unsupported_artifact'),
+            ('reset', 2, 'split.count', 1, 'unsupported_artifact'),
+        ):
+            with self.subTest(phase=phase, case=case, key=key):
+                FakeLlama.instances = []
+                FakeLlama.evaluated = []
+                scores = mock.MagicMock()
+
+                def reset(model):
+                    if phase == 'reset' and len(FakeLlama.evaluated) + 1 == case:
+                        model.metadata[key] = value
+
+                def evaluate(model, count):
+                    if phase == 'eval' and count == case:
+                        model.metadata = {**model.metadata, key: value}
+                        scores.__len__.return_value = len(model.scores)
+                        scores.__getitem__.side_effect = model.scores.__getitem__
+                        model.scores = scores
+
+                resets = mock.Mock(side_effect=reset)
+                FakeLlama.phase_mutations = {'reset': resets, 'eval': evaluate}
+                with self.assertRaises(gguf.GGUFError) as caught:
+                    self.measure()
+                self.assertEqual(caught.exception.args, (code,))
+                self.assertEqual(resets.call_count, case)
+                evaluated = case - 1 if phase == 'reset' else case
+                self.assertEqual(FakeLlama.evaluated, inputs[:evaluated])
+                self.assertEqual(scores.mock_calls, [])
+                self.assertEqual(len(FakeLlama.instances), 1)
+                self.assertEqual(FakeLlama.instances[0].close_count, 1)
+
+    def test_metadata_drift_during_final_score_lookup_returns_no_grade(self):
+        def install_rows(model, count):
+            class Rows(list):
+                def __getitem__(self, index):
+                    del model.metadata['general.version']
+                    return super().__getitem__(index)
+
+            model.scores = Rows(model.scores)
+
+        FakeLlama.phase_mutations = {'eval': install_rows}
+        with self.assertRaisesRegex(gguf.GGUFError, '^metadata_mismatch$'):
+            self.measure()
+        self.assertEqual(FakeLlama.evaluated, [(0, 1)])
+        self.assertEqual(FakeLlama.instances[0].close_count, 1)
+
+    def test_stable_metadata_preserves_case_digest_and_grades(self):
+        cases = self.manifest['cases']
+        cases['baseline'].extend(cases.pop('confirm-1'))
+        cases['baseline'][1]['expected_token'] = 1
+        original = self.measure()
+
+        def replace_metadata(model, *args):
+            model.metadata = {**model.metadata, 'split.count': '1',
+                              'general.name': 'private name'}
+
+        FakeLlama.phase_mutations = {'tokenize': replace_metadata, 'eval': replace_metadata}
+        result = self.measure()
+        self.assertEqual(result, original)
+        self.assertEqual((result['correct'], result['total']), (1, 2))
+        self.assertEqual(result['case_digest'], hashlib.sha256(b'[[[0,1],2],[[0,3],1]]').hexdigest())
+        self.assertNotIn('private name', str(result))
+        self.assertEqual(FakeLlama.instances[-1].close_count, 1)
 
     def test_option_readbacks_reject_wrong_types_and_out_of_range_flags(self):
         def field(target, name, value):

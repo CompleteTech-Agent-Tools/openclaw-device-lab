@@ -494,6 +494,103 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertIn("known time basis", procedure)
         self.assertIn("enough precision", procedure)
 
+    def test_local_capability_evidence_matches_the_pinned_output(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Check local help against the output pin"
+        self.assertEqual(models.count(heading), 1)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0], object_pairs_hook=_unique_object)
+        pin = example["output_pin"]
+        captures = example["help_captures"]
+        service = example["service_observation"]
+        cases = example["cases"]
+        requirements = ("offline", "strict_model", "reject_overlong_input")
+        self.assertEqual(set(pin), {"output_ref", "source_revision", "version", "output_sha256"})
+        for field in ("output_ref", "source_revision", "version"):
+            self.assertRegex(pin[field], r"^<synthetic-[^>]+>$")
+        self.assertEqual(set(service), set(requirements))
+        self.assertEqual(set(cases), {"same_version_rebuild", "missing_reference", "matching"})
+        self.assertEqual(set(example["outcomes"]), set(cases))
+
+        matched = cases["matching"]
+        stale = cases["same_version_rebuild"]
+        missing = cases["missing_reference"]
+        current = captures[matched["help_ref"]]
+        previous = captures[stale["help_ref"]]
+        self.assertEqual(set(captures), {matched["help_ref"], stale["help_ref"]})
+        self.assertEqual(current["pin"], pin)
+        self.assertEqual(
+            {key for key in pin if previous["pin"][key] != pin[key]}, {"output_sha256"}
+        )
+
+        def output_digest(capture):
+            return hashlib.sha256(bytes.fromhex(capture["output_bytes_hex"])).hexdigest()
+
+        refs = set()
+        for help_ref, capture in captures.items():
+            self.assertRegex(help_ref, r"^<synthetic-[^>]+>$")
+            self.assertEqual(set(capture["pin"]), set(pin))
+            self.assertEqual(output_digest(capture), capture["pin"]["output_sha256"])
+            self.assertEqual(set(capture["findings"]), set(requirements))
+            for finding in capture["findings"].values():
+                ref = finding["local_ref"]
+                self.assertRegex(ref, r"^<synthetic-[^>]+>$")
+                self.assertNotIn(ref, refs)
+                refs.add(ref)
+                self.assertIs(finding["verified"], True)
+
+        def decision(case, observed=service, records=captures):
+            capture = records.get(case.get("help_ref"))
+            if not capture or capture["pin"] != pin or output_digest(capture) != pin["output_sha256"]:
+                return "stop-stale-help"
+            for key in requirements:
+                finding = capture["findings"].get(key, {})
+                ref = case["references"].get(key)
+                if not ref or ref != finding.get("local_ref") or finding.get("verified") is not True:
+                    return "stop-unverified-capability"
+            if any(observed.get(key) is not True for key in requirements):
+                return "stop-service"
+            return "continue-service-review"
+
+        self.assertEqual(missing["help_ref"], matched["help_ref"])
+        self.assertEqual(missing["references"], {**matched["references"], "strict_model": None})
+        for name, expected in (
+            ("same_version_rebuild", "stop-stale-help"),
+            ("missing_reference", "stop-unverified-capability"),
+            ("matching", "continue-service-review"),
+        ):
+            case = cases[name]
+            self.assertEqual(set(case["references"]), set(requirements))
+            derived = decision(case)
+            self.assertEqual(derived, expected, name)
+            self.assertEqual(example["outcomes"][name], derived, name)
+
+        # Isolate the output pin mismatch even when every old reference is valid.
+        for key in requirements:
+            self.assertEqual(stale["references"][key], previous["findings"][key]["local_ref"])
+        changed = copy.deepcopy(captures)
+        changed[matched["help_ref"]]["output_bytes_hex"] = previous["output_bytes_hex"]
+        self.assertEqual(decision(matched, records=changed), "stop-stale-help")
+        for field in pin:
+            with self.subTest(pin=field):
+                changed = copy.deepcopy(captures)
+                other = previous["pin"][field] if field == "output_sha256" else "<synthetic-other>"
+                changed[matched["help_ref"]]["pin"][field] = other
+                self.assertEqual(decision(matched, records=changed), "stop-stale-help")
+        for key in requirements:
+            with self.subTest(requirement=key):
+                for ref in (None, "", stale["references"][key]):
+                    changed = copy.deepcopy(matched)
+                    changed["references"][key] = ref
+                    self.assertEqual(decision(changed), "stop-unverified-capability")
+                for value in (False, None, "unknown", 1):
+                    changed = copy.deepcopy(captures)
+                    changed[matched["help_ref"]]["findings"][key]["verified"] = value
+                    self.assertEqual(decision(matched, records=changed), "stop-unverified-capability")
+                    self.assertEqual(decision(matched, {**service, key: value}), "stop-service")
+
     def test_worked_offline_service_comparison_is_self_consistent(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
         heading = "### Worked offline service comparison"

@@ -411,6 +411,12 @@ def main():
     fields(bundle, 'selection receipts')
     proofs = Proofs(bundle['selection'], catalog, bundle['receipts'], now())
     used = Gate(routes, bundle['selection'], proofs).check(args.stage)
+    # All used receipts were current at proofs.at. Find their earliest expiry
+    # in the same snapshot before sampling the clock at the point of return.
+    deadline = min((utc(proofs.data[key]['expires']) for key in used), default=None)
+    finished = now()
+    require(finished >= proofs.at, 'clock moved backwards')
+    require(deadline is None or finished < deadline, 'stale, premature or expired evidence')
     return dict(stage=args.stage, matched=len(used), authority='NONE')
 
 
