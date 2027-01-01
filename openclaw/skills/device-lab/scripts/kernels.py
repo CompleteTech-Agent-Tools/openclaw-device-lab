@@ -225,7 +225,7 @@ def score(weights, inputs, variant, *, backend=None):
             if (type(got) is not list or len(got) != classes
                     or any(type(v) is not int for v in got) or got != wanted):
                 _fail('parity_failed')
-        return actual, {'backend': name, 'variant': variant, 'dispatches': 1,
+        return expected, {'backend': name, 'variant': variant, 'dispatches': 1,
                         'synchronized': True, 'block_size': block, 'elapsed_ns': elapsed,
                         'free_bytes_before': free, 'total_bytes': total,
                         'workspace_bytes': workspace, 'reserve_bytes': RESERVE_BYTES,

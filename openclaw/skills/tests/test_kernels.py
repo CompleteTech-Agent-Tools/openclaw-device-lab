@@ -400,6 +400,85 @@ class KernelTests(unittest.TestCase):
                     self.assertEqual(details['dispatches'], 1)
                     self.assertIs(details['parity_verified'], True)
 
+    def test_reused_output_buffer_and_aliased_rows_stay_isolated(self):
+        class ReusingBackend(Fake):
+            def __init__(self, name='cuda'):
+                super().__init__()
+                self.name = name
+                self.outer = []
+                self.rows = []
+                self.override = None
+
+            def execute(self, weights, inputs, block_size, workspace):
+                self.calls.append((weights, inputs, block_size, workspace))
+                if self.override is not None:
+                    self.outer.clear()
+                    self.outer.extend(self.override)
+                    self.rows = list(self.outer)
+                    return self.outer, {'dispatches': 1, 'synchronized': True, 'block_size': block_size}
+                computed = [[sum(a * b for a, b in zip(row, weight)) for weight in weights]
+                            for row in inputs]
+                while len(self.rows) < len(computed):
+                    self.rows.append([])
+                self.outer.clear()
+                for index, row in enumerate(computed):
+                    self.rows[index][:] = row
+                    self.outer.append(self.rows[index])
+                # Alias repeated equal rows onto one shared list object.
+                seen = {}
+                for index, row in enumerate(self.outer):
+                    key = tuple(row)
+                    if key in seen:
+                        self.outer[index] = seen[key]
+                    else:
+                        seen[key] = row
+                return self.outer, {'dispatches': 1, 'synchronized': True, 'block_size': block_size}
+
+        weights = [[2, -1], [0, 3]]
+        first_inputs = [[1, 2], [1, 2], [3, -1]]
+        backend = ReusingBackend()
+        first_result, first_details = kernels.score(weights, first_inputs, 'cuda-64', backend=backend)
+        first_snapshot = [list(row) for row in first_result]
+        first_details_snapshot = dict(first_details)
+
+        self.assertEqual(first_result, [[0, 6], [0, 6], [7, -3]])
+        self.assertIsNot(first_result, backend.outer)
+        self.assertIsNot(first_result[0], first_result[1])
+        self.assertIs(backend.outer[0], backend.outer[1])
+        for row in first_result:
+            for backend_row in backend.rows:
+                self.assertIsNot(row, backend_row)
+
+        # Caller editing one repeated row cannot affect the sibling row or backend buffer.
+        first_result[0][0] = 99
+        self.assertEqual(first_result[1], [0, 6])
+        self.assertEqual(backend.outer[0], [0, 6])
+        first_result[0][0] = 0
+
+        # Backend mutating its retained outer list and row buffers cannot change earlier results.
+        backend.rows[0][0] = -77
+        backend.outer.append([123, 456])
+        self.assertEqual(first_result, first_snapshot)
+        self.assertEqual(first_details, first_details_snapshot)
+
+        # Reusing the same buffer for different inputs leaves earlier results and accounting intact.
+        second_inputs = [[-2, 1], [4, 0]]
+        second_result, second_details = kernels.score(weights, second_inputs, 'cuda-64', backend=backend)
+        self.assertEqual(second_result, [[-5, 3], [8, 0]])
+        self.assertEqual(first_result, first_snapshot)
+        self.assertEqual(first_details, first_details_snapshot)
+        self.assertEqual((len(backend.calls), second_details['dispatches']), (2, 1))
+        self.assertIs(second_details['parity_verified'], True)
+
+        # A wrong later result in the reused buffer is still refused by parity checking.
+        backend.override = [[-5, 3], [8, 1]]
+        with self.assertRaisesRegex(kernels.KernelError, '^parity_failed$'):
+            kernels.score(weights, second_inputs, 'cuda-64', backend=backend)
+        self.assertEqual(first_result, first_snapshot)
+        self.assertEqual(second_result, [[-5, 3], [8, 0]])
+        self.assertEqual(first_details, first_details_snapshot)
+        self.assertEqual(second_details['dispatches'], 1)
+
 
 class FakeCuPy:
     """A CuPy-shaped recorder; never imports CuPy or communicates with a device."""
