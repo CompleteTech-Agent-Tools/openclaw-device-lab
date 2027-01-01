@@ -2299,3 +2299,137 @@ class OfflineGate(unittest.TestCase):
         with patch.dict(os.environ, {'GIT_INDEX_FILE': str(index)}):
             self.gate('manifest')
         assert_unchanged()
+
+    def test_shared_blobs_keep_distinct_ordered_entries(self):
+        nonempty = ('grading/shared_alpha.py', 'grading/shared_beta.py')
+        empty = ('openclaw/pkg_alpha/__init__.py', 'openclaw/pkg_beta/__init__.py')
+        body = b'# shared example\n'
+        updated = b'# updated example\n'
+        rules = (b'!/grading/\n/grading/*\n'
+                 b'!/grading/shared_alpha.py\n!/grading/shared_beta.py\n'
+                 b'!/openclaw/\n/openclaw/*\n'
+                 b'!/openclaw/pkg_alpha/\n/openclaw/pkg_alpha/*\n'
+                 b'!/openclaw/pkg_alpha/__init__.py\n'
+                 b'!/openclaw/pkg_beta/\n/openclaw/pkg_beta/*\n'
+                 b'!/openclaw/pkg_beta/__init__.py\n')
+        gitignore = self.source['.gitignore'] + rules
+        shared = {nonempty[0]: body, nonempty[1]: body, empty[0]: b'', empty[1]: b''}
+        parent_files = self.source | {'.gitignore': gitignore, **shared}
+        expected_paths = sorted(parent_files)
+
+        self.location = 'release/hooks'
+        self.git('config', 'core.hooksPath', self.location)
+        self.write(parent_files)
+        self.git('add', '--', *expected_paths)
+        self.parent = self.commit()
+        self.ref.write_text(self.parent + '\n')
+        self.verifier(self.parent)
+
+        # Confirm Git stores each sibling pair under the same blob object ID.
+        nonempty_oid = self.git('rev-parse', f'{self.parent}:{nonempty[0]}')
+        empty_oid = self.git('rev-parse', f'{self.parent}:{empty[0]}')
+        self.assertNotEqual(nonempty_oid, empty_oid)
+        self.assertEqual(nonempty_oid, self.git('rev-parse', f'{self.parent}:{nonempty[1]}'))
+        self.assertEqual(empty_oid, self.git('rev-parse', f'{self.parent}:{empty[1]}'))
+        self.assertEqual(nonempty_oid, self.git('rev-parse', f':{nonempty[0]}'))
+        self.assertEqual(nonempty_oid, self.git('rev-parse', f':{nonempty[1]}'))
+        self.assertEqual(empty_oid, self.git('rev-parse', f':{empty[0]}'))
+        self.assertEqual(empty_oid, self.git('rev-parse', f':{empty[1]}'))
+
+        # Verify Repo.blobs retains a separate ordered entry for each path.
+        self.write({nonempty[1]: updated})
+        self.describe({nonempty[1]: updated}, paths=expected_paths)
+        self.source = parent_files
+        parent_rows = self.repo.blobs(self.parent)
+        index_rows = self.repo.blobs()
+        self.assertEqual(parent_rows, index_rows)
+        self.assertEqual([row['path'] for row in parent_rows], expected_paths)
+        by_path = {row['path']: row for row in parent_rows}
+        for name in nonempty:
+            self.assertEqual(by_path[name], dict(path=name, bytes=len(body), sha256=sha(body), mode='100644'))
+        for name in empty:
+            self.assertEqual(by_path[name], dict(path=name, bytes=0, sha256=sha(b''), mode='100644'))
+
+        # Successor changes only one nonempty member while its sibling and empty pair stay unchanged.
+        manifest_meta = decode(self.gate('manifest'))
+        os.environ['LAB_MANIFEST_PIN'] = manifest_meta['sha256']
+        manifest = decode((self.records / 'manifest').read_bytes())
+        self.assertEqual(manifest['parent'], self.parent)
+        self.assertEqual([row['path'] for row in manifest['files']], expected_paths)
+        manifest_by_path = {row['path']: row for row in manifest['files']}
+        self.assertEqual(manifest_by_path[nonempty[0]]['sha256'], sha(body))
+        self.assertEqual(manifest_by_path[nonempty[1]]['sha256'], sha(updated))
+        for name in empty:
+            self.assertEqual(manifest_by_path[name], dict(path=name, bytes=0, sha256=sha(b''), mode='100644'))
+
+        self.gate('verify')
+        self.gate('stage')
+        staged_rows = self.repo.blobs()
+        self.assertEqual(staged_rows, manifest['files'])
+        self.assertEqual([row['path'] for row in staged_rows], expected_paths)
+        self.assertEqual(empty_oid, self.git('rev-parse', f':{empty[0]}'))
+        self.assertEqual(empty_oid, self.git('rev-parse', f':{empty[1]}'))
+        self.assertNotEqual(self.git('rev-parse', f':{nonempty[0]}'),
+                            self.git('rev-parse', f':{nonempty[1]}'))
+        self.assertEqual(nonempty_oid, self.git('rev-parse', f':{nonempty[0]}'))
+
+        # Dropping a shared-blob row fails index and manifest verification.
+        for dropped_name in (nonempty[0], empty[0]):
+            dropped = copy.deepcopy(manifest)
+            dropped['files'] = [row for row in dropped['files'] if row['path'] != dropped_name]
+            with self.assertRaisesRegex(Hold, 'index differs from approved manifest'):
+                self.repo.index(dropped)
+
+        # Substituting a different allowed path with identical bytes fails index comparison.
+        for original, substitute in ((nonempty[0], 'grading/shared_gamma.py'),
+                                     (empty[0], 'openclaw/pkg_gamma/__init__.py')):
+            substituted = copy.deepcopy(manifest)
+            substituted['files'] = sorted(
+                [dict(row, path=substitute) if row['path'] == original else row
+                 for row in substituted['files']],
+                key=lambda row: row['path'])
+            with self.assertRaisesRegex(Hold, 'index differs from approved manifest'):
+                self.repo.index(substituted)
+
+        # Staging the change on the wrong sibling fails index comparison even when the worktree matches.
+        self.git('read-tree', self.parent)
+        self.write({nonempty[0]: updated, nonempty[1]: body})
+        self.git('add', '--', nonempty[0])
+        self.write({nonempty[0]: body, nonempty[1]: updated})
+        self.gate('index', b'index differs from approved manifest')
+
+        # Restore the fixture to the valid staged control and recheck gate and hooks.
+        self.git('read-tree', self.parent)
+        self.gate('stage')
+        self.gate('index')
+        self.hook('pre-commit')
+        self.hook('commit-msg')
+        self.assertEqual(self.repo.blobs(), manifest['files'])
+
+        # Repeat with one empty initializer changing while its sibling stays empty.
+        self.write({empty[1]: b'# package init\n', nonempty[1]: body})
+        self.git('read-tree', self.parent)
+        self.describe({empty[1]: b'# package init\n'}, paths=expected_paths)
+        empty_meta = decode(self.gate('manifest'))
+        os.environ['LAB_MANIFEST_PIN'] = empty_meta['sha256']
+        empty_manifest = decode((self.records / 'manifest').read_bytes())
+        self.assertEqual([row['path'] for row in empty_manifest['files']], expected_paths)
+        empty_by_path = {row['path']: row for row in empty_manifest['files']}
+        self.assertEqual(empty_by_path[empty[0]], dict(path=empty[0], bytes=0, sha256=sha(b''), mode='100644'))
+        self.assertEqual(empty_by_path[empty[1]]['sha256'], sha(b'# package init\n'))
+        self.write({empty[0]: b'# package init\n', empty[1]: b''})
+        self.git('add', '--', empty[0])
+        self.write({empty[0]: b'', empty[1]: b'# package init\n'})
+        self.gate('index', b'index differs from approved manifest')
+
+        # Valid staged control for the empty-pair successor.
+        self.git('read-tree', self.parent)
+        self.gate('stage')
+        self.gate('index')
+        self.hook('pre-commit')
+        self.hook('commit-msg')
+        self.assertEqual(self.repo.blobs(), empty_manifest['files'])
+        self.assertEqual(nonempty_oid, self.git('rev-parse', f':{nonempty[0]}'))
+        self.assertEqual(nonempty_oid, self.git('rev-parse', f':{nonempty[1]}'))
+        self.assertEqual(empty_oid, self.git('rev-parse', f':{empty[0]}'))
+        self.assertNotEqual(empty_oid, self.git('rev-parse', f':{empty[1]}'))
