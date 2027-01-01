@@ -928,13 +928,13 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(IntegrityError):
             host.record(**data)
         self.assertTrue(host._blocked)
-        self.assertEqual(len(host._rows), 16)
+        self.assertEqual(len(host._rows), 15)
         self.assertEqual(len(self.events('after')), 0)
         self.assertEqual(self.journal.put_raw(setup_bytes), setup_key)
         self.journal.verify(expected_tip=host._tip)
         with self.assertRaises(RuntimeError):
             host.record(**data)
-        self.assertEqual(len(host._rows), 16)
+        self.assertEqual(len(host._rows), 15)
         self.assertEqual(self.journal.records(), before)
         self.assertFalse(self.events('grade'))
 
@@ -2381,3 +2381,137 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             host.report()
         self.journal.verify()
+
+    def test_record_verifies_pinned_journal_before_consuming_pending_observation(self):
+        """Drift after prompt blocks record before oracle, capture, clock, or close."""
+        from unittest.mock import patch
+        from . import fixture
+
+        def run_case(lane, slot, drift, split='development'):
+            root = self.base / f'{split}-{lane}-{slot}-{drift}'
+            root.mkdir()
+            journal = Journal.create(root, 'fixture')
+            host = Fixture(journal, split=split)
+            tick = 0
+            if lane == LANES[1]:
+                for _ in range(16):
+                    data = scripted(host.prompt(), tick)
+                    tick = data['span'].end_ns
+                    host.record(**data)
+            prefix_slots = 1 if slot == 'intermediate' else (15 if slot == 'closing' else 0)
+            for _ in range(prefix_slots):
+                data = scripted(host.prompt(), tick)
+                tick = data['span'].end_ns
+                host.record(**data)
+
+            packet = host.prompt()
+            data = scripted(packet, tick)
+            marker = b'private-rejected-reply-marker'
+            data['reply'] = canonical({'answer': marker.decode()})
+            if slot == 'budget':
+                span = data['span']
+                data['span'] = replace(
+                    span, end_ns=tick + 80_000_000_000,
+                    recovery_ns=span.recovery_ns + 80_000_000_000 - span.occupied_ns)
+
+            pinned_tip = host._tip
+            records_before = journal.records()
+            rows_before = list(host._rows)
+            captures_before = list(host._captures)
+            now_before = host._now
+            pending_before = host._pending
+            summaries_before = list(host._summaries)
+            befores_before = len([r for r in records_before if r['event']['kind'] == 'before'])
+            afters_before = len([r for r in records_before if r['event']['kind'] == 'after'])
+            grades_before = len([r for r in records_before if r['event']['kind'] == 'grade'])
+
+            expected_tip = pinned_tip
+            restored = None
+            if drift == 'tip':
+                writer = Journal(root, 'fixture')
+                expected_tip = self._append_independent_intent(writer)
+                writer.verify(expected_tip=expected_tip)
+                self.assertNotEqual(expected_tip, pinned_tip)
+                records_after_drift = writer.records()
+            else:
+                setup_key = next(
+                    r['event']['data']['entry'] for r in reversed(records_before)
+                    if r['event']['kind'] == 'snapshot')
+                raw_path = root / 'fixture' / 'raw' / setup_key
+                raw_bytes = raw_path.read_bytes()
+                raw_path.unlink()
+                restored = (setup_key, raw_bytes)
+                records_after_drift = records_before
+
+            with patch.object(fixture, 'check', wraps=fixture.check) as oracle:
+                with self.assertRaises(IntegrityError):
+                    host.record(**data)
+                oracle.assert_not_called()
+
+            self.assertTrue(host._blocked)
+            self.assertEqual(host._rows, rows_before)
+            self.assertEqual(host._captures, captures_before)
+            self.assertEqual(host._now, now_before)
+            self.assertEqual(host._pending, pending_before)
+            self.assertEqual(host._summaries, summaries_before)
+            self.assertEqual(host._tip, pinned_tip)
+            self.assertEqual(journal.records(), records_after_drift)
+            self.assertEqual(len([r for r in records_after_drift if r['event']['kind'] == 'before']),
+                             befores_before + (1 if drift == 'tip' else 0))
+            self.assertEqual(len([r for r in records_after_drift if r['event']['kind'] == 'after']),
+                             afters_before)
+            self.assertEqual(len([r for r in records_after_drift if r['event']['kind'] == 'grade']),
+                             grades_before)
+
+            if restored is not None:
+                key, blob = restored
+                self.assertEqual(journal.put_raw(blob), key)
+            reopened = Journal(root, 'fixture')
+            self.assertEqual(reopened.verify(), expected_tip)
+            self.assertEqual(reopened.records(), records_after_drift)
+
+            for call in (host.prompt, host.report):
+                with self.assertRaises(RuntimeError):
+                    call()
+            with self.assertRaises(RuntimeError):
+                host.record(**data)
+
+            if split == 'confirmation':
+                with self.assertRaises(PermissionError):
+                    Fixture(reopened, 'confirmation', run=2)
+            self.assertNotIn(marker, b''.join(
+                p.read_bytes() for p in (root / 'fixture' / 'raw').iterdir()))
+
+        for lane in LANES:
+            for slot in ('intermediate', 'closing', 'budget'):
+                for drift in ('tip', 'missing_raw'):
+                    with self.subTest(lane=lane, slot=slot, drift=drift):
+                        run_case(lane, slot, drift)
+
+        with self.subTest(split='confirmation', drift='tip'):
+            run_case(LANES[0], 'intermediate', 'tip', split='confirmation')
+        with self.subTest(split='confirmation', drift='missing_raw'):
+            run_case(LANES[1], 'closing', 'missing_raw', split='confirmation')
+
+    def test_record_pending_observation_clean_control_and_private_bytes(self):
+        """Without drift after prompt, both lanes record, close, and sanitize reports."""
+        host = Fixture(self.journal)
+        marker = b'clean-control-private-reply-marker'
+        tick = 0
+        ordinal = 0
+        while (packet := host.prompt()) is not None:
+            data = scripted(packet, tick)
+            if ordinal == 0:
+                data['reply'] = canonical({'answer': marker.decode()})
+                data['readback'] = None
+            tick = data['span'].end_ns
+            host.record(**data)
+            ordinal += 1
+        aggregate = host.report()
+        report = json.loads(aggregate)
+        self.assertEqual([report[lane]['cases'] for lane in LANES], [16, 16])
+        for literal in (marker, marker.hex().encode(), b'p18.dev', b'"answer"',
+                        b'"reply"', b'"captures"', b'"proof"'):
+            self.assertNotIn(literal, aggregate)
+        self._reopen()
+        self.assertEqual(len(self.events('grade')), 2)

@@ -257,6 +257,8 @@ class Fixture:
                     type(readback) is tuple and len(readback) == 3
                     and all(type(n) is int and -(2**63) <= n < 2**63 for n in readback)))):
             raise ValueError('invalid observer evidence')
+        # Recheck the pinned journal before grading or advancing the pending slot.
+        self._journal.verify(expected_tip=self._tip)
         closes_lane = (len(self._rows) + 1 == len(self._cases)
                        or span.end_ns - self._lane_start >= self._budget_ns)
         if closes_lane:
