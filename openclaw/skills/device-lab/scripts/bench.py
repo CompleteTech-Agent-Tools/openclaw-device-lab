@@ -44,8 +44,8 @@ class Control:
                        'answers': [digest(self.active.predict(task.queries[i][1])) for i in PROBES]})
 
 
-def limits_since(start):
-    if clock() - start >= LIMITS['max_occupied_ns']:
+def limits_since(start, read_clock=None):
+    if (read_clock or clock)() - start >= LIMITS['max_occupied_ns']:
         raise TimeoutError('occupied_limit')
     if tracemalloc.get_traced_memory()[1] > LIMITS['max_peak_bytes']:
         raise MemoryError('peak_allocation_limit')
@@ -96,11 +96,25 @@ def experiment(plan, stream, state):
     require(plan in PLANS, 'unsupported_plan')
     require(not tracemalloc.is_tracing(), 'allocation_tracer_already_active')
     start_utc, start = utc(), clock()
+    last_clock = start
+    clock_fault = False
+
+    def read_clock(defer=False):
+        nonlocal last_clock, clock_fault
+        current = clock()
+        regressed = type(current) is not int or current < last_clock
+        if regressed:
+            if not (defer or clock_fault):
+                require(False, 'clock_regressed')
+            clock_fault = True
+        last_clock = current
+        return current
+
     phases = dict.fromkeys(PHASES, 0)
     base_sha = old = None
     try:
         tracemalloc.start(1)
-        t = clock()
+        t = read_clock()
         if plan == 'scan':
             require(stream.isatty() or not stream.read(1), 'baseline_takes_no_input')
         else:
@@ -108,69 +122,74 @@ def experiment(plan, stream, state):
             baseline = open_wire(raw)
             base_sha = sha256(raw).hexdigest()  # binds the exact line, including its LF
             del raw
-        phases['validation'] = clock() - t
-        t = clock()
+        phases['validation'] = read_clock() - t
+        t = read_clock()
         task = prepare()
         c = task.context
-        phases['preparation'] = clock() - t
-        t = clock()
+        phases['preparation'] = read_clock() - t
+        t = read_clock()
         if plan != 'scan':
             old = validate_baseline(baseline, task)
             del baseline
         bound = binding(c, plan, base_sha)
-        before = {'utc': start_utc, 'monotonic_ns': start, 'bound_at_ns': clock(),
+        before = {'utc': start_utc, 'monotonic_ns': start, 'bound_at_ns': read_clock(),
                   'binding': bound, 'binding_sha256': digest(bound)}
-        limits_since(start)
-        phases['validation'] += clock() - t
+        limits_since(start, read_clock)
+        phases['validation'] += read_clock() - t
 
-        t = clock()
+        t = read_clock()
         control = Control(task)
         incumbent = control.active
         entry = control.readback(task)
         require(entry == expected_control(c), 'entry_probe_failed')
         state['restoration'] = {'status': 'unknown', 'entry_sha256': entry, 'readback_sha256': None}
-        phases['control_entry'] = clock() - t
+        phases['control_entry'] = read_clock() - t
         try:
-            limits_since(start)
+            limits_since(start, read_clock)
             state['action'] = 'local_' + plan
-            t = clock()
+            t = read_clock()
             control.active = PLANS[plan](task.docs)  # build/cache/index is inside the span and peak
-            phases['build'] = clock() - t
+            phases['build'] = read_clock() - t
             samples = []
             for (_, query), case in zip(task.queries, c['cases']):
-                limits_since(start)
-                t = clock()
+                limits_since(start, read_clock)
+                t = read_clock()
                 answer = control.active.predict(query)
-                end = clock()
+                end = read_clock(defer=True)
                 latency = end - t
                 phases['inference'] += latency
                 samples.append({'input_sha256': case['input_sha256'], 'answer_sha256': digest(answer),
                                 'latency_ns': latency})
-                phases['grading'] += clock() - end
+                phases['grading'] += read_clock(defer=True) - end
             signal_counts = {'document_splits': control.active.splits, 'documents_examined': control.active.visits,
                              'nonzero_matches': control.active.hits, 'possible_pairs': DOCUMENTS * CASES}
             # Do the complete oracle regrade before closing the occupied interval. Reproject
             # afterward so resource/rate denominators also charge this work and restoration.
-            t = clock()
+            t = read_clock()
             span = t - start
-            grade(c, {'samples': samples, 'occupied_ns': span, 'time_error_ns': error_ns(c, span),
-                      'peak_bytes': tracemalloc.get_traced_memory()[1]})
-            phases['grading'] += clock() - t
+            if not clock_fault:
+                grade(c, {'samples': samples, 'occupied_ns': span, 'time_error_ns': error_ns(c, span),
+                          'peak_bytes': tracemalloc.get_traced_memory()[1]})
+            phases['grading'] += read_clock(defer=True) - t
         finally:
-            t = clock()
+            pending_error = sys.exc_info()[1]
+            t = read_clock(defer=True)
             control.active = incumbent  # drop the trial engine before verifying real semantics
             readback = control.readback(task)
             status = 'match' if readback == entry else 'mismatch'
             state['restoration'].update(status=status, readback_sha256=readback)
-            phases['restoration'] = clock() - t
+            if pending_error is None and not clock_fault:
+                phases['restoration'] = read_clock() - t
             require(status == 'match', 'control_readback_failed')
-        limits_since(start)
+            if clock_fault and pending_error is None:
+                raise Invalid('clock_regressed')
+        limits_since(start, read_clock)
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
         state['cleanup'] = ('released_readback_unverified' if state['restoration']['status'] in ('unknown', 'mismatch')
                             else 'released_no_persistence')
-    end, end_utc = clock(), utc()
+    end, end_utc = read_clock(), utc()
     occupied = end - start
     phases['bookkeeping'] = occupied - sum(phases.values())
     result = {'samples': samples, 'phases_ns': phases, 'occupied_ns': occupied, 'peak_bytes': peak,

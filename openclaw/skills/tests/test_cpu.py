@@ -493,6 +493,56 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(state['cleanup'], 'released_no_persistence')
         self.assertFalse(tracemalloc.is_tracing())
 
+    def run_with_regressing_read(self, plan, read_index):
+        """Move one clock reading backwards while keeping later totals positive."""
+        class ScriptedClock:
+            def __init__(self):
+                self.reads = 0
+                self.value = 0
+
+            def __call__(self):
+                self.reads += 1
+                self.value += -1 if self.reads == read_index else 10
+                return self.value
+
+        clock = ScriptedClock()
+        state = bench.initial_state()
+        source = BytesIO() if plan == 'scan' else BytesIO(self.raw)
+        with patch.object(bench, 'clock', clock), \
+             patch.object(bench, 'decision', side_effect=AssertionError('decision reached')) as decide, \
+             self.assertRaisesRegex(core.Invalid, 'clock_regressed'):
+            bench.experiment(plan, source, state)
+        decide.assert_not_called()
+        self.assertGreater(clock.value, 0)
+        self.assertFalse(tracemalloc.is_tracing())
+        return state
+
+    def test_regressing_second_validation_interval_never_reaches_decision(self):
+        # Reads 1..9 are start, validation start/end, preparation start/end,
+        # second validation start, binding, budget checkpoint, validation end.
+        # The final validation total stays positive despite the intermediate dip.
+        for plan in ('scan', 'index'):
+            with self.subTest(plan=plan):
+                state = self.run_with_regressing_read(plan, 9)
+                self.assertEqual(state['action'], 'none')
+                self.assertEqual(state['restoration']['status'], 'not_activated')
+
+    def test_regressing_answer_grading_read_never_reaches_decision(self):
+        # The first answer's inference end is read 17; read 18 closes its
+        # grading interval and moves backwards by one scripted tick.
+        state = self.run_with_regressing_read('index', 18)
+        self.assertEqual(state['action'], 'local_index')
+        self.assertEqual(state['restoration']['status'], 'match')
+        self.assertEqual(state['cleanup'], 'released_no_persistence')
+
+    def test_regressing_phase_transition_never_reaches_decision(self):
+        # Preparation starts immediately after the first validation interval.
+        for plan in ('scan', 'index'):
+            with self.subTest(plan=plan):
+                state = self.run_with_regressing_read(plan, 4)
+                self.assertEqual(state['action'], 'none')
+                self.assertEqual(state['restoration']['status'], 'not_activated')
+
     def test_one_tick_prediction_is_a_valid_timing_boundary(self):
         record, state, predictions, tick = self.run_with_prediction_clock(1)
         self.assertEqual(len(predictions), len(wire.prepare().queries))
