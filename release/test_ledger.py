@@ -8,6 +8,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from copy import deepcopy
 from pathlib import Path
 
 from common import Hold, decode, encode, fields, load, save, sha
@@ -1251,3 +1252,152 @@ os._exit(73)'''
             for secret in (b'boundary-reconciled', b'across-target', b'across-review',
                            b'privateReference', b'prompt_sha256'):
                 self.assertNotIn(secret, public)
+
+
+class ProjectionSnapshotTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir=os.environ['LAB_SCRATCH'], prefix='projection-')
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.db = self.root / 'events'
+
+    def accepted_import(self):
+        target = request('proj-target') | {'id': number(1), 'paths': ['evidence/alpha']}
+        del target['kind']
+        target.update(outcome('proj-target'))
+
+        review = request('proj-review', 'review', number(1)) | {
+            'id': number(2),
+            'paths': ['evidence/review'],
+        }
+        del review['kind']
+        review.update(outcome('proj-review', reviewer=True))
+        acceptance = dict(target=number(1), digest=h('proj-target:response'),
+                          review=number(2), reviewDigest=h('proj-review:response'),
+                          verdict='ACCEPT', appliesTo='Z90',
+                          operatorChecks='synthetic acceptance', time=WHEN)
+        review['verdict'] = acceptance
+
+        pending = request('proj-pending') | {
+            'id': number(3),
+            'paths': ['evidence/beta'],
+            'status': 'reserved',
+        }
+        del pending['kind']
+
+        data = dict(source='synthetic', prerequisites={'Z90': deepcopy(acceptance)},
+                    current=number(3), records=[target, review, pending])
+        source_path = self.root / 'projection'
+        pin = save(source_path, data)
+        return data, pin, load(source_path, pin)
+
+    def test_projection_is_detached_and_retained_snapshot_is_stable(self):
+        data, pin, original = self.accepted_import()
+        with journal(self.db, create=True) as log:
+            log.migrate(data, pin)
+            initial_head = log.head
+            initial_index = log.index()
+            sealed_bytes = encode(log.imported)
+            self.assertEqual(sealed_bytes, encode(original))
+
+            # The snapshot captured at seal is detached from live state.
+            self.assertIsNot(log.imported['prerequisites'], log.meta['prerequisites'])
+            self.assertIsNot(log.imported['prerequisites']['Z90'],
+                             log.meta['prerequisites']['Z90'])
+            self.assertIsNot(log.imported['records'][0]['paths'],
+                             log.records[number(1)]['paths'])
+            self.assertIsNot(log.imported['records'][0]['native'],
+                             log.records[number(1)]['native'])
+            self.assertIsNot(log.imported['records'][1]['verdict'],
+                             log.records[number(2)]['verdict'])
+            self.assertEqual(
+                {rid: rec['_reserved_kind'] for rid, rec in log.records.items()},
+                {number(1): 'turn', number(2): 'review', number(3): 'turn'},
+            )
+            for row in log.imported['records']:
+                self.assertNotIn('_reserved_kind', row)
+
+            first = log.projection()
+            retained = log.projection()
+            self.assertEqual(encode(first), encode(original))
+            self.assertEqual(encode(retained), encode(original))
+
+            # Mutate nested fields in the returned projection.
+            first['prerequisites']['Z90']['verdict'] = 'HOLD'
+            first['prerequisites']['Z90']['operatorChecks'] = 'tampered'
+            first['prerequisites']['Z99'] = {'verdict': 'ACCEPT'}
+            first['records'][0]['paths'].append('tampered')
+            first['records'][0]['native']['response_sha256'] = h('tampered-target')
+            first['records'][1]['native']['response_sha256'] = h('tampered-review')
+            first['records'][1]['verdict']['verdict'] = 'REJECT'
+            first['records'][1]['verdict']['operatorChecks'] = 'tampered'
+            first['records'][2]['paths'].append('tampered-open')
+            first['records'][2]['status'] = 'completed'
+
+            # A second projection, pinned comparison and index remain unaffected.
+            second = log.projection()
+            self.assertEqual(second, original)
+            self.assertEqual(encode(second), encode(original))
+            self.assertEqual(encode(log.imported), sealed_bytes)
+            log.compare(original, pin)
+            self.assertEqual(log.index(), initial_index)
+            self.assertEqual(
+                {rid: rec['_reserved_kind'] for rid, rec in log.records.items()},
+                {number(1): 'turn', number(2): 'review', number(3): 'turn'},
+            )
+            for row in second['records']:
+                self.assertNotIn('_reserved_kind', row)
+
+            # Mutating the snapshot taken at seal also cannot affect live checks.
+            log.imported['records'][0]['paths'].append('sealed-edit')
+            log.imported['prerequisites']['Z90']['verdict'] = 'REJECT'
+            self.assertEqual(encode(log.projection()), encode(original))
+            self.assertEqual(log.meta['prerequisites']['Z90']['verdict'], 'ACCEPT')
+            self.assertEqual(log.records[number(1)]['paths'], ['evidence/alpha'])
+            # Restore before committing so log.compare can verify the original seal later.
+            log.imported = log.projection()
+            log.compare(original, pin)
+
+            # Exercise subsequent valid operations against the original evidence.
+            log.append('outcome', dict(id=number(3), value=outcome('proj-pending')))
+            followup_review = log.append('reserve', request('proj-followup', 'review', number(3)))
+            log.append('outcome', dict(id=followup_review,
+                                       value=outcome('proj-followup', reviewer=True)))
+            followup_verdict = dict(target=number(3), digest=h('proj-pending:response'),
+                                    review=followup_review,
+                                    reviewDigest=h('proj-followup:response'),
+                                    verdict='ACCEPT', appliesTo='Z90',
+                                    operatorChecks='synthetic followup', time=WHEN)
+            log.append('decision', dict(id=followup_review, value=followup_verdict))
+
+            head = log.head
+            seq = log.seq
+            final_index = log.index()
+            self.assertNotEqual(head, initial_head)
+            # The earlier retained snapshot stays unchanged across later operations.
+            self.assertEqual(encode(retained), encode(original))
+            self.assertNotIn('native', retained['records'][2])
+            self.assertEqual(retained['records'][2]['status'], 'reserved')
+            self.assertEqual(len(retained['records']), 3)
+            log.compare(original, pin)
+
+        with journal(self.db, head=head) as log:
+            self.assertEqual(log.head, head)
+            self.assertEqual(log.seq, seq)
+            self.assertEqual(log.index(), final_index)
+            log.compare(original, pin)
+            self.assertEqual(encode(log.imported), encode(original))
+            self.assertEqual(
+                {rid: rec['_reserved_kind'] for rid, rec in log.records.items()},
+                {number(1): 'turn', number(2): 'review',
+                 number(3): 'turn', number(4): 'review'},
+            )
+            self.assertEqual(log.records[number(3)]['native']['response_sha256'],
+                             h('proj-pending:response'))
+            self.assertEqual(log.records[number(4)]['verdict'], followup_verdict)
+            for row in log.imported['records']:
+                self.assertNotIn('_reserved_kind', row)
+            with self.assertRaises(Hold):
+                log.projection()
+            self.assertEqual(encode(retained), encode(original))
+
