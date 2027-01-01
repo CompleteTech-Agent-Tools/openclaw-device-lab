@@ -6,8 +6,8 @@ from pathlib import Path
 import re
 import unittest
 
-from measurement.schema import Invalid
-from measurement.tests.server_record import compare
+from measurement.schema import Invalid, require
+from measurement.tests.server_record import MAX_COUNTER, compare
 
 
 class EqualString(str):
@@ -553,6 +553,467 @@ class ServerRecordTests(unittest.TestCase):
         self.assertEqual(sample, original_sample)
         self.assertEqual(cap, original_cap)
         self.assertEqual(compare(sample, cap), expected)
+
+
+OOM_CHECKPOINTS = ('startup', 'readiness', 'steady_completion')
+OOM_SNAPSHOT_FIELDS = frozenset(('group', 'oom_kill'))
+
+
+def _validate_oom_checkpoint(value):
+    if value is None:
+        return None
+    require(type(value) is dict and all(type(key) is str for key in value),
+            'invalid_fields')
+    require(value.keys() == OOM_SNAPSHOT_FIELDS, 'invalid_fields')
+    group = value['group']
+    require(type(group) is str and bool(group.strip()), 'invalid_group')
+    count = value['oom_kill']
+    require(count is None or (type(count) is int and 0 <= count <= MAX_COUNTER),
+            'invalid_counter')
+    return {'group': group, 'oom_kill': count}
+
+
+def _validate_oom_snapshots(snapshots):
+    if snapshots is None:
+        return None
+    require(type(snapshots) is dict and all(type(key) is str for key in snapshots),
+            'invalid_fields')
+    require(snapshots.keys() == set(OOM_CHECKPOINTS), 'invalid_fields')
+    return {name: _validate_oom_checkpoint(snapshots[name]) for name in OOM_CHECKPOINTS}
+
+
+def _review_oom_phase(phase_name, start, end, expected_group):
+    if start is None or end is None:
+        return {'status': 'missing', 'delta': None}, [f'unknown_{phase_name}_oom_kills']
+    if start['group'] != end['group']:
+        return {'status': 'incomparable', 'delta': None}, [f'unknown_{phase_name}_oom_kills']
+    if expected_group is not None and start['group'] != expected_group:
+        return {'status': 'incomparable', 'delta': None}, [f'unknown_{phase_name}_oom_kills']
+    if start['oom_kill'] is None or end['oom_kill'] is None:
+        return {'status': 'missing', 'delta': None}, [f'unknown_{phase_name}_oom_kills']
+    if end['oom_kill'] < start['oom_kill']:
+        return {'status': 'reset', 'delta': None}, [f'unknown_{phase_name}_oom_kills']
+    delta = end['oom_kill'] - start['oom_kill']
+    if delta > 0:
+        return {'status': 'increased', 'delta': delta}, [f'{phase_name}_oom_kill']
+    return {'status': 'ok', 'delta': 0}, []
+
+
+def review_with_oom_kills(sample, cap, oom_snapshots, *, expected_group=None):
+    """Test-local review layering cumulative group OOM kill checks over compare().
+
+    Raw server group labels are validated locally and never emitted in results
+    or error messages. Missing, reset, and incomparable counters remain unknown
+    (delta=None) and hold the affected phase.
+    """
+    if expected_group is not None:
+        require(type(expected_group) is str and bool(expected_group.strip()),
+                'invalid_group')
+    base = compare(sample, cap)
+    validated = _validate_oom_snapshots(oom_snapshots)
+    if validated is None:
+        cold = {'status': 'missing', 'delta': None}
+        steady = {'status': 'missing', 'delta': None}
+        oom_reasons = ['unknown_cold_start_oom_kills', 'unknown_steady_state_oom_kills']
+    else:
+        anchor = expected_group
+        if anchor is None and validated['startup'] is not None:
+            anchor = validated['startup']['group']
+        cold, cold_reasons = _review_oom_phase(
+            'cold_start', validated['startup'], validated['readiness'], anchor)
+        steady, steady_reasons = _review_oom_phase(
+            'steady_state', validated['readiness'], validated['steady_completion'], anchor)
+        oom_reasons = cold_reasons + steady_reasons
+    hold_reasons = list(base['hold_reasons']) + oom_reasons
+    return {
+        'status': 'hold' if hold_reasons else 'ready',
+        'fixture_id': base['fixture_id'],
+        'placement': deepcopy(base['placement']),
+        'cold_start': deepcopy(base['cold_start']),
+        'steady_state': deepcopy(base['steady_state']),
+        'oom_kills': {
+            'cold_start': cold,
+            'steady_state': steady,
+        },
+        'hold_reasons': hold_reasons,
+    }
+
+
+def decide_pair(control_review, candidate_review):
+    """Test-local decision gate: a held candidate cannot win or trigger a retry."""
+    if control_review['status'] != 'ready' or candidate_review['status'] != 'ready':
+        return {'outcome': 'hold', 'winner': None, 'retry': False}
+    return {'outcome': 'candidate_eligible', 'winner': 'candidate', 'retry': False}
+
+
+def oom_snapshot(group, count):
+    return {'group': group, 'oom_kill': count}
+
+
+def oom_series(group, startup, readiness, steady_completion):
+    return {
+        'startup': oom_snapshot(group, startup),
+        'readiness': oom_snapshot(group, readiness),
+        'steady_completion': oom_snapshot(group, steady_completion),
+    }
+
+
+class SyntheticWorkerGroup:
+    """In-memory worker group modeling OOM kill release before endpoint sampling."""
+
+    def __init__(self, group, initial_oom_kills=0, initial_worker='worker-1'):
+        self.group = group
+        self.oom_kill = initial_oom_kills
+        self.active_worker = initial_worker
+        self.allocated_bytes = 0
+        self.killed_workers = []
+
+    def allocate(self, nbytes):
+        self.allocated_bytes += nbytes
+
+    def oom_kill_and_replace(self, replacement_worker):
+        # Worker dies from insufficient memory and releases its allocation
+        # before the next endpoint reading.
+        self.oom_kill += 1
+        self.killed_workers.append(self.active_worker)
+        self.allocated_bytes = 0
+        self.active_worker = replacement_worker
+
+    def snapshot(self):
+        return oom_snapshot(self.group, self.oom_kill)
+
+
+class ServerMemoryKillTests(unittest.TestCase):
+    CONTROL_GROUP = 'private-cgroup-alpha-sentinel'
+    UNRELATED_GROUP = 'private-cgroup-beta-sentinel'
+
+    def assert_no_private_labels(self, payload):
+        text = payload if type(payload) is str else json.dumps(payload)
+        self.assertNotIn(self.CONTROL_GROUP, text)
+        self.assertNotIn(self.UNRELATED_GROUP, text)
+
+    def test_nonzero_predating_count_without_increase_keeps_control_ready(self):
+        sample, cap = record(), limits()
+        sample['fixture_id'] = 'synthetic-control'
+        self.assertEqual(compare(sample, cap)['status'], 'ready')
+
+        snapshots = oom_series(self.CONTROL_GROUP, 5, 5, 5)
+        before = deepcopy(snapshots)
+        result = review_with_oom_kills(
+            sample, cap, snapshots, expected_group=self.CONTROL_GROUP)
+
+        self.assertEqual(result['status'], 'ready')
+        self.assertEqual(result['hold_reasons'], [])
+        self.assertEqual(result['oom_kills'], {
+            'cold_start': {'status': 'ok', 'delta': 0},
+            'steady_state': {'status': 'ok', 'delta': 0},
+        })
+        self.assertEqual(snapshots, before)
+        self.assert_no_private_labels(result)
+
+    def test_cold_start_oom_kill_hidden_by_replacement_worker_holds(self):
+        sample, cap = record(), limits()
+        # Endpoint record alone passes compare with clean final headroom.
+        sample['cold_start']['available_headroom_bytes'] = 3_000_000_000
+        sample['steady_state']['available_headroom_bytes'] = 4_000_000_000
+        self.assertEqual(compare(sample, cap)['status'], 'ready')
+
+        group = SyntheticWorkerGroup(self.CONTROL_GROUP, initial_oom_kills=2)
+        startup = group.snapshot()
+        group.allocate(12_000_000_000)
+        group.oom_kill_and_replace('worker-2')
+        readiness = group.snapshot()
+        steady_completion = group.snapshot()
+
+        self.assertEqual(group.allocated_bytes, 0)
+        self.assertEqual(group.active_worker, 'worker-2')
+        self.assertEqual(group.killed_workers, ['worker-1'])
+
+        result = review_with_oom_kills(
+            sample, cap,
+            {'startup': startup, 'readiness': readiness, 'steady_completion': steady_completion},
+            expected_group=self.CONTROL_GROUP,
+        )
+        self.assertEqual(result['status'], 'hold')
+        self.assertEqual(result['hold_reasons'], ['cold_start_oom_kill'])
+        self.assertEqual(result['oom_kills'], {
+            'cold_start': {'status': 'increased', 'delta': 1},
+            'steady_state': {'status': 'ok', 'delta': 0},
+        })
+        self.assertEqual(result['steady_state']['available_headroom_bytes'], 4_000_000_000)
+        self.assert_no_private_labels(result)
+
+    def test_steady_state_oom_kill_hidden_by_replacement_worker_holds(self):
+        sample, cap = record(), limits()
+        sample['steady_state']['available_headroom_bytes'] = 4_500_000_000
+        self.assertEqual(compare(sample, cap)['status'], 'ready')
+
+        group = SyntheticWorkerGroup(self.CONTROL_GROUP, initial_oom_kills=0)
+        startup = group.snapshot()
+        readiness = group.snapshot()
+        group.allocate(10_000_000_000)
+        group.oom_kill_and_replace('worker-2')
+        steady_completion = group.snapshot()
+
+        self.assertEqual(group.allocated_bytes, 0)
+        result = review_with_oom_kills(
+            sample, cap,
+            {'startup': startup, 'readiness': readiness, 'steady_completion': steady_completion},
+            expected_group=self.CONTROL_GROUP,
+        )
+        self.assertEqual(result['status'], 'hold')
+        self.assertEqual(result['hold_reasons'], ['steady_state_oom_kill'])
+        self.assertEqual(result['oom_kills'], {
+            'cold_start': {'status': 'ok', 'delta': 0},
+            'steady_state': {'status': 'increased', 'delta': 1},
+        })
+        self.assertEqual(result['steady_state']['available_headroom_bytes'], 4_500_000_000)
+        self.assert_no_private_labels(result)
+
+    def test_both_phases_attribute_separate_oom_kill_increases(self):
+        sample, cap = record(), limits()
+        self.assertEqual(compare(sample, cap)['status'], 'ready')
+
+        result = review_with_oom_kills(
+            sample, cap, oom_series(self.CONTROL_GROUP, 1, 2, 5),
+            expected_group=self.CONTROL_GROUP,
+        )
+        self.assertEqual(result['status'], 'hold')
+        self.assertEqual(result['hold_reasons'], [
+            'cold_start_oom_kill',
+            'steady_state_oom_kill',
+        ])
+        self.assertEqual(result['oom_kills'], {
+            'cold_start': {'status': 'increased', 'delta': 1},
+            'steady_state': {'status': 'increased', 'delta': 3},
+        })
+        self.assert_no_private_labels(result)
+
+    def test_missing_snapshots_and_null_counters_stay_unknown_and_hold(self):
+        sample, cap = record(), limits()
+        self.assertEqual(compare(sample, cap)['status'], 'ready')
+
+        missing_all = review_with_oom_kills(
+            sample, cap, None, expected_group=self.CONTROL_GROUP)
+        self.assertEqual(missing_all['status'], 'hold')
+        self.assertEqual(missing_all['hold_reasons'], [
+            'unknown_cold_start_oom_kills',
+            'unknown_steady_state_oom_kills',
+        ])
+        self.assertIsNone(missing_all['oom_kills']['cold_start']['delta'])
+        self.assertIsNone(missing_all['oom_kills']['steady_state']['delta'])
+        self.assert_no_private_labels(missing_all)
+
+        cases = (
+            (
+                'missing_startup',
+                {'startup': None, 'readiness': oom_snapshot(self.CONTROL_GROUP, 1),
+                 'steady_completion': oom_snapshot(self.CONTROL_GROUP, 1)},
+                {'status': 'missing', 'delta': None},
+                {'status': 'ok', 'delta': 0},
+                ['unknown_cold_start_oom_kills'],
+            ),
+            (
+                'missing_readiness',
+                {'startup': oom_snapshot(self.CONTROL_GROUP, 1), 'readiness': None,
+                 'steady_completion': oom_snapshot(self.CONTROL_GROUP, 2)},
+                {'status': 'missing', 'delta': None},
+                {'status': 'missing', 'delta': None},
+                ['unknown_cold_start_oom_kills', 'unknown_steady_state_oom_kills'],
+            ),
+            (
+                'missing_steady_completion',
+                {'startup': oom_snapshot(self.CONTROL_GROUP, 1),
+                 'readiness': oom_snapshot(self.CONTROL_GROUP, 2),
+                 'steady_completion': None},
+                {'status': 'increased', 'delta': 1},
+                {'status': 'missing', 'delta': None},
+                ['cold_start_oom_kill', 'unknown_steady_state_oom_kills'],
+            ),
+            (
+                'null_readiness_counter',
+                oom_series(self.CONTROL_GROUP, 1, None, 2),
+                {'status': 'missing', 'delta': None},
+                {'status': 'missing', 'delta': None},
+                ['unknown_cold_start_oom_kills', 'unknown_steady_state_oom_kills'],
+            ),
+        )
+        for label, snapshots, expected_cold, expected_steady, expected_reasons in cases:
+            with self.subTest(case=label):
+                result = review_with_oom_kills(
+                    sample, cap, snapshots, expected_group=self.CONTROL_GROUP)
+                self.assertEqual(result['status'], 'hold')
+                self.assertEqual(result['oom_kills']['cold_start'], expected_cold)
+                self.assertEqual(result['oom_kills']['steady_state'], expected_steady)
+                self.assertEqual(result['hold_reasons'], expected_reasons)
+                self.assert_no_private_labels(result)
+
+    def test_counter_reset_is_preserved_as_unknown_and_holds(self):
+        sample, cap = record(), limits()
+        self.assertEqual(compare(sample, cap)['status'], 'ready')
+
+        cold_reset = review_with_oom_kills(
+            sample, cap, oom_series(self.CONTROL_GROUP, 3, 1, 1),
+            expected_group=self.CONTROL_GROUP,
+        )
+        self.assertEqual(cold_reset['status'], 'hold')
+        self.assertEqual(cold_reset['oom_kills'], {
+            'cold_start': {'status': 'reset', 'delta': None},
+            'steady_state': {'status': 'ok', 'delta': 0},
+        })
+        self.assertEqual(cold_reset['hold_reasons'], ['unknown_cold_start_oom_kills'])
+        self.assert_no_private_labels(cold_reset)
+
+        steady_reset = review_with_oom_kills(
+            sample, cap, oom_series(self.CONTROL_GROUP, 2, 2, 0),
+            expected_group=self.CONTROL_GROUP,
+        )
+        self.assertEqual(steady_reset['status'], 'hold')
+        self.assertEqual(steady_reset['oom_kills'], {
+            'cold_start': {'status': 'ok', 'delta': 0},
+            'steady_state': {'status': 'reset', 'delta': None},
+        })
+        self.assertEqual(steady_reset['hold_reasons'], ['unknown_steady_state_oom_kills'])
+        self.assert_no_private_labels(steady_reset)
+
+    def test_unrelated_group_kills_do_not_block_target_and_mixed_groups_hold(self):
+        sample, cap = record(), limits()
+        sample['fixture_id'] = 'synthetic-control'
+        self.assertEqual(compare(sample, cap)['status'], 'ready')
+
+        # Unrelated sibling group experiences OOM kills while target group stays flat.
+        unrelated = oom_series(self.UNRELATED_GROUP, 0, 2, 5)
+        target = oom_series(self.CONTROL_GROUP, 3, 3, 3)
+        self.assertGreater(unrelated['steady_completion']['oom_kill'],
+                           unrelated['startup']['oom_kill'])
+        target_review = review_with_oom_kills(
+            sample, cap, target, expected_group=self.CONTROL_GROUP)
+        self.assertEqual(target_review['status'], 'ready')
+        self.assertEqual(target_review['hold_reasons'], [])
+        self.assert_no_private_labels(target_review)
+
+        # Mixing an unrelated group into target checkpoints makes evidence incomparable.
+        mixed = {
+            'startup': oom_snapshot(self.CONTROL_GROUP, 3),
+            'readiness': oom_snapshot(self.UNRELATED_GROUP, 3),
+            'steady_completion': oom_snapshot(self.CONTROL_GROUP, 3),
+        }
+        mixed_review = review_with_oom_kills(
+            sample, cap, mixed, expected_group=self.CONTROL_GROUP)
+        self.assertEqual(mixed_review['status'], 'hold')
+        self.assertEqual(mixed_review['oom_kills'], {
+            'cold_start': {'status': 'incomparable', 'delta': None},
+            'steady_state': {'status': 'incomparable', 'delta': None},
+        })
+        self.assertEqual(mixed_review['hold_reasons'], [
+            'unknown_cold_start_oom_kills',
+            'unknown_steady_state_oom_kills',
+        ])
+        self.assert_no_private_labels(mixed_review)
+
+        # Entire series from an unrelated group when expected_group is set is incomparable.
+        wrong_group = review_with_oom_kills(
+            sample, cap, unrelated, expected_group=self.CONTROL_GROUP)
+        self.assertEqual(wrong_group['status'], 'hold')
+        self.assertEqual(wrong_group['oom_kills'], {
+            'cold_start': {'status': 'incomparable', 'delta': None},
+            'steady_state': {'status': 'incomparable', 'delta': None},
+        })
+        self.assertEqual(wrong_group['hold_reasons'], [
+            'unknown_cold_start_oom_kills',
+            'unknown_steady_state_oom_kills',
+        ])
+        self.assert_no_private_labels(wrong_group)
+
+    def test_invalid_counters_and_shapes_fail_closed_without_leaking_group_labels(self):
+        sample, cap = record(), limits()
+
+        for bad_count in (True, False, -1, MAX_COUNTER + 1, 1.5, '1'):
+            with self.subTest(bad_count=bad_count):
+                snapshots = oom_series(self.CONTROL_GROUP, 0, bad_count, 0)
+                with self.assertRaises(Invalid) as raised:
+                    review_with_oom_kills(
+                        sample, cap, snapshots, expected_group=self.CONTROL_GROUP)
+                self.assertEqual(str(raised.exception), 'invalid_counter')
+                self.assert_no_private_labels(str(raised.exception))
+
+        subclass_key = oom_series(self.CONTROL_GROUP, 0, 0, 0)
+        subclass_key[EqualString('startup')] = subclass_key.pop('startup')
+        bad_snapshots = (
+            ([], 'invalid_fields'),
+            ({'startup': oom_snapshot(self.CONTROL_GROUP, 0)}, 'invalid_fields'),
+            ({**oom_series(self.CONTROL_GROUP, 0, 0, 0), 'extra': None}, 'invalid_fields'),
+            (subclass_key, 'invalid_fields'),
+            ({'startup': {'group': self.CONTROL_GROUP, 'oom_kill': 0, 'private': 'x'},
+              'readiness': oom_snapshot(self.CONTROL_GROUP, 0),
+              'steady_completion': oom_snapshot(self.CONTROL_GROUP, 0)}, 'invalid_fields'),
+            ({'startup': {'group': '', 'oom_kill': 0},
+              'readiness': oom_snapshot(self.CONTROL_GROUP, 0),
+              'steady_completion': oom_snapshot(self.CONTROL_GROUP, 0)}, 'invalid_group'),
+            ({'startup': {'group': EqualString(self.CONTROL_GROUP), 'oom_kill': 0},
+              'readiness': oom_snapshot(self.CONTROL_GROUP, 0),
+              'steady_completion': oom_snapshot(self.CONTROL_GROUP, 0)}, 'invalid_group'),
+        )
+        for snapshots, expected_error in bad_snapshots:
+            with self.subTest(expected_error=expected_error, snapshots=type(snapshots).__name__):
+                with self.assertRaises(Invalid) as raised:
+                    review_with_oom_kills(
+                        sample, cap, snapshots, expected_group=self.CONTROL_GROUP)
+                self.assertEqual(str(raised.exception), expected_error)
+                self.assert_no_private_labels(str(raised.exception))
+
+    def test_simultaneous_ordinary_resource_breach_and_oom_kill_are_both_reported(self):
+        sample, cap = record(), limits()
+        sample['steady_state']['available_headroom_bytes'] = cap['min_steady_headroom_bytes'] - 1
+        self.assertEqual(compare(sample, cap)['hold_reasons'],
+                         ['insufficient_steady_state_available_headroom_bytes'])
+
+        result = review_with_oom_kills(
+            sample, cap, oom_series(self.CONTROL_GROUP, 0, 1, 1),
+            expected_group=self.CONTROL_GROUP,
+        )
+        self.assertEqual(result['status'], 'hold')
+        self.assertEqual(result['hold_reasons'], [
+            'insufficient_steady_state_available_headroom_bytes',
+            'cold_start_oom_kill',
+        ])
+        self.assertEqual(result['oom_kills'], {
+            'cold_start': {'status': 'increased', 'delta': 1},
+            'steady_state': {'status': 'ok', 'delta': 0},
+        })
+        self.assert_no_private_labels(result)
+
+    def test_held_candidate_with_clean_final_headroom_cannot_win_or_retry(self):
+        cap = limits()
+        control = record()
+        control['fixture_id'] = 'synthetic-control'
+        control_review = review_with_oom_kills(
+            control, cap, oom_series(self.CONTROL_GROUP, 4, 4, 4),
+            expected_group=self.CONTROL_GROUP,
+        )
+        self.assertEqual(control_review['status'], 'ready')
+
+        # Candidate looks faster and has cleaner final headroom, yet lost a worker to OOM.
+        candidate = record()
+        candidate['fixture_id'] = 'synthetic-candidate'
+        candidate['cold_start']['duration_ms'] = 800
+        candidate['steady_state']['available_headroom_bytes'] = 5_000_000_000
+        self.assertEqual(compare(candidate, cap)['status'], 'ready')
+
+        attempts = 1
+        candidate_review = review_with_oom_kills(
+            candidate, cap, oom_series(self.CONTROL_GROUP, 4, 4, 5),
+            expected_group=self.CONTROL_GROUP,
+        )
+        decision = decide_pair(control_review, candidate_review)
+        if decision['retry']:
+            attempts += 1
+
+        self.assertEqual(candidate_review['status'], 'hold')
+        self.assertEqual(candidate_review['hold_reasons'], ['steady_state_oom_kill'])
+        self.assertEqual(decision, {'outcome': 'hold', 'winner': None, 'retry': False})
+        self.assertEqual(attempts, 1)
+        self.assert_no_private_labels(candidate_review)
 
 
 if __name__ == '__main__':
