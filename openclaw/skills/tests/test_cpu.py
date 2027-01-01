@@ -269,6 +269,92 @@ class ClockResolutionTests(unittest.TestCase):
         with self.assertRaises(core.Invalid):
             wire.grade(tiny_task.context, tiny_result)
 
+    def test_resealed_stale_derived_grade_claims_are_refused_before_entry(self):
+        clock = SimpleNamespace(resolution=1e-9, implementation='synthetic-clock')
+        with patch.object(wire.time, 'get_clock_info', return_value=clock):
+            task, baseline = self.synthetic_baseline(1e-9, 10_000)
+        c = task.context
+
+        # Give every case a varied integer latency while keeping the synthetic
+        # record fully reconciled. Grade expectations below are computed here,
+        # independently from wire.grade.
+        latencies = list(range(1, len(c['cases']) + 1))
+        result = baseline['after']['result']
+        for sample, latency in zip(result['samples'], latencies):
+            sample['latency_ns'] = latency
+        inference = sum(latencies)
+        result['phases_ns']['inference'] = inference
+        result['phases_ns']['bookkeeping'] -= inference - len(latencies)
+        baseline['grading'] = wire.grade(c, result)
+
+        ordered = sorted(latencies)
+        nearest_rank = lambda p: ordered[(p * len(ordered) + 99) // 100 - 1]
+        cases = c['cases']
+        answers = [s['answer_sha256'] == r['expected_sha256']
+                   for s, r in zip(result['samples'], cases)]
+        positives = sum(r['positive'] for r in cases)
+        tie_indices = [i for i, r in enumerate(cases) if r['kind'] == 'tie']
+        occupied, error = result['occupied_ns'], result['time_error_ns']
+        independent = {
+            'correct': sum(answers), 'positive': positives,
+            'negative': len(cases) - positives, 'tie_cases': len(tie_indices),
+            'tie_correct': sum(answers[i] for i in tie_indices),
+            'latency': {'samples': len(ordered), 'p50_ns': nearest_rank(50),
+                        'p95_ns': nearest_rank(95)},
+            'rate_lower': list(Fraction(positives * 60_000_000_000,
+                                        occupied + error).as_integer_ratio()),
+            'rate_upper': list(Fraction(positives * 60_000_000_000,
+                                        occupied - error).as_integer_ratio()),
+            'vu_per_min_ratio': list(Fraction(positives * 60_000_000_000,
+                                              occupied).as_integer_ratio()),
+        }
+        for field, expected in independent.items():
+            self.assertEqual(baseline['grading'][field], expected, field)
+        self.assertEqual(wire.validate_baseline(baseline, task), baseline['grading'])
+
+        def denied(record):
+            state = bench.initial_state()
+            with patch.object(wire.time, 'get_clock_info', return_value=clock), \
+                 patch.object(bench, 'Control', side_effect=AssertionError('control entered')) as control, \
+                 patch.object(nn.Index, '__init__', side_effect=AssertionError('candidate constructed')) as candidate:
+                with self.assertRaises(core.Invalid):
+                    bench.experiment('index', BytesIO(wire.seal(record)), state)
+            control.assert_not_called()
+            candidate.assert_not_called()
+            self.assertEqual(state['action'], 'none')
+            self.assertEqual(state['restoration']['status'], 'not_activated')
+
+        # Preserve the sample sum and maximum while changing the nearest-rank
+        # p50 and p95 claims. The stale grade remains correctly typed.
+        changed = copy.deepcopy(baseline)
+        rows = changed['after']['result']['samples']
+        for index, delta in ((23, 1), (45, 1), (2, -1), (3, -1)):
+            rows[index]['latency_ns'] += delta
+        self.assertEqual(sum(row['latency_ns'] for row in rows), inference)
+        self.assertEqual(max(row['latency_ns'] for row in rows), max(latencies))
+        self.assertNotEqual(wire.grade(c, changed['after']['result'])['latency'],
+                            changed['grading']['latency'])
+        denied(changed)
+
+        # Each mutation keeps its advertised type and shape. Resealing makes
+        # this a grade-validation test rather than a record-seal test.
+        mutations = (
+            lambda g: g.update(rate_lower=g['rate_upper'], rate_upper=g['rate_lower']),
+            lambda g: g.update(tie_correct=g['tie_correct'] + 1),
+            lambda g: g.update(vu_per_min_ratio=[g['vu_per_min_ratio'][0] + 1,
+                                                  g['vu_per_min_ratio'][1]]),
+        )
+        for mutate in mutations:
+            stale = copy.deepcopy(baseline)
+            mutate(stale['grading'])
+            denied(stale)
+
+        # Recompute every derived claim after the latency change: a consistent
+        # synthetic record remains admissible.
+        consistent = copy.deepcopy(changed)
+        consistent['grading'] = wire.grade(c, consistent['after']['result'])
+        self.assertEqual(wire.validate_baseline(consistent, task), consistent['grading'])
+
 
 class ProtocolTests(unittest.TestCase):
     @classmethod
@@ -401,7 +487,7 @@ class ProtocolTests(unittest.TestCase):
             if change == 'order': rows[0], rows[1] = rows[1], rows[0]
             if change == 'answer': rows[0]['answer_sha256'] = rows[5]['answer_sha256']
             if change == 'missing': rows.pop()
-            if change == 'advertised_grade': b['grading']['correct'] = True
+            if change == 'advertised_grade': b['grading']['correct'] += 1
             self.denied_before_control(wire.seal(b))
 
     def test_resealed_inconsistent_costs_and_control_refused(self):
