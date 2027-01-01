@@ -197,29 +197,40 @@ def _v2_missing_is_unconstrained(src, paths, index, controller, apparent_root):
     return controller not in controllers(paths[index + 1] + '/cgroup.subtree_control')
 
 
+def _memory_limit(src, unified, limit_text):
+    # cgroup v1 expresses unlimited as LONG_MAX rounded down to a base-page
+    # boundary. Only that exact value is the sentinel; nearby values remain
+    # finite. A missing or invalid page size makes the observation ambiguous.
+    limit = None if unified and limit_text == 'max' else _number(limit_text)
+    if not unified and limit >= 0x7fffffffffe00000:
+        page_size = src.page_size()
+        if type(page_size) is not int or page_size <= 0 or page_size & (page_size - 1):
+            raise ValueError('invalid page size')
+        long_max = 0x7fffffffffffffff
+        sentinel = long_max - (long_max % page_size)
+        if limit == sentinel:
+            limit = None
+    return limit
+
+
 def _memory_cgroup(src):
     unified, paths, apparent_root, mapping = _hierarchy(src, 'memory')
+    limit_name = '/memory.max' if unified else '/memory.limit_in_bytes'
+    current_name = '/memory.current' if unified else '/memory.usage_in_bytes'
     limits, headrooms = [], []
     for index, path in enumerate(paths):
+        limit_path = path + limit_name
         try:
-            limit_text = src.read(path + ('/memory.max' if unified else '/memory.limit_in_bytes')).strip()
+            limit_text = src.read(limit_path).strip()
         except FileNotFoundError:
             if unified and _v2_missing_is_unconstrained(src, paths, index, 'memory', apparent_root):
                 continue
             raise
-        # cgroup v1 expresses unlimited as LONG_MAX rounded down to a base-page
-        # boundary. Only that exact value is the sentinel; nearby values remain
-        # finite. A missing or invalid page size makes the observation ambiguous.
-        limit = None if unified and limit_text == 'max' else _number(limit_text)
-        if not unified and limit >= 0x7fffffffffe00000:
-            page_size = src.page_size()
-            if type(page_size) is not int or page_size <= 0 or page_size & (page_size - 1):
-                raise ValueError('invalid page size')
-            long_max = 0x7fffffffffffffff
-            sentinel = long_max - (long_max % page_size)
-            if limit == sentinel:
-                limit = None
-        current = _number(src.read(path + ('/memory.current' if unified else '/memory.usage_in_bytes')))
+        limit = _memory_limit(src, unified, limit_text)
+        current = _number(src.read(path + current_name))
+        confirm_limit = _memory_limit(src, unified, src.read(limit_path).strip())
+        if confirm_limit != limit:
+            raise ValueError('memory cgroup limit changed')
         if limit is not None:
             if limit > _MAX_INT or current > _MAX_INT:
                 raise ValueError('memory cgroup out of range')
@@ -246,8 +257,14 @@ def _cpu_cgroup(src):
                 raise ValueError('invalid cpu.max')
             quota, period = parts
         else:
-            quota = src.read(path + '/cpu.cfs_quota_us').strip()
-            period = src.read(path + '/cpu.cfs_period_us').strip()
+            quota_path = path + '/cpu.cfs_quota_us'
+            period_path = path + '/cpu.cfs_period_us'
+            quota = src.read(quota_path).strip()
+            period = src.read(period_path).strip()
+            confirm_quota = src.read(quota_path).strip()
+            confirm_period = src.read(period_path).strip()
+            if confirm_quota != quota or confirm_period != period:
+                raise ValueError('cpu cgroup setting changed')
         period = _number(period)
         if period == 0:
             raise ValueError('invalid cpu period')
