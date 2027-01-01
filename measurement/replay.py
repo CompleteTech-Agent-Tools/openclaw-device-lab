@@ -1,5 +1,7 @@
 """Deterministic reductions of evidence, never execution or authority issuance."""
 
+from copy import deepcopy
+
 from .schema import Invalid, raw_refs, require, validate
 
 
@@ -206,8 +208,10 @@ class History:
         return 'revoke' in attempt.data or grant in self.revoked_proofs
 
     def add(self, record):
+        validate(record['event'])
+        # Keep one snapshot for both the attempt and the event index.
+        record = deepcopy(record)
         event = record['event']
-        validate(event)
         kind, mid, data = event['kind'], event['measurement_id'], event['data']
         require(event['event_id'] not in self.by_id, 'duplicate event')
         if kind == 'before':
