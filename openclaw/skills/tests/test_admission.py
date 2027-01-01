@@ -607,7 +607,9 @@ class AdmissionTests(unittest.TestCase):
         admission.validate_dispatch(config, details, 2)
         header, records = self.prepared_route(
             'cuda', ['dense', 'onnxruntime-cuda'], {'cuda': self.good_probe('cuda')})
-        proof = dict(details, executed_backend='cuda', device_key='a' * 64)
+        proof = dict(details, executed_backend='cuda', device_key='a' * 64,
+                     free_device_bytes_before=2**30,
+                     free_device_bytes_after=2**30 - 1)
         admission.validate_route(header, records, [
             {'kind': 'after', 'status': 'ok', 'config': config,
              'result': {'total': 2, 'elapsed_ns': 10, 'details': proof}}])
@@ -664,9 +666,14 @@ class AdmissionTests(unittest.TestCase):
                 'kernel_free_bytes_before': free, 'kernel_total_bytes': capacity,
                 'kernel_workspace_bytes': workspace, 'kernel_reserve_bytes': reserve}
 
-    def linear_arm(self, backend, key, *, total=1, batch=1, elapsed=10, kernel=7):
-        proof = self.linear_proof(total, batch, elapsed=kernel, backend=backend)
-        proof.update(executed_backend=backend, device_key=key)
+    def linear_arm(self, backend, key, *, total=1, batch=1, elapsed=10, kernel=7,
+                   free=900 * 1024**2, free_before=2**30, free_after=2**30,
+                   capacity=2**31, reserve=768 * 1024**2):
+        proof = self.linear_proof(total, batch, free=free, capacity=capacity,
+                                  reserve=reserve, elapsed=kernel, backend=backend)
+        proof.update(executed_backend=backend, device_key=key,
+                     free_device_bytes_before=free_before,
+                     free_device_bytes_after=free_after)
         return {'kind': 'after', 'status': 'ok',
                 'config': {'engine': backend + '-64', 'batch': batch},
                 'result': {'total': total, 'elapsed_ns': elapsed, 'details': proof}}
@@ -792,6 +799,162 @@ class AdmissionTests(unittest.TestCase):
             changed[-1]['data']['baseline']['details'][field] = value
             with self.subTest(field=field, value=value):
                 self.invoke('verify', raw=rechain(changed), code=2)
+
+    def test_validate_route_reconciles_arm_memory_with_admitted_probe(self):
+        cuda_total, cuda_reserve = 2 * 1024**3, 768 * 1024**2
+        rocm_total, rocm_reserve = 3 * 1024**3, 800 * 1024**2
+        probes = {
+            'cuda': {'restored': True, 'elapsed_ns': 5, 'probe': {
+                'backend': 'cuda', 'device_key': 'a' * 64, 'free_bytes': 1024**3,
+                'total_bytes': cuda_total, 'reserve_bytes': cuda_reserve}},
+            'rocm': {'restored': True, 'elapsed_ns': 9, 'probe': {
+                'backend': 'rocm', 'device_key': 'b' * 64, 'free_bytes': 1536 * 1024**2,
+                'total_bytes': rocm_total, 'reserve_bytes': rocm_reserve}},
+        }
+        header, records = self.prepared_route(
+            'auto', ['dense', 'cuda-64', 'rocm-64'], probes)
+
+        def make_arms():
+            return [
+                self.linear_arm('cuda', 'a' * 64, free=cuda_reserve + 100 * 1024**2,
+                                free_before=cuda_total, free_after=0,
+                                capacity=cuda_total, reserve=cuda_reserve),
+                self.linear_arm('rocm', 'b' * 64, free=rocm_reserve + 100 * 1024**2,
+                                free_before=0, free_after=rocm_total,
+                                capacity=rocm_total, reserve=rocm_reserve),
+            ]
+
+        admission.validate_route(header, records, make_arms())
+        specs = (
+            (0, cuda_total, cuda_reserve, rocm_total, rocm_reserve),
+            (1, rocm_total, rocm_reserve, cuda_total, cuda_reserve),
+        )
+        for idx, own_total, own_reserve, other_total, other_reserve in specs:
+            for field in ('free_device_bytes_before', 'free_device_bytes_after'):
+                for value in (0, own_total):
+                    arms = make_arms()
+                    arms[idx]['result']['details'][field] = value
+                    with self.subTest(arm=idx, field=field, value=value):
+                        admission.validate_route(header, records, arms)
+                for bad in (own_total + 1, -1, True, False, float(own_total)):
+                    arms = make_arms()
+                    arms[idx]['result']['details'][field] = bad
+                    with self.subTest(arm=idx, field=field, bad=bad):
+                        with self.assertRaisesRegex(ValueError, '^device_memory_mismatch$'):
+                            admission.validate_route(header, records, arms)
+                arms = make_arms()
+                del arms[idx]['result']['details'][field]
+                with self.subTest(arm=idx, field=field, missing=True):
+                    with self.assertRaisesRegex(ValueError, '^device_memory_mismatch$'):
+                        admission.validate_route(header, records, arms)
+
+            # Plausible total/reserve belonging to the other device.
+            for field, bad, err in (
+                ('kernel_total_bytes', other_total, '^device_memory_mismatch$'),
+                ('kernel_total_bytes', own_total + 1, '^device_memory_mismatch$'),
+                ('kernel_reserve_bytes', other_reserve, '^device_memory_mismatch$'),
+                ('kernel_reserve_bytes', own_reserve + 1, '^device_memory_mismatch$'),
+            ):
+                arms = make_arms()
+                arms[idx]['result']['details'][field] = bad
+                if field == 'kernel_reserve_bytes':
+                    arms[idx]['result']['details']['kernel_free_bytes_before'] = (
+                        bad + arms[idx]['result']['details']['kernel_workspace_bytes'])
+                with self.subTest(arm=idx, field=field, bad=bad):
+                    with self.assertRaisesRegex(ValueError, err):
+                        admission.validate_route(header, records, arms)
+
+            for field in ('kernel_total_bytes', 'kernel_reserve_bytes'):
+                for bad in (True, False, None):
+                    arms = make_arms()
+                    if bad is None:
+                        del arms[idx]['result']['details'][field]
+                    else:
+                        arms[idx]['result']['details'][field] = bad
+                    with self.subTest(arm=idx, field=field, bad=bad):
+                        with self.assertRaisesRegex(ValueError, '^missing_dispatch$'):
+                            admission.validate_route(header, records, arms)
+
+        # Historical replay stays compatible with older traces lacking probe reconciliation.
+        legacy_arms = make_arms()
+        del legacy_arms[0]['result']['details']['free_device_bytes_before']
+        del legacy_arms[0]['result']['details']['free_device_bytes_after']
+        legacy_arms[1]['result']['details']['kernel_total_bytes'] = cuda_total
+        admission.validate_route(header, records, legacy_arms, legacy=True)
+
+    def test_validate_route_onnx_checks_free_memory_without_linear_fields(self):
+        total = 2**31
+        config = {'engine': 'onnxruntime-cuda'}
+        base_proof = {
+            'executed_backend': 'cuda', 'device_key': 'a' * 64, 'cases': 2,
+            'free_device_bytes_before': total, 'free_device_bytes_after': 0,
+            'dispatch': {'dispatch_verified': True, 'instrumented': True,
+                         'backend': 'CUDAExecutionProvider', 'inference_runs': 2,
+                         'cuda_node_events': 2},
+        }
+        header, records = self.prepared_route(
+            'cuda', ['dense', 'onnxruntime-cuda'], {'cuda': self.good_probe('cuda')})
+
+        def arm_with(proof):
+            return [{'kind': 'after', 'status': 'ok', 'config': config,
+                     'result': {'total': 2, 'elapsed_ns': 10, 'details': proof}}]
+
+        admission.validate_route(header, records, arm_with(dict(base_proof)))
+        for field in ('free_device_bytes_before', 'free_device_bytes_after'):
+            for bad in (total + 1, -1, True, False):
+                proof = dict(base_proof, **{field: bad})
+                with self.subTest(field=field, bad=bad):
+                    with self.assertRaisesRegex(ValueError, '^device_memory_mismatch$'):
+                        admission.validate_route(header, records, arm_with(proof))
+            proof = dict(base_proof)
+            del proof[field]
+            with self.subTest(field=field, missing=True):
+                with self.assertRaisesRegex(ValueError, '^device_memory_mismatch$'):
+                    admission.validate_route(header, records, arm_with(proof))
+        legacy_proof = {k: v for k, v in base_proof.items()
+                        if not k.startswith('free_device_bytes_')}
+        admission.validate_route(header, records, arm_with(legacy_proof), legacy=True)
+
+    def test_replay_reconciles_memory_claims_across_cuda_and_rocm_routes(self):
+        cuda_total, cuda_reserve = 2 * 1024**3, 768 * 1024**2
+        rocm_total, rocm_reserve = 3 * 1024**3, 800 * 1024**2
+        fake_rocm_sized = (
+            FAKE_ROCM.replace('total_bytes=2**31', f'total_bytes={rocm_total}')
+            .replace('reserve_bytes=768*1024**2', f'reserve_bytes={rocm_reserve}'))
+        rocm_env = {'ROCR_VISIBLE_DEVICES': '7,4', 'HIP_VISIBLE_DEVICES': '1,0'}
+        cases = (
+            ('cuda', FAKE, None, cuda_total, cuda_reserve, rocm_total, rocm_reserve),
+            ('rocm', fake_rocm_sized, rocm_env, rocm_total, rocm_reserve, cuda_total, cuda_reserve),
+        )
+        for backend, fake, ambient, own_total, own_reserve, other_total, other_reserve in cases:
+            self.kernels.write_text(fake)
+            trace = self.invoke('baseline', '--backend', backend, '--device-index', '1',
+                                ambient=ambient)
+            events = [json.loads(line) for line in trace.splitlines()]
+
+            def mutate(fn, code):
+                changed = copy.deepcopy(events)
+                after = next(e['data'] for e in changed if e['kind'] == 'event'
+                             and e['data']['kind'] == 'after' and e['data']['status'] == 'ok')
+                fn(after['result']['details'])
+                fn(changed[-1]['data']['baseline']['details'])
+                self.invoke('verify', raw=rechain(changed), code=code)
+
+            with self.subTest(backend=backend, case='equality_and_drift'):
+                mutate(lambda d: d.update(free_device_bytes_before=own_total,
+                                          free_device_bytes_after=0), 0)
+            for field in ('free_device_bytes_before', 'free_device_bytes_after'):
+                for label, bad in (('over', own_total + 1), ('bool_true', True),
+                                   ('bool_false', False), ('missing', None)):
+                    with self.subTest(backend=backend, field=field, case=label):
+                        if bad is None:
+                            mutate(lambda d, f=field: d.pop(f), 2)
+                        else:
+                            mutate(lambda d, f=field, v=bad: d.__setitem__(f, v), 2)
+            with self.subTest(backend=backend, case='other_device_total'):
+                mutate(lambda d: d.__setitem__('kernel_total_bytes', other_total), 2)
+            with self.subTest(backend=backend, case='other_device_reserve'):
+                mutate(lambda d: d.__setitem__('kernel_reserve_bytes', other_reserve), 2)
 
     def test_auto_fallback_and_explicit_refusals(self):
         trace = self.invoke('run', '--backend', 'auto', '--device-index', '9',

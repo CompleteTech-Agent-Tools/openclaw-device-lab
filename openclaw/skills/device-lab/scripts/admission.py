@@ -106,13 +106,22 @@ def validate_route(header, records, events, *, legacy=False):
         proof = result['details']
         require(proof['executed_backend'] == target, 'backend_mismatch')
         if target != 'cpu':
-            expected = route['probes'][target]['device_key']
-            require(expected == proof['device_key'], 'device_mismatch')
+            probe = route['probes'][target]
+            require(probe['device_key'] == proof['device_key'], 'device_mismatch')
             validate_dispatch(event['config'], proof, result['total'])
+            if not legacy:
+                for key in ('free_device_bytes_before', 'free_device_bytes_after'):
+                    reading = proof.get(key)
+                    require(type(reading) is int and 0 <= reading <= probe['total_bytes'],
+                            'device_memory_mismatch')
             if event['config']['engine'] != 'onnxruntime-cuda':
                 # Linear batches run sequentially inside this arm's parent interval.
                 require(proof['kernel_elapsed_ns'] <= result['elapsed_ns'],
                         'kernel_elapsed_mismatch')
+                if not legacy:
+                    require(proof['kernel_total_bytes'] == probe['total_bytes'] and
+                            proof['kernel_reserve_bytes'] == probe['reserve_bytes'],
+                            'device_memory_mismatch')
 
 
 def validate_dispatch(config, details, total):
