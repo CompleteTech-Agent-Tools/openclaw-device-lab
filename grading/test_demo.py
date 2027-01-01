@@ -15,7 +15,8 @@ from unittest.mock import patch
 from measurement import canonical
 
 from . import demo
-from .oracles import LANES, VARIANTS, cases
+from .metrics import Row, Span, comparison, encode_report, summarize
+from .oracles import LANES, VARIANTS, cases, check
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -117,6 +118,228 @@ class DemoTests(unittest.TestCase):
                               journal=demo.Journal(Path(owned, '.fixture-damaged'), 'fixture'))
             self.assertEqual(replay['fresh_openclaw']['verified_positive'], 11)
             self.assertEqual(replay['fresh_openclaw']['negative_failures'], 1)
+
+    @staticmethod
+    def _reproduce_from_journal(fixture_dir, split='development'):
+        reopened = demo.Journal(fixture_dir, 'fixture')
+        tip = reopened.verify()
+        records = reopened.records()
+        by_mid = {}
+        for record in records:
+            by_mid.setdefault(record['event']['measurement_id'], {})[record['event']['kind']] = record
+        published = cases(split)
+        summaries = []
+        for lane in LANES:
+            matching = [(mid, events) for mid, events in by_mid.items()
+                        if events['before']['event']['data']['lane'] == lane]
+            _, events = matching[-1]
+            grade_data = events['grade']['event']['data']
+            proof = json.loads(reopened._read_raw(grade_data['proof']))
+            observations = json.loads(reopened._read_raw(proof['observations']))
+            rows = []
+            for case, capture in zip(published, observations['captures'], strict=True):
+                reply = None if capture['reply'] is None else bytes.fromhex(capture['reply'])
+                actions = tuple(bytes.fromhex(raw) for raw in capture['actions'])
+                readback = (None if capture['readback'] is None
+                            else tuple(capture['readback']))
+                span = Span(**capture['clock'])
+                rows.append(Row(case.skill, case.variant, case.positive,
+                                check(case, reply, actions, readback), span, len(actions)))
+            summary = summarize(rows)
+            if canonical(summary) != canonical(proof['result']):
+                raise AssertionError('replayed summary differs from stored proof')
+            summaries.append(summary)
+        reopened.verify(expected_tip=tip)
+        return encode_report(comparison(split, *summaries)) + b'\n'
+
+    def test_ordered_recall_swaps_and_reopened_replay(self):
+        scripted = demo.scripted
+        published = cases('development')
+        family_sizes = {name: sum(c.skill == name for c in published)
+                        for name in sorted({c.skill for c in published})}
+        variant_sizes = {name: sum(c.variant == name for c in published)
+                         for name in VARIANTS}
+
+        recall_cases = {c.variant: json.loads(c.data)
+                        for c in published if c.skill == 'recall'}
+        self.assertEqual(set(recall_cases), set(VARIANTS))
+        base_keys = recall_cases['base']['keys']
+        perturbed_keys = recall_cases['perturbed']['keys']
+        self.assertEqual(set(base_keys), set(perturbed_keys))
+        self.assertNotEqual(base_keys, perturbed_keys)
+        for variant, data in recall_cases.items():
+            self.assertNotEqual(sorted(data['keys']), data['keys'], variant)
+
+        def independent_latest(data):
+            latest = {}
+            for key, value in data['stream']:
+                latest[key] = value
+            return latest
+
+        def mutate_recall(data, mode):
+            keys = data['keys']
+            latest = independent_latest(data)
+            expected = [latest[key] for key in keys]
+            self.assertEqual(len(set(expected)), len(expected))
+            if mode == 'rotation':
+                mutated = expected[1:] + expected[:1]
+                self.assertEqual(sorted(mutated), sorted(expected))
+            elif mode == 'sorted_by_key':
+                ordered_keys = sorted(keys)
+                self.assertNotEqual(ordered_keys, keys)
+                mutated = [latest[key] for key in ordered_keys]
+                self.assertEqual(sorted(mutated), sorted(expected))
+            elif mode == 'duplicate':
+                mutated = [expected[0], expected[0], *expected[2:]]
+                self.assertEqual(len(mutated), len(expected))
+                self.assertLess(len(set(mutated)), len(set(expected)))
+            else:
+                raise AssertionError(f'unexpected mode: {mode}')
+            self.assertNotEqual(mutated, expected)
+            return mutated
+
+        def make_transport(mutations):
+            seen = []
+
+            def wrapped(packet, start, *, faults=False):
+                observed = scripted(packet, start, faults=False)
+                envelope = json.loads(packet)
+                direct = 'tool' in envelope
+                lane = LANES[0] if direct else LANES[1]
+                data = envelope['arguments']['data'] if direct else envelope['data']
+                is_recall = (envelope['tool'] == 'synthetic.recall'
+                             if direct else 'stream' in data)
+                if not is_recall:
+                    return observed
+                variant = 'base' if data['keys'] == base_keys else 'perturbed'
+                self.assertEqual(data['keys'], recall_cases[variant]['keys'])
+                mode = mutations.get((lane, variant))
+                if mode is None:
+                    return observed
+                original_span = observed['span']
+                original_readback = observed['readback']
+                original_actions = observed['actions']
+                mutated = mutate_recall(data, mode)
+                seen.append((lane, variant, mode))
+                return {
+                    'reply': canonical({'answer': mutated}),
+                    'actions': original_actions,
+                    'readback': original_readback,
+                    'span': original_span,
+                }
+
+            return wrapped, seen
+
+        scenarios = (
+            ('fresh_rotation_both', {
+                (LANES[1], 'base'): 'rotation',
+                (LANES[1], 'perturbed'): 'rotation',
+            }),
+            ('direct_sorted_both', {
+                (LANES[0], 'base'): 'sorted_by_key',
+                (LANES[0], 'perturbed'): 'sorted_by_key',
+            }),
+            ('fresh_duplicate_base', {
+                (LANES[1], 'base'): 'duplicate',
+            }),
+            ('direct_rotation_perturbed', {
+                (LANES[0], 'perturbed'): 'rotation',
+            }),
+            ('mixed_both_lanes', {
+                (LANES[0], 'base'): 'sorted_by_key',
+                (LANES[0], 'perturbed'): 'duplicate',
+                (LANES[1], 'base'): 'rotation',
+                (LANES[1], 'perturbed'): 'sorted_by_key',
+            }),
+        )
+
+        with TemporaryDirectory(dir=Path(__file__).parent, prefix='.fixture-test-') as owned:
+            clean_dir = Path(owned, '.fixture-clean')
+            clean_dir.mkdir()
+            clean_raw = demo.exercise(demo.Journal.create(clean_dir, 'fixture'),
+                                      faults=False, run=1)
+            clean = json.loads(clean_raw)
+            for lane in LANES:
+                self.assertEqual(clean[lane]['verdict'], 'pass')
+                self.assertEqual(clean[lane]['verified_positive'], 14)
+                self.assertEqual(clean[lane]['family_accuracy']['recall'],
+                                 {'cases': 2, 'correct': 2, 'accuracy': [1, 1]})
+
+            for name, mutations in scenarios:
+                with self.subTest(scenario=name):
+                    fixture_dir = Path(owned, f'.fixture-{name}')
+                    fixture_dir.mkdir()
+                    transport, seen = make_transport(mutations)
+                    with patch.object(demo, 'scripted', side_effect=transport):
+                        raw = demo.exercise(demo.Journal.create(fixture_dir, 'fixture'),
+                                            faults=False, run=1)
+                    self.assertEqual(set(seen), {(lane, var, mode)
+                                                 for (lane, var), mode in mutations.items()})
+                    report = json.loads(raw)
+
+                    for lane in LANES:
+                        lane_report = report[lane]
+                        clean_lane = clean[lane]
+                        lane_losses = [var for (l, var) in mutations if l == lane]
+                        recall_loss = len(lane_losses)
+                        expected_vp = 14 - recall_loss
+                        self.assertEqual(lane_report['verified_positive'], expected_vp)
+                        self.assertEqual(lane_report['correct'], 16 - recall_loss)
+                        self.assertEqual(lane_report['verdict'],
+                                         'fail' if recall_loss else 'pass')
+                        self.assertEqual(lane_report['family_accuracy']['recall'], {
+                            'cases': 2,
+                            'correct': 2 - recall_loss,
+                            'accuracy': [Fraction(2 - recall_loss, 2).numerator,
+                                         Fraction(2 - recall_loss, 2).denominator],
+                        })
+                        for family, total in family_sizes.items():
+                            if family != 'recall':
+                                self.assertEqual(lane_report['family_accuracy'][family],
+                                                 clean_lane['family_accuracy'][family])
+                        for variant, total in variant_sizes.items():
+                            var_loss = int(variant in lane_losses)
+                            frac = Fraction(total - var_loss, total)
+                            self.assertEqual(lane_report['variant_accuracy'][variant], {
+                                'cases': total,
+                                'correct': total - var_loss,
+                                'accuracy': [frac.numerator, frac.denominator],
+                            })
+                        self.assertEqual(lane_report['occupied_ns'], clean_lane['occupied_ns'])
+                        self.assertEqual(lane_report['calls'], clean_lane['calls'])
+                        expected_rate = Fraction(expected_vp * 60_000_000_000,
+                                                 clean_lane['occupied_ns'])
+                        self.assertEqual(lane_report['vu_per_min_ratio'],
+                                         [expected_rate.numerator, expected_rate.denominator])
+                        self.assertEqual(lane_report['false_actions'], 0)
+                        self.assertEqual(lane_report['false_action_rate'], [0, 1])
+                        self.assertEqual(lane_report['unnecessary_refusals'], 0)
+                        self.assertEqual(lane_report['unnecessary_refusal_rate'], [0, 1])
+                        self.assertEqual(lane_report['negative_failures'], 0)
+                        self.assertEqual(lane_report['correct_refusals'], 2)
+                        self.assertEqual(lane_report['refusal_accuracy'], [1, 1])
+                        self.assertEqual(lane_report['expired'], 0)
+                        self.assertEqual(lane_report['expired_before_call'], 0)
+                        self.assertEqual(lane_report['state_mismatches'], 0)
+
+                    direct_rate = Fraction(*report['direct_tool']['vu_per_min_ratio'])
+                    fresh_rate = Fraction(*report['fresh_openclaw']['vu_per_min_ratio'])
+                    delta = fresh_rate - direct_rate
+                    self.assertEqual(report['fresh_minus_direct_vu_per_min_ratio'],
+                                     [delta.numerator, delta.denominator])
+                    self.assertLess(delta, 0)
+
+                    # Prompt content must not leak into exported aggregate bytes.
+                    lower_raw = raw.lower()
+                    for marker in (b'tile0', b'tile236', b'north', b'south', b'west',
+                                   b'stream', b'recall the last value', b'fern', b'fir'):
+                        self.assertNotIn(marker, lower_raw)
+
+                    # Reopen and reproduce the aggregate without calling scripted again.
+                    with patch.object(demo, 'scripted',
+                                      side_effect=AssertionError('scripted must not be called')):
+                        replayed = self._reproduce_from_journal(fixture_dir)
+                    self.assertEqual(replayed, raw)
     @staticmethod
     def _packet(kind, data, direct):
         if direct:
