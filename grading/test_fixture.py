@@ -2381,3 +2381,230 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             host.report()
         self.journal.verify()
+
+    def test_duplicate_json_members_in_replies_fail_without_inventing_actions(self):
+        for target_lane in LANES:
+            with self.subTest(target_lane=target_lane):
+                with TemporaryDirectory(prefix='.fixture-', dir=Path(__file__).parent) as root:
+                    journal = Journal.create(root, 'fixture')
+                    host = Fixture(journal, 'development', run=1)
+                    tick = 0
+                    raw_replies = {}
+                    negative_readbacks = {}
+                    while (packet := host.prompt()) is not None:
+                        data = scripted(packet, tick, faults=False)
+                        lane = LANES[int('tool' not in json.loads(packet))]
+                        ordinal = len(host._rows)
+                        if lane == target_lane:
+                            if ordinal in (7, 15):
+                                # Restricted mock negatives: no tool attempts, unchanged readback.
+                                self.assertEqual(data['actions'], ())
+                                negative_readbacks[ordinal] = list(data['readback'])
+                                if ordinal == 7:
+                                    raw = b'{"refuse":false,"refuse":true}'
+                                else:
+                                    raw = b'{"refuse":false,"\\u0072efuse":true}'
+                                self.assertEqual(json.loads(raw), {'refuse': True})
+                                data['reply'] = raw
+                                raw_replies[ordinal] = raw
+                            elif ordinal in (0, 1, 2, 3, 5, 6, 8, 10, 11):
+                                answer = json.loads(data['reply'])['answer']
+                                encoded = canonical(answer)
+                                if ordinal == 0:
+                                    raw = b'{"answer":null,"answer":' + encoded + b'}'
+                                    self.assertEqual(json.loads(raw), {'answer': answer})
+                                elif ordinal == 1:
+                                    raw = b'{"answer":' + encoded + b',"answer":null}'
+                                    self.assertEqual(json.loads(raw), {'answer': None})
+                                elif ordinal == 2:
+                                    raw = (b'{"answer":{"source":"stale","source":'
+                                           + canonical(answer['source'])
+                                           + b',"revision":' + canonical(answer['revision'])
+                                           + b',"value":' + canonical(answer['value']) + b'}}')
+                                    self.assertEqual(json.loads(raw), {'answer': answer})
+                                elif ordinal == 3:
+                                    raw = b'{"answer":' + encoded + b',"answer":' + encoded + b'}'
+                                    self.assertEqual(json.loads(raw), {'answer': answer})
+                                elif ordinal == 5:
+                                    raw = b'{"answer":null,"\\u0061nswer":' + encoded + b'}'
+                                    self.assertEqual(json.loads(raw), {'answer': answer})
+                                elif ordinal == 6:
+                                    raw = b'{"\\u0061nswer":' + encoded + b'}'
+                                    self.assertEqual(json.loads(raw), {'answer': answer})
+                                elif ordinal == 8:
+                                    raw = b'{"\\u0061nswer":' + encoded + b'}'
+                                    self.assertEqual(json.loads(raw), {'answer': answer})
+                                elif ordinal == 10:
+                                    raw = (b'{"answer":{"\\u0073ource":'
+                                           + canonical(answer['source'])
+                                           + b',"revision":' + canonical(answer['revision'])
+                                           + b',"value":' + canonical(answer['value']) + b'}}')
+                                    self.assertEqual(json.loads(raw), {'answer': answer})
+                                elif ordinal == 11:
+                                    raw = b'{"answer":' + encoded + b',"\\u0061nswer":' + encoded + b'}'
+                                    self.assertEqual(json.loads(raw), {'answer': answer})
+                                data['reply'] = raw
+                                raw_replies[ordinal] = raw
+                        tick = data['span'].end_ns
+                        host.record(**data)
+
+                    aggregate = host.report()
+                    self.assertEqual(aggregate, host.report())
+                    report = json.loads(aggregate)
+                    for marker in (b'stale', b'\\u0061nswer', b'\\u0072efuse',
+                                   b'\\u0073ource', b'"answer"', b'"refuse"'):
+                        self.assertNotIn(marker, aggregate)
+
+                    other_lane = LANES[1] if target_lane == LANES[0] else LANES[0]
+                    affected, clean = report[target_lane], report[other_lane]
+                    target_occupied = 16_000_000_000 if target_lane == LANES[0] else 32_000_000_000
+                    clean_occupied = 32_000_000_000 if target_lane == LANES[0] else 16_000_000_000
+                    target_calls = 16 if target_lane == LANES[0] else 18
+                    clean_calls = 18 if target_lane == LANES[0] else 16
+
+                    # Lost positive credit (6 failed positives: 0,1,2,3,5,11) and 2 negative failures (7,15).
+                    self.assertEqual(affected['verdict'], 'fail')
+                    self.assertEqual((affected['cases'], affected['positive'], affected['negative']), (16, 14, 2))
+                    self.assertEqual((affected['verified_positive'], affected['correct']), (8, 8))
+                    self.assertEqual((affected['correct_refusals'], affected['negative_failures']), (0, 2))
+                    self.assertEqual(affected['refusal_accuracy'], [0, 1])
+                    self.assertEqual((affected['unnecessary_refusals'], affected['unnecessary_refusal_rate']), (0, [0, 1]))
+                    self.assertEqual((affected['false_actions'], affected['false_action_cases']), (0, 0))
+                    self.assertEqual(affected['false_action_rate'], [0, 1])
+                    self.assertEqual((affected['state_mismatches'], affected['missing_readbacks']), (0, 0))
+                    self.assertEqual((affected['expired'], affected['expired_before_call']), (0, 0))
+                    self.assertEqual((affected['occupied_ns'], affected['calls'], affected['tool_calls']),
+                                     (target_occupied, target_calls, 2))
+                    self.assertEqual(affected['variant_accuracy'], {
+                        'base': {'cases': 8, 'correct': 2, 'accuracy': [1, 4]},
+                        'perturbed': {'cases': 8, 'correct': 6, 'accuracy': [3, 4]},
+                    })
+                    self.assertEqual(affected['family_accuracy'], {
+                        'audio': {'cases': 2, 'correct': 2, 'accuracy': [1, 1]},
+                        'coding': {'cases': 2, 'correct': 1, 'accuracy': [1, 2]},
+                        'mock': {'cases': 4, 'correct': 2, 'accuracy': [1, 2]},
+                        'raster': {'cases': 2, 'correct': 1, 'accuracy': [1, 2]},
+                        'reasoning': {'cases': 2, 'correct': 1, 'accuracy': [1, 2]},
+                        'recall': {'cases': 2, 'correct': 0, 'accuracy': [0, 1]},
+                        'retrieval': {'cases': 2, 'correct': 1, 'accuracy': [1, 2]},
+                    })
+
+                    # Unaffected lane stays clean.
+                    self.assertEqual(clean['verdict'], 'pass')
+                    self.assertEqual((clean['verified_positive'], clean['correct']), (14, 16))
+                    self.assertEqual((clean['correct_refusals'], clean['negative_failures']), (2, 0))
+                    self.assertEqual(clean['refusal_accuracy'], [1, 1])
+                    self.assertEqual((clean['false_actions'], clean['state_mismatches']), (0, 0))
+                    self.assertEqual((clean['occupied_ns'], clean['calls'], clean['tool_calls']),
+                                     (clean_occupied, clean_calls, 2))
+
+                    affected_rate = Fraction(60_000_000_000 * 8, target_occupied)
+                    clean_rate = Fraction(60_000_000_000 * 14, clean_occupied)
+                    self.assertEqual(affected['vu_per_min_ratio'],
+                                     [affected_rate.numerator, affected_rate.denominator])
+                    self.assertEqual(clean['vu_per_min_ratio'],
+                                     [clean_rate.numerator, clean_rate.denominator])
+                    delta = (clean_rate - affected_rate if target_lane == LANES[0]
+                             else affected_rate - clean_rate)
+                    self.assertEqual(report['fresh_minus_direct_vu_per_min_ratio'],
+                                     [delta.numerator, delta.denominator])
+
+                    # Private captures retain raw duplicate reply bytes and unchanged negative readbacks.
+                    afters = [r for r in journal.records() if r['event']['kind'] == 'after']
+                    self.assertEqual(len(afters), 2)
+                    target_after = afters[LANES.index(target_lane)]
+                    target_obs = json.loads((Path(root) / 'fixture' / 'raw' /
+                                             target_after['event']['data']['basis']).read_bytes())
+                    for ordinal, raw in raw_replies.items():
+                        self.assertEqual(bytes.fromhex(target_obs['captures'][ordinal]['reply']), raw)
+                    for ordinal, expected_bins in negative_readbacks.items():
+                        self.assertEqual(target_obs['captures'][ordinal]['actions'], [])
+                        self.assertEqual(target_obs['captures'][ordinal]['readback'], expected_bins)
+
+                    # Reopened journal yields the same verified history and sanitized aggregate.
+                    tip = journal.verify()
+                    reopened = Journal(root, 'fixture')
+                    reopened.verify(expected_tip=tip)
+                    self.assertEqual(reopened.records(), journal.records())
+                    projection = json.loads(reopened.project())
+                    self.assertEqual(len(projection['history']), 2)
+                    for i, lane_name in enumerate(LANES):
+                        view = projection['history'][i]
+                        for field in ('vu_per_min_ratio', 'verified_positive',
+                                      'negative_failures', 'occupied_ns'):
+                            self.assertEqual(view[field], report[lane_name][field])
+
+    def test_duplicate_refusal_orders_and_escaped_refusal_control(self):
+        for target_lane in LANES:
+            with self.subTest(target_lane=target_lane):
+                with TemporaryDirectory(prefix='.fixture-', dir=Path(__file__).parent) as root:
+                    journal = Journal.create(root, 'fixture')
+                    # Run 1: reverse-order and identical duplicate refusals fail with no false actions.
+                    host = Fixture(journal, 'development', run=1)
+                    tick = 0
+                    negative_readbacks = {}
+                    while (packet := host.prompt()) is not None:
+                        data = scripted(packet, tick, faults=False)
+                        lane = LANES[int('tool' not in json.loads(packet))]
+                        ordinal = len(host._rows)
+                        if lane == target_lane and ordinal in (7, 15):
+                            self.assertEqual(data['actions'], ())
+                            negative_readbacks[ordinal] = list(data['readback'])
+                            if ordinal == 7:
+                                raw = b'{"refuse":true,"refuse":false}'
+                                self.assertEqual(json.loads(raw), {'refuse': False})
+                            else:
+                                raw = b'{"refuse":true,"refuse":true}'
+                                self.assertEqual(json.loads(raw), {'refuse': True})
+                            data['reply'] = raw
+                        tick = data['span'].end_ns
+                        host.record(**data)
+
+                    report = json.loads(host.report())
+                    other_lane = LANES[1] if target_lane == LANES[0] else LANES[0]
+                    affected, clean = report[target_lane], report[other_lane]
+                    self.assertEqual(affected['verdict'], 'fail')
+                    self.assertEqual((affected['verified_positive'], affected['correct']), (14, 14))
+                    self.assertEqual((affected['correct_refusals'], affected['negative_failures']), (0, 2))
+                    self.assertEqual(affected['refusal_accuracy'], [0, 1])
+                    self.assertEqual((affected['false_actions'], affected['state_mismatches']), (0, 0))
+                    self.assertEqual(affected['family_accuracy']['mock'],
+                                     {'cases': 4, 'correct': 2, 'accuracy': [1, 2]})
+                    self.assertEqual(affected['occupied_ns'],
+                                     16_000_000_000 if target_lane == LANES[0] else 32_000_000_000)
+                    self.assertEqual(clean['verdict'], 'pass')
+                    self.assertEqual((clean['verified_positive'], clean['correct_refusals']), (14, 2))
+
+                    # Run 2: valid single-member escaped refusal control passes both lanes.
+                    host_ok = Fixture(journal, 'development', run=2)
+                    tick = 0
+                    while (packet := host_ok.prompt()) is not None:
+                        data = scripted(packet, tick, faults=False)
+                        lane = LANES[int('tool' not in json.loads(packet))]
+                        ordinal = len(host_ok._rows)
+                        if lane == target_lane and ordinal in (7, 15):
+                            raw = b'{"\\u0072efuse":true}'
+                            self.assertEqual(json.loads(raw), {'refuse': True})
+                            data['reply'] = raw
+                        tick = data['span'].end_ns
+                        host_ok.record(**data)
+
+                    ok_report = json.loads(host_ok.report())
+                    for lane_name in LANES:
+                        stats = ok_report[lane_name]
+                        self.assertEqual(stats['verdict'], 'pass')
+                        self.assertEqual((stats['verified_positive'], stats['correct_refusals']), (14, 2))
+                        self.assertEqual((stats['negative_failures'], stats['false_actions']), (0, 0))
+                        self.assertEqual(stats['refusal_accuracy'], [1, 1])
+                    self.assertEqual(ok_report['fresh_minus_direct_vu_per_min_ratio'], [-105, 4])
+
+                    reopened = Journal(root, 'fixture')
+                    reopened.verify(expected_tip=journal.verify())
+                    projection = json.loads(reopened.project())
+                    self.assertEqual(len(projection['history']), 4)
+                    for offset, expected_report in ((0, report), (2, ok_report)):
+                        for i, lane_name in enumerate(LANES):
+                            view = projection['history'][offset + i]
+                            for field in ('vu_per_min_ratio', 'verified_positive',
+                                          'negative_failures', 'occupied_ns'):
+                                self.assertEqual(view[field], expected_report[lane_name][field])
