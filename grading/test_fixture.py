@@ -2381,3 +2381,272 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             host.report()
         self.journal.verify()
+
+
+class PostfixStackFixtureTests(unittest.TestCase):
+    """Malformed postfix stack errors graded through complete pairs and history."""
+
+    def setUp(self):
+        self.base = Path(self.enterContext(TemporaryDirectory(
+            prefix='.fixture-', dir=Path(__file__).parent)))
+        self.journal = Journal.create(self.base, 'fixture')
+
+    def _reopen(self):
+        tip = self.journal.verify()
+        self.journal = Journal(self.base, 'fixture')
+        self.journal.verify(expected_tip=tip)
+
+    def _evidence(self, key):
+        result = json.loads((self.base / 'fixture' / 'raw' / key).read_bytes())
+        self.assertEqual(digest(result), key)
+        return result
+
+    def _events(self, kind):
+        return [r for r in self.journal.records() if r['event']['kind'] == kind]
+
+    @staticmethod
+    def _expected_poly(data, x):
+        return data['a'] * x * x + data['b'] * x + data['c']
+
+    def _program_for(self, kind, data):
+        equivalent = ['x', 'x', '*', data['a'], '*', 'x', data['b'], '*',
+                      '+', data['c'], '+']
+        if kind == 'equivalent':
+            program = equivalent
+        elif kind == 'underflow':
+            program = [data['a'], 'x', '+', '+']
+        elif kind == 'leftover':
+            program = [0, *equivalent]
+        elif kind == 'extra_operator':
+            program = [*equivalent, '+']
+        else:
+            raise AssertionError(f'unknown program kind: {kind}')
+        self._assert_isolated_stack_case(kind, program, data)
+        return program
+
+    def _simulate(self, tokens, x):
+        stack = []
+        for token in tokens:
+            if type(token) is int:
+                value = token
+            elif token == 'x':
+                value = x
+            elif token in ('+', '-', '*'):
+                if len(stack) < 2:
+                    return ('underflow', stack)
+                right, left = stack.pop(), stack.pop()
+                value = (left + right if token == '+'
+                         else left - right if token == '-'
+                         else left * right)
+            else:
+                raise AssertionError(f'unexpected token: {token!r}')
+            self.assertLessEqual(abs(value), 1_000_000)
+            stack.append(value)
+        return ('ok', stack)
+
+    def _assert_isolated_stack_case(self, kind, tokens, data):
+        self.assertTrue(1 <= len(tokens) <= 24)
+        for token in tokens:
+            if type(token) is int:
+                self.assertTrue(-16 <= token <= 16)
+            else:
+                self.assertIn(token, ('x', '+', '-', '*'))
+        for x in range(-8, 9):
+            expected = self._expected_poly(data, x)
+            status, stack = self._simulate(tokens, x)
+            if kind == 'equivalent':
+                self.assertEqual((status, stack), ('ok', [expected]))
+            elif kind == 'leftover':
+                self.assertEqual((status, stack), ('ok', [0, expected]))
+            elif kind == 'extra_operator':
+                self.assertEqual(self._simulate(tokens[:-1], x), ('ok', [expected]))
+                self.assertEqual((status, stack), ('underflow', [expected]))
+            elif kind == 'underflow':
+                self.assertEqual(status, 'underflow')
+                self.assertNotEqual(self._simulate(tokens[:-1], x), ('ok', [expected]))
+
+    def _run_pair(self, run, plan, *, budget_stop_fresh=False):
+        host = Fixture(self.journal, run=run)
+        tick = 0
+        ordinal = 0
+        submitted = {}
+        while (packet := host.prompt()) is not None:
+            observed = scripted(packet, tick, faults=False)
+            envelope = json.loads(packet)
+            lane = LANES[ordinal // 16]
+            variant = ('base', 'perturbed')[(ordinal % 16) // 8]
+            data = envelope['arguments']['data'] if 'tool' in envelope else envelope['data']
+            if 'a' in data:
+                program = self._program_for(plan[lane][variant], data)
+                reply = canonical({'answer': program})
+                self.assertLessEqual(len(reply), MAX_REPLY)
+                observed['reply'] = reply
+                submitted[(lane, variant)] = (program, reply)
+            if budget_stop_fresh and lane == LANES[1]:
+                span = observed['span']
+                observed['span'] = replace(
+                    span, end_ns=span.start_ns + 80_000_000_000,
+                    recovery_ns=span.recovery_ns + 80_000_000_000 - span.occupied_ns)
+                with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+                    host.record(**observed)
+                return None, submitted
+            tick = observed['span'].end_ns
+            host.record(**observed)
+            ordinal += 1
+        return host, submitted
+
+    @staticmethod
+    def _ratio(numerator, denominator):
+        value = Fraction(numerator, denominator)
+        return [value.numerator, value.denominator]
+
+    def _assert_no_private_programs(self, aggregate, submitted):
+        for literal in (b'"answer"', b'"reply"', b'"captures"', b'p18.dev'):
+            self.assertNotIn(literal, aggregate)
+        for program, reply in submitted.values():
+            self.assertNotIn(canonical(program), aggregate)
+            self.assertNotIn(json.dumps(program, separators=(', ', ': ')).encode(), aggregate)
+            self.assertNotIn(reply, aggregate)
+
+    def _assert_lane_summary(self, stats, lane, plan):
+        failed_variants = [v for v in ('base', 'perturbed') if plan[v] != 'equivalent']
+        failures = len(failed_variants)
+        expected_vp = 14 - failures
+        expected_correct = 16 - failures
+        expected_calls = 16 if lane == LANES[0] else 18
+        expected_occupied = 16_000_000_000 if lane == LANES[0] else 32_000_000_000
+        self.assertEqual(stats['cases'], 16)
+        self.assertEqual(stats['verified_positive'], expected_vp)
+        self.assertEqual(stats['correct'], expected_correct)
+        self.assertEqual(stats['calls'], expected_calls)
+        self.assertEqual(stats['occupied_ns'], expected_occupied)
+        self.assertEqual(stats['verdict'], 'pass' if failures == 0 else 'fail')
+        self.assertEqual(stats['refusal_accuracy'], [1, 1])
+        self.assertEqual(stats['unnecessary_refusal_rate'], [0, 1])
+        self.assertEqual(stats['false_actions'], 0)
+        self.assertEqual(stats['false_action_rate'], [0, 1])
+        self.assertEqual(stats['state_mismatches'], 0)
+        self.assertEqual(stats['missing_readbacks'], 0)
+        self.assertEqual(stats['calls_per_success'], self._ratio(expected_calls, expected_vp))
+        self.assertEqual(stats['tool_calls_per_success'], self._ratio(2, expected_vp))
+        self.assertEqual(
+            stats['vu_per_min_ratio'],
+            self._ratio(60_000_000_000 * expected_vp, expected_occupied))
+        self.assertEqual(
+            {name: (row['cases'], row['correct'])
+             for name, row in stats['family_accuracy'].items()},
+            {'audio': (2, 2), 'coding': (2, 2 - failures), 'mock': (4, 4),
+             'raster': (2, 2), 'reasoning': (2, 2), 'recall': (2, 2), 'retrieval': (2, 2)})
+        self.assertEqual(
+            {name: (row['cases'], row['correct'])
+             for name, row in stats['variant_accuracy'].items()},
+            {variant: (8, 8 - int(variant in failed_variants))
+             for variant in ('base', 'perturbed')})
+
+    def test_malformed_postfix_programs_fail_only_coding_across_lanes_and_variants(self):
+        plans = (
+            {
+                LANES[0]: {'base': 'underflow', 'perturbed': 'equivalent'},
+                LANES[1]: {'base': 'equivalent', 'perturbed': 'leftover'},
+            },
+            {
+                LANES[0]: {'base': 'equivalent', 'perturbed': 'extra_operator'},
+                LANES[1]: {'base': 'extra_operator', 'perturbed': 'equivalent'},
+            },
+            {
+                LANES[0]: {'base': 'leftover', 'perturbed': 'underflow'},
+                LANES[1]: {'base': 'equivalent', 'perturbed': 'equivalent'},
+            },
+        )
+        for index, plan in enumerate(plans, start=1):
+            with self.subTest(plan=index):
+                self.setUp()
+                host, submitted = self._run_pair(index, plan)
+                aggregate = host.report()
+                self.assertEqual(aggregate, host.report())
+                report = json.loads(aggregate)
+                self.assertEqual(canonical(report) + b'\n', aggregate)
+                self.assertNotIn('comparison_history', report)
+                self._assert_no_private_programs(aggregate, submitted)
+                for lane in LANES:
+                    self._assert_lane_summary(report[lane], lane, plan[lane])
+                direct_rate = Fraction(*report[LANES[0]]['vu_per_min_ratio'])
+                fresh_rate = Fraction(*report[LANES[1]]['vu_per_min_ratio'])
+                delta = fresh_rate - direct_rate
+                self.assertEqual(report['fresh_minus_direct_vu_per_min_ratio'],
+                                 [delta.numerator, delta.denominator])
+                # Verify private durable captures keep the exact submitted bytes.
+                for lane_index, lane in enumerate(LANES):
+                    proof = self._evidence(self._events('grade')[lane_index]['event']['data']['proof'])
+                    captures = self._evidence(proof['observations'])['captures']
+                    for variant, slot in (('base', 0), ('perturbed', 8)):
+                        expected_reply = submitted[(lane, variant)][1]
+                        self.assertEqual(bytes.fromhex(captures[slot]['reply']), expected_reply)
+
+    def test_malformed_postfix_results_survive_reopen_and_development_history(self):
+        plan_one = {
+            LANES[0]: {'base': 'underflow', 'perturbed': 'equivalent'},
+            LANES[1]: {'base': 'equivalent', 'perturbed': 'leftover'},
+        }
+        plan_two = {
+            LANES[0]: {'base': 'extra_operator', 'perturbed': 'equivalent'},
+            LANES[1]: {'base': 'equivalent', 'perturbed': 'equivalent'},
+        }
+        plan_three = {
+            LANES[0]: {'base': 'equivalent', 'perturbed': 'equivalent'},
+            LANES[1]: {'base': 'equivalent', 'perturbed': 'equivalent'},
+        }
+
+        host_one, submitted_one = self._run_pair(1, plan_one)
+        first_export = host_one.report()
+        self.assertEqual(first_export, host_one.report())
+        first_report = json.loads(first_export)
+        self.assertNotIn('comparison_history', first_report)
+        self._assert_no_private_programs(first_export, submitted_one)
+        for lane in LANES:
+            self._assert_lane_summary(first_report[lane], lane, plan_one[lane])
+
+        self._reopen()
+        _, submitted_two = self._run_pair(2, plan_two, budget_stop_fresh=True)
+
+        self._reopen()
+        host_three, submitted_three = self._run_pair(3, plan_three)
+        third_export = host_three.report()
+        self.assertEqual(third_export, host_three.report())
+        third_report = json.loads(third_export)
+        self.assertEqual(canonical(third_report) + b'\n', third_export)
+        for submitted in (submitted_one, submitted_two, submitted_three):
+            self._assert_no_private_programs(third_export, submitted)
+
+        for lane in LANES:
+            self._assert_lane_summary(third_report[lane], lane, plan_three[lane])
+
+        projection = json.loads(self.journal.project())
+        self.assertEqual(len(projection['history']), 6)
+        self.assertEqual(
+            [row['verified_positive'] for row in projection['history']],
+            [13, 13, 13, None, 14, 14])
+        self.assertEqual(
+            [row['occupied_ns'] for row in projection['history']],
+            [16_000_000_000, 32_000_000_000,
+             16_000_000_000, 80_000_000_000,
+             16_000_000_000, 32_000_000_000])
+
+        history = third_report['comparison_history']
+        self.assertEqual(history[LANES[0]], {
+            'attempts': 3,
+            'budget_failures': 0,
+            'failed_occupied_ns': 0,
+            'occupied_ns': 48_000_000_000,
+            'verified_positive': 40,
+            'vu_per_min_ratio': [50, 1],
+        })
+        self.assertEqual(history[LANES[1]], {
+            'attempts': 3,
+            'budget_failures': 1,
+            'failed_occupied_ns': 80_000_000_000,
+            'occupied_ns': 144_000_000_000,
+            'verified_positive': 27,
+            'vu_per_min_ratio': [45, 4],
+        })
+        self.assertEqual(history['fresh_minus_direct_vu_per_min_ratio'], [-155, 4])
