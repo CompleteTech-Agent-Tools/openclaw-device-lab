@@ -165,11 +165,13 @@ def _effective_cases(model, groups, split, context):
     for group, rows in groups.items():
         for case in rows:
             ids = model.tokenize(case['prompt'].encode('utf-8'), add_bos=True, special=False)
-            _check_vocabulary(model, vocab)
+            # Validate and snapshot before calling n_vocab so a callback cannot
+            # edit or clear a tokenizer-owned buffer mid-check.
             _need(type(ids) is list and 0 < len(ids) < context, 'context_exceeded')
-            _need(all(_integer(token, 0, vocab - 1) for token in ids)
-                  and case['expected_token'] < vocab, 'invalid_case')
             sequence = tuple(ids)
+            _check_vocabulary(model, vocab)
+            _need(all(_integer(token, 0, vocab - 1) for token in sequence)
+                  and case['expected_token'] < vocab, 'invalid_case')
             _need(sequence not in seen, 'duplicate_token_sequence')
             seen.add(sequence)
             if group == split:
