@@ -91,6 +91,7 @@ class ScriptedService:
 
     def __init__(self, *, state=MISSING, preflight_observation=MISSING,
                  completion_observation=MISSING, operator_observation=MISSING,
+                 response_observation=MISSING,
                  record=MISSING, completion_record=MISSING, operator_limits=MISSING,
                  memory=8_000_000_000,
                  deadline=100,
@@ -101,6 +102,7 @@ class ScriptedService:
             'completion': completion_observation,
             'operator': operator_observation,
         }
+        self.response_observation = response_observation
         self.memory = memory
         self.record = (server_record(memory=memory) if record is self.MISSING
                        else record)
@@ -188,6 +190,10 @@ class ScriptedService:
         if resource_check['fixture_id'] != self.record['fixture_id']:
             return {'status': 'held_completion_resources',
                     'reason': 'fixture_id_mismatch'}
+        if (self.response_observation is not self.MISSING and
+                not observation_matches(self.response_observation,
+                                        {'model': self.EXPECTED['model']})):
+            return {'status': 'held_completion_response'}
         return {'status': 'complete'}
 
     def operator_recheck(self):
@@ -2303,6 +2309,185 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertIsNone(choice['paired_result'])
         self.assertEqual((control.requests, candidate.requests), (1, 1))
         self.assertEqual((control.history, candidate.history), (['dispatch'], ['dispatch']))
+
+    def test_solo_response_model_must_match_expectation_when_requested(self):
+        expected_status = dict(ScriptedService.EXPECTED)
+        matching = ScriptedService(
+            preflight_observation=dict(expected_status),
+            completion_observation=dict(expected_status),
+            operator_observation=dict(expected_status),
+            response_observation={'model': ScriptedService.EXPECTED['model']},
+        )
+        self.assertEqual(matching.request(), {'status': 'complete'})
+        self.assertEqual((matching.requests, matching.history), (1, ['dispatch']))
+
+        absent_key = {}
+        equal_key = {EqualString('model'): ScriptedService.EXPECTED['model']}
+        private_text = 'private synthetic response detail'
+        invalid_responses = (
+            ('absent_none', None),
+            ('absent_key', absent_key),
+            ('model_none', {'model': None}),
+            ('empty_string', {'model': ''}),
+            ('different_model', {'model': 'model-b'}),
+            ('near_match_suffix', {'model': 'model-a-v2'}),
+            ('near_match_trailing_space', {'model': 'model-a '}),
+            ('near_match_leading_space', {'model': ' model-a'}),
+            ('near_match_case', {'model': 'model-A'}),
+            ('equal_string_value', {'model': EqualString('model-a')}),
+            ('equal_string_key', equal_key),
+            ('extra_field', {'model': 'model-a', 'extra': private_text}),
+            ('wrong_type_int', {'model': 1}),
+            ('wrong_type_bool', {'model': True}),
+            ('wrong_type_bytes', {'model': b'model-a'}),
+            ('wrong_container_list', [('model', 'model-a')]),
+            ('wrong_container_str', 'model-a'),
+        )
+        for label, response in invalid_responses:
+            with self.subTest(case=label):
+                service = ScriptedService(
+                    preflight_observation=dict(expected_status),
+                    completion_observation=dict(expected_status),
+                    operator_observation=dict(expected_status),
+                    response_observation=response,
+                )
+                result = service.request()
+                self.assertEqual(result, {'status': 'held_completion_response'})
+                self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+                self.assertNotIn(private_text, repr(result))
+                self.assertNotIn(private_text, repr(service.history))
+                # A later matching idle recheck cannot repair the held result or retry.
+                self.assertTrue(service.operator_recheck())
+                self.assertEqual(result, {'status': 'held_completion_response'})
+                self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+
+    def test_response_model_mismatch_holds_control_and_candidate_pairs(self):
+        expected_status = dict(ScriptedService.EXPECTED)
+        matching_response = {'model': ScriptedService.EXPECTED['model']}
+
+        # Valid paired control with exact matching response observations.
+        control = ScriptedService(
+            preflight_observation=dict(expected_status),
+            completion_observation=dict(expected_status),
+            operator_observation=dict(expected_status),
+            response_observation=dict(matching_response),
+            record=server_record(fixture_id='synthetic-control'),
+        )
+        candidate = ScriptedService(
+            preflight_observation=dict(expected_status),
+            completion_observation=dict(expected_status),
+            operator_observation=dict(expected_status),
+            response_observation=dict(matching_response),
+            record=server_record(fixture_id='synthetic-candidate'),
+        )
+        valid_pair = choose_baseline_only(control, candidate, 20_000_000_000)
+        self.assertEqual(valid_pair, {
+            'history': [('control', {'status': 'complete'}),
+                        ('candidate', {'status': 'complete'})],
+            'decision': 'paired',
+            'reason': None,
+            'paired_result': ('complete', 'complete'),
+        })
+        self.assertEqual((control.requests, candidate.requests), (1, 1))
+        self.assertEqual((control.history, candidate.history), (['dispatch'], ['dispatch']))
+
+        bad_responses = (
+            ('absent', None),
+            ('malformed', {'model': 42}),
+            ('different', {'model': 'model-b'}),
+            ('near_match', {'model': 'model-a '}),
+        )
+        for lane in ('control', 'candidate'):
+            for label, bad_response in bad_responses:
+                with self.subTest(lane=lane, case=label):
+                    control = ScriptedService(
+                        preflight_observation=dict(expected_status),
+                        completion_observation=dict(expected_status),
+                        operator_observation=dict(expected_status),
+                        response_observation=(bad_response if lane == 'control'
+                                              else dict(matching_response)),
+                        record=server_record(fixture_id='synthetic-control'),
+                    )
+                    candidate = ScriptedService(
+                        preflight_observation=dict(expected_status),
+                        completion_observation=dict(expected_status),
+                        operator_observation=dict(expected_status),
+                        response_observation=(bad_response if lane == 'candidate'
+                                              else dict(matching_response)),
+                        record=server_record(fixture_id='synthetic-candidate'),
+                    )
+                    choice = choose_baseline_only(control, candidate, 20_000_000_000)
+                    snapshot = dict(choice)
+                    self.assertEqual(choice['decision'], 'hold')
+                    self.assertIsNone(choice['paired_result'])
+                    if lane == 'control':
+                        self.assertEqual(
+                            choice['reason'],
+                            'control_request_held:held_completion_response')
+                        self.assertEqual(
+                            choice['history'],
+                            [('control', {'status': 'held_completion_response'})])
+                        self.assertEqual((control.requests, candidate.requests), (1, 0))
+                        self.assertEqual((control.history, candidate.history),
+                                         (['dispatch'], []))
+                        self.assertTrue(control.operator_recheck())
+                    else:
+                        self.assertEqual(
+                            choice['reason'],
+                            'candidate_request_held:held_completion_response')
+                        self.assertEqual(
+                            choice['history'],
+                            [('control', {'status': 'complete'}),
+                             ('candidate', {'status': 'held_completion_response'})])
+                        self.assertEqual((control.requests, candidate.requests), (1, 1))
+                        self.assertEqual((control.history, candidate.history),
+                                         (['dispatch'], ['dispatch']))
+                        self.assertTrue(candidate.operator_recheck())
+                    self.assertEqual(choice, snapshot)
+
+    def test_matching_response_cannot_override_restart_or_unload(self):
+        expected_status = dict(ScriptedService.EXPECTED)
+        matching_response = {'model': ScriptedService.EXPECTED['model']}
+
+        # Restart during request holds even with clean completion and matching response.
+        restarted = ScriptedService(
+            preflight_observation=dict(expected_status),
+            completion_observation=dict(expected_status),
+            operator_observation=dict(expected_status),
+            response_observation=dict(matching_response),
+        )
+        result = restarted.request(restart_during=True)
+        self.assertEqual(result, {'status': 'held_completion_state'})
+        self.assertEqual((restarted.requests, restarted.history), (1, ['dispatch']))
+        self.assertEqual(restarted.state['start_generation'], 2)
+        self.assertFalse(restarted.operator_recheck())
+
+        # Unloaded at preflight blocks dispatch even with a matching response configured.
+        unloaded_preflight = ScriptedService(
+            preflight_observation=dict(expected_status, loaded=False),
+            completion_observation=dict(expected_status),
+            response_observation=dict(matching_response),
+        )
+        self.failed_preflight(unloaded_preflight, 'state_mismatch')
+
+        # Unloaded at completion holds even with a matching response configured.
+        unloaded_completion = ScriptedService(
+            preflight_observation=dict(expected_status),
+            completion_observation=dict(expected_status, loaded=False),
+            response_observation=dict(matching_response),
+        )
+        self.assertEqual(unloaded_completion.request(), {'status': 'held_completion_state'})
+        self.assertEqual((unloaded_completion.requests, unloaded_completion.history),
+                         (1, ['dispatch']))
+
+        # Compatible script without response_observation still completes normally.
+        without_response = ScriptedService(
+            preflight_observation=dict(expected_status),
+            completion_observation=dict(expected_status),
+        )
+        self.assertEqual(without_response.request(), {'status': 'complete'})
+        self.assertEqual((without_response.requests, without_response.history),
+                         (1, ['dispatch']))
 
 
 if __name__ == '__main__':
