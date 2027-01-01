@@ -44,27 +44,31 @@ def grading_input(*, max_latency=100, max_occupied=1_000, max_peak=1_000,
 
 
 def qualified_pair(*, baseline_occupied=2_000_000_000, candidate_occupied=1_000_000_000,
+                   baseline_peak=100_000_000, candidate_peak=100_000_000,
                    baseline_error=0, candidate_error=0, baseline_latency=500_000_000,
                    candidate_latency=250_000_000, baseline_answers=None, candidate_answers=None,
-                   max_latency=1_000_000_000, max_occupied=4_000_000_000):
+                   max_latency=1_000_000_000, max_occupied=4_000_000_000,
+                   max_peak=200_000_000):
     """A fully rebound dry-run inference packet with independently editable arms."""
     packet = inference_fixture(occupied_limit=max_occupied)
     contract = packet['contract']
     contract['max_latency_ns'] = max_latency
     contract['max_occupied_ns'] = max_occupied
+    contract['max_peak_bytes'] = max_peak
     expected = [case['expected_sha256'] for case in contract['cases']]
 
-    def update(run, answers, occupied, error, latency):
+    def update(run, answers, occupied, error, latency, peak):
         answers = expected if answers is None else answers
-        run['result'].update(occupied_ns=occupied, time_error_ns=error)
+        run['result'].update(occupied_ns=occupied, time_error_ns=error, peak_bytes=peak)
         run['result']['samples'] = [
             dict(input_sha256=case['input_sha256'], answer_sha256=answer,
                  latency_ns=latency)
             for case, answer in zip(contract['cases'], answers)]
 
-    update(packet['baseline'], baseline_answers, baseline_occupied, baseline_error, baseline_latency)
+    update(packet['baseline'], baseline_answers, baseline_occupied, baseline_error,
+           baseline_latency, baseline_peak)
     update(packet['candidate']['run'], candidate_answers, candidate_occupied,
-           candidate_error, candidate_latency)
+           candidate_error, candidate_latency, candidate_peak)
     capability = packet['capability']
     capability['contract_sha256'] = digest(contract)
     capability_sha = digest(capability)
@@ -89,6 +93,8 @@ def independent_pair_choice(packet):
         if max(sample['latency_ns'] for sample in samples) + result['time_error_ns'] > contract['max_latency_ns']:
             issues.append('latency_limit')
         if result['occupied_ns'] + result['time_error_ns'] > contract['max_occupied_ns']:
+            issues.append('resource_limit')
+        if result['peak_bytes'] > contract['max_peak_bytes'] and 'resource_limit' not in issues:
             issues.append('resource_limit')
         positive = sum(case['positive'] and sample['answer_sha256'] == case['expected_sha256']
                        for case, sample in zip(cases, samples))
@@ -265,6 +271,7 @@ class PortableGradingTests(unittest.TestCase):
     def test_pair_touching_latency_and_resource_bounds_is_eligible(self):
         packet = qualified_pair(baseline_occupied=2_000_000_000,
                                 candidate_occupied=1_000_000_000,
+                                baseline_peak=200_000_000, candidate_peak=100_000_000,
                                 baseline_latency=500_000_000,
                                 candidate_latency=500_000_000,
                                 max_latency=500_000_000, max_occupied=2_000_000_000)
@@ -273,6 +280,59 @@ class PortableGradingTests(unittest.TestCase):
                          packet['contract']['max_latency_ns'])
         self.assertEqual(verdict['metrics']['baseline']['occupied_ns'],
                          packet['contract']['max_occupied_ns'])
+        self.assertEqual(verdict['metrics']['baseline']['peak_bytes'],
+                         packet['contract']['max_peak_bytes'])
+
+    def test_pair_peak_limit_equality_is_eligible_and_reported(self):
+        packet = qualified_pair(baseline_peak=200, candidate_peak=200, max_peak=200)
+        verdict = self.compare_pair(packet, ('prefer_candidate', 'bounded_correct_work_gain'))
+        self.assertEqual(verdict['metrics']['baseline']['peak_bytes'], 200)
+        self.assertEqual(verdict['metrics']['candidate']['peak_bytes'], 200)
+
+    def test_pair_each_peak_over_limit_rejects_once_per_arm(self):
+        cases = (
+            (dict(baseline_peak=201, candidate_peak=100), 'hold', 'resource_limit',
+             ['baseline_resource_limit']),
+            (dict(baseline_peak=100, candidate_peak=201), 'reject_candidate',
+             'resource_limit', ['candidate_resource_limit']),
+            (dict(baseline_occupied=1_000, baseline_peak=100,
+                  candidate_occupied=2_001, candidate_peak=201,
+                  baseline_latency=500, candidate_latency=500,
+                  max_latency=500, max_occupied=2_000),
+             'reject_candidate', 'resource_limit', ['candidate_resource_limit']),
+            (dict(baseline_peak=201, candidate_peak=201),
+             'hold', 'resource_limit', ['baseline_resource_limit']),
+        )
+        for changes, choice, reason, reasons in cases:
+            with self.subTest(changes=changes):
+                verdict = self.compare_pair(qualified_pair(max_peak=200, **changes), (choice, reason))
+                self.assertEqual(verdict['reasons'], reasons)
+
+        packet = qualified_pair(baseline_occupied=2_001, baseline_peak=201,
+                                baseline_latency=500, max_latency=500,
+                                max_occupied=2_000, max_peak=200)
+        for grade in (repository_grade, portable_grade_impl):
+            with self.subTest(implementation=grade.__module__):
+                self.assertEqual(grade(packet['contract'], packet['baseline']['result'])[1],
+                                 ['resource_limit'])
+
+    def test_pair_fast_candidate_exceeding_only_memory_is_rejected(self):
+        packet = qualified_pair(candidate_occupied=500_000_000,
+                                candidate_peak=201, baseline_peak=100, max_peak=200)
+        verdict = self.compare_pair(packet, ('reject_candidate', 'resource_limit'))
+        self.assertEqual(verdict['reasons'], ['candidate_resource_limit'])
+        self.assertEqual(verdict['metrics']['candidate']['peak_bytes'], 201)
+
+    def test_pair_first_reason_tracks_ordered_combined_failures(self):
+        bad = [h('bad positive'), h('negative one answer')]
+        packet = qualified_pair(baseline_answers=bad, baseline_latency=600,
+                                baseline_occupied=2_001, baseline_peak=201,
+                                candidate_latency=400, candidate_occupied=1_000,
+                                max_latency=500, max_occupied=2_000, max_peak=200)
+        verdict = self.compare_pair(packet, ('hold', 'quality_failed'))
+        self.assertEqual(verdict['reasons'], ['baseline_quality_failed',
+                                               'baseline_latency_limit',
+                                               'baseline_resource_limit'])
 
     def test_pair_one_tick_win_at_large_durations_is_preserved(self):
         baseline = 2**53 + 123
@@ -282,6 +342,14 @@ class PortableGradingTests(unittest.TestCase):
         verdict = self.compare_pair(packet, ('prefer_candidate', 'bounded_correct_work_gain'))
         self.assertEqual(verdict['metrics']['baseline']['occupied_ns'] -
                          verdict['metrics']['candidate']['occupied_ns'], 1)
+
+    def test_pair_adjacent_large_peak_values_remain_exact(self):
+        ceiling = 2**53 + 123
+        packet = qualified_pair(baseline_peak=ceiling, candidate_peak=ceiling - 1,
+                                max_peak=ceiling)
+        verdict = self.compare_pair(packet, ('prefer_candidate', 'bounded_correct_work_gain'))
+        self.assertEqual(verdict['metrics']['baseline']['peak_bytes'], ceiling)
+        self.assertEqual(verdict['metrics']['candidate']['peak_bytes'], ceiling - 1)
 
 
 if __name__ == '__main__':
