@@ -1537,6 +1537,18 @@ class OfflineGate(unittest.TestCase):
             args += ['--', self.msg]
         self.run_tool(args, hold)
 
+    def set_index_stages(self, path, oid, stages, mode='100644'):
+        lines = [f'0 {"0" * len(oid)}\t{path}\n']
+        lines.extend(f'{mode} {oid} {stage}\t{path}\n' for stage in stages)
+        proc = subprocess.run(
+            ['git', '--no-optional-locks', '--no-replace-objects', '--literal-pathspecs',
+             '-C', self.root, 'update-index', '--index-info'],
+            input=''.join(lines).encode(), capture_output=True,
+            env=dict(os.environ, GIT_ALLOW_PROTOCOL='', GIT_NO_LAZY_FETCH='1'),
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
     def pins(self):
         self.records = Path(tempfile.mkdtemp(dir=self.lab))
         os.environ.update(LAB_MANIFEST=str(self.records / 'manifest'), LAB_MANIFEST_PIN='',
@@ -2026,6 +2038,105 @@ class OfflineGate(unittest.TestCase):
         self.git('update-index', '--force-remove', '--', extra, name)
         self.git('add', '--intent-to-add', '--', name)
         self.hook('pre-commit', b'staged changes mismatch')
+
+    def _assert_unmerged_index_stages_refused(self, path, stage_sets, *, staged_gate=False):
+        self.prepare(wider=True)
+        self.approved()
+        self.gate('index')
+        self.hook('pre-commit')
+        self.hook('commit-msg')
+        baseline_index = self.git('ls-files', '--stage', '-v', '-z')
+        self.assertEqual(self.git('ls-files', '--unmerged', '-z'), b'')
+        manifest_path = Path(os.environ['LAB_MANIFEST'])
+        baseline_manifest = manifest_path.read_bytes()
+        baseline_pin = os.environ['LAB_MANIFEST_PIN']
+        baseline_ref = self.ref.read_text()
+        merge_markers = (
+            'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'AUTO_MERGE',
+            'BISECT_START', 'rebase-apply', 'rebase-merge', 'sequencer',
+        )
+        worktree = self.root / path
+        baseline_worktree = worktree.read_bytes()
+        oid = self.git('rev-parse', ':' + path).decode().strip()
+        self.assertEqual(self.git('cat-file', 'blob', oid), baseline_worktree)
+        self.assertEqual(
+            self.git('ls-files', '--stage', '-v', '-z', '--', path),
+            f'H 100644 {oid} 0\t{path}\0'.encode(),
+        )
+        recheck_after = {max((s for s in stage_sets if len(s) == n), default=None) for n in (3, 2, 1)}
+
+        for stages in stage_sets:
+            with self.subTest(path=path, stages=stages):
+                expected_hook_hold = (
+                    b'hidden or conflicted index entry' if not staged_gate
+                    else (b'cannot authenticate staged gate' if len(stages) > 1
+                          else b'unsafe staged gate')
+                )
+                expected_path_stages = b''.join(
+                    f'M 100644 {oid} {stage}\t{path}\0'.encode() for stage in stages
+                )
+                expected_unmerged = b''.join(
+                    f'100644 {oid} {stage}\t{path}\0'.encode() for stage in stages
+                )
+                self.set_index_stages(path, oid, stages)
+                try:
+                    for marker in merge_markers:
+                        self.assertFalse(os.path.lexists(self.root / '.git' / marker), marker)
+                    self.assertEqual(
+                        self.git('ls-files', '--stage', '-v', '-z', '--', path),
+                        expected_path_stages,
+                    )
+                    self.assertEqual(
+                        self.git('ls-files', '--unmerged', '-z'),
+                        expected_unmerged,
+                    )
+                    conflicted_index = self.git('ls-files', '--stage', '-v', '-z')
+                    invocations = (
+                        ('gate:index', lambda: self.gate('index', b'hidden or conflicted index entry')),
+                        ('hook:pre-commit', lambda: self.hook('pre-commit', expected_hook_hold)),
+                        ('hook:commit-msg', lambda: self.hook('commit-msg', expected_hook_hold)),
+                    )
+                    for entry_point, invoke in invocations:
+                        invoke()
+                        self.assertEqual(
+                            self.git('ls-files', '--stage', '-v', '-z'),
+                            conflicted_index,
+                            entry_point,
+                        )
+                        self.assertEqual(
+                            self.git('ls-files', '--unmerged', '-z'),
+                            expected_unmerged,
+                            entry_point,
+                        )
+                        self.assertEqual(worktree.read_bytes(), baseline_worktree, entry_point)
+                        self.assertEqual(manifest_path.read_bytes(), baseline_manifest, entry_point)
+                        self.assertEqual(os.environ['LAB_MANIFEST_PIN'], baseline_pin, entry_point)
+                        self.assertEqual(self.ref.read_text(), baseline_ref, entry_point)
+                finally:
+                    self.set_index_stages(path, oid, (0,))
+                self.assertEqual(self.git('ls-files', '--stage', '-v', '-z'), baseline_index)
+                self.assertEqual(self.git('ls-files', '--unmerged', '-z'), b'')
+                self.assertEqual(worktree.read_bytes(), baseline_worktree)
+                self.assertEqual(manifest_path.read_bytes(), baseline_manifest)
+                self.assertEqual(os.environ['LAB_MANIFEST_PIN'], baseline_pin)
+                self.assertEqual(self.ref.read_text(), baseline_ref)
+                if stages in recheck_after:
+                    self.gate('index')
+                    self.hook('pre-commit')
+                    self.hook('commit-msg')
+
+    def test_unmerged_index_stages_refused_for_ordinary_reviewed_path(self):
+        all_shapes = ((1, 2, 3), (1, 2), (1, 3), (2, 3), (1,), (2,), (3,))
+        self._assert_unmerged_index_stages_refused(WIDER[0], all_shapes)
+
+    def test_unmerged_index_stages_refused_for_staged_control_module(self):
+        all_shapes = ((1, 2, 3), (1, 2), (1, 3), (2, 3), (1,), (2,), (3,))
+        self._assert_unmerged_index_stages_refused('release/control.py', all_shapes, staged_gate=True)
+
+    def test_unmerged_index_stages_refused_for_staged_common_module(self):
+        representative_shapes = ((1, 2, 3), (1, 2), (2,))
+        self._assert_unmerged_index_stages_refused('release/common.py', representative_shapes,
+                                                   staged_gate=True)
 
     def test_ref_moves_after_index_comparison(self):
         self.prepare()
