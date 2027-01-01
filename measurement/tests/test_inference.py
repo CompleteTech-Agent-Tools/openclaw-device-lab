@@ -1258,6 +1258,191 @@ class PairTests(unittest.TestCase):
         self.assertEqual(set(result['metrics']), {'baseline', 'candidate'})
 
 
+class UnattributedOccupiedTimeTests(unittest.TestCase):
+    """Fixture-only comparisons varying unattributed occupied time alone.
+
+    All timings, answers, profiles and limits are synthetic dry-run inputs and
+    make no performance claim about any runtime or device.
+    """
+
+    def _pair(self, *, base_gap, cand_gap, base_error=0, cand_error=0,
+              occupied_limit=4 * SECOND):
+        p = fixture(occupied_limit=occupied_limit)
+        for run, gap, error in ((p['baseline'], base_gap, base_error),
+                                (p['candidate']['run'], cand_gap, cand_error)):
+            sample_total = sum(row['latency_ns'] for row in run['result']['samples'])
+            run['result']['occupied_ns'] = sample_total + gap
+            run['result']['time_error_ns'] = error
+        return PairTests.rebind(self, p, baseline_setting=('cpu', 1),
+                                candidate_setting=('cuda', 2))
+
+    def _fixed_fields(self, p):
+        return (
+            deepcopy(p['contract']['cases']),
+            p['contract']['max_latency_ns'],
+            p['contract']['max_peak_bytes'],
+            p['contract']['max_batch'],
+            deepcopy(p['capability']['profiles']),
+            [(deepcopy(run['result']['samples']), run['result']['peak_bytes'],
+              run['result']['profile_sha256'])
+             for run in (p['baseline'], p['candidate']['run'])],
+        )
+
+    def _assert_exact_rates(self, verdict, *, base_occ, base_err, cand_occ, cand_err):
+        self.assertEqual(verdict['benchmark_admissibility'], 'fixture_only')
+        self.assertEqual((verdict['action'], verdict['device_authority'],
+                          verdict['restoration'], verdict['confirmation']),
+                         ('none', 'none', 'not_verified', 'not_verified'))
+        minute_ns = 60 * SECOND
+        for lane, occupied, error in (('baseline', base_occ, base_err),
+                                      ('candidate', cand_occ, cand_err)):
+            metric = verdict['metrics'][lane]
+            self.assertEqual((metric['samples'], metric['verified_positive'],
+                              metric['negative_failures']), (2, 1, 0))
+            self.assertEqual((metric['occupied_ns'], metric['time_error_ns']),
+                             (occupied, error))
+            for field, denom in (('vu_per_min_ratio', occupied),
+                                 ('rate_lower', occupied + error),
+                                 ('rate_upper', occupied - error)):
+                expected = Fraction(minute_ns, denom)
+                self.assertEqual(metric[field], [expected.numerator, expected.denominator])
+                self.assertEqual(Fraction(*metric[field]), expected)
+
+    def test_gap_alone_moves_faster_samples_from_loss_to_decisive_gain(self):
+        base_gap = SECOND
+        base_error, cand_error = 7, 11
+        base_sum = SECOND
+        cand_sum = SECOND // 2
+        base_occ = base_sum + base_gap
+
+        stages = [
+            ('slower_total_occupied', 2 * SECOND, 'keep_incumbent', 'no_useful_rate_gain'),
+            ('equal_total_occupied', 3 * SECOND // 2, 'keep_incumbent', 'no_useful_rate_gain'),
+            ('inside_overlap', 3 * SECOND // 2 - 17, 'keep_incumbent', 'gain_within_uncertainty'),
+            ('overlap_boundary', 3 * SECOND // 2 - 18, 'keep_incumbent', 'gain_within_uncertainty'),
+            ('decisive_gain', 3 * SECOND // 2 - 19, 'prefer_candidate', 'bounded_correct_work_gain'),
+        ]
+        reference = None
+        for label, cand_gap, decision, reason in stages:
+            with self.subTest(stage=label):
+                p = self._pair(base_gap=base_gap, cand_gap=cand_gap,
+                               base_error=base_error, cand_error=cand_error)
+                if reference is None:
+                    reference = self._fixed_fields(p)
+                else:
+                    self.assertEqual(self._fixed_fields(p), reference)
+
+                cand_occ = cand_sum + cand_gap
+                verdict = verify(p)
+                self.assertEqual((verdict['decision'], verdict['reasons']),
+                                 (decision, [reason]))
+                self._assert_exact_rates(verdict, base_occ=base_occ, base_err=base_error,
+                                         cand_occ=cand_occ, cand_err=cand_error)
+                self.assertLess(verdict['metrics']['candidate']['max_latency_ns'],
+                                verdict['metrics']['baseline']['max_latency_ns'])
+
+                base_upper = Fraction(*verdict['metrics']['baseline']['rate_upper'])
+                cand_rate = Fraction(*verdict['metrics']['candidate']['vu_per_min_ratio'])
+                base_rate = Fraction(*verdict['metrics']['baseline']['vu_per_min_ratio'])
+                cand_lower = Fraction(*verdict['metrics']['candidate']['rate_lower'])
+                if label == 'slower_total_occupied':
+                    self.assertLess(cand_rate, base_rate)
+                elif label == 'equal_total_occupied':
+                    self.assertEqual(cand_rate, base_rate)
+                elif label == 'inside_overlap':
+                    self.assertGreater(cand_rate, base_rate)
+                    self.assertLess(cand_lower, base_upper)
+                elif label == 'overlap_boundary':
+                    self.assertGreater(cand_rate, base_rate)
+                    self.assertEqual(cand_lower, base_upper)
+                else:
+                    self.assertGreater(cand_lower, base_upper)
+
+    def test_occupied_ceiling_is_independent_of_unchanged_max_latency(self):
+        limit = 4 * SECOND
+        base_error, cand_error = 7, 11
+        cases = [
+            ('baseline_at_cap', 3 * SECOND - base_error, SECOND,
+             'prefer_candidate', 'bounded_correct_work_gain'),
+            ('baseline_over_cap', 3 * SECOND - base_error + 1, SECOND,
+             'hold', 'baseline_resource_limit'),
+            ('candidate_at_cap', SECOND, 3 * SECOND + SECOND // 2 - cand_error,
+             'keep_incumbent', 'no_useful_rate_gain'),
+            ('candidate_over_cap', SECOND, 3 * SECOND + SECOND // 2 - cand_error + 1,
+             'reject_candidate', 'candidate_resource_limit'),
+        ]
+        reference = None
+        for label, base_gap, cand_gap, decision, reason in cases:
+            with self.subTest(case=label):
+                p = self._pair(base_gap=base_gap, cand_gap=cand_gap,
+                               base_error=base_error, cand_error=cand_error,
+                               occupied_limit=limit)
+                if reference is None:
+                    reference = self._fixed_fields(p)
+                else:
+                    self.assertEqual(self._fixed_fields(p), reference)
+
+                verdict = verify(p)
+                self.assertEqual((verdict['decision'], verdict['reasons']),
+                                 (decision, [reason]))
+                base_occ = SECOND + base_gap
+                cand_occ = SECOND // 2 + cand_gap
+                self._assert_exact_rates(verdict, base_occ=base_occ, base_err=base_error,
+                                         cand_occ=cand_occ, cand_err=cand_error)
+                self.assertEqual(verdict['metrics']['baseline']['max_latency_ns'], SECOND // 2)
+                self.assertEqual(verdict['metrics']['candidate']['max_latency_ns'], SECOND // 4)
+                self.assertLess(verdict['metrics']['baseline']['max_latency_ns'],
+                                p['contract']['max_latency_ns'])
+                self.assertLess(verdict['metrics']['candidate']['max_latency_ns'],
+                                p['contract']['max_latency_ns'])
+
+    def test_negative_gap_holds_without_comparable_metrics(self):
+        for lane, base_gap, cand_gap in (('baseline', -1, SECOND),
+                                         ('candidate', SECOND, -1)):
+            with self.subTest(lane=lane):
+                p = self._pair(base_gap=base_gap, cand_gap=cand_gap)
+                verdict = PairTests.held(self, p, lane + '_unreconciled_time')
+                self.assertEqual((verdict['action'], verdict['device_authority'],
+                                  verdict['restoration'], verdict['confirmation']),
+                                 ('none', 'none', 'not_verified', 'not_verified'))
+
+    def test_equal_added_overhead_compresses_reported_gain_magnitude(self):
+        cases = [
+            (0, Fraction(2, 1), Fraction(60, 1)),
+            (SECOND, Fraction(4, 3), Fraction(10, 1)),
+            (2 * SECOND, Fraction(6, 5), Fraction(4, 1)),
+        ]
+        reference = None
+        previous_ratio = None
+        previous_diff = None
+        for overhead, expected_ratio, expected_diff in cases:
+            with self.subTest(overhead_ns=overhead):
+                p = self._pair(base_gap=overhead, cand_gap=overhead)
+                if reference is None:
+                    reference = self._fixed_fields(p)
+                else:
+                    self.assertEqual(self._fixed_fields(p), reference)
+
+                verdict = verify(p)
+                self.assertEqual((verdict['decision'], verdict['reasons']),
+                                 ('prefer_candidate', ['bounded_correct_work_gain']))
+                base_occ = SECOND + overhead
+                cand_occ = SECOND // 2 + overhead
+                self._assert_exact_rates(verdict, base_occ=base_occ, base_err=0,
+                                         cand_occ=cand_occ, cand_err=0)
+                base_rate = Fraction(*verdict['metrics']['baseline']['vu_per_min_ratio'])
+                cand_rate = Fraction(*verdict['metrics']['candidate']['vu_per_min_ratio'])
+                ratio = cand_rate / base_rate
+                diff = cand_rate - base_rate
+                self.assertEqual(ratio, expected_ratio)
+                self.assertEqual(diff, expected_diff)
+                if previous_ratio is not None:
+                    self.assertLess(ratio, previous_ratio)
+                    self.assertLess(diff, previous_diff)
+                previous_ratio = ratio
+                previous_diff = diff
+
+
 class CliTests(Synthetic):
     def test_output_delivery_handles_short_writes_and_flushes_each_document(self):
         class ShortSink:
