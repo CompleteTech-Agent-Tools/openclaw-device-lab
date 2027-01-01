@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 from pathlib import Path
@@ -2147,3 +2148,308 @@ class Checker(unittest.TestCase):
         first_check = 'check/' + promotion + '/' + devices[0] + '/actual-matching-source'
         self.add(first_check, issued='2001-02-09T23:59:59Z')
         self.held(reason='premature')
+
+    def complete_shared_action(self, *, include_post=True):
+        """Build a synthetic action with shared scope and task prerequisites."""
+        self.raw['scopedGates']['shared-prereq'] = scope(['middle'], ['shared-note'])
+        self.raw['actionGates']['shared-action'] = action(
+            ['ballot'], ['eligible'], ['shared-filed'])
+        self.raw['actionGates']['shared-action']['scopes'] = ['shared-prereq']
+        self.select('action', 'shared-action')
+        self.add('task/root', issued='2001-01-01T00:00:00Z')
+        self.add('task/middle', issued='2001-01-01T00:00:00Z')
+        self.add('evidence/shared-note', issued='2001-01-01T00:00:00Z')
+        self.add('task/ballot', issued='2001-01-01T00:00:00Z')
+        self.add('evidence/eligible', issued='2001-01-01T00:00:00Z')
+        self.add('task/' + self.roles['certificate'], issued='2001-01-02T00:00:00Z')
+        self.add('decision/certificate', issued='2001-01-03T00:00:00Z')
+        self.add('task/' + self.roles['readiness'], issued='2001-01-04T00:00:00Z')
+        self.add('decision/readiness', issued='2001-01-05T00:00:00Z')
+        self.add('action/explicit-grant', issued='2001-01-06T00:00:00Z')
+        self.add('action/attempt', issued='2001-01-07T00:00:00Z')
+        if include_post:
+            self.add('post/shared-action/shared-filed', issued='2001-01-08T00:00:00Z')
+        self.add('task/' + self.roles['execution'], issued='2001-01-09T00:00:00Z')
+        self.add('decision/execution', issued='2001-01-10T00:00:00Z')
+
+    def shared_gate(self):
+        checked_at = utc('2002-01-01T00:00:00Z')
+        parsed_routes = Routes(self.raw, self.bindings)
+        proofs = Proofs(self.s, self.catalog, self.data, checked_at)
+        return Gate(parsed_routes, self.s, proofs), parsed_routes, checked_at
+
+    def run_overlapping_checks(self, gate, stage_by_thread, hook=None,
+                               on_thread_done=None, events=()):
+        """Run named Gate.check calls concurrently with bounded cleanup."""
+        timeout = 5.0
+        original_need = Proofs.need
+        lock = threading.Lock()
+        calls = {name: [] for name in stage_by_thread}
+        results = {}
+        errors = {}
+
+        def traced_need(proofs_self, key, verdict='PASS', after=routes.EARLIEST, *,
+                        authority=False):
+            name = threading.current_thread().name
+            if name in calls:
+                with lock:
+                    calls[name].append((key, authority))
+                if hook is not None:
+                    hook(name, key, authority)
+            return original_need(proofs_self, key, verdict=verdict, after=after,
+                                 authority=authority)
+
+        def worker(name, stage):
+            try:
+                results[name] = gate.check(stage)
+            except BaseException as exc:  # pragma: no cover - captured for assertion
+                errors[name] = exc
+            finally:
+                if on_thread_done is not None:
+                    on_thread_done(name)
+
+        threads = [
+            threading.Thread(target=worker, args=(name, stage), name=name, daemon=True)
+            for name, stage in stage_by_thread.items()
+        ]
+        try:
+            with patch.object(Proofs, 'need', traced_need):
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(timeout)
+        finally:
+            for event in events:
+                event.set()
+            for thread in threads:
+                thread.join(timeout)
+        for thread in threads:
+            self.assertFalse(thread.is_alive(), f'thread {thread.name} did not stop')
+        return results, errors, calls
+
+    def test_concurrent_gate_check_reuse_both_finish_orders(self):
+        self.complete_shared_action()
+        expected_short = self.check('certify')
+        expected_long = self.check('ready')
+        shared_prereqs = {
+            'task/root', 'task/middle', 'evidence/shared-note',
+            'task/ballot', 'evidence/eligible',
+        }
+        timeout = 5.0
+
+        # Case 1: pause the longer stage while the shorter stage finishes.
+        gate, _, _ = self.shared_gate()
+        long_paused = threading.Event()
+        short_finished = threading.Event()
+
+        def pause_long_for_short(name, key, authority):
+            if name == 'long' and key == 'task/' + self.roles['readiness']:
+                long_paused.set()
+                if not short_finished.wait(timeout):
+                    raise AssertionError('short stage did not finish in time')
+            elif name == 'short' and key == 'task/' + self.roles['certificate']:
+                if not long_paused.wait(timeout):
+                    raise AssertionError('long stage did not pause in time')
+
+        def finish_short(name):
+            if name == 'short':
+                short_finished.set()
+
+        results, errors, calls = self.run_overlapping_checks(
+            gate,
+            {'long': 'ready', 'short': 'certify'},
+            hook=pause_long_for_short,
+            on_thread_done=finish_short,
+            events=(long_paused, short_finished),
+        )
+        self.assertEqual(errors, {})
+        self.assertEqual(results['short'], expected_short)
+        self.assertEqual(results['long'], expected_long)
+        self.assertIsNot(results['short'], results['long'])
+        self.assertTrue(shared_prereqs <= {key for key, _ in calls['short']})
+        self.assertTrue(shared_prereqs <= {key for key, _ in calls['long']})
+
+        # Mutating a returned receipt map must not affect sibling or later checks.
+        results['short']['injected/receipt'] = utc(WHEN)
+        results['short'].pop('task/root')
+        self.assertEqual(results['long'], expected_long)
+        self.assertEqual(gate.check('certify'), expected_short)
+        self.assertEqual(gate.check('ready'), expected_long)
+
+        # Case 2: reverse finish order so the longer stage finishes first.
+        gate, _, _ = self.shared_gate()
+        short_paused = threading.Event()
+        long_finished = threading.Event()
+
+        def pause_short_for_long(name, key, authority):
+            if name == 'short' and key == 'decision/certificate':
+                short_paused.set()
+                if not long_finished.wait(timeout):
+                    raise AssertionError('long stage did not finish in time')
+            elif name == 'long' and key == 'decision/readiness':
+                if not short_paused.wait(timeout):
+                    raise AssertionError('short stage did not pause in time')
+
+        def finish_long(name):
+            if name == 'long':
+                long_finished.set()
+
+        results, errors, calls = self.run_overlapping_checks(
+            gate,
+            {'long': 'ready', 'short': 'certify'},
+            hook=pause_short_for_long,
+            on_thread_done=finish_long,
+            events=(short_paused, long_finished),
+        )
+        self.assertEqual(errors, {})
+        self.assertEqual(results['short'], expected_short)
+        self.assertEqual(results['long'], expected_long)
+        self.assertTrue(shared_prereqs <= {key for key, _ in calls['short']})
+        self.assertTrue(shared_prereqs <= {key for key, _ in calls['long']})
+        results['long']['injected/receipt'] = utc(WHEN)
+        self.assertEqual(results['short'], expected_short)
+        self.assertEqual(gate.check('ready'), expected_long)
+        self.assertEqual(gate.check('certify'), expected_short)
+
+    def test_concurrent_gate_check_missing_post_holds_without_breaking_execute(self):
+        self.complete_shared_action(include_post=False)
+        expected_execute = self.check('execute')
+        with self.assertRaisesRegex(Hold, 'missing or unverified receipt'):
+            self.check('post')
+
+        shared_prereqs = {
+            'task/root', 'task/middle', 'evidence/shared-note',
+            'task/ballot', 'evidence/eligible',
+        }
+        timeout = 5.0
+        gate, _, _ = self.shared_gate()
+        post_at_missing = threading.Event()
+        execute_finished = threading.Event()
+
+        def hook(name, key, authority):
+            if name == 'post' and key == 'post/shared-action/shared-filed':
+                post_at_missing.set()
+                if not execute_finished.wait(timeout):
+                    raise AssertionError('execute stage did not finish in time')
+            elif name == 'execute' and key == 'action/explicit-grant':
+                if not post_at_missing.wait(timeout):
+                    raise AssertionError('post stage did not reach missing receipt in time')
+
+        def on_done(name):
+            if name == 'execute':
+                execute_finished.set()
+
+        results, errors, calls = self.run_overlapping_checks(
+            gate,
+            {'post': 'post', 'execute': 'execute'},
+            hook=hook,
+            on_thread_done=on_done,
+            events=(post_at_missing, execute_finished),
+        )
+        self.assertIsInstance(errors.get('post'), Hold)
+        self.assertRegex(str(errors['post']), 'missing or unverified receipt')
+        self.assertNotIn('execute', errors)
+        self.assertEqual(results['execute'], expected_execute)
+        self.assertTrue(shared_prereqs <= {key for key, _ in calls['execute']})
+        self.assertIn(('action/explicit-grant', True), calls['execute'])
+        self.assertIn(('action/explicit-grant', True), calls['post'])
+
+        results['execute'].clear()
+        self.assertEqual(gate.check('execute'), expected_execute)
+        with self.assertRaisesRegex(Hold, 'missing or unverified receipt'):
+            gate.check('post')
+
+    def test_concurrent_gate_check_shared_authority_receipt(self):
+        self.complete_shared_action(include_post=True)
+        expected_execute = self.check('execute')
+        expected_post = self.check('post')
+        timeout = 5.0
+
+        gate, _, _ = self.shared_gate()
+        both_at_grant = threading.Barrier(2, timeout=timeout)
+        post_at_post_evidence = threading.Event()
+        execute_finished = threading.Event()
+
+        def hook(name, key, authority):
+            if key == 'action/explicit-grant':
+                both_at_grant.wait()
+            if name == 'post' and key == 'post/shared-action/shared-filed':
+                post_at_post_evidence.set()
+                if not execute_finished.wait(timeout):
+                    raise AssertionError('execute stage did not finish in time')
+            elif name == 'execute' and key == 'action/explicit-grant':
+                if not post_at_post_evidence.wait(timeout):
+                    raise AssertionError('post stage did not pause after grant')
+
+        def on_done(name):
+            if name == 'execute':
+                execute_finished.set()
+
+        results, errors, calls = self.run_overlapping_checks(
+            gate,
+            {'execute': 'execute', 'post': 'post'},
+            hook=hook,
+            on_thread_done=on_done,
+            events=(post_at_post_evidence, execute_finished),
+        )
+        self.assertEqual(errors, {})
+        self.assertEqual(results['execute'], expected_execute)
+        self.assertEqual(results['post'], expected_post)
+        self.assertIsNot(results['execute'], results['post'])
+        self.assertIn(('action/explicit-grant', True), calls['execute'])
+        self.assertIn(('action/explicit-grant', True), calls['post'])
+
+        results['execute']['action/explicit-grant'] = utc('2099-01-01T00:00:00Z')
+        self.assertEqual(results['post'], expected_post)
+        self.assertEqual(gate.check('execute'), expected_execute)
+        self.assertEqual(gate.check('post'), expected_post)
+
+    def test_concurrent_gate_check_failure_cannot_lend_state(self):
+        self.complete_shared_action(include_post=True)
+        expected_execute = self.check('execute')
+        shared_prereqs = {
+            'task/root', 'task/middle', 'evidence/shared-note',
+            'task/ballot', 'evidence/eligible',
+        }
+        timeout = 5.0
+        gate, _, _ = self.shared_gate()
+        fail_active = threading.Event()
+        fail_finished = threading.Event()
+
+        def hook(name, key, authority):
+            if name == 'fail' and key == 'task/ballot':
+                # At this point 'root', 'middle' and 'evidence/shared-note' are
+                # completed, 'shared-prereq' was traversed, and 'ballot' is active.
+                fail_active.set()
+                raise Hold('synthetic failure during active task')
+            if name == 'ok' and key == 'task/root':
+                if not fail_active.wait(timeout):
+                    raise AssertionError('failing call did not reach active task')
+                if not fail_finished.wait(timeout):
+                    raise AssertionError('failing call did not unwind in time')
+
+        def on_done(name):
+            if name == 'fail':
+                fail_finished.set()
+
+        results, errors, calls = self.run_overlapping_checks(
+            gate,
+            {'fail': 'post', 'ok': 'execute'},
+            hook=hook,
+            on_thread_done=on_done,
+            events=(fail_active, fail_finished),
+        )
+        self.assertIsInstance(errors.get('fail'), Hold)
+        self.assertIn('synthetic failure during active task', str(errors['fail']))
+        self.assertNotIn('ok', errors)
+        self.assertEqual(results['ok'], expected_execute)
+        # The successful check independently evaluated every shared prerequisite
+        # and authority receipt rather than borrowing completed or active state.
+        self.assertTrue(shared_prereqs <= {key for key, _ in calls['ok']})
+        self.assertIn(('action/explicit-grant', True), calls['ok'])
+        self.assertTrue({'task/root', 'task/middle', 'evidence/shared-note', 'task/ballot'}
+                        <= {key for key, _ in calls['fail']})
+
+        results['ok']['task/root'] = utc('2099-01-01T00:00:00Z')
+        self.assertEqual(gate.check('execute'), expected_execute)
+        self.assertEqual(gate.check('post'), self.check('post'))
