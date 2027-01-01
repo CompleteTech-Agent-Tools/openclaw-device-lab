@@ -1235,3 +1235,129 @@ does not change the allowlisted summary. The first inventory's `x86_64` target
 is only a target to investigate; the second's `aarch64` target is only a target
 to research. Both retain their 8K hold. The mismatch and missing evidence
 remain explicit blocks after sanitization.
+
+### Worked native ELF page-size check
+
+This conditional offline check applies only when reviewing a native Linux ELF
+output and its required shared libraries. An architecture match from the
+hardware inventory alone leaves open whether each loadable segment (`PT_LOAD`)
+can be mapped at the target's page size. Do not infer the target page size
+from the architecture name (`x86_64` or `aarch64`). Record target page size
+from separate local evidence, and record segment metadata separately for the
+executable and each required library.
+
+For every `PT_LOAD` segment of every required artifact, check congruence
+against the verified `target_page_size_bytes` (`P`):
+
+- `p_offset % P == p_vaddr % P` (equivalently `(p_vaddr - p_offset) % P == 0`).
+
+If the target page size is unknown, any artifact's segment metadata or
+evidence is missing, or any `PT_LOAD` segment fails congruence, record `hold`.
+A compatible executable does not rescue an incompatible required library.
+
+The worked examples below reuse the two synthetic inventory labels with
+separate placeholder evidence and invented numbers. They do not inspect
+binaries, invoke a compiler, or launch services.
+
+```json
+{
+  "cases": {
+    "compatible_build": {
+      "inventory": "<synthetic-x86-inventory>",
+      "target_page_size_bytes": 4096,
+      "target_page_size_evidence": "<synthetic-page-size-record-a>",
+      "executable": {
+        "metadata_evidence": "<synthetic-elf-exe-record-a>",
+        "loadable_segments": [
+          {"id": "exe-load-0", "p_offset": 0, "p_vaddr": 0, "p_align": 4096},
+          {"id": "exe-load-1", "p_offset": 4096, "p_vaddr": 8192, "p_align": 4096}
+        ]
+      },
+      "required_library": {
+        "metadata_evidence": "<synthetic-elf-lib-record-a>",
+        "loadable_segments": [
+          {"id": "lib-load-0", "p_offset": 0, "p_vaddr": 0, "p_align": 4096},
+          {"id": "lib-load-1", "p_offset": 12288, "p_vaddr": 16384, "p_align": 4096}
+        ]
+      },
+      "expected_decision": "compatible"
+    },
+    "incompatible_library": {
+      "inventory": "<synthetic-arm-inventory>",
+      "target_page_size_bytes": 16384,
+      "target_page_size_evidence": "<synthetic-page-size-record-b>",
+      "executable": {
+        "metadata_evidence": "<synthetic-elf-exe-record-b>",
+        "loadable_segments": [
+          {"id": "exe-load-0", "p_offset": 0, "p_vaddr": 0, "p_align": 16384},
+          {"id": "exe-load-1", "p_offset": 16384, "p_vaddr": 32768, "p_align": 16384}
+        ]
+      },
+      "required_library": {
+        "metadata_evidence": "<synthetic-elf-lib-record-b>",
+        "loadable_segments": [
+          {"id": "lib-load-0", "p_offset": 0, "p_vaddr": 0, "p_align": 16384},
+          {"id": "lib-load-1", "p_offset": 4096, "p_vaddr": 8192, "p_align": 4096}
+        ]
+      },
+      "expected_decision": "hold"
+    },
+    "unknown_target_page_size": {
+      "inventory": "<synthetic-arm-inventory>",
+      "target_page_size_bytes": null,
+      "target_page_size_evidence": null,
+      "executable": {
+        "metadata_evidence": "<synthetic-elf-exe-record-c>",
+        "loadable_segments": [
+          {"id": "exe-load-0", "p_offset": 0, "p_vaddr": 0, "p_align": 16384}
+        ]
+      },
+      "required_library": {
+        "metadata_evidence": "<synthetic-elf-lib-record-c>",
+        "loadable_segments": [
+          {"id": "lib-load-0", "p_offset": 0, "p_vaddr": 0, "p_align": 16384}
+        ]
+      },
+      "expected_decision": "hold"
+    },
+    "missing_library_segments": {
+      "inventory": "<synthetic-x86-inventory>",
+      "target_page_size_bytes": 4096,
+      "target_page_size_evidence": "<synthetic-page-size-record-d>",
+      "executable": {
+        "metadata_evidence": "<synthetic-elf-exe-record-d>",
+        "loadable_segments": [
+          {"id": "exe-load-0", "p_offset": 0, "p_vaddr": 0, "p_align": 4096}
+        ]
+      },
+      "required_library": {
+        "metadata_evidence": null,
+        "loadable_segments": null
+      },
+      "expected_decision": "hold"
+    }
+  }
+}
+```
+
+In `incompatible_library`, the executable's segments are congruent modulo
+16384, but the required library's second segment (`lib-load-1`) illustrates
+why a 4096-byte check is not enough for a 16384-byte target:
+
+| Segment | `p_offset` | `p_vaddr` | Mod 4096 (`offset`, `vaddr`) | Mod 16384 (`offset`, `vaddr`) |
+| --- | ---: | ---: | --- | --- |
+| `lib-load-1` | 4096 | 8192 | 0, 0 (agree) | 4096, 8192 (disagree) |
+
+Because `lib-load-1` fails congruence modulo 16384, the decision is `hold`
+even though the executable passes and the two inventories match Linux
+architectures. In `unknown_target_page_size`, the missing page size forces
+`hold` rather than guessing from `<synthetic-arm-inventory>`. In
+`missing_library_segments`, missing required-library metadata forces `hold`.
+
+The original synthetic inventories and their holds remain intact: `x86_64` is
+still only a provisional target to investigate with an 8K hold for unknown
+effective memory, and `aarch64` is still only a provisional target to research
+with an 8K hold for unknown memory and accelerator placement. Passing this
+page-size congruence check alone cannot establish loader support; dynamic
+linker compatibility, ABI, symbol resolution, library discovery, and runtime
+admission remain separate checks.
