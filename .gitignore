@@ -77,6 +77,7 @@
 !/openclaw/skills/device-lab/scripts/worker.py
 !/openclaw/skills/device-lab/scripts/tune.py
 !/openclaw/skills/tests/test_search.py
+!/openclaw/skills/tests/test_search_small_spaces.py
 !/openclaw/skills/tests/test_system_tuning.py
 !/openclaw/skills/tests/test_kernels.py
 !/openclaw/skills/tests/test_model.py
