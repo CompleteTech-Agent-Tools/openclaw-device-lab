@@ -780,7 +780,7 @@ class HardwareTests(unittest.TestCase):
     def test_memory_total_changes_identity_but_availability_does_not(self):
         baseline = hardware.probe(Fake())
         changed_availability = copy.deepcopy(baseline)
-        changed_availability['memory']['available_bytes'] = 1234
+        changed_availability['memory']['available_bytes'] = 1024
         self.assertIsNone(hardware.validate_inventory(changed_availability))
         self.assertEqual(hardware.identity(baseline), hardware.identity(changed_availability))
 
@@ -1568,11 +1568,99 @@ class HardwareTests(unittest.TestCase):
     def test_valid_live_readings_do_not_change_identity(self):
         baseline = hardware.probe(Fake())
         changed = copy.deepcopy(baseline)
-        changed['memory']['available_bytes'] = 1000
+        changed['memory']['available_bytes'] = 1024
         changed['memory']['visible_cgroup_headroom_bytes'] = 100
         changed['cpu']['affinity_count'] = 3
         self.assertIsNone(hardware.validate_inventory(changed))
         self.assertEqual(hardware.identity(baseline), hardware.identity(changed))
+
+    def test_linux_meminfo_bytes_require_whole_kib_multiples(self):
+        maximum = 2**63 - 1
+        largest_kib = maximum // 1024
+        largest_bytes = largest_kib * 1024
+
+        def round_trip(source):
+            inventory = hardware.probe(source)
+            self.assertIsNone(hardware.validate_inventory(inventory))
+            decoded = json.loads(core.canonical(inventory))
+            self.assertEqual(decoded, inventory)
+            self.assertIsNone(hardware.validate_inventory(decoded))
+            return decoded
+
+        valid_cases = [
+            ('typical', f'MemTotal: 8192 kB\nMemAvailable: 4096 kB\n',
+             [('total_bytes', 8388607), ('total_bytes', 8388609),
+              ('available_bytes', 4194303), ('available_bytes', 4194305)]),
+            ('zero available', f'MemTotal: 8192 kB\nMemAvailable: 0 kB\n',
+             [('total_bytes', 8388607), ('total_bytes', 8388609),
+              ('available_bytes', 1)]),
+            ('equal readings', f'MemTotal: 8192 kB\nMemAvailable: 8192 kB\n',
+             [('total_bytes', 8388609), ('available_bytes', 8388607)]),
+            ('largest whole KiB with zero available',
+             f'MemTotal: {largest_kib} kB\nMemAvailable: 0 kB\n',
+             [('total_bytes', largest_bytes - 1), ('total_bytes', largest_bytes + 1),
+              ('available_bytes', 1)]),
+            ('largest whole KiB equal readings',
+             f'MemTotal: {largest_kib} kB\nMemAvailable: {largest_kib} kB\n',
+             [('total_bytes', largest_bytes + 1),
+              ('available_bytes', largest_bytes - 1)]),
+        ]
+        for label, meminfo, mutations in valid_cases:
+            with self.subTest(case=label):
+                source = Fake()
+                source.files['/proc/meminfo'] = meminfo
+                inventory = round_trip(source)
+                for field, value in mutations:
+                    candidate = copy.deepcopy(inventory)
+                    candidate['memory'][field] = value
+                    self.assertGreaterEqual(candidate['memory']['total_bytes'], 1)
+                    self.assertLessEqual(candidate['memory']['total_bytes'], maximum)
+                    self.assertGreaterEqual(candidate['memory']['available_bytes'], 0)
+                    self.assertLessEqual(candidate['memory']['available_bytes'],
+                                         candidate['memory']['total_bytes'])
+                    with self.subTest(field=field, value=value):
+                        with self.assertRaises(ValueError):
+                            hardware.validate_inventory(candidate)
+
+        # Unavailable meminfo remains valid when both readings are null.
+        unavailable = Fake()
+        del unavailable.files['/proc/meminfo']
+        unknown_inventory = round_trip(unavailable)
+        self.assertIsNone(unknown_inventory['memory']['total_bytes'])
+        self.assertIsNone(unknown_inventory['memory']['available_bytes'])
+        for field, value in (('total_bytes', 1024), ('available_bytes', 0),
+                             ('total_bytes', 1025), ('available_bytes', 1)):
+            candidate = copy.deepcopy(unknown_inventory)
+            candidate['memory'][field] = value
+            with self.subTest(case='paired unknown', field=field, value=value):
+                with self.assertRaises(ValueError):
+                    hardware.validate_inventory(candidate)
+
+        # Byte-granular address and cgroup limits remain valid on Linux.
+        granular = Fake()
+        granular.address_limit = lambda: 6000001
+        granular.files['/cg/tenant/memory.max'] = '2500001'
+        granular.files['/cg/tenant/memory.current'] = '1500000'
+        granular.files['/cg/tenant/job/memory.max'] = '3000001'
+        granular.files['/cg/tenant/job/memory.current'] = '1999999'
+        granular_inventory = round_trip(granular)
+        self.assertEqual(granular_inventory['memory']['address_limit_bytes'], 6000001)
+        self.assertEqual(granular_inventory['memory']['visible_cgroup_limit_bytes'], 2500001)
+        self.assertEqual(granular_inventory['memory']['visible_cgroup_headroom_bytes'], 1000001)
+
+        # Portable sources retain their byte-granular total_bytes contract.
+        for os_name, total in (('darwin', 999999), ('darwin', maximum), ('unknown-os', 1025)):
+            with self.subTest(os=os_name, total=total):
+                portable = Fake()
+                portable.os = os_name
+                portable.physical_memory = lambda t=total: t
+                portable_inventory = round_trip(portable)
+                self.assertEqual(portable_inventory['memory']['total_bytes'], total)
+                self.assertIsNone(portable_inventory['memory']['available_bytes'])
+                with self.assertRaises(ValueError):
+                    bad = copy.deepcopy(portable_inventory)
+                    bad['memory']['available_bytes'] = 0
+                    hardware.validate_inventory(bad)
 
 
 if __name__ == '__main__': unittest.main()
