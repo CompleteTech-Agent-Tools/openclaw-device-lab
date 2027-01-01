@@ -205,18 +205,25 @@ class Journal:
         return {k: v for k, v in self.meta.items() if k != 'pin'} | {'records': rows}
 
     def migrate(self, data, pin):
-        fields(data, 'source prerequisites current records')
-        require(type(data['records']) is list)
-        self.apply('source', 0, {k: v for k, v in data.items() if k != 'records'} | {'pin': pin})
-        for i, row in enumerate(data['records'], 1):
-            base = {k: row[k] for k in ('id ' + BASE).split()}
-            self.apply('reserve', i, base)
-            if 'native' in row:
-                self.apply('outcome', i, {k: row[k] for k in RESULT.split()})
-                if 'verdict' in row:
-                    self.apply('decision', i, row['verdict'])
-        self.apply('seal', len(self.records), {})
-        self.compare(data, pin)
+        try:
+            fields(data, 'source prerequisites current records')
+            require(type(data['records']) is list)
+            self.apply('source', 0, {k: v for k, v in data.items() if k != 'records'} | {'pin': pin})
+            for i, row in enumerate(data['records'], 1):
+                base = {k: row[k] for k in ('id ' + BASE).split()}
+                self.apply('reserve', i, base)
+                if 'native' in row:
+                    self.apply('outcome', i, {k: row[k] for k in RESULT.split()})
+                    if 'verdict' in row:
+                        self.apply('decision', i, row['verdict'])
+            self.apply('seal', len(self.records), {})
+            self.compare(data, pin)
+        except BaseException:
+            # Import is one operation. A caller may catch a validation failure
+            # and keep using the context, so poison it before preserving the
+            # original exception; context exit will then refuse to commit.
+            self.failed = True
+            raise
 
     def compare(self, data, pin):
         require(self.meta['pin'] == pin and encode(self.imported) == encode(data), 'projection mismatch')

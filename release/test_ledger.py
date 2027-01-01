@@ -6,6 +6,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -72,6 +73,57 @@ class LedgerTests(unittest.TestCase):
             result = log.append(op, body)
             self.head = log.head
         return result
+
+    def test_caught_migration_failures_invalidate_and_rollback_import(self):
+        cases = ('reserved-status', 'before-seal', 'after-seal')
+        for case in cases:
+            with self.subTest(failure=case):
+                data = deepcopy(self.data)
+                if case == 'reserved-status':
+                    data['records'][-1]['status'] = 'completed'
+                original = deepcopy(data)
+                db = self.root / ('migration-failure-' + case)
+                with self.assertRaises(Hold):
+                    with journal(db, create=True) as log:
+                        if case == 'before-seal':
+                            apply = log.apply
+
+                            def fail_before_seal(op, ref, value, *, write=True):
+                                if op == 'seal':
+                                    raise RuntimeError('injected failure before seal')
+                                return apply(op, ref, value, write=write)
+
+                            log.apply = fail_before_seal
+                        elif case == 'after-seal':
+                            def fail_after_seal(_data, _pin):
+                                raise RuntimeError('injected failure after seal')
+
+                            log.compare = fail_after_seal
+                        try:
+                            log.migrate(data, self.pin)
+                        except (Hold, RuntimeError):
+                            # The caller catches migration failure. No later
+                            # operation can make this transaction committable.
+                            with self.assertRaises(Hold):
+                                log.append('reserve', request('after-' + case))
+
+                self.assertEqual(data, original)
+                # Read through a distinct SQLite connection to observe the
+                # transaction boundary rather than the Journal's memory.
+                with sqlite3.connect(db) as connection:
+                    self.assertEqual(connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name='events'").fetchall(), [])
+
+        valid_db = self.root / 'migration-valid-fresh'
+        valid_data = deepcopy(self.data)
+        valid_input = deepcopy(valid_data)
+        with journal(valid_db, create=True) as log:
+            log.migrate(valid_data, self.pin)
+            checkpoint = log.head
+        self.assertEqual(valid_data, valid_input)
+        with journal(valid_db, head=checkpoint) as log:
+            log.compare(valid_input, self.pin)
+            self.assertEqual(log.imported, valid_input)
 
     def test_migration_detaches_prerequisites_and_imported_records(self):
         data, _, acceptance = self.legacy_history()
