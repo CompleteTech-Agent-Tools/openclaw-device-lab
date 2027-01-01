@@ -1151,6 +1151,168 @@ class ContractTests(unittest.TestCase):
             self.assertEqual(Compiled.calls, 2)
             self.assertNotIn('private-extra', str(caught.exception))
 
+    def test_openvino_output_keys_are_bounded_without_length_hints(self):
+        class Port:
+            element_type = 'i64'
+            partial_shape = [1, None]
+            def __init__(self, name):
+                self.name = name
+            def get_any_name(self):
+                return self.name
+
+        class Result:
+            def __init__(self, keys_factory, values, length_hint=None, lookup_error=None):
+                self.keys_factory = keys_factory
+                self.values = values
+                self.length_hint = length_hint
+                self.lookup_error = lookup_error
+                self.lookups = 0
+                self.length_calls = 0
+
+            def keys(self):
+                return self.keys_factory()
+
+            def __len__(self):
+                self.length_calls += 1
+                if self.length_hint is None:
+                    raise AssertionError('unexpected __len__ call')
+                return self.length_hint
+
+            def __getitem__(self, key):
+                self.lookups += 1
+                if self.lookup_error is not None:
+                    raise self.lookup_error
+                return self.values[key]
+
+        class Compiled:
+            inputs = [Port('input_ids'), Port('attention_mask')]
+            output_port = Port('scores')
+            outputs = [output_port]
+            threads = 1
+            responses = []
+            calls = 0
+
+            def get_property(self, name):
+                return ['CPU'] if name == 'EXECUTION_DEVICES' else self.threads
+
+            def __call__(self, feed):
+                response = Compiled.responses[Compiled.calls]
+                Compiled.calls += 1
+                return response
+
+            def output(self, index):
+                return Compiled.outputs[index]
+
+        class Core:
+            def read_model(self, model):
+                return model
+
+            def compile_model(self, model, device, properties):
+                return Compiled()
+
+        def guarded_keys(port, second_port, state):
+            def factory():
+                state['yielded'] += 1
+                yield port
+                state['yielded'] += 1
+                yield second_port
+                state['read_past_second'] = True
+                raise AssertionError('private-read-past-second')
+            return factory
+
+        ov = types.SimpleNamespace(Core=Core)
+        numpy = types.SimpleNamespace(asarray=lambda x, **_: x, int64=object())
+        m = manifest()
+        cfg = {**m['baseline'], 'engine': 'openvino'}
+        valid_logits = ArrayLikeLogits([0.0, 1.0])
+        port = Compiled.output_port
+
+        with patch.dict(sys.modules, {'openvino': ov, 'numpy': numpy}), \
+                patch.object(engines, '_artifact', return_value=b'model'):
+            # One-shot iterable with a valid single output performs exactly one lookup.
+            one_shot = Result(lambda: iter([port]), {port: valid_logits}, length_hint=1)
+            Compiled.responses = [one_shot]
+            Compiled.calls = 0
+            result = engines.measure(m, cfg, 'baseline', 1)
+            self.assertEqual((result['correct'], result['total']), (1, 1))
+            self.assertEqual((Compiled.calls, one_shot.lookups, one_shot.length_calls), (1, 1, 0))
+
+            # Misleading length hint (claims 5) still accepts a single matching key.
+            misleading_valid = Result(lambda: iter([port]), {port: valid_logits}, length_hint=5)
+            Compiled.responses = [misleading_valid]
+            Compiled.calls = 0
+            result = engines.measure(m, cfg, 'baseline', 1)
+            self.assertEqual((result['correct'], result['total']), (1, 1))
+            self.assertEqual((Compiled.calls, misleading_valid.lookups, misleading_valid.length_calls), (1, 1, 0))
+
+            # Empty, wrong-port, misleading length hint on excess keys, duplicate keys,
+            # and guarded generator past second key must all refuse without lookup.
+            guard_state = {'yielded': 0, 'read_past_second': False}
+            malformed = [
+                ('empty', Result(lambda: iter(()), {}, length_hint=1), None),
+                ('wrong port', Result(lambda: iter([Port('other')]), {port: valid_logits}, length_hint=1), None),
+                ('misleading length hint on two keys',
+                 Result(lambda: iter([port, Port('extra')]), {port: valid_logits}, length_hint=1), None),
+                ('duplicate keys',
+                 Result(lambda: iter([port, port]), {port: valid_logits}, length_hint=1), None),
+                ('guarded excess generator',
+                 Result(guarded_keys(port, Port('private-extra'), guard_state),
+                        {port: valid_logits}, length_hint=1), guard_state),
+            ]
+            for label, response, state in malformed:
+                with self.subTest(label=label):
+                    Compiled.responses = [response]
+                    Compiled.calls = 0
+                    with self.assertRaisesRegex(engines.EngineError, '^invalid_output$') as caught:
+                        engines.measure(m, cfg, 'baseline', 1)
+                    self.assertEqual(caught.exception.args, ('invalid_output',))
+                    self.assertEqual((Compiled.calls, response.lookups, response.length_calls), (1, 0, 0))
+                    self.assertNotIn('private', str(caught.exception))
+                    if state is not None:
+                        self.assertEqual(state['yielded'], 2)
+                        self.assertFalse(state['read_past_second'])
+
+            # Iterator and lookup errors are sanitized as invalid_output.
+            def failing_keys():
+                raise RuntimeError('private-keys-error')
+
+            def failing_iter():
+                yield port
+                raise RuntimeError('private-iter-error')
+
+            error_cases = [
+                ('keys call error', Result(failing_keys, {port: valid_logits}), 0),
+                ('iterator step error', Result(failing_iter, {port: valid_logits}), 0),
+                ('lookup error',
+                 Result(lambda: iter([port]), {}, lookup_error=RuntimeError('private-lookup-error')), 1),
+            ]
+            for label, response, expected_lookups in error_cases:
+                with self.subTest(label=label):
+                    Compiled.responses = [response]
+                    Compiled.calls = 0
+                    with self.assertRaisesRegex(engines.EngineError, '^invalid_output$') as caught:
+                        engines.measure(m, cfg, 'baseline', 1)
+                    self.assertEqual(caught.exception.args, ('invalid_output',))
+                    self.assertEqual((Compiled.calls, response.lookups), (1, expected_lookups))
+                    self.assertNotIn('private', str(caught.exception))
+
+            # A later-row excess-key failure refuses the whole split without
+            # consuming past the second key or looking up the bad row's tensor.
+            m['cases']['baseline'].append({'input_ids': [9], 'expected': 1})
+            later_state = {'yielded': 0, 'read_past_second': False}
+            first_row = Result(lambda: iter([port]), {port: valid_logits}, length_hint=1)
+            second_row = Result(guarded_keys(port, Port('private-later'), later_state),
+                                {port: valid_logits}, length_hint=1)
+            Compiled.responses = [first_row, second_row]
+            Compiled.calls = 0
+            with self.assertRaisesRegex(engines.EngineError, '^invalid_output$') as caught:
+                engines.measure(m, cfg, 'baseline', 1)
+            self.assertEqual(caught.exception.args, ('invalid_output',))
+            self.assertEqual(Compiled.calls, 2)
+            self.assertEqual((first_row.lookups, second_row.lookups), (1, 0))
+            self.assertEqual((later_state['yielded'], later_state['read_past_second']), (2, False))
+            self.assertNotIn('private', str(caught.exception))
+
     def test_invalid_ort_profiling_readback_refuses_and_cleans_scratch(self):
         class Options:
             enable_mem_pattern = False
