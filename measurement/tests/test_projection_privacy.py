@@ -2,7 +2,8 @@
 
 import json
 from dataclasses import replace
-from measurement import Journal
+from unittest.mock import patch
+from measurement import IntegrityError, Invalid, Journal
 from .support import Synthetic, context, decision, grade, h, treatment
 
 
@@ -58,6 +59,92 @@ def make_history(f, variant, count=7):
 
 
 class ProjectionPrivacyTests(Synthetic):
+    def _journal_bytes(self, flow):
+        root = flow.path
+        proof_bytes = {path.name: path.read_bytes()
+                       for path in (root / 'raw').iterdir() if path.is_file()}
+        return ((root / 'events.jsonl').read_bytes(), (root / 'tip.json').read_bytes(),
+                proof_bytes)
+
+    def test_failed_projection_releases_lock_without_partial_export(self):
+        f = make_history(self.new('live'), 31)
+        first, second = Journal(f.base, 'live'), Journal(f.base, 'live')
+        review = f.review()
+        clean = first.project(review)
+        records_before = first.records()
+        state_before = self._journal_bytes(f)
+        tip_before = first.verify()
+        source_event = records_before[0]['event']
+
+        for error in (RuntimeError('render failed'), KeyboardInterrupt()):
+            attempts = []
+
+            def fail_during_render(*args):
+                # A separate open file description must be excluded for the full
+                # render transaction, including both reads and attempted writes.
+                for operation in (second.verify, lambda: second.append(source_event)):
+                    try:
+                        operation()
+                    except BlockingIOError:
+                        attempts.append('blocked')
+                    else:
+                        attempts.append('admitted')
+                raise error
+
+            with patch('measurement.projection.render', side_effect=fail_during_render):
+                with self.assertRaises(type(error)):
+                    first.project(review)
+
+            self.assertEqual(attempts, ['blocked', 'blocked'])
+            self.assertEqual(self._journal_bytes(f), state_before)
+            self.assertEqual(first.verify(), tip_before)
+            self.assertEqual(first.records(), records_before)
+            recovered = second.project(review)
+            self.assertEqual(recovered, clean)
+            self.assertNotIn(b'private-', recovered)
+            self.assertEqual(self._journal_bytes(f), state_before)
+            self.assertEqual(second.verify(), tip_before)
+
+        # The lock was released after both exception paths, so an independent
+        # handle can append a legitimate fresh event.
+        event = f.event('before', context(), event_id='post-projection-append',
+                        measurement_id='post-projection-measurement', cause=None,
+                        monotonic_ns=99_000_000_000)
+        appended_tip = second.append(event)
+        self.assertNotEqual(appended_tip, tip_before)
+        self.assertEqual(second.verify(), appended_tip)
+
+    def test_refused_projection_paths_preserve_journal_and_next_export(self):
+        f = make_history(self.new('live'), 32)
+        journal = Journal(f.base, 'live')
+        review = f.review()
+        clean = journal.project(review)
+        state_before = self._journal_bytes(f)
+        tip_before = journal.verify()
+
+        with self.assertRaises(Invalid):
+            journal.project(object())
+        self.assertEqual(self._journal_bytes(f), state_before)
+        self.assertEqual(journal.verify(), tip_before)
+        self.assertEqual(journal.project(review), clean)
+
+        # A referenced object whose bytes no longer match its digest fails the
+        # pre-render private-object check. Restore it exactly after the refusal.
+        key = h('grant')  # referenced by the authority event in this history
+        path = f.path / 'raw' / key
+        original = path.read_bytes()
+        path.write_bytes(original + b'corrupt')
+        with self.assertRaises(IntegrityError):
+            journal.project(review)
+        path.write_bytes(original)
+
+        self.assertEqual(self._journal_bytes(f), state_before)
+        self.assertEqual(journal.verify(), tip_before)
+        recovered = journal.project(review)
+        self.assertEqual(recovered, clean)
+        self.assertNotIn(b'private-', recovered)
+        self.assertEqual(self._journal_bytes(f), state_before)
+
     def test_interleaved_rows_keep_intent_ordinals_metrics_and_confirmation_frontier(self):
         f = self.new('live')
         # This earlier attempt remains open while the two later cohorts finish.
