@@ -350,7 +350,7 @@ def verify_report(report, *, allow_legacy=False):
         unversioned_coverage = (plan.get('strategy') == 'coverage'
                                 and 'cohort_policy' not in plan)
         legacy = unversioned_coverage or explicit_run_one
-        if legacy and not allow_legacy:
+        if legacy and allow_legacy is not True:
             return False
         if unversioned_coverage:
             # Unversioned coverage reports used result presence as the
