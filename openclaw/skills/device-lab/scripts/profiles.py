@@ -31,7 +31,10 @@ def _read_bytes(stream, allowance):
 
 def read(stream, pin):
     if pin is None:
-        if stream.isatty():
+        terminal = stream.isatty()
+        # Only actual booleans distinguish a terminal from a piped stream.
+        require(type(terminal) is bool, 'manifest_terminal_invalid')
+        if terminal:
             return None
         require(not _read_bytes(stream, 1), 'manifest_pin_required')
         return None
