@@ -382,16 +382,20 @@ def run_worker(payload, timeout_s):
                 group_clean = False
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream and not stream.closed:
-                    stream.close()
+                    try:
+                        stream.close()
+                    except OSError:
+                        group_clean = False
         if scratch is not None:
             try:
                 scratch.cleanup()
             except OSError:
                 group_clean = False
         try:
-            restored = bool(state is not None and group_clean and parent_state() == state)
+            state_restored = state is not None and parent_state() == state
         except OSError:
-            restored = False
+            state_restored = False
+        restored = bool(group_clean and state_restored)
     if not restored:
         result = None
         error = 'cleanup_unverified'
