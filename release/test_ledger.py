@@ -8,7 +8,9 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import patch
 
 from common import Hold, decode, encode, fields, load, save, sha
 from ledger import journal, number
@@ -1251,3 +1253,259 @@ os._exit(73)'''
             for secret in (b'boundary-reconciled', b'across-target', b'across-review',
                            b'privateReference', b'prompt_sha256'):
                 self.assertNotIn(secret, public)
+
+    def test_midnight_utc_chronology_import_preserves_original_timestamps(self):
+        fixed_now = datetime(2001, 1, 2, 0, 0, 1, tzinfo=UTC)
+        seed_utc = '2001-01-01T23:59:59Z'
+        seed_start = '2001-01-01T23:59:59.5+00:00'
+        seed_end = '2001-01-01T23:59:59.500000Z'
+        target_utc = '2001-01-01T23:59:59.500+00:00'
+        target_start = '2001-01-01T23:59:59.999999+00:00'
+        target_end = '2001-01-02T00:00:00Z'
+        review_utc = '2001-01-02T00:00:00.000000+00:00'
+        review_start = '2001-01-02T00:00:00+00:00'
+        review_end = '2001-01-02T00:00:00.5+00:00'
+        decision_time = '2001-01-02T00:00:00.500Z'
+
+        # Lexical order disagrees with chronological order across these spellings.
+        self.assertLess(seed_start, seed_utc)
+        self.assertLess(target_utc, seed_end)
+        self.assertLess(review_utc, target_end)
+        self.assertLess(review_start, review_utc)
+        self.assertLess(review_end, target_end)
+
+        def legacy_row(tag, allocation, utc_str, start, end, **extra):
+            row = request(tag) | {'id': number(allocation), 'utc': utc_str} | extra
+            del row['kind']
+            body = outcome(tag, reviewer=extra.get('actor') == 'reviewer')
+            body['native']['start'] = start
+            body['native']['end'] = end
+            row.update(body)
+            return row
+
+        first = legacy_row('midnight-seed', 1, seed_utc, seed_start, seed_end)
+        target = legacy_row('midnight-target', 2, target_utc, target_start, target_end)
+        review = legacy_row('midnight-review', 3, review_utc, review_start, review_end,
+                            parentOC=number(2), actor='reviewer', model='other', plan='Z91')
+        verdict = dict(target=number(2), digest=h('midnight-target:response'), review=number(3),
+                       reviewDigest=h('midnight-review:response'), verdict='ACCEPT',
+                       appliesTo='Z90', operatorChecks='synthetic midnight import',
+                       time=decision_time)
+        review['verdict'] = verdict
+        data = dict(source='synthetic', prerequisites={}, current=number(3),
+                    records=[first, target, review])
+        projection = self.root / 'midnight-import-projection'
+        pin = save(projection, data)
+        projection_bytes = projection.read_bytes()
+        db = self.root / 'midnight-import-db'
+
+        with patch('ledger.now', return_value=fixed_now):
+            with journal(db, create=True) as log:
+                log.migrate(load(projection, pin), pin)
+                head = log.head
+
+            with journal(db, head=head) as log:
+                self.assertEqual(log.head, head)
+                log.compare(load(projection, pin), pin)
+                self.assertEqual(projection.read_bytes(), projection_bytes)
+                self.assertEqual([(e['kind'], e['state']) for e in log.index()['entries']],
+                                 [('turn', 'completed'), ('turn', 'completed'),
+                                  ('review', 'completed')])
+                self.assertEqual(log.records[number(1)]['utc'], seed_utc)
+                self.assertEqual(log.records[number(1)]['native']['start'], seed_start)
+                self.assertEqual(log.records[number(1)]['native']['end'], seed_end)
+                self.assertEqual(log.records[number(2)]['utc'], target_utc)
+                self.assertEqual(log.records[number(2)]['native']['start'], target_start)
+                self.assertEqual(log.records[number(2)]['native']['end'], target_end)
+                self.assertEqual(log.records[number(3)]['utc'], review_utc)
+                self.assertEqual(log.records[number(3)]['native']['start'], review_start)
+                self.assertEqual(log.records[number(3)]['native']['end'], review_end)
+                self.assertEqual(log.records[number(3)]['verdict']['time'], decision_time)
+
+        expected_stored = (
+            ('reserve', 1, 'utc', seed_utc),
+            ('outcome', 1, 'start', seed_start),
+            ('outcome', 1, 'end', seed_end),
+            ('reserve', 2, 'utc', target_utc),
+            ('outcome', 2, 'start', target_start),
+            ('outcome', 2, 'end', target_end),
+            ('reserve', 3, 'utc', review_utc),
+            ('outcome', 3, 'start', review_start),
+            ('outcome', 3, 'end', review_end),
+            ('decision', 3, 'time', decision_time),
+        )
+        with closing(sqlite3.connect(db)) as connection:
+            rows = {(op, ref): body for op, ref, body in
+                    connection.execute('SELECT op, ref, body FROM events ORDER BY seq')}
+        for op, ref, field, stamp in expected_stored:
+            with self.subTest(op=op, ref=ref, field=field):
+                raw_body = rows[(op, ref)]
+                self.assertIn(f'"{field}":"{stamp}"', raw_body)
+                parsed = decode(raw_body.encode())
+                actual = parsed['native'][field] if op == 'outcome' else parsed[field]
+                self.assertEqual(actual, stamp)
+
+    def test_midnight_utc_chronology_append_boundaries_and_byte_preservation(self):
+        fixed_now = datetime(2001, 1, 2, 0, 0, 1, tzinfo=UTC)
+        seed_utc = '2001-01-01T23:59:59Z'
+        target_utc = '2001-01-01T23:59:59+00:00'
+        target_start = '2001-01-01T23:59:59.000000Z'
+        target_end = '2001-01-02T00:00:00Z'
+        review_utc = '2001-01-02T00:00:00.000000+00:00'
+        review_start = '2001-01-02T00:00:00+00:00'
+        review_end = '2001-01-02T00:00:00.0Z'
+        decision_time = '2001-01-02T00:00:00.000+00:00'
+        upper_utc = '2001-01-02T00:00:01.000+00:00'
+
+        # Lexical order disagrees with chronological equality at each boundary.
+        self.assertLess(target_utc, seed_utc)
+        self.assertLess(target_start, seed_utc)
+        self.assertLess(review_utc, target_end)
+        self.assertLess(review_start, review_utc)
+        self.assertLess(decision_time, review_end)
+
+        seed_row = request('midnight-append-seed') | {'id': number(1), 'utc': seed_utc,
+                                                      'status': 'reserved'}
+        del seed_row['kind']
+        seed_data = dict(source='synthetic', prerequisites={}, current=number(1),
+                         records=[seed_row])
+        seed_path = self.root / 'midnight-append-projection'
+        seed_pin = save(seed_path, seed_data)
+        seed_bytes = seed_path.read_bytes()
+        db = self.root / 'midnight-append-db'
+
+        def result_with(tag, start, end, *, reviewer=False):
+            body = outcome(tag, reviewer=reviewer)
+            body['native']['start'] = start
+            body['native']['end'] = end
+            return body
+
+        with patch('ledger.now', return_value=fixed_now):
+            with journal(db, create=True) as log:
+                log.migrate(load(seed_path, seed_pin), seed_pin)
+                head = log.head
+
+            def snapshot():
+                with journal(db, head=head) as log:
+                    return log.head, encode(log.index()), log.seq
+
+            def expect_hold(label, op, body):
+                prior_head, prior_index, prior_seq = snapshot()
+                with self.subTest(rejected=label):
+                    with self.assertRaises(Hold):
+                        with journal(db, head=prior_head, write=True) as log:
+                            log.append(op, body)
+                    with journal(db, head=prior_head) as reopened:
+                        self.assertEqual(reopened.head, prior_head)
+                        self.assertEqual(encode(reopened.index()), prior_index)
+                        self.assertEqual(reopened.seq, prior_seq)
+                        reopened.compare(load(seed_path, seed_pin), seed_pin)
+
+            def commit(op, body):
+                nonlocal head
+                with journal(db, head=head, write=True) as log:
+                    ref = log.append(op, body)
+                    head = log.head
+                return ref
+
+            # Target reservation: 1 us before prior reservation holds; equal instant passes.
+            expect_hold('reserve-before-previous', 'reserve',
+                        request('append-target-early') | {'utc': '2001-01-01T23:59:58.999999+00:00'})
+            target = commit('reserve', request('append-target') | {'utc': target_utc})
+            self.assertEqual(target, number(2))
+
+            # Target outcome: start < utc, end < start, and end > now hold; equal start passes.
+            expect_hold('target-start-before-reserve', 'outcome',
+                        dict(id=target, value=result_with(
+                            'append-target-early-start',
+                            '2001-01-01T23:59:58.999999Z', target_end)))
+            expect_hold('target-end-before-start-across-midnight', 'outcome',
+                        dict(id=target, value=result_with(
+                            'append-target-end-before-start',
+                            '2001-01-02T00:00:00Z', '2001-01-01T23:59:59.999999+00:00')))
+            expect_hold('target-end-after-now', 'outcome',
+                        dict(id=target, value=result_with(
+                            'append-target-after-now',
+                            target_start, '2001-01-02T00:00:01.000001+00:00')))
+            commit('outcome', dict(id=target, value=result_with(
+                'append-target', target_start, target_end)))
+
+            # Review reservation: 1 us before target completion (across midnight) holds; equal passes.
+            expect_hold('review-before-target-completion', 'reserve',
+                        request('append-review-early', 'review', target) |
+                        {'utc': '2001-01-01T23:59:59.999999Z'})
+            review = commit('reserve', request('append-review', 'review', target) |
+                            {'utc': review_utc})
+            self.assertEqual(review, number(3))
+
+            # Review outcome: start < utc and end < start hold; equal instants pass.
+            expect_hold('review-start-before-reserve', 'outcome',
+                        dict(id=review, value=result_with(
+                            'append-review-early-start',
+                            '2001-01-01T23:59:59.999999+00:00', review_end, reviewer=True)))
+            expect_hold('review-end-before-start', 'outcome',
+                        dict(id=review, value=result_with(
+                            'append-review-end-before-start',
+                            review_start, '2001-01-01T23:59:59.999999Z', reviewer=True)))
+            commit('outcome', dict(id=review, value=result_with(
+                'append-review', review_start, review_end, reviewer=True)))
+
+            # Decision: 1 us before review completion and 1 us after now hold; equal instant passes.
+            verdict = dict(target=target, digest=h('append-target:response'), review=review,
+                           reviewDigest=h('append-review:response'), verdict='ACCEPT',
+                           appliesTo='Z90', operatorChecks='synthetic midnight append',
+                           time=decision_time)
+            expect_hold('decision-before-review-completion', 'decision',
+                        dict(id=review, value=verdict | {'time': '2001-01-01T23:59:59.999999+00:00'}))
+            expect_hold('decision-after-now', 'decision',
+                        dict(id=review, value=verdict | {'time': '2001-01-02T00:00:01.000001Z'}))
+            commit('decision', dict(id=review, value=verdict))
+
+            # Upper boundary against fixed current time.
+            expect_hold('reserve-after-now', 'reserve',
+                        request('append-after-now') | {'utc': '2001-01-02T00:00:01.000001Z'})
+            upper = commit('reserve', request('append-at-now') | {'utc': upper_utc})
+            self.assertEqual(upper, number(4))
+
+            with journal(db, head=head) as log:
+                log.compare(load(seed_path, seed_pin), seed_pin)
+                self.assertEqual(seed_path.read_bytes(), seed_bytes)
+                self.assertEqual([(e['kind'], e['state']) for e in log.index()['entries']],
+                                 [('turn', 'reserved'), ('turn', 'completed'),
+                                  ('review', 'completed'), ('turn', 'reserved')])
+                self.assertEqual(log.records[number(1)]['utc'], seed_utc)
+                self.assertEqual(log.records[target]['utc'], target_utc)
+                self.assertEqual(log.records[target]['native']['start'], target_start)
+                self.assertEqual(log.records[target]['native']['end'], target_end)
+                self.assertEqual(log.records[review]['utc'], review_utc)
+                self.assertEqual(log.records[review]['native']['start'], review_start)
+                self.assertEqual(log.records[review]['native']['end'], review_end)
+                self.assertEqual(log.records[review]['verdict']['time'], decision_time)
+                self.assertEqual(log.records[upper]['utc'], upper_utc)
+
+        expected_stored = (
+            ('reserve', 1, 'utc', seed_utc),
+            ('reserve', 2, 'utc', target_utc),
+            ('outcome', 2, 'start', target_start),
+            ('outcome', 2, 'end', target_end),
+            ('reserve', 3, 'utc', review_utc),
+            ('outcome', 3, 'start', review_start),
+            ('outcome', 3, 'end', review_end),
+            ('decision', 3, 'time', decision_time),
+            ('reserve', 4, 'utc', upper_utc),
+        )
+        with closing(sqlite3.connect(db)) as connection:
+            rows = {(op, ref): body for op, ref, body in
+                    connection.execute('SELECT op, ref, body FROM events ORDER BY seq')}
+        for op, ref, field, stamp in expected_stored:
+            with self.subTest(op=op, ref=ref, field=field):
+                raw_body = rows[(op, ref)]
+                self.assertIn(f'"{field}":"{stamp}"', raw_body)
+                parsed = decode(raw_body.encode())
+                if op == 'outcome':
+                    actual = parsed['native'][field]
+                elif op == 'decision':
+                    actual = parsed['decision'][field]
+                else:
+                    actual = parsed[field]
+                self.assertEqual(actual, stamp)
