@@ -7,7 +7,7 @@ import re
 import unittest
 
 from measurement.schema import Invalid
-from measurement.tests.server_record import compare
+from measurement.tests.server_record import compare, derive_storage_activity
 
 
 class EqualString(str):
@@ -58,6 +58,107 @@ def limits():
 
 
 class ServerRecordTests(unittest.TestCase):
+    @staticmethod
+    def snapshot(generation='boot-a', read=0, write=0):
+        return {'generation': generation, 'storage_read_bytes': read,
+                'storage_write_bytes': write}
+
+    @classmethod
+    def record_with_activity(cls, before, ready, steady):
+        sample = record()
+        for phase, readings in derive_storage_activity(before, ready, steady).items():
+            sample[phase].update(readings)
+        return sample
+
+    def test_cumulative_storage_is_split_at_readiness_without_recounting_startup(self):
+        before = self.snapshot(read=100, write=20)
+        ready = self.snapshot(read=160, write=35)
+        steady = self.snapshot(read=190, write=55)
+        sample = self.record_with_activity(before, ready, steady)
+        self.assertEqual(sample['cold_start']['storage_read_bytes'], 60)
+        self.assertEqual(sample['cold_start']['storage_write_bytes'], 15)
+        self.assertEqual(sample['steady_state']['storage_read_bytes'], 30)
+        self.assertEqual(sample['steady_state']['storage_write_bytes'], 20)
+        self.assertEqual(compare(sample, limits())['status'], 'ready')
+
+    def test_equal_counters_are_zero_and_limit_boundaries_are_inclusive(self):
+        equal = self.snapshot(read=42, write=7)
+        sample = self.record_with_activity(equal, equal, equal)
+        self.assertEqual(sample['cold_start']['storage_read_bytes'], 0)
+        self.assertEqual(sample['cold_start']['storage_write_bytes'], 0)
+        self.assertEqual(sample['steady_state']['storage_read_bytes'], 0)
+        self.assertEqual(sample['steady_state']['storage_write_bytes'], 0)
+
+        before = self.snapshot(read=100, write=50)
+        ready = self.snapshot(read=110, write=55)
+        steady = self.snapshot(read=117, write=61)
+        sample = self.record_with_activity(before, ready, steady)
+        cap = limits()
+        cap.update(max_cold_storage_read_bytes=10,
+                   max_cold_storage_write_bytes=5,
+                   max_steady_storage_read_bytes=7,
+                   max_steady_storage_write_bytes=6)
+        self.assertEqual(compare(sample, cap)['status'], 'ready')
+        cap['max_steady_storage_write_bytes'] = 5
+        result = compare(sample, cap)
+        self.assertEqual(result['hold_reasons'],
+                         ['insufficient_steady_state_storage_write_bytes'])
+
+    def test_read_and_write_gaps_are_independent_and_nulls_hold(self):
+        before = self.snapshot(read=100, write=200)
+        ready = self.snapshot(read=None, write=230)
+        steady = self.snapshot(read=150, write=250)
+        sample = self.record_with_activity(before, ready, steady)
+        self.assertIsNone(sample['cold_start']['storage_read_bytes'])
+        self.assertEqual(sample['cold_start']['storage_write_bytes'], 30)
+        self.assertIsNone(sample['steady_state']['storage_read_bytes'])
+        self.assertEqual(sample['steady_state']['storage_write_bytes'], 20)
+        result = compare(sample, limits())
+        self.assertEqual(result['hold_reasons'], [
+            'missing_cold_start_storage_read_bytes',
+            'missing_steady_state_storage_read_bytes',
+        ])
+
+    def test_missing_middle_snapshot_and_generation_change_leave_unknown_activity(self):
+        before = self.snapshot(read=10, write=20)
+        steady = self.snapshot(read=90, write=80)
+        sample = self.record_with_activity(before, None, steady)
+        for phase in ('cold_start', 'steady_state'):
+            self.assertIsNone(sample[phase]['storage_read_bytes'])
+            self.assertIsNone(sample[phase]['storage_write_bytes'])
+
+        ready = self.snapshot(generation='boot-b', read=30, write=40)
+        after_restart = self.snapshot(generation='boot-b', read=45, write=55)
+        sample = self.record_with_activity(before, ready, after_restart)
+        self.assertIsNone(sample['cold_start']['storage_read_bytes'])
+        self.assertIsNone(sample['cold_start']['storage_write_bytes'])
+        self.assertEqual(sample['steady_state']['storage_read_bytes'], 15)
+        self.assertEqual(sample['steady_state']['storage_write_bytes'], 15)
+
+    def test_decreases_and_maximum_counters_do_not_wrap(self):
+        before = self.snapshot(read=2**64 - 3, write=9)
+        ready = self.snapshot(read=2**64 - 1, write=8)
+        steady = self.snapshot(read=0, write=2**64 - 1)
+        sample = self.record_with_activity(before, ready, steady)
+        self.assertEqual(sample['cold_start']['storage_read_bytes'], 2)
+        self.assertIsNone(sample['cold_start']['storage_write_bytes'])
+        self.assertIsNone(sample['steady_state']['storage_read_bytes'])
+        self.assertEqual(sample['steady_state']['storage_write_bytes'], 2**64 - 1 - 8)
+
+    def test_generation_metadata_is_private_and_record_format_stays_closed(self):
+        source = record()
+        sample = deepcopy(source)
+        for phase, readings in derive_storage_activity(
+                self.snapshot(read=10, write=20),
+                self.snapshot(read=15, write=27),
+                self.snapshot(read=18, write=30)).items():
+            sample[phase].update(readings)
+        self.assertEqual(set(sample), set(source))
+        self.assertEqual(source, record())
+        summary = compare(sample, limits())
+        self.assertNotIn('generation', str(summary))
+        self.assertNotIn('boot-a', str(summary))
+
     def test_documented_server_record_example_matches_comparator(self):
         readme = Path(__file__).resolve().parents[1] / 'README.md'
         text = readme.read_text(encoding='utf-8')
