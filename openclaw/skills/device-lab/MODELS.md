@@ -1012,6 +1012,25 @@ other run artifacts under local handling rules, then verify the private
 scratch area is empty. Record shutdown and cleanup observations privately;
 do not put paths or live commands in this worksheet.
 
+#### Dedicated service control deltas
+
+Each row below starts from a copy of the `matching` observation above and
+changes only one dedicated service control. Identity, start time, instance
+and start evidence, version, `model`, `context_tokens` (`8192`),
+`reject_overlong_input` (`true`), `busy` (`false`), and
+`available_service_memory_gib` (`6.0`) remain unchanged. These rows are
+placeholder-only offline checks and define no commands, endpoints, flags, or
+upstream claims.
+
+| Case | Field | Observed value | Outcome | Reason |
+| --- | --- | --- | --- | --- |
+| `matching` | none | unchanged `matching` | allow | Positive control: all intended fields match, model and 6.0 GiB memory meet the requirement, and idle is verified. |
+| `wider_bind_scope` | `bind_scope` | `"<synthetic-non-loopback>"` | stop | Dedicated loopback-only control fails even with the intended model and 6.0 GiB available. |
+| `two_text_slots` | `text_slots` | `2` | stop | Two text slots violate the single-slot requirement and change concurrency even with the intended model and 6.0 GiB available. |
+| `drafting_enabled` | `drafting` | `true` | stop | Drafting must remain disabled for the control exercise even with the intended model and 6.0 GiB available. |
+| `offline_disabled` | `offline` | `false` | stop | Offline operation is disabled, breaking the offline boundary even with the intended model and 6.0 GiB available. |
+| `strict_model_disabled` | `strict_model` | `false` | stop | Strict model matching is disabled, so the intended model is not enforced even when the reported model and 6.0 GiB match. |
+
 ### Worked context fit decision
 
 This separate synthetic decision uses the worksheet's hypothetical 6 GiB
