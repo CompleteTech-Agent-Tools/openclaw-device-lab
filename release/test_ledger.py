@@ -1166,6 +1166,65 @@ os._exit(73)'''
                     self.assertNotIn('native', log.records[number(3)])
                     self.assertEqual(log.index()['entries'][-1], reserved)
 
+    def test_out_of_order_outcomes_preserve_reservations_across_replay(self):
+        original = load(self.root / 'projection', self.pin)
+        entries = [
+            dict(position=1, kind='turn', state='completed', prompt='recorded'),
+            dict(position=2, kind='turn', state='abandoned', prompt='no-gateway-event'),
+            dict(position=3, kind='turn', state='reserved', prompt='unknown'),
+        ]
+        native = {row['id']: row.get('native') for row in original['records']}
+
+        def checkpoint(head):
+            with journal(self.db, head=head) as log:
+                self.assertEqual(log.head, head)
+                log.compare(original, self.pin)
+                self.assertEqual({ref: row.get('native') for ref, row in log.records.items()}, native)
+                index = log.index()
+                self.assertEqual(index, dict(publication='PENDING INDEPENDENT REVIEW', entries=entries))
+                public = encode(index)
+                for private in (b'OC-', b'sample-', b'overlap-', b'privateReference',
+                                b'sessionId', b'session_key', b'runId', b'sha256'):
+                    self.assertNotIn(private, public)
+
+        def reserve(position, body):
+            ref = self.append('reserve', body)
+            self.assertEqual(ref, number(position))
+            entries.append(dict(position=position, kind=body['kind'], state='reserved', prompt='unknown'))
+            native[ref] = None
+            checkpoint(self.head)
+            return ref
+
+        def finish(position, body, state, prompt):
+            ref = number(position)
+            self.assertEqual(self.append('outcome', dict(id=ref, value=body)), ref)
+            entries[position - 1].update(state=state, prompt=prompt)
+            native[ref] = body['native']
+            checkpoint(self.head)
+
+        checkpoint(self.head)
+        first = reserve(4, request('overlap-first') | {'effort': 'extended'})
+        reserve(5, request('overlap-second'))
+        reserve(6, request('overlap-child', 'child', first))
+        child = outcome('overlap-child')
+        finish(6, child, 'completed', 'recorded')
+
+        # Both new turns are still open, but the child's run ID is already taken.
+        failed = outcome('overlap-first')
+        failed['native'].update(effort='extended', terminalStop='fixture failure', response_sha256=None)
+        head = self.head
+        for field, wrong in (('effort', 'fixture'), ('runId', child['native']['runId'])):
+            with self.subTest(field=field):
+                invalid = failed | {'native': failed['native'] | {field: wrong}}
+                with self.assertRaises(Hold):
+                    self.append('outcome', dict(id=first, value=invalid))
+                self.assertEqual(self.head, head)
+                checkpoint(head)
+
+        finish(5, outcome('overlap-second', empty=True), 'abandoned', 'no-gateway-event')
+        finish(4, failed, 'failed', 'recorded')
+        finish(3, outcome('overlap-imported'), 'completed', 'recorded')
+
     def test_failed_nonempty_request_differs_from_zero_event_after_reopen(self):
         failed = outcome('legitimate-failure')
         failed['native']['terminalStop'] = 'fixture failure'
