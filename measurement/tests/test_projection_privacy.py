@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import replace
-from measurement import Journal
+from measurement import Invalid, Journal
 from .support import Synthetic, context, decision, grade, h, treatment
 
 
@@ -271,3 +271,138 @@ class ProjectionPrivacyTests(Synthetic):
         self.assertEqual({key for key in a if a[key] != b[key]},
                          {'occupied_ns', 'vu_per_min_ratio'})
         self.assertNotEqual(a_bytes, b_bytes)
+
+
+class HistoricalReceiptReviewFreshnessTests(Synthetic):
+    def test_historical_receipt_retries_and_unrelated_intent_preserve_review_freshness(self):
+        f = self.new('live')
+        f.complete(
+            before={
+                'request_id': 'private-retained-request',
+                'session_id': 'private-retained-session',
+                'transaction_id': 'private-retained-transaction',
+                'device_group': 'private-retained-group',
+                'model': {'route': 'private-retained-route', 'revision': h('retained-rev')},
+            },
+            result=f.result(occupied_ns=2_000_000_000, peak_bytes=500),
+            grading=grade(verified_positive=7),
+        )
+        records_by_kind = {
+            record['event']['kind']: (record['event'], record['digest'])
+            for record in f.j.records()
+        }
+        historical = [
+            (kind, json.loads(json.dumps(records_by_kind[kind][0])), records_by_kind[kind][1])
+            for kind in ('before', 'grade', 'confirmation')
+        ]
+
+        original_review = f.review()
+        reopened = Journal(f.base, 'live')
+        original_tip = reopened.verify()
+        original_count = len(reopened.records())
+        original_bytes = reopened.project(original_review)
+        self.assertNotIn(b'private-', original_bytes)
+        original_view = json.loads(original_bytes)
+        self.assertEqual(original_view['confirmed_frontier'], [1])
+        self.assertEqual([row['ordinal'] for row in original_view['history']], [1])
+        self.assertTrue(original_view['history'][0]['eligible'])
+        self.assertEqual(original_view['history'][0]['vu_per_min_ratio'], [210, 1])
+
+        # Exact retries return original historical digests without changing tip, length, or view.
+        for kind, event, expected_digest in historical:
+            with self.subTest(retry_before_new_intent=kind):
+                receipt = reopened.append(event)
+                self.assertEqual(receipt, expected_digest)
+                reopened = Journal(f.base, 'live')
+                self.assertEqual(reopened.verify(), original_tip)
+                self.assertEqual(len(reopened.records()), original_count)
+                projected = reopened.project(original_review)
+                self.assertEqual(projected, original_bytes)
+                self.assertNotIn(b'private-', projected)
+
+        # Conflicting retries are rejected with no changes to tip, length, or reviewed view.
+        conflicts = [
+            ('before', {**historical[0][1], 'data': {**historical[0][1]['data'],
+                                                     'request_id': 'private-conflicting-request'}}),
+            ('grade', {**historical[1][1], 'data': {**historical[1][1]['data'],
+                                                    'verified_positive': 8}}),
+            ('confirmation', {**historical[2][1], 'data': {**historical[2][1]['data'],
+                                                           'status': 'rejected',
+                                                           'long_run': None}}),
+        ]
+        for kind, bad_event in conflicts:
+            with self.subTest(conflicting_retry=kind):
+                with self.assertRaises(Invalid):
+                    reopened.append(bad_event)
+                reopened = Journal(f.base, 'live')
+                self.assertEqual(reopened.verify(), original_tip)
+                self.assertEqual(len(reopened.records()), original_count)
+                projected = reopened.project(original_review)
+                self.assertEqual(projected, original_bytes)
+                self.assertNotIn(b'private-', projected)
+
+        # Append a valid unrelated intent, advancing the tip and invalidating the old review.
+        unrelated_event = f.event(
+            'before',
+            {
+                **context(),
+                'request_id': 'private-unrelated-request',
+                'session_id': 'private-unrelated-session',
+                'transaction_id': 'private-unrelated-transaction',
+                'device_group': 'private-unrelated-group',
+                'model': {'route': 'private-unrelated-route', 'revision': h('unrelated-rev')},
+            },
+            event_id=f'e{f.n}',
+            measurement_id=f'm{f.arm + 1}',
+            cause=None,
+        )
+        new_tip = reopened.append(unrelated_event)
+        self.assertNotEqual(new_tip, original_tip)
+        reopened = Journal(f.base, 'live')
+        self.assertEqual(reopened.verify(), new_tip)
+        new_count = len(reopened.records())
+        self.assertEqual(new_count, original_count + 1)
+
+        unreviewed_bytes = reopened.project()
+        stale_bytes = reopened.project(original_review)
+        self.assertEqual(stale_bytes, unreviewed_bytes)
+        self.assertNotIn(b'private-', stale_bytes)
+        stale_view = json.loads(stale_bytes)
+        self.assertEqual(stale_view['confirmed_frontier'], [])
+        self.assertEqual([row['ordinal'] for row in stale_view['history']], [1, 2])
+        self.assertEqual(stale_view['history'][0]['eligible'], False)
+        self.assertEqual(stale_view['history'][0]['vu_per_min_ratio'], [210, 1])
+        self.assertEqual(stale_view['history'][1]['eligible'], False)
+        self.assertEqual(stale_view['history'][1]['stage'], 'intent')
+        self.assertIsNone(stale_view['history'][1]['vu_per_min_ratio'])
+
+        # Repeating historical retries after the new intent returns old digests
+        # and does not restore the stale review's eligibility.
+        for kind, event, expected_digest in historical:
+            with self.subTest(retry_after_new_intent=kind):
+                receipt = reopened.append(event)
+                self.assertEqual(receipt, expected_digest)
+                reopened = Journal(f.base, 'live')
+                self.assertEqual(reopened.verify(), new_tip)
+                self.assertEqual(len(reopened.records()), new_count)
+                projected = reopened.project(original_review)
+                self.assertEqual(projected, unreviewed_bytes)
+                self.assertNotIn(b'private-', projected)
+                self.assertEqual(json.loads(projected)['confirmed_frontier'], [])
+
+        # A newly pinned review with the same confirmation set restores only the eligible row.
+        fresh_review = replace(original_review, tip=new_tip)
+        reopened = Journal(f.base, 'live')
+        fresh_bytes = reopened.project(fresh_review)
+        self.assertNotIn(b'private-', fresh_bytes)
+        fresh_view = json.loads(fresh_bytes)
+        self.assertEqual(fresh_view['confirmed_frontier'], [1])
+        self.assertEqual([row['ordinal'] for row in fresh_view['history']], [1, 2])
+        self.assertTrue(fresh_view['history'][0]['eligible'])
+        self.assertEqual(fresh_view['history'][0]['stage'], 'closed')
+        self.assertEqual(fresh_view['history'][0]['vu_per_min_ratio'], [210, 1])
+        self.assertFalse(fresh_view['history'][1]['eligible'])
+        self.assertEqual(fresh_view['history'][1]['stage'], 'intent')
+        self.assertIsNone(fresh_view['history'][1]['vu_per_min_ratio'])
+        self.assertEqual(reopened.verify(), new_tip)
+        self.assertEqual(len(reopened.records()), new_count)
