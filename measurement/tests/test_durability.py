@@ -1948,6 +1948,89 @@ class DurabilityTests(Synthetic):
         self.assertEqual(files(f.path), committed)
         self.assertEqual(len(cold.records()), 2)
 
+    def test_prepared_confirmation_receipt_recovers_without_early_projection_or_retain(self):
+        # Confirmation is its own durable receipt. A crash at each append tail
+        # must leave the attempt unresolved until recovery commits that receipt.
+        for stage in ('prepared', 'partial', 'synced'):
+            with self.subTest(stage=stage):
+                f = self.new('live')
+                f.dispatch()
+                f.send('after', f.result())
+                f.restore()
+                grade_receipt = f.send('grade', grade())
+                confirm_event = f.event(
+                    'confirmation', {'grade': grade_receipt, 'status': 'confirmed',
+                                     'long_run': h('long_run'), 'proof': h('confirm')})
+                self.child(_CRASH, f.base, stage, 'live', stdin=canonical(confirm_event),
+                           expected=73)
+
+                cold = Journal(f.base, 'live')
+                before = files(f.path)
+                for operation in (cold.project, lambda: cold.append(
+                        f.event('next_decision', decision('retain', grade_receipt)))):
+                    with self.assertRaises(IntegrityError):
+                        operation()
+                    self.assertEqual(files(f.path), before)
+
+                pending = json.loads((f.path / 'tip.json').read_bytes())['body']['pending']
+                confirmation_receipt = pending['digest']
+                recovered = cold.recover()
+                self.assertEqual(recovered, confirmation_receipt)
+                self.assertEqual(cold.append(confirm_event), confirmation_receipt)
+                confirmations = [r for r in cold.records()
+                                 if r['event']['kind'] == 'confirmation']
+                self.assertEqual([r['digest'] for r in confirmations], [confirmation_receipt])
+                self.assertEqual(confirmations[0]['event']['data']['grade'], grade_receipt)
+                f.last = recovered
+                f.n += 1
+                f.confirmations.add(confirmation_receipt)
+                f.close('retain')
+                review = f.review()
+                self.assertEqual(cold.project(review), f.j.project(review))
+                self.assertEqual(json.loads(cold.project(review))['confirmed_frontier'], [1])
+
+    def test_unconfirmed_receipt_and_stale_confirmation_reviews_do_not_reach_frontier(self):
+        f = self.new('live')
+        f.dispatch()
+        f.send('after', f.result())
+        f.restore()
+        f.send('grade', grade())
+        f.confirm()
+        confirmation = next(iter(f.confirmations))
+        grade_receipt = next(r['digest'] for r in f.j.records()
+                             if r['event']['kind'] == 'grade')
+        stale_tip = f.j.verify()
+        f.close('retain')
+        current = f.review()
+        self.assertEqual(f.view(current)['confirmed_frontier'], [1])
+
+        # The current tip is not enough: a stale or grade-addressed review
+        # cannot authorize the confirmation point.
+        stale = type(current)(stale_tip, current.release_id, current.build_id,
+                              current.plan_id, current.plan_digest, current.registry_id,
+                              current.confirmations, current.revoked)
+        grade_named = type(current)(current.tip, current.release_id, current.build_id,
+                                    current.plan_id, current.plan_digest, current.registry_id,
+                                    frozenset({grade_receipt}), current.revoked)
+        self.assertEqual(f.view(stale)['confirmed_frontier'], [])
+        self.assertEqual(f.view(grade_named)['confirmed_frontier'], [])
+        self.assertIn(confirmation, current.confirmations)
+
+        unconfirmed = self.new('live')
+        unconfirmed.dispatch()
+        unconfirmed.send('after', unconfirmed.result())
+        unconfirmed.restore()
+        unconfirmed.send('grade', grade())
+        unconfirmed.confirm('unconfirmed')
+        with self.assertRaises(Invalid):
+            unconfirmed.close('retain')
+        unconfirmed.close('stop')
+        self.assertEqual(unconfirmed.view(unconfirmed.review())['confirmed_frontier'], [])
+
+        fixture = self.new('fixture')
+        fixture.complete()
+        self.assertEqual(fixture.view(fixture.review())['confirmed_frontier'], [])
+
     def test_prepared_record_rejects_every_surplus_tail(self):
         f = self.new()
         f.begin()
