@@ -1366,3 +1366,169 @@ os._exit(73)'''
             for secret in (b'boundary-reconciled', b'across-target', b'across-review',
                            b'privateReference', b'prompt_sha256'):
                 self.assertNotIn(secret, public)
+
+    def test_reservation_field_boundaries_reject_without_side_effects_and_allow_reuse(self):
+        checkpoint = self.head
+        expected_next = number(4)
+        shared_ref = 'reuse-after-field-refusals'
+        with journal(self.db, head=checkpoint) as log:
+            prior_index = encode(log.index())
+            prior_projection = encode(log.imported)
+            log.compare(self.data, self.pin)
+
+        valid_digest = h('boundary-digest')
+        cases = [
+            ('plan-empty', {'plan': ''}),
+            ('plan-blank', {'plan': '   '}),
+            ('plan-lowercase', {'plan': 'z90'}),
+            ('plan-short', {'plan': 'Z9'}),
+            ('plan-long-digits', {'plan': 'Z900'}),
+            ('plan-two-letter-suffix', {'plan': 'Z90AB'}),
+            ('plan-nonprintable', {'plan': 'Z90\n'}),
+            ('plan-non-string', {'plan': 90}),
+            ('prompt-uppercase', {'prompt_sha256': valid_digest.upper()}),
+            ('prompt-short', {'prompt_sha256': 'a' * 63}),
+            ('prompt-long', {'prompt_sha256': 'a' * 65}),
+            ('prompt-non-hex', {'prompt_sha256': 'g' * 64}),
+            ('prompt-nonprintable', {'prompt_sha256': valid_digest + '\n'}),
+            ('prompt-none', {'prompt_sha256': None}),
+            ('source-uppercase', {'source_sha256': valid_digest.upper()}),
+            ('source-short', {'source_sha256': 'b' * 63}),
+            ('source-long', {'source_sha256': 'b' * 65}),
+            ('source-non-hex', {'source_sha256': 'z' * 64}),
+            ('source-none', {'source_sha256': None}),
+            ('base-revision-empty', {'base_revision': ''}),
+            ('base-revision-blank', {'base_revision': '   '}),
+            ('base-revision-nonprintable', {'base_revision': 'rev\n1'}),
+            ('base-revision-too-long', {'base_revision': 'r' * 4097}),
+            ('base-revision-int', {'base_revision': 123}),
+            ('base-revision-bool', {'base_revision': True}),
+            ('paths-none', {'paths': None}),
+            ('paths-string', {'paths': 'docs/sample.txt'}),
+            ('paths-empty-entry', {'paths': ['']}),
+            ('paths-blank-entry', {'paths': ['   ']}),
+            ('paths-nonprintable-entry', {'paths': ['a\tb']}),
+            ('paths-too-long-entry', {'paths': ['p' * 4097]}),
+            ('paths-non-string-entry', {'paths': [1]}),
+            ('seconds-negative', {'seconds': -1}),
+            ('seconds-float', {'seconds': 1.5}),
+            ('seconds-bool-true', {'seconds': True}),
+            ('seconds-bool-false', {'seconds': False}),
+            ('seconds-string', {'seconds': '10'}),
+            ('concurrency-zero', {'concurrency': 0}),
+            ('concurrency-negative', {'concurrency': -1}),
+            ('concurrency-float', {'concurrency': 1.5}),
+            ('concurrency-bool-true', {'concurrency': True}),
+            ('concurrency-bool-false', {'concurrency': False}),
+            ('concurrency-string', {'concurrency': '1'}),
+            ('remaining-negative', {'remainingUSD': -0.01}),
+            ('remaining-bool-true', {'remainingUSD': True}),
+            ('remaining-bool-false', {'remainingUSD': False}),
+            ('remaining-string', {'remainingUSD': '1'}),
+            ('remaining-none', {'remainingUSD': None}),
+        ]
+        for field in ('actor', 'model', 'effort', 'scope', 'lease', 'privateReference'):
+            for label, value in (
+                ('empty', ''),
+                ('blank', '   '),
+                ('nonprintable', 'a\nb'),
+                ('too-long', 'x' * 4097),
+                ('none', None),
+            ):
+                cases.append((f'{field}-{label}', {field: value}))
+
+        for label, override in cases:
+            with self.subTest(case=label):
+                body = request('field-' + label)
+                if 'privateReference' not in override:
+                    body['privateReference'] = shared_ref
+                body.update(override)
+                with self.assertRaises(Hold):
+                    self.append('reserve', body)
+                self.assertEqual(self.head, checkpoint)
+                with journal(self.db, head=checkpoint) as log:
+                    self.assertEqual(log.head, checkpoint)
+                    self.assertEqual(encode(log.imported), prior_projection)
+                    self.assertEqual(encode(log.index()), prior_index)
+                    self.assertEqual(number(len(log.records) + 1), expected_next)
+                    self.assertNotIn(shared_ref, log.refs)
+                    log.compare(self.data, self.pin)
+
+        valid_boundary = request('valid-boundary') | {
+            'plan': 'Z90A',
+            'base_revision': 'r' * 4096,
+            'paths': ['p' * 4096],
+            'seconds': 0,
+            'concurrency': 1,
+            'remainingUSD': 0.25,
+            'privateReference': shared_ref,
+        }
+        allocated = self.append('reserve', valid_boundary)
+        self.assertEqual(allocated, expected_next)
+        with journal(self.db, head=self.head) as log:
+            row = log.records[allocated]
+            self.assertEqual(row['privateReference'], shared_ref)
+            self.assertEqual(row['plan'], 'Z90A')
+            self.assertEqual(row['base_revision'], 'r' * 4096)
+            self.assertEqual(row['paths'], ['p' * 4096])
+            self.assertEqual(row['seconds'], 0)
+            self.assertEqual(row['concurrency'], 1)
+            self.assertEqual(row['remainingUSD'], 0.25)
+            self.assertIn(shared_ref, log.refs)
+            self.assertEqual(log.index()['entries'][-1],
+                             dict(position=4, kind='turn', state='reserved', prompt='unknown'))
+            log.compare(self.data, self.pin)
+
+    def test_initial_migration_checks_reservation_field_boundaries(self):
+        cases = (
+            ('plan-suffix', {'plan': 'Z90AB'}),
+            ('prompt-uppercase', {'prompt_sha256': h('mig-prompt').upper()}),
+            ('source-short', {'source_sha256': 'c' * 63}),
+            ('base-revision-too-long', {'base_revision': 'r' * 4097}),
+            ('paths-nonprintable', {'paths': ['bad\npath']}),
+            ('actor-blank', {'actor': '   '}),
+            ('scope-nonprintable', {'scope': 'bad\tscope'}),
+            ('private-ref-too-long', {'privateReference': 'x' * 4097}),
+            ('seconds-bool', {'seconds': True}),
+            ('concurrency-zero', {'concurrency': 0}),
+            ('concurrency-bool', {'concurrency': True}),
+            ('remaining-bool', {'remainingUSD': False}),
+            ('remaining-negative', {'remainingUSD': -0.25}),
+        )
+        for label, override in cases:
+            with self.subTest(case=label):
+                data = register()
+                data['records'][-1].update(override)
+                pin = save(self.root / ('mig-field-pin-' + label), data)
+                db = self.root / ('mig-field-db-' + label)
+                with self.assertRaises(Hold), journal(db, create=True) as log:
+                    log.migrate(data, pin)
+                with closing(sqlite3.connect(db)) as connection:
+                    self.assertEqual(connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'").fetchall(), [])
+                with self.assertRaises((Hold, sqlite3.DatabaseError)), journal(db, head=pin):
+                    pass
+
+        valid = register()
+        valid['records'][-1].update(
+            plan='Z90A',
+            base_revision='r' * 4096,
+            paths=['p' * 4096],
+            seconds=0,
+            concurrency=1,
+            remainingUSD=0.25,
+        )
+        valid_pin = save(self.root / 'mig-field-valid-pin', valid)
+        valid_db = self.root / 'mig-field-valid-db'
+        with journal(valid_db, create=True) as log:
+            log.migrate(valid, valid_pin)
+            valid_head = log.head
+        with journal(valid_db, head=valid_head) as log:
+            row = log.records[number(3)]
+            self.assertEqual(row['plan'], 'Z90A')
+            self.assertEqual(row['base_revision'], 'r' * 4096)
+            self.assertEqual(row['paths'], ['p' * 4096])
+            self.assertEqual(row['seconds'], 0)
+            self.assertEqual(row['concurrency'], 1)
+            self.assertEqual(row['remainingUSD'], 0.25)
+            log.compare(valid, valid_pin)
