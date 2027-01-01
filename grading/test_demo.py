@@ -117,6 +117,212 @@ class DemoTests(unittest.TestCase):
                               journal=demo.Journal(Path(owned, '.fixture-damaged'), 'fixture'))
             self.assertEqual(replay['fresh_openclaw']['verified_positive'], 11)
             self.assertEqual(replay['fresh_openclaw']['negative_failures'], 1)
+
+    @staticmethod
+    def _invalid_walk(data, clean_path, kind):
+        edges = {(u, v): w for u, v, w in data['edges']}
+        nodes = {node for edge in edges for node in edge}
+        start, goal = data['start'], data['goal']
+        if kind == 'repeat_node':
+            for index, node in enumerate(clean_path[1:-1], start=1):
+                for u, v in sorted(edges):
+                    if u == node and (v, u) in edges:
+                        return [*clean_path[:index], u, v, u, *clean_path[index + 1:]]
+            raise AssertionError('no repeatable 2-cycle reachable on clean path')
+        if kind == 'missing_start':
+            return clean_path[1:]
+        if kind == 'missing_goal':
+            return clean_path[:-1]
+        if kind == 'reversed_edge':
+            # On the emitted 4-node graphs, start has no incoming edges, goal
+            # has no outgoing edges, and the intermediate pair is symmetric.
+            # Using (u, start) preserves endpoints and node names while
+            # exercising a missing reverse of an existing directed edge.
+            step = next(v for (u, v) in sorted(edges)
+                        if u == start and v != goal and (v, u) not in edges)
+            return [start, step, start, goal]
+        if kind == 'unknown_node':
+            unknown = 'Z'
+            while unknown in nodes:
+                unknown += 'Z'
+            return [clean_path[0], unknown, *clean_path[1:]]
+        raise ValueError(f'unknown invalid walk kind: {kind}')
+
+    def _assert_invalid_walk(self, data, walk, kind):
+        edges = {(u, v): w for u, v, w in data['edges']}
+        nodes = {node for edge in edges for node in edge}
+        start, goal = data['start'], data['goal']
+        steps = list(zip(walk, walk[1:]))
+        self.assertIsInstance(walk, list)
+        self.assertTrue(all(type(node) is str for node in walk))
+        if kind == 'repeat_node':
+            self.assertEqual((walk[0], walk[-1]), (start, goal))
+            self.assertTrue(all(node in nodes for node in walk))
+            self.assertTrue(all(step in edges for step in steps))
+            self.assertLess(len(set(walk)), len(walk))
+        elif kind == 'missing_start':
+            self.assertGreaterEqual(len(walk), 2)
+            self.assertNotIn(start, walk)
+            self.assertEqual(walk[-1], goal)
+            self.assertTrue(all(node in nodes for node in walk))
+            self.assertTrue(all(step in edges for step in steps))
+            self.assertEqual(len(set(walk)), len(walk))
+        elif kind == 'missing_goal':
+            self.assertGreaterEqual(len(walk), 2)
+            self.assertEqual(walk[0], start)
+            self.assertNotIn(goal, walk)
+            self.assertTrue(all(node in nodes for node in walk))
+            self.assertTrue(all(step in edges for step in steps))
+            self.assertEqual(len(set(walk)), len(walk))
+        elif kind == 'reversed_edge':
+            missing = [step for step in steps if step not in edges]
+            self.assertEqual((walk[0], walk[-1]), (start, goal))
+            self.assertTrue(all(node in nodes for node in walk))
+            self.assertTrue(missing)
+            self.assertTrue(all((v, u) in edges for u, v in missing))
+        elif kind == 'unknown_node':
+            self.assertEqual((walk[0], walk[-1]), (start, goal))
+            self.assertEqual(len(set(walk)), len(walk))
+            self.assertTrue(any(node not in nodes for node in walk))
+            self.assertFalse(all(step in edges for step in steps))
+        else:
+            self.fail(f'unexpected invalid walk kind: {kind}')
+
+    def test_invalid_reasoning_walks_are_charged_and_replayed_in_development(self):
+        reasoning_cases = {
+            case.variant: json.loads(case.data)
+            for case in cases('development')
+            if case.skill == 'reasoning'
+        }
+        self.assertEqual(set(reasoning_cases), set(VARIANTS))
+        walk_kinds = ('repeat_node', 'missing_start', 'missing_goal',
+                      'reversed_edge', 'unknown_node')
+        scripted = demo.scripted
+
+        with TemporaryDirectory(dir=Path(__file__).parent, prefix='.fixture-test-') as owned:
+            clean_dir = Path(owned, '.fixture-clean')
+            clean_dir.mkdir()
+            clean = json.loads(demo.exercise(
+                demo.Journal.create(clean_dir, 'fixture'), faults=False, run=1))
+
+            for target_lane in LANES:
+                other_lane = next(lane for lane in LANES if lane != target_lane)
+                target_variant = 'base' if target_lane == 'direct_tool' else 'perturbed'
+                other_variant = next(v for v in VARIANTS if v != target_variant)
+                target_data = reasoning_cases[target_variant]
+                for kind in walk_kinds:
+                    with self.subTest(lane=target_lane, variant=target_variant, kind=kind):
+                        replaced = 0
+
+                        def faulted_script(packet, start, *, faults=False):
+                            nonlocal replaced
+                            observed = scripted(packet, start, faults=False)
+                            envelope = json.loads(packet)
+                            lane = 'direct_tool' if 'tool' in envelope else 'fresh_openclaw'
+                            body = envelope['arguments'] if lane == 'direct_tool' else envelope
+                            data = body['data']
+                            if (lane == target_lane and 'edges' in data
+                                    and data['edges'] == target_data['edges']):
+                                clean_reply = json.loads(observed['reply'])
+                                bad_walk = self._invalid_walk(data, clean_reply['answer'], kind)
+                                self._assert_invalid_walk(data, bad_walk, kind)
+                                observed['reply'] = canonical({'answer': bad_walk})
+                                replaced += 1
+                            return observed
+
+                        fixture_dir = Path(owned, f'.fixture-{target_lane}-{kind}')
+                        fixture_dir.mkdir()
+                        journal = demo.Journal.create(fixture_dir, 'fixture')
+                        with patch.object(demo, 'scripted', side_effect=faulted_script):
+                            damaged = json.loads(demo.exercise(journal, faults=False, run=1))
+
+                        self.assertEqual(replaced, 1)
+                        self.assertEqual(damaged[other_lane], clean[other_lane])
+
+                        lane_report = damaged[target_lane]
+                        clean_lane = clean[target_lane]
+                        self.assertEqual(lane_report['verdict'], 'fail')
+                        self.assertEqual(lane_report['verified_positive'],
+                                         clean_lane['verified_positive'] - 1)
+                        expected_correct = clean_lane['verified_positive'] + clean_lane['correct_refusals'] - 1
+                        expected_acc = Fraction(expected_correct, clean_lane['cases'])
+                        self.assertEqual(lane_report['accuracy'],
+                                         [expected_acc.numerator, expected_acc.denominator])
+                        self.assertEqual(lane_report['occupied_ns'], clean_lane['occupied_ns'])
+                        self.assertEqual(lane_report['calls'], clean_lane['calls'])
+                        self.assertEqual(lane_report['tool_calls'], clean_lane['tool_calls'])
+                        self.assertEqual((lane_report['expired'], lane_report['expired_before_call']),
+                                         (0, 0))
+                        self.assertEqual(lane_report['correct_refusals'],
+                                         clean_lane['correct_refusals'])
+                        self.assertEqual(lane_report['unnecessary_refusals'], 0)
+                        self.assertEqual(lane_report['false_actions'], 0)
+                        self.assertEqual(lane_report['state_mismatches'], 0)
+                        self.assertEqual(lane_report['negative_failures'], 0)
+
+                        for family, clean_stats in clean_lane['family_accuracy'].items():
+                            actual_stats = lane_report['family_accuracy'][family]
+                            if family == 'reasoning':
+                                expected = clean_stats['correct'] - 1
+                                frac = Fraction(expected, clean_stats['cases'])
+                                self.assertEqual(actual_stats, {
+                                    'cases': clean_stats['cases'],
+                                    'correct': expected,
+                                    'accuracy': [frac.numerator, frac.denominator],
+                                })
+                            else:
+                                self.assertEqual(actual_stats, clean_stats, family)
+
+                        target_stats = lane_report['variant_accuracy'][target_variant]
+                        clean_target_stats = clean_lane['variant_accuracy'][target_variant]
+                        expected_var = clean_target_stats['correct'] - 1
+                        var_frac = Fraction(expected_var, clean_target_stats['cases'])
+                        self.assertEqual(target_stats, {
+                            'cases': clean_target_stats['cases'],
+                            'correct': expected_var,
+                            'accuracy': [var_frac.numerator, var_frac.denominator],
+                        })
+                        self.assertEqual(lane_report['variant_accuracy'][other_variant],
+                                         clean_lane['variant_accuracy'][other_variant])
+
+                        direct_rate = Fraction(
+                            damaged['direct_tool']['verified_positive'] * 60_000_000_000,
+                            damaged['direct_tool']['occupied_ns'])
+                        fresh_rate = Fraction(
+                            damaged['fresh_openclaw']['verified_positive'] * 60_000_000_000,
+                            damaged['fresh_openclaw']['occupied_ns'])
+                        self.assertEqual(damaged['direct_tool']['vu_per_min_ratio'],
+                                         [direct_rate.numerator, direct_rate.denominator])
+                        self.assertEqual(damaged['fresh_openclaw']['vu_per_min_ratio'],
+                                         [fresh_rate.numerator, fresh_rate.denominator])
+                        delta = fresh_rate - direct_rate
+                        self.assertEqual(damaged['fresh_minus_direct_vu_per_min_ratio'],
+                                         [delta.numerator, delta.denominator])
+
+                        reopened = demo.Journal(fixture_dir, 'fixture')
+                        replay = json.loads(demo.exercise(reopened, faults=False, run=2))
+                        self.assertEqual(replay, clean)
+                        reopened.verify()
+                        history = json.loads(reopened.project())['history']
+                        self.assertEqual(len(history), 4)
+                        expected_runs = [
+                            (damaged['direct_tool'], 1),
+                            (damaged['fresh_openclaw'], 2),
+                            (clean['direct_tool'], 3),
+                            (clean['fresh_openclaw'], 4),
+                        ]
+                        for row, (expected_lane, ordinal) in zip(history, expected_runs, strict=True):
+                            self.assertEqual(row['ordinal'], ordinal)
+                            self.assertEqual(row['stage'], 'closed')
+                            self.assertEqual(row['outcome'], 'completed')
+                            self.assertEqual(row['grade'], expected_lane['verdict'])
+                            self.assertEqual(row['verified_positive'],
+                                             expected_lane['verified_positive'])
+                            self.assertEqual(row['negative_failures'],
+                                             expected_lane['negative_failures'])
+                            self.assertEqual(row['occupied_ns'], expected_lane['occupied_ns'])
+                            self.assertEqual(row['vu_per_min_ratio'],
+                                             expected_lane['vu_per_min_ratio'])
     @staticmethod
     def _packet(kind, data, direct):
         if direct:
