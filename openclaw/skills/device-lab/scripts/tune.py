@@ -345,7 +345,12 @@ def replay(stream, expected_tip):
     probes = []
     receipts = []
     remaining = MAX_LOG
-    while raw := stream.readline(remaining + 1):
+    while True:
+        limit = remaining + 1
+        raw = stream.readline(limit)
+        require(type(raw) is bytes and len(raw) <= limit, 'invalid_log')
+        if raw == b'':
+            break
         remaining -= len(raw)
         require(remaining >= 0 and report is None, 'invalid_log')
         line = json.loads(raw)
