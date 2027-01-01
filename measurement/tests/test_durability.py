@@ -105,6 +105,69 @@ def files(path):
 
 
 class DurabilityTests(Synthetic):
+    def test_interleaved_before_intent_recovery_keeps_global_and_causal_order(self):
+        for stage in ('prepared', 'partial', 'synced'):
+            with self.subTest(stage=stage):
+                f = self.new()
+                first = f.begin()
+                second_event = f.event('before', context(), event_id='e1',
+                                       measurement_id='m2', cause=None,
+                                       monotonic_ns=1_000_000_000)
+                self.child(_CRASH, f.base, stage, stdin=canonical(second_event), expected=73)
+
+                cold = Journal(f.base, f.realm)
+                old_files = files(f.path)
+                for operation in (cold.verify, cold.records, cold.project):
+                    with self.assertRaises(Interrupted):
+                        operation()
+                unrelated = f.event('decision', decision('abstain', first),
+                                    event_id='e2', measurement_id='m0', cause=first,
+                                    monotonic_ns=2_000_000_000)
+                with self.assertRaises(Interrupted):
+                    cold.append(unrelated)
+                self.assertEqual(files(f.path), old_files)
+
+                recovered = cold.recover()
+                self.assertEqual(cold.recover(), recovered)
+                self.assertEqual(cold.append(second_event), recovered)
+                self.assertEqual(cold.verify(), recovered)
+                records = cold.records()
+                self.assertEqual([r['event']['event_id'] for r in records], ['e0', 'e1'])
+                self.assertEqual([r['event']['cause'] for r in records], [None, None])
+                self.assertEqual(records[0]['digest'], first)
+                self.assertEqual(records[1]['digest'], recovered)
+
+                # Continue the earlier attempt after the later before is durable,
+                # then continue the recovered attempt with its own causal root.
+                older_event = f.event('decision', decision('abstain', first),
+                                      event_id='e2', measurement_id='m1', cause=first,
+                                      monotonic_ns=2_000_000_000)
+                older = cold.append(older_event)
+                newer_event = f.event('decision', decision('abstain', recovered),
+                                      event_id='e3', measurement_id='m2', cause=recovered,
+                                      monotonic_ns=2_000_000_000)
+                newer = cold.append(newer_event)
+
+                durable = files(f.path)
+                conflict = json.loads(canonical(second_event))
+                conflict['data']['requested']['parameters']['threads'] += 1
+                with self.assertRaises(Invalid):
+                    cold.append(conflict)
+                self.assertEqual(files(f.path), durable)
+                self.assertEqual(cold.verify(), newer)
+                final_records = cold.records()
+                self.assertEqual([r['digest'] for r in final_records],
+                                 [first, recovered, older, newer])
+                self.assertEqual([r['event']['cause'] for r in final_records],
+                                 [None, None, first, recovered])
+                projection = cold.project()
+                reopened = Journal(f.base, f.realm)
+                self.assertEqual(reopened.records(), tuple(final_records))
+                self.assertEqual(reopened.project(), projection)
+                projected_history = json.loads(reopened.project())['history']
+                self.assertEqual([row['ordinal'] for row in projected_history], [1, 2])
+                self.assertEqual(reopened.verify(expected_tip=newer), newer)
+
     def test_record_snapshots_and_append_inputs_are_isolated(self):
         f = self.new()
         f.arm = 1  # This hand-built opening event is the first attempt.
