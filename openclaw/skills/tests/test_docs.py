@@ -1013,6 +1013,164 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertNotEqual(conclusion(bad_output), conclusion(selected))
         self.assertEqual(conclusion(bad_output), "inconsistent")
 
+    def test_strata_arithmetic_settings_reproducibility_check(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        inventories_section = models.split("### Offline synthetic hardware dry run", 1)[1]
+        inventories_section = inventories_section.split("\n### ", 1)[0]
+        inventory_blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", inventories_section)
+        self.assertEqual(len(inventory_blocks), 2)
+        inventory_arches = {
+            json.loads(block, object_pairs_hook=_unique_object)["platform"]["architecture"]
+            for block in inventory_blocks
+        }
+        self.assertEqual(inventory_arches, {"x86_64", "aarch64"})
+
+        heading = "### Synthetic arithmetic settings reproducibility check"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0], object_pairs_hook=_unique_object)
+        self.assertEqual(set(example), {"builds", "cases"})
+
+        normalized = " ".join(section.split()).lower()
+        for phrase in (
+            "quantization", "compiler revision", "conditional on local documentation",
+            "contraction", "relaxed arithmetic", "separately compiled dependency",
+            "implicit", "unavailable", "repeat", "numerical mode",
+            "answer quality",
+        ):
+            self.assertIn(phrase, normalized)
+        for forbidden in ("-ffast-math", "-ffp-contract", "-fno-fast-math", "--fast-math"):
+            self.assertNotIn(forbidden, normalized)
+
+        builds = example["builds"]
+        self.assertEqual(type(builds), dict)
+        self.assertEqual(set(builds), {"native-x86_64", "nix-aarch64"})
+        expected_build_keys = {
+            "inventory", "build_path", "nix_availability",
+            "quantization", "compiler_revision", "top_level_options",
+            "output_ref", "intended",
+        }
+        kernel_keys = {"fp_contraction", "relaxed_arithmetic"}
+        dep_keys = {"component", "fp_contraction", "relaxed_arithmetic"}
+        for build_id, build in builds.items():
+            with self.subTest(build=build_id):
+                self.assertEqual(set(build), expected_build_keys)
+                self.assertIn(build["inventory"], inventory_arches)
+                self.assertEqual(set(build["intended"]), {"kernel", "dependency"})
+                self.assertEqual(set(build["intended"]["kernel"]), kernel_keys)
+                self.assertEqual(set(build["intended"]["dependency"]), dep_keys)
+                for value in (
+                    build["quantization"], build["compiler_revision"],
+                    build["top_level_options"], build["output_ref"],
+                    *build["intended"]["kernel"].values(),
+                    *build["intended"]["dependency"].values(),
+                ):
+                    self.assertIs(type(value), str)
+                    self.assertRegex(value, r"^<[^>]+>$")
+
+        self.assertEqual(
+            {build["inventory"] for build in builds.values()}, inventory_arches
+        )
+        self.assertEqual(builds["native-x86_64"]["build_path"], "native")
+        self.assertEqual(builds["native-x86_64"]["nix_availability"], "not-used-native-path")
+        self.assertEqual(builds["nix-aarch64"]["build_path"], "nix")
+        self.assertEqual(builds["nix-aarch64"]["nix_availability"], "declared-available")
+
+        def evaluate(case):
+            build = builds[case["build_id"]]
+            for field in ("quantization", "compiler_revision", "top_level_options"):
+                if case[field] != build[field]:
+                    return "stop", f"mismatch:{field}"
+            intended = build["intended"]
+            effective = case["effective"]
+            for scope, keys in (("kernel", kernel_keys), ("dependency", dep_keys)):
+                for key in sorted(keys):
+                    observed = effective[scope][key]
+                    if observed is None:
+                        return "stop", f"unavailable:{scope}.{key}"
+                    if observed == "<implicit-default>":
+                        return "stop", f"implicit_default:{scope}.{key}"
+                    if observed != intended[scope][key]:
+                        return "stop", f"mismatch:{scope}.{key}"
+            if case["corrected"] and not (
+                case["output_comparison_repeated"] is True
+                and case["output_ref"] != build["output_ref"]
+            ):
+                return "stop", "repeat_output_comparison_required"
+            return "continue", "match"
+
+        cases = example["cases"]
+        expected_cases = {
+            "matching_native": ("continue", "match"),
+            "matching_nix": ("continue", "match"),
+            "implicit_default": ("stop", "implicit_default:kernel.fp_contraction"),
+            "dependency_differs": ("stop", "mismatch:dependency.relaxed_arithmetic"),
+            "effective_unavailable": ("stop", "unavailable:kernel.relaxed_arithmetic"),
+            "dependency_effective_unavailable": ("stop", "unavailable:dependency.fp_contraction"),
+            "corrected_repeat": ("continue", "match"),
+        }
+        self.assertEqual(set(cases), set(expected_cases))
+        case_keys = {
+            "build_id", "quantization", "compiler_revision", "top_level_options",
+            "output_ref", "effective", "corrected", "output_comparison_repeated",
+            "decision", "reason",
+        }
+        for name, (expected_decision, expected_reason) in expected_cases.items():
+            with self.subTest(case=name):
+                case = cases[name]
+                self.assertEqual(set(case), case_keys)
+                self.assertIn(case["build_id"], builds)
+                self.assertEqual(set(case["effective"]), {"kernel", "dependency"})
+                self.assertEqual(set(case["effective"]["kernel"]), kernel_keys)
+                self.assertEqual(set(case["effective"]["dependency"]), dep_keys)
+                self.assertIs(type(case["corrected"]), bool)
+                self.assertIs(type(case["output_comparison_repeated"]), bool)
+                decision, reason = evaluate(case)
+                self.assertEqual(case["decision"], decision, name)
+                self.assertEqual(case["reason"], reason, name)
+                self.assertEqual((decision, reason), (expected_decision, expected_reason), name)
+
+        # One-field changes from the matching native control must each flip
+        # the independent decision from continue to stop.
+        control = cases["matching_native"]
+        mutations = (
+            (("effective", "kernel", "fp_contraction"), "<implicit-default>", "implicit_default:kernel.fp_contraction"),
+            (("effective", "kernel", "fp_contraction"), "<synthetic-fp-contraction-b>", "mismatch:kernel.fp_contraction"),
+            (("effective", "kernel", "fp_contraction"), None, "unavailable:kernel.fp_contraction"),
+            (("effective", "kernel", "relaxed_arithmetic"), "<implicit-default>", "implicit_default:kernel.relaxed_arithmetic"),
+            (("effective", "kernel", "relaxed_arithmetic"), "<synthetic-relaxed-arithmetic-b>", "mismatch:kernel.relaxed_arithmetic"),
+            (("effective", "kernel", "relaxed_arithmetic"), None, "unavailable:kernel.relaxed_arithmetic"),
+            (("effective", "dependency", "component"), "<synthetic-dep-b>", "mismatch:dependency.component"),
+            (("effective", "dependency", "component"), None, "unavailable:dependency.component"),
+            (("effective", "dependency", "fp_contraction"), "<implicit-default>", "implicit_default:dependency.fp_contraction"),
+            (("effective", "dependency", "fp_contraction"), "<synthetic-dep-fp-contraction-b>", "mismatch:dependency.fp_contraction"),
+            (("effective", "dependency", "fp_contraction"), None, "unavailable:dependency.fp_contraction"),
+            (("effective", "dependency", "relaxed_arithmetic"), "<implicit-default>", "implicit_default:dependency.relaxed_arithmetic"),
+            (("effective", "dependency", "relaxed_arithmetic"), "<synthetic-dep-relaxed-arithmetic-b>", "mismatch:dependency.relaxed_arithmetic"),
+            (("effective", "dependency", "relaxed_arithmetic"), None, "unavailable:dependency.relaxed_arithmetic"),
+            (("top_level_options",), "<synthetic-top-level-options-b>", "mismatch:top_level_options"),
+            (("compiler_revision",), "<synthetic-compiler-r2>", "mismatch:compiler_revision"),
+            (("quantization",), "<q5-synthetic>", "mismatch:quantization"),
+        )
+        for path, new_value, expected_reason in mutations:
+            with self.subTest(mutation=path, value=new_value):
+                mutated = copy.deepcopy(control)
+                target = mutated
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = new_value
+                self.assertEqual(evaluate(mutated), ("stop", expected_reason))
+
+        # A corrected build must repeat output comparison on the new output.
+        unrepeated = copy.deepcopy(cases["corrected_repeat"])
+        unrepeated["output_comparison_repeated"] = False
+        self.assertEqual(evaluate(unrepeated), ("stop", "repeat_output_comparison_required"))
+        same_output = copy.deepcopy(cases["corrected_repeat"])
+        same_output["output_ref"] = builds[same_output["build_id"]]["output_ref"]
+        self.assertEqual(evaluate(same_output), ("stop", "repeat_output_comparison_required"))
+
     def test_strata_offline_relocation_worksheet(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
         heading = "### Worked offline relocation"
