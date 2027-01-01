@@ -32,6 +32,7 @@
 !/grading/test_metrics.py
 !/grading/test_oracles.py
 !/grading/test_demo.py
+!/grading/test_cross_slot_replies.py
 !/measurement/
 /measurement/*
 !/measurement/README.md
