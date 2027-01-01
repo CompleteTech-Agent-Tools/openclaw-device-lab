@@ -2305,5 +2305,432 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertEqual((control.history, candidate.history), (['dispatch'], ['dispatch']))
 
 
+STORAGE_FIELDS = frozenset((
+    'identity', 'version', 'model', 'context', 'start_generation',
+    'pending_write_bytes', 'completed_storage_write_bytes',
+))
+
+
+def storage_observation(*, pending_write_bytes=0, completed_storage_write_bytes=0,
+                        **overrides):
+    """Build an independent synthetic storage observation for one instance."""
+    observation = {
+        'identity': ScriptedService.EXPECTED['identity'],
+        'version': ScriptedService.EXPECTED['version'],
+        'model': ScriptedService.EXPECTED['model'],
+        'context': ScriptedService.EXPECTED['context'],
+        'start_generation': ScriptedService.EXPECTED['start_generation'],
+        'pending_write_bytes': pending_write_bytes,
+        'completed_storage_write_bytes': completed_storage_write_bytes,
+    }
+    observation.update(overrides)
+    return observation
+
+
+def _valid_storage_count(value):
+    return value is None or (type(value) is int and 0 <= value <= MAX_COUNTER)
+
+
+def assess_storage_closeout(service, observation, *, prior_completed_write_bytes=None,
+                            record=ScriptedService.MISSING):
+    """Evaluate synthetic post-interrupt closeout without retrying or promoting.
+
+    Operator idle status, independent storage write clearance, and the existing
+    resource comparison are reported separately. Unknown (None) readings are
+    preserved, malformed counts are rejected, and completed-byte deltas never
+    substitute for an explicit zero pending write count on the original instance.
+    """
+    operator_idle = service.operator_recheck()
+    closeout_record = service.completion_record if record is ScriptedService.MISSING else record
+    resource_status = 'ready'
+    resource_reason = None
+    try:
+        resource_check = compare(closeout_record, service.operator_limits)
+    except Invalid:
+        resource_status = 'invalid'
+        resource_reason = 'server_evidence_invalid'
+    else:
+        if resource_check['status'] != 'ready':
+            resource_status = 'hold'
+            resource_reason = resource_check['hold_reasons'][0]
+        elif resource_check['fixture_id'] != service.record['fixture_id']:
+            resource_status = 'hold'
+            resource_reason = 'fixture_id_mismatch'
+
+    def result(reason, *, storage_cleared=False, pending=None, completed=None, delta=None):
+        return {
+            'operator_idle': operator_idle,
+            'storage_cleared': storage_cleared,
+            'pending_write_bytes': pending,
+            'completed_storage_write_bytes': completed,
+            'completed_write_delta': delta,
+            'resource_status': resource_status,
+            'resource_reason': resource_reason,
+            'decision': 'hold',
+            'reason': reason,
+            'retry': False,
+            'promoted': False,
+            'paired_result': None,
+            'requests': service.requests,
+        }
+
+    if observation is None:
+        return result('missing_storage_evidence')
+    if (type(observation) is not dict or
+            any(type(key) is not str for key in observation) or
+            observation.keys() != STORAGE_FIELDS):
+        return result('invalid_storage_observation')
+
+    for field in ('identity', 'version', 'model', 'context'):
+        if type(observation[field]) is not str:
+            return result('invalid_storage_observation')
+    if type(observation['start_generation']) is not int or observation['start_generation'] < 0:
+        return result('invalid_storage_observation')
+
+    pending = observation['pending_write_bytes']
+    completed = observation['completed_storage_write_bytes']
+    if (not _valid_storage_count(pending) or
+            not _valid_storage_count(completed) or
+            not _valid_storage_count(prior_completed_write_bytes)):
+        return result('invalid_storage_count')
+
+    delta = (None if prior_completed_write_bytes is None or completed is None
+             else completed - prior_completed_write_bytes)
+
+    binding_matches = all(
+        observation[field] == ScriptedService.EXPECTED[field]
+        for field in ('identity', 'version', 'model', 'context', 'start_generation')
+    )
+    if service.original_lost or not binding_matches:
+        return result('replacement_instance', pending=pending,
+                      completed=completed, delta=delta)
+    if pending is None:
+        return result('missing_pending_write_bytes', pending=None,
+                      completed=completed, delta=delta)
+    if pending > 0:
+        return result('pending_writes_outstanding', pending=pending,
+                      completed=completed, delta=delta)
+    if completed is None:
+        return result('missing_completed_storage_write_bytes', pending=0,
+                      completed=None, delta=None)
+    if resource_status != 'ready':
+        return result(f'resource_check_failed:{resource_reason}', pending=0,
+                      completed=completed, delta=delta)
+    if not operator_idle:
+        return result('operator_not_idle', pending=0,
+                      completed=completed, delta=delta)
+    return result('storage_cleared_no_retry', storage_cleared=True, pending=0,
+                  completed=completed, delta=delta)
+
+
+class StorageCloseoutTests(unittest.TestCase):
+    """Scripted closeout when an interrupted slot returns idle with writes pending."""
+
+    @staticmethod
+    def _interrupted_service(fixture_id='synthetic-control'):
+        service = ScriptedService(
+            record=server_record(memory=1_000_000_000, fixture_id=fixture_id),
+            operator_observation=dict(ScriptedService.EXPECTED),
+        )
+        return service
+
+    def test_idle_slot_and_flat_completed_bytes_do_not_clear_pending_writes(self):
+        service = self._interrupted_service()
+        result = service.request(interrupt=True)
+        self.assertEqual(result, {'status': 'held_interrupted'})
+        self.assertFalse(service.state['idle'])
+
+        # Operator observes the request slot returned to idle while storage
+        # still reports positive pending write bytes and a flat completed count.
+        first = assess_storage_closeout(
+            service,
+            storage_observation(pending_write_bytes=512,
+                                completed_storage_write_bytes=4096),
+            prior_completed_write_bytes=4096,
+        )
+        self.assertTrue(first['operator_idle'])
+        self.assertFalse(first['storage_cleared'])
+        self.assertEqual(first['reason'], 'pending_writes_outstanding')
+        self.assertEqual(first['pending_write_bytes'], 512)
+        self.assertEqual(first['completed_storage_write_bytes'], 4096)
+        self.assertEqual(first['completed_write_delta'], 0)
+        self.assertEqual(first['resource_status'], 'ready')
+        self.assertEqual(first['decision'], 'hold')
+        self.assertFalse(first['retry'])
+        self.assertFalse(first['promoted'])
+        self.assertIsNone(first['paired_result'])
+        self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+
+    def test_progress_to_explicit_zero_clears_storage_without_retry_or_promotion(self):
+        service = self._interrupted_service()
+        self.assertEqual(service.request(interrupt=True), {'status': 'held_interrupted'})
+
+        still_pending = assess_storage_closeout(
+            service,
+            storage_observation(pending_write_bytes=256,
+                                completed_storage_write_bytes=4352),
+            prior_completed_write_bytes=4096,
+        )
+        self.assertTrue(still_pending['operator_idle'])
+        self.assertFalse(still_pending['storage_cleared'])
+        self.assertEqual(still_pending['reason'], 'pending_writes_outstanding')
+        self.assertEqual(still_pending['completed_write_delta'], 256)
+
+        drained = assess_storage_closeout(
+            service,
+            storage_observation(pending_write_bytes=0,
+                                completed_storage_write_bytes=4608),
+            prior_completed_write_bytes=4352,
+        )
+        self.assertTrue(drained['operator_idle'])
+        self.assertTrue(drained['storage_cleared'])
+        self.assertEqual(drained['reason'], 'storage_cleared_no_retry')
+        self.assertEqual(drained['pending_write_bytes'], 0)
+        self.assertEqual(drained['completed_storage_write_bytes'], 4608)
+        self.assertEqual(drained['completed_write_delta'], 256)
+        self.assertEqual(drained['resource_status'], 'ready')
+        self.assertIsNone(drained['resource_reason'])
+        self.assertEqual(drained['decision'], 'hold')
+        self.assertFalse(drained['retry'])
+        self.assertFalse(drained['promoted'])
+        self.assertIsNone(drained['paired_result'])
+        self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+
+    def test_missing_storage_evidence_preserves_unknowns_and_holds(self):
+        cases = (
+            ('missing_observation', None, 'missing_storage_evidence', None, None, None),
+            ('unknown_pending',
+             storage_observation(pending_write_bytes=None,
+                                 completed_storage_write_bytes=4096),
+             'missing_pending_write_bytes', None, 4096, 0),
+            ('unknown_completed',
+             storage_observation(pending_write_bytes=0,
+                                 completed_storage_write_bytes=None),
+             'missing_completed_storage_write_bytes', 0, None, None),
+        )
+        for label, observation, reason, pending, completed, delta in cases:
+            with self.subTest(case=label):
+                service = self._interrupted_service()
+                self.assertEqual(service.request(interrupt=True),
+                                 {'status': 'held_interrupted'})
+                closeout = assess_storage_closeout(
+                    service, observation, prior_completed_write_bytes=4096)
+                self.assertTrue(closeout['operator_idle'])
+                self.assertFalse(closeout['storage_cleared'])
+                self.assertEqual(closeout['reason'], reason)
+                self.assertIs(closeout['pending_write_bytes'], pending)
+                self.assertEqual(closeout['completed_storage_write_bytes'], completed)
+                self.assertEqual(closeout['completed_write_delta'], delta)
+                self.assertEqual(closeout['decision'], 'hold')
+                self.assertFalse(closeout['retry'])
+                self.assertFalse(closeout['promoted'])
+                self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+
+    def test_malformed_storage_counts_and_observations_are_rejected(self):
+        equal_key = storage_observation()
+        equal_key[EqualString('pending_write_bytes')] = equal_key.pop('pending_write_bytes')
+        bad_observations = (
+            ('not_dict', 'pending=0', 'invalid_storage_observation'),
+            ('extra_field', dict(storage_observation(), extra=1),
+             'invalid_storage_observation'),
+            ('missing_field', {k: v for k, v in storage_observation().items()
+                               if k != 'pending_write_bytes'},
+             'invalid_storage_observation'),
+            ('equal_string_key', equal_key, 'invalid_storage_observation'),
+            ('bool_generation', storage_observation(start_generation=True),
+             'invalid_storage_observation'),
+            ('bool_pending', storage_observation(pending_write_bytes=False),
+             'invalid_storage_count'),
+            ('float_pending', storage_observation(pending_write_bytes=0.0),
+             'invalid_storage_count'),
+            ('str_pending', storage_observation(pending_write_bytes='0'),
+             'invalid_storage_count'),
+            ('negative_pending', storage_observation(pending_write_bytes=-1),
+             'invalid_storage_count'),
+            ('overflow_pending', storage_observation(pending_write_bytes=MAX_COUNTER + 1),
+             'invalid_storage_count'),
+            ('bool_completed', storage_observation(completed_storage_write_bytes=True),
+             'invalid_storage_count'),
+            ('negative_completed', storage_observation(completed_storage_write_bytes=-5),
+             'invalid_storage_count'),
+            ('overflow_completed',
+             storage_observation(completed_storage_write_bytes=MAX_COUNTER + 1),
+             'invalid_storage_count'),
+        )
+        for label, observation, expected_reason in bad_observations:
+            with self.subTest(case=label):
+                service = self._interrupted_service()
+                self.assertEqual(service.request(interrupt=True),
+                                 {'status': 'held_interrupted'})
+                closeout = assess_storage_closeout(service, observation)
+                self.assertTrue(closeout['operator_idle'])
+                self.assertFalse(closeout['storage_cleared'])
+                self.assertEqual(closeout['reason'], expected_reason)
+                self.assertEqual(closeout['decision'], 'hold')
+                self.assertFalse(closeout['retry'])
+                self.assertFalse(closeout['promoted'])
+                self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+
+        service = self._interrupted_service()
+        self.assertEqual(service.request(interrupt=True), {'status': 'held_interrupted'})
+        bad_prior = assess_storage_closeout(
+            service, storage_observation(pending_write_bytes=0),
+            prior_completed_write_bytes=True)
+        self.assertFalse(bad_prior['storage_cleared'])
+        self.assertEqual(bad_prior['reason'], 'invalid_storage_count')
+        self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+
+    def test_zero_pending_with_failed_resource_check_stays_held(self):
+        low_headroom = server_record(
+            memory=1_000_000_000, fixture_id='synthetic-control')
+        low_headroom['steady_state']['available_headroom_bytes'] = 999_999_999
+        throttled = server_record(memory=1_000_000_000, fixture_id='synthetic-control')
+        throttled['steady_state']['throttling'] = True
+        wrong_fixture = server_record(
+            memory=1_000_000_000, fixture_id='synthetic-candidate')
+        cases = (
+            ('missing_record', None, 'hold', 'server_record_missing'),
+            ('low_headroom', low_headroom, 'hold',
+             'insufficient_steady_state_available_headroom_bytes'),
+            ('throttled', throttled, 'hold', 'steady_state_throttled'),
+            ('fixture_mismatch', wrong_fixture, 'hold', 'fixture_id_mismatch'),
+            ('invalid_record', {'schema': 'wrong'}, 'invalid', 'server_evidence_invalid'),
+        )
+        for label, bad_record, expected_status, expected_reason in cases:
+            with self.subTest(case=label):
+                service = self._interrupted_service()
+                self.assertEqual(service.request(interrupt=True),
+                                 {'status': 'held_interrupted'})
+                closeout = assess_storage_closeout(
+                    service,
+                    storage_observation(pending_write_bytes=0,
+                                        completed_storage_write_bytes=4096),
+                    record=bad_record,
+                )
+                self.assertTrue(closeout['operator_idle'])
+                self.assertFalse(closeout['storage_cleared'])
+                self.assertEqual(closeout['pending_write_bytes'], 0)
+                self.assertEqual(closeout['resource_status'], expected_status)
+                self.assertEqual(closeout['resource_reason'], expected_reason)
+                self.assertEqual(closeout['reason'],
+                                 f'resource_check_failed:{expected_reason}')
+                self.assertEqual(closeout['decision'], 'hold')
+                self.assertFalse(closeout['retry'])
+                self.assertFalse(closeout['promoted'])
+                self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+
+    def test_replacement_instance_reporting_zero_cannot_clear_original(self):
+        replacements = (
+            ('new_generation', storage_observation(start_generation=2)),
+            ('other_identity', storage_observation(identity='other-service')),
+            ('other_version', storage_observation(version='v2')),
+            ('other_model', storage_observation(model='model-b')),
+            ('other_context', storage_observation(context='ctx-b')),
+        )
+        for label, observation in replacements:
+            with self.subTest(case=label):
+                service = self._interrupted_service()
+                self.assertEqual(service.request(interrupt=True),
+                                 {'status': 'held_interrupted'})
+                closeout = assess_storage_closeout(service, observation)
+                self.assertTrue(closeout['operator_idle'])
+                self.assertFalse(closeout['storage_cleared'])
+                self.assertEqual(closeout['reason'], 'replacement_instance')
+                self.assertEqual(closeout['pending_write_bytes'], 0)
+                self.assertEqual(closeout['decision'], 'hold')
+                self.assertFalse(closeout['retry'])
+                self.assertFalse(closeout['promoted'])
+                self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+
+        restarted = self._interrupted_service()
+        self.assertEqual(restarted.request(interrupt=True, restart_during=True),
+                         {'status': 'held_interrupted'})
+        closeout = assess_storage_closeout(
+            restarted, storage_observation(pending_write_bytes=0))
+        self.assertFalse(closeout['operator_idle'])
+        self.assertFalse(closeout['storage_cleared'])
+        self.assertEqual(closeout['reason'], 'replacement_instance')
+        self.assertEqual((restarted.requests, restarted.history), (1, ['dispatch']))
+
+    def test_interrupted_control_and_candidate_closeout_never_retry_or_promote(self):
+        # Interrupted control stops before dispatching candidate.
+        control = self._interrupted_service('synthetic-control')
+        candidate = self._interrupted_service('synthetic-candidate')
+        choice = choose_baseline_only(
+            control, candidate, 20_000_000_000, control_interrupt=True)
+        self.assertEqual(choice['decision'], 'hold')
+        self.assertEqual(choice['reason'], 'control_request_held:held_interrupted')
+        self.assertIsNone(choice['paired_result'])
+        self.assertEqual((control.requests, candidate.requests), (1, 0))
+        self.assertEqual((control.history, candidate.history), (['dispatch'], []))
+
+        control_pending = assess_storage_closeout(
+            control,
+            storage_observation(pending_write_bytes=1024,
+                                completed_storage_write_bytes=2048),
+            prior_completed_write_bytes=2048,
+        )
+        self.assertTrue(control_pending['operator_idle'])
+        self.assertFalse(control_pending['storage_cleared'])
+        self.assertEqual(control_pending['reason'], 'pending_writes_outstanding')
+
+        control_clean = assess_storage_closeout(
+            control,
+            storage_observation(pending_write_bytes=0,
+                                completed_storage_write_bytes=3072),
+            prior_completed_write_bytes=2048,
+        )
+        self.assertTrue(control_clean['operator_idle'])
+        self.assertTrue(control_clean['storage_cleared'])
+        self.assertEqual(control_clean['decision'], 'hold')
+        self.assertFalse(control_clean['retry'])
+        self.assertFalse(control_clean['promoted'])
+        self.assertIsNone(control_clean['paired_result'])
+        self.assertEqual((control.requests, candidate.requests), (1, 0))
+        self.assertEqual((control.history, candidate.history), (['dispatch'], []))
+
+        # Interrupted candidate after a completed control keeps control in history
+        # and prevents retry or paired promotion even after a clean closeout recheck.
+        control = self._interrupted_service('synthetic-control')
+        candidate = self._interrupted_service('synthetic-candidate')
+        choice = choose_baseline_only(
+            control, candidate, 20_000_000_000, candidate_interrupt=True)
+        self.assertEqual(choice['decision'], 'hold')
+        self.assertEqual(choice['reason'], 'candidate_request_held:held_interrupted')
+        self.assertEqual(choice['history'], [
+            ('control', {'status': 'complete'}),
+            ('candidate', {'status': 'held_interrupted'}),
+        ])
+        self.assertIsNone(choice['paired_result'])
+        self.assertEqual((control.requests, candidate.requests), (1, 1))
+        self.assertEqual((control.history, candidate.history), (['dispatch'], ['dispatch']))
+
+        candidate_pending = assess_storage_closeout(
+            candidate,
+            storage_observation(pending_write_bytes=512,
+                                completed_storage_write_bytes=8192),
+            prior_completed_write_bytes=8192,
+        )
+        self.assertTrue(candidate_pending['operator_idle'])
+        self.assertFalse(candidate_pending['storage_cleared'])
+        self.assertEqual(candidate_pending['reason'], 'pending_writes_outstanding')
+
+        candidate_clean = assess_storage_closeout(
+            candidate,
+            storage_observation(pending_write_bytes=0,
+                                completed_storage_write_bytes=8704),
+            prior_completed_write_bytes=8192,
+        )
+        self.assertTrue(candidate_clean['operator_idle'])
+        self.assertTrue(candidate_clean['storage_cleared'])
+        self.assertEqual(candidate_clean['decision'], 'hold')
+        self.assertFalse(candidate_clean['retry'])
+        self.assertFalse(candidate_clean['promoted'])
+        self.assertIsNone(candidate_clean['paired_result'])
+        self.assertEqual((control.requests, candidate.requests), (1, 1))
+        self.assertEqual((control.history, candidate.history), (['dispatch'], ['dispatch']))
+        self.assertNotIn('promote', choice['history'])
+
+
 if __name__ == '__main__':
     unittest.main()
