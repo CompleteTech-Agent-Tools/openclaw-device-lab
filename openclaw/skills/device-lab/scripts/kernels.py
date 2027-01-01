@@ -42,13 +42,15 @@ def _matrix(value, *, allow_empty=False):
     return width
 
 
-def _memory(backend, required):
+def _memory(backend, required, expected_total=None):
     counters = backend.memory_info()
     if type(counters) not in (tuple, list) or len(counters) != 2:
         _fail('invalid_memory_info')
     free, total = counters
     if (type(free) is not int or type(total) is not int or free < 0 or total <= 0
             or free > _MAX_MEMORY_BYTES or total > _MAX_MEMORY_BYTES or free > total):
+        _fail('invalid_memory_info')
+    if expected_total is not None and total != expected_total:
         _fail('invalid_memory_info')
     if free < RESERVE_BYTES + required:
         _fail('insufficient_memory')
@@ -115,6 +117,7 @@ class _CuPyBackend:
             self.device_key = sha256(json.dumps(attrs, sort_keys=True, separators=(',', ':')).encode('ascii')).hexdigest()
             self.verified = True
             self.name = name
+            self._expected_total = None
         except KernelError:
             raise
         except Exception:
@@ -129,23 +132,26 @@ class _CuPyBackend:
     def execute(self, weights, inputs, block_size, workspace):
         cp = self.cp
         n, classes, features = len(inputs), len(weights), len(weights[0])
+        expected_total = self._expected_total
         pool = cp.cuda.MemoryPool()
         w = x = out = None
         try:
             with cp.cuda.using_allocator(pool.malloc):
                 # Recheck before each allocation and leave a conservative reserve.
-                _memory(self, workspace)
+                _, total = _memory(self, workspace, expected_total)
+                if expected_total is None:
+                    expected_total = total
                 w = cp.asarray(weights, dtype=cp.int32)
-                _memory(self, workspace - classes * features * 4)
+                _memory(self, workspace - classes * features * 4, expected_total)
                 x = cp.asarray(inputs, dtype=cp.int32)
-                _memory(self, n * classes * 4)
+                _memory(self, n * classes * 4, expected_total)
                 out = cp.empty((n, classes), dtype=cp.int32)
                 kernel = cp.RawKernel(_SOURCE, 'exact_scores')
-                _memory(self, 0)
+                _memory(self, 0, expected_total)
                 kernel(((n * classes + block_size - 1) // block_size,), (block_size,),
                        (w, x, out, cp.int32(n), cp.int32(classes), cp.int32(features)))
                 cp.cuda.get_current_stream().synchronize()
-                _memory(self, 0)
+                _memory(self, 0, expected_total)
                 result = out.get().tolist()
             return result, {'dispatches': 1, 'synchronized': True, 'block_size': block_size}
         finally:
@@ -209,7 +215,14 @@ def score(weights, inputs, variant, *, backend=None):
         start = time.monotonic_ns()
         if type(start) is not int or start < 0:
             _fail('invalid_clock')
-        actual, proof = adapter.execute(weights, inputs, block, workspace)
+        if type(adapter) is _CuPyBackend:
+            adapter._expected_total = total
+            try:
+                actual, proof = adapter.execute(weights, inputs, block, workspace)
+            finally:
+                adapter._expected_total = None
+        else:
+            actual, proof = adapter.execute(weights, inputs, block, workspace)
         finish = time.monotonic_ns()
         if type(finish) is not int or finish < start:
             _fail('invalid_clock')
