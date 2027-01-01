@@ -35,6 +35,42 @@ def _counter(value, nullable=True):
             (type(value) is int and 0 <= value <= MAX_COUNTER), 'invalid_counter')
 
 
+def _interval_counter(start, end, field):
+    """Return one cumulative-counter delta when both readings share a generation."""
+    if type(start) is not dict or type(end) is not dict:
+        return None
+    start_generation = start.get('generation')
+    end_generation = end.get('generation')
+    if start_generation is None or end_generation is None or start_generation != end_generation:
+        return None
+    first, last = start.get(field), end.get(field)
+    if (type(first) is not int or not 0 <= first <= MAX_COUNTER or
+            type(last) is not int or not 0 <= last <= MAX_COUNTER or last < first):
+        return None
+    return last - first
+
+
+def derive_storage_activity(before, ready, steady):
+    """Derive phase activity from private cumulative-counter snapshots.
+
+    Snapshots are private inputs shaped as ``{generation, storage_read_bytes,
+    storage_write_bytes}``. The generation marker is used only to establish
+    comparability and is never returned. Each counter is differenced independently;
+    unknown boundaries, resets, decreases, or changed generations leave only the
+    affected reading unknown.
+    """
+    return {
+        'cold_start': {
+            field: _interval_counter(before, ready, field)
+            for field in ('storage_read_bytes', 'storage_write_bytes')
+        },
+        'steady_state': {
+            field: _interval_counter(ready, steady, field)
+            for field in ('storage_read_bytes', 'storage_write_bytes')
+        },
+    }
+
+
 def _record(record):
     _fields(record, {'schema', 'fixture_id', 'placement', 'cold_start', 'steady_state'})
     require(type(record['schema']) is str and record['schema'] == SCHEMA,
