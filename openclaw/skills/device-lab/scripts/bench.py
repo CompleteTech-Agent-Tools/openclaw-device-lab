@@ -220,14 +220,30 @@ def main(args):
             plan = args[2]
         else:
             raise Invalid('use_baseline_or_compare_--candidate_cached_or_index')
+        # Do not take ownership of a caller's real-time timer.  Inspect both
+        # fields: an interval can remain set even when the next expiration is
+        # very close to firing.
+        try:
+            remaining, interval = signal.getitimer(signal.ITIMER_REAL)
+        except Exception:
+            raise Invalid('timer_state_unavailable') from None
+        require(remaining <= 0 and interval <= 0, 'realtime_timer_active')
+
         handler = signal.signal(signal.SIGALRM, deadline)
         try:
-            signal.setitimer(signal.ITIMER_REAL, LIMITS['wall_seconds'])
+            try:
+                signal.setitimer(signal.ITIMER_REAL, LIMITS['wall_seconds'])
+            except Exception:
+                raise Invalid('timer_setup_failed') from None
             record = experiment(plan, sys.stdin.buffer, state)
             write_all(sys.stdout.buffer, seal(record))
         finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, handler)
+            try:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+            finally:
+                # A failed disarm must not prevent restoration of the
+                # caller's signal handler.
+                signal.signal(signal.SIGALRM, handler)
         return 0
     except (Exception, KeyboardInterrupt) as e:
         interrupted = isinstance(e, (TimeoutError, KeyboardInterrupt))
