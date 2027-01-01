@@ -304,6 +304,111 @@ class AdmissionTests(unittest.TestCase):
                 self.assertEqual([call['backend'] for call in calls], ['cuda'])
                 self.assertEqual([kind for kind, _ in emitted], ['probe_begin'])
 
+    def test_prepare_rejects_lookalike_error_and_outer_keys_with_valid_controls(self):
+        class StrSub(str):
+            pass
+
+        class Lookalike:
+            def __init__(self, value):
+                self.value = value
+
+            def __eq__(self, other):
+                return self.value == other
+
+            def __hash__(self):
+                return hash(self.value)
+
+        base = {'engine': 'dense', 'batch': 1}
+        space = {'engine': ['dense', 'cuda-64', 'rocm-64'], 'batch': [1, 8]}
+        probe = self.good_probe('cuda')['probe']
+        invalid = {
+            'refusal error str subclass (omitted restored)': {
+                'started': False, 'error': StrSub('unsupported_visibility'),
+                'elapsed_ns': 5},
+            'refusal error str subclass (null restored)': {
+                'started': False, 'restored': None,
+                'error': StrSub('unsupported_visibility'), 'elapsed_ns': 5},
+            'refusal error lookalike (omitted restored)': {
+                'started': False, 'error': Lookalike('unsupported_visibility'),
+                'elapsed_ns': 5},
+            'refusal error lookalike (null restored)': {
+                'started': False, 'restored': None,
+                'error': Lookalike('unsupported_visibility'), 'elapsed_ns': 5},
+            'ordinary error str subclass': {
+                'restored': True, 'error': StrSub('probe_failed'), 'elapsed_ns': 5},
+            'ordinary error lookalike': {
+                'restored': True, 'error': Lookalike('probe_failed'), 'elapsed_ns': 5},
+            'outer error key str subclass on refusal': {
+                'started': False, StrSub('error'): 'unsupported_visibility',
+                'elapsed_ns': 5},
+            'outer error key lookalike on refusal': {
+                'started': False, Lookalike('error'): 'unsupported_visibility',
+                'elapsed_ns': 5},
+            'outer started key str subclass on refusal': {
+                StrSub('started'): False, 'error': 'unsupported_visibility',
+                'elapsed_ns': 5},
+            'outer restored key lookalike on probe': {
+                Lookalike('restored'): True, 'elapsed_ns': 5, 'probe': probe},
+            'outer elapsed_ns key str subclass on probe': {
+                'restored': True, StrSub('elapsed_ns'): 5, 'probe': probe},
+            'outer probe key lookalike on probe': {
+                'restored': True, 'elapsed_ns': 5, Lookalike('probe'): probe},
+            'outer error key str subclass on restored error': {
+                'restored': True, StrSub('error'): 'probe_failed', 'elapsed_ns': 5},
+            'outer error key lookalike on restored error': {
+                'restored': True, Lookalike('error'): 'probe_failed', 'elapsed_ns': 5},
+        }
+        for label, reply in invalid.items():
+            with self.subTest(reply=label):
+                calls, emitted = [], []
+
+                def run(request, timeout):
+                    calls.append(copy.deepcopy(request))
+                    return reply
+
+                with patch.object(admission.time, 'monotonic_ns', return_value=0):
+                    with self.assertRaisesRegex(ValueError, '^probe_response$'):
+                        admission.prepare(
+                            base, space, 'auto', 1, run=run,
+                            emit=lambda kind, data: emitted.append((kind, data)),
+                            deadline=10**12, build='b', state={})
+                self.assertEqual([call['backend'] for call in calls], ['cuda'])
+                self.assertEqual(emitted, [('probe_begin', {'backend': 'cuda',
+                                                            'device_index': 1})])
+
+        controls = (
+            ('ordinary refusal omitted restored',
+             {'started': False, 'error': 'unsupported_visibility', 'elapsed_ns': 5},
+             {'error': 'unsupported_visibility'}, False),
+            ('ordinary refusal null restored',
+             {'started': False, 'restored': None, 'error': 'unsupported_visibility',
+              'elapsed_ns': 5},
+             {'error': 'unsupported_visibility'}, False),
+            ('restored worker error',
+             {'restored': True, 'error': 'probe_failed', 'elapsed_ns': 6},
+             {'error': 'probe_failed'}, True),
+        )
+        for label, cuda_reply, expected_obs, expected_started in controls:
+            with self.subTest(control=label):
+                calls, emitted = [], []
+                responses = {'cuda': cuda_reply, 'rocm': self.good_probe('rocm')}
+
+                def run(request, timeout):
+                    calls.append(copy.deepcopy(request))
+                    return copy.deepcopy(responses[request['backend']])
+
+                with patch.object(admission.time, 'monotonic_ns', return_value=0):
+                    initial, filtered, route = admission.prepare(
+                        base, space, 'auto', 1, run=run,
+                        emit=lambda kind, data: emitted.append((kind, data)),
+                        deadline=10**12, build='b', state={})
+                self.assertEqual([call['backend'] for call in calls], ['cuda', 'rocm'])
+                self.assertEqual(emitted[1], ('probe_end', {
+                    'backend': 'cuda', 'observation': expected_obs,
+                    'elapsed_ns': cuda_reply['elapsed_ns'], 'started': expected_started}))
+                header = {'route': route, 'plan': {'base': initial, 'space': filtered}}
+                admission.validate_route(header, emitted, [])
+
     def test_prepare_valid_probe_records_round_trip_before_next_backend(self):
         base = {'engine': 'dense', 'batch': 1}
         space = {'engine': ['dense', 'cuda-64', 'rocm-64'], 'batch': [1, 8]}

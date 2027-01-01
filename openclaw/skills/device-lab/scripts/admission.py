@@ -15,15 +15,19 @@ def _validate_index(index, requested):
 
 def _probe_result(name, raw):
     """Validate the complete worker envelope before recording any evidence."""
-    require(type(raw) is dict, 'probe_response')
+    allowed = {'started', 'restored', 'elapsed_ns', 'probe', 'error'}
+    require(type(raw) is dict and all(type(key) is str for key in raw) and
+            set(raw) <= allowed and ('probe' in raw) != ('error' in raw),
+            'probe_response')
     require(type(raw.get('elapsed_ns')) is int and 0 < raw['elapsed_ns'] <= 2**63 - 1,
             'probe_response')
-    require(set(raw) <= {'started', 'restored', 'elapsed_ns', 'probe', 'error'} and
-            ('probe' in raw) != ('error' in raw), 'probe_response')
-    if raw.get('error') == 'unsupported_visibility':
-        require(raw.get('started') is False and raw.get('restored') is None,
-                'probe_response')
-        return {'error': 'unsupported_visibility'}, False
+    if 'error' in raw:
+        error = raw['error']
+        require(type(error) is str, 'probe_response')
+        if error == 'unsupported_visibility':
+            require(raw.get('started') is False and raw.get('restored') is None,
+                    'probe_response')
+            return {'error': 'unsupported_visibility'}, False
 
     require(raw.get('restored') is True and
             ('started' not in raw or raw['started'] is True), 'probe_quarantine')
@@ -32,7 +36,7 @@ def _probe_result(name, raw):
         evidence = raw['probe']
         require(type(evidence) is dict and 'error' not in evidence, 'probe_response')
     else:
-        evidence = {'error': raw['error']}
+        evidence = {'error': error}
     # This is the same validator routing.choose uses for replayed observations.
     try:
         routing._probe(name, evidence)
