@@ -1,7 +1,9 @@
 """Exercise private JSON export limits and fail-closed decoding."""
 import contextlib
+import errno
 import io
 import os
+import stat
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -235,6 +237,313 @@ class PrivateExportTests(unittest.TestCase):
                 with self.assertRaises(FileExistsError):
                     common.save(path, {'value': 'replacement'})
                 self.assertEqual(path.read_bytes(), expected[:prefix])
+
+    def _assert_owner_only_root(self):
+        st = self.root.lstat()
+        self.assertTrue(stat.S_ISDIR(st.st_mode))
+        self.assertEqual(st.st_uid, os.getuid())
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o700)
+
+    def _assert_private_file(self, path, expected):
+        st = path.lstat()
+        self.assertTrue(stat.S_ISREG(st.st_mode))
+        self.assertEqual(st.st_nlink, 1)
+        self.assertEqual(st.st_uid, os.getuid())
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
+        self.assertEqual(path.read_bytes(), expected)
+
+    def _assert_fd_closed(self, fd):
+        with self.assertRaises(OSError) as raised:
+            os.fstat(fd)
+        self.assertEqual(raised.exception.errno, errno.EBADF)
+
+    def _expected_save_trace(self, path, fail_at=None):
+        parent = path.parent
+        if fail_at == 'file_flush':
+            return (
+                [('open', path), ('write', path), ('flush', path), ('close', path, 'unwind')],
+                [],
+                [],
+                ['file'],
+            )
+        if fail_at == 'file_fsync':
+            return (
+                [('open', path), ('write', path), ('flush', path), ('fsync', path), ('close', path, 'unwind')],
+                [path],
+                [],
+                ['file'],
+            )
+        if fail_at == 'file_close':
+            return (
+                [('open', path), ('write', path), ('flush', path), ('fsync', path), ('close', path, 'normal')],
+                [path],
+                [path],
+                ['file'],
+            )
+        if fail_at in ('dir_close', None):
+            return (
+                [
+                    ('open', path), ('write', path), ('flush', path), ('fsync', path), ('close', path, 'normal'),
+                    ('open', parent), ('fsync', parent), ('close', parent),
+                ],
+                [path],
+                [path, parent],
+                ['file', 'dir'],
+            )
+        raise AssertionError(f'unexpected fail_at: {fail_at!r}')
+
+    @contextlib.contextmanager
+    def trace_save(self, path, *, fail_at=None, error_message='simulated storage failure'):
+        self.assertIn(fail_at, (None, 'file_flush', 'file_fsync', 'file_close', 'dir_close'))
+        target_file = Path(path).absolute()
+        target_dir = target_file.parent
+        test_case = self
+        real_open = os.open
+        real_fdopen = os.fdopen
+        real_fsync = os.fsync
+        real_close = os.close
+        open_fds = {}
+        closed_fds = []
+        events = []
+        flushed = []
+        synced = []
+        written = bytearray()
+
+        class TrackedFile:
+            def __init__(self, raw, fd, target_path):
+                self.raw = raw
+                self.fd = fd
+                self.target_path = target_path
+
+            def __enter__(self):
+                self.raw.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                mode = 'unwind' if exc[0] is not None else 'normal'
+                result = self.raw.__exit__(*exc)
+                test_case.assertTrue(self.raw.closed)
+                test_case._assert_fd_closed(self.fd)
+                open_fds.pop(self.fd, None)
+                closed_fds.append(('file', self.fd))
+                events.append(('close', self.target_path, mode))
+                if fail_at == 'file_close' and exc[0] is None:
+                    raise OSError(error_message)
+                return result
+
+            def write(self, data):
+                count = self.raw.write(data)
+                if type(count) is int and 0 < count <= len(data):
+                    written.extend(bytes(data[:count]))
+                events.append(('write', self.target_path))
+                return count
+
+            def flush(self):
+                events.append(('flush', self.target_path))
+                if fail_at == 'file_flush':
+                    raise OSError(error_message)
+                result = self.raw.flush()
+                flushed.append(self.target_path)
+                return result
+
+            def fileno(self):
+                return self.raw.fileno()
+
+        def tracked_open(target, flags, mode=0o777):
+            fd = real_open(target, flags, mode)
+            target_path = Path(target)
+            if target_path == target_file:
+                open_fds[fd] = ('file', target_path)
+                events.append(('open', target_path))
+            elif target_path == target_dir:
+                open_fds[fd] = ('dir', target_path)
+                events.append(('open', target_path))
+            return fd
+
+        def tracked_fdopen(fd, *args, **kwargs):
+            raw = real_fdopen(fd, *args, **kwargs)
+            info = open_fds.get(fd)
+            if info is not None and info[0] == 'file':
+                return TrackedFile(raw, fd, info[1])
+            return raw
+
+        def tracked_fsync(fd):
+            info = open_fds.get(fd)
+            if info is None:
+                return real_fsync(fd)
+            kind, target_path = info
+            events.append(('fsync', target_path))
+            if fail_at == 'file_fsync' and kind == 'file':
+                raise OSError(error_message)
+            real_fsync(fd)
+            synced.append(target_path)
+
+        def tracked_close(fd):
+            info = open_fds.pop(fd, None)
+            real_close(fd)
+            if info is None:
+                return
+            kind, target_path = info
+            test_case._assert_fd_closed(fd)
+            closed_fds.append((kind, fd))
+            events.append(('close', target_path))
+            if fail_at == 'dir_close' and kind == 'dir':
+                raise OSError(error_message)
+
+        with patch.object(common.os, 'open', side_effect=tracked_open), \
+                patch.object(common.os, 'fdopen', side_effect=tracked_fdopen), \
+                patch.object(common.os, 'fsync', side_effect=tracked_fsync), \
+                patch.object(common.os, 'close', side_effect=tracked_close), \
+                patch.object(common, 'sha', wraps=common.sha) as sha:
+            trace = {
+                'events': events,
+                'flushed': flushed,
+                'synced': synced,
+                'closed_fds': closed_fds,
+                'written': written,
+                'sha': sha,
+            }
+            try:
+                yield trace
+            finally:
+                leaked = dict(open_fds)
+                for fd in list(open_fds):
+                    try:
+                        real_close(fd)
+                    except OSError:
+                        pass
+                    open_fds.pop(fd, None)
+                self.assertEqual(leaked, {})
+
+    def test_save_finalization_failures_stop_durability_close_descriptors_and_block_retry(self):
+        self._assert_owner_only_root()
+        marker = 'synthetic-direct-marker'
+        value = {'marker': marker, 'text': 'private café 雪'}
+        replacement = {'marker': 'synthetic-replacement-marker', 'text': 'overwrite café 雪'}
+        expected = common.encode(value) + b'\n'
+        expected_digest = common.sha(expected)
+
+        for fault in ('file_flush', 'file_fsync', 'file_close', 'dir_close'):
+            with self.subTest(fault=fault):
+                path = self.root / f'direct-{fault}.json'
+                injected_detail = f'simulated {fault} failure at {path} carrying {marker}'
+                expected_events, expected_flushed, expected_synced, expected_closed = \
+                    self._expected_save_trace(path, fail_at=fault)
+
+                with self.trace_save(path, fail_at=fault, error_message=injected_detail) as trace:
+                    with self.assertRaises(OSError) as raised:
+                        common.save(path, value)
+
+                self.assertEqual(str(raised.exception), injected_detail)
+                self.assertEqual(bytes(trace['written']), expected)
+                self.assertEqual(trace['events'], expected_events)
+                self.assertEqual(trace['flushed'], expected_flushed)
+                self.assertEqual(trace['synced'], expected_synced)
+                self.assertEqual([kind for kind, _ in trace['closed_fds']], expected_closed)
+                trace['sha'].assert_not_called()
+                self._assert_private_file(path, expected)
+
+                with patch.object(common, 'sha', wraps=common.sha) as retry_sha:
+                    with self.assertRaises(FileExistsError):
+                        common.save(path, replacement)
+                    retry_sha.assert_not_called()
+                self._assert_private_file(path, expected)
+
+                fresh = self.root / f'fresh-direct-{fault}.json'
+                fresh_events, fresh_flushed, fresh_synced, fresh_closed = \
+                    self._expected_save_trace(fresh, fail_at=None)
+                with self.trace_save(fresh) as recovery:
+                    pin = common.save(fresh, value)
+
+                self.assertEqual(pin, expected_digest)
+                self.assertEqual(bytes(recovery['written']), expected)
+                self.assertEqual(recovery['events'], fresh_events)
+                self.assertEqual(recovery['flushed'], fresh_flushed)
+                self.assertEqual(recovery['synced'], fresh_synced)
+                self.assertEqual([kind for kind, _ in recovery['closed_fds']], fresh_closed)
+                recovery['sha'].assert_called_once_with(expected)
+                self._assert_private_file(fresh, expected)
+                self.assertEqual(common.load(fresh, pin), value)
+
+    def test_cli_save_finalization_failures_hold_safely_block_retry_and_recover_on_fresh_path(self):
+        self._assert_owner_only_root()
+        marker = 'synthetic-sensitive-marker'
+        replacement_marker = 'synthetic-replacement-marker'
+        value = {'marker': marker, 'text': 'private café 雪'}
+        replacement = {'marker': replacement_marker, 'text': 'overwrite café 雪'}
+        expected = common.encode(value) + b'\n'
+        expected_digest = common.sha(expected)
+
+        for fault in ('file_flush', 'file_fsync', 'file_close', 'dir_close'):
+            with self.subTest(fault=fault):
+                path = self.root / f'synthetic-private-{fault}.json'
+                injected_detail = f'simulated {fault} failure at {path} carrying {marker}'
+                expected_events, expected_flushed, expected_synced, expected_closed = \
+                    self._expected_save_trace(path, fail_at=fault)
+
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with self.trace_save(path, fail_at=fault, error_message=injected_detail) as trace, \
+                        contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit) as raised:
+                        common.cli(lambda: common.save(path, value))
+
+                hold_message = raised.exception.code
+                self.assertEqual(hold_message, 'HOLD: invalid input, storage or tool failure')
+                self.assertEqual(stdout.getvalue(), '')
+                self.assertEqual(stderr.getvalue(), '')
+                for forbidden in (
+                    str(path),
+                    path.name,
+                    marker,
+                    'café',
+                    '雪',
+                    injected_detail,
+                    'Traceback',
+                    expected_digest,
+                ):
+                    self.assertNotIn(forbidden, hold_message)
+                self.assertEqual(bytes(trace['written']), expected)
+                self.assertEqual(trace['events'], expected_events)
+                self.assertEqual(trace['flushed'], expected_flushed)
+                self.assertEqual(trace['synced'], expected_synced)
+                self.assertEqual([kind for kind, _ in trace['closed_fds']], expected_closed)
+                trace['sha'].assert_not_called()
+                self._assert_private_file(path, expected)
+
+                retry_stdout, retry_stderr = io.StringIO(), io.StringIO()
+                with patch.object(common, 'sha', wraps=common.sha) as retry_sha, \
+                        contextlib.redirect_stdout(retry_stdout), contextlib.redirect_stderr(retry_stderr):
+                    with self.assertRaises(SystemExit) as retry_raised:
+                        common.cli(lambda: common.save(path, replacement))
+                    retry_sha.assert_not_called()
+                retry_hold = retry_raised.exception.code
+                self.assertEqual(retry_hold, 'HOLD: invalid input, storage or tool failure')
+                self.assertEqual(retry_stdout.getvalue(), '')
+                self.assertEqual(retry_stderr.getvalue(), '')
+                for forbidden in (str(path), path.name, replacement_marker, 'Traceback', expected_digest):
+                    self.assertNotIn(forbidden, retry_hold)
+                self._assert_private_file(path, expected)
+
+                fresh = self.root / f'synthetic-fresh-{fault}.json'
+                fresh_events, fresh_flushed, fresh_synced, fresh_closed = \
+                    self._expected_save_trace(fresh, fail_at=None)
+                fresh_stdout, fresh_stderr = io.StringIO(), io.StringIO()
+                with self.trace_save(fresh) as recovery, \
+                        contextlib.redirect_stdout(fresh_stdout), contextlib.redirect_stderr(fresh_stderr):
+                    common.cli(lambda: common.save(fresh, value))
+
+                self.assertEqual(fresh_stderr.getvalue(), '')
+                self.assertEqual(fresh_stdout.getvalue(), common.encode(expected_digest).decode('utf-8') + '\n')
+                acknowledged = common.decode(fresh_stdout.getvalue().encode('utf-8'))
+                self.assertEqual(acknowledged, expected_digest)
+                self.assertEqual(bytes(recovery['written']), expected)
+                self.assertEqual(recovery['events'], fresh_events)
+                self.assertEqual(recovery['flushed'], fresh_flushed)
+                self.assertEqual(recovery['synced'], fresh_synced)
+                self.assertEqual([kind for kind, _ in recovery['closed_fds']], fresh_closed)
+                recovery['sha'].assert_called_once_with(expected)
+                self._assert_private_file(fresh, expected)
+                self.assertEqual(common.load(fresh, acknowledged), value)
 
     def test_one_byte_over_limit_is_rejected_before_creation(self):
         value = {'text': 'abc'}
