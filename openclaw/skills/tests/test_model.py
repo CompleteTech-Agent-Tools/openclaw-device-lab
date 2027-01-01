@@ -671,6 +671,214 @@ class ModelTests(unittest.TestCase):
                 model.private_measure(manifest, base, 'confirm-3', 17)
             run.assert_not_called()
 
+    def test_private_linear_feature_and_class_remapping(self):
+        from hashlib import sha256
+        import json
+        from random import Random
+
+        def independent_digest(cases):
+            encoded = json.dumps(cases, sort_keys=True,
+                                 separators=(',', ':')).encode('utf-8')
+            return sha256(encoded).hexdigest()
+
+        def expected_scores(weights, tokens):
+            counts = {}
+            for token in tokens:
+                counts[token] = counts.get(token, 0) + 1
+            return [
+                sum(weights[cls][token] * count for token, count in counts.items())
+                for cls in range(model.CLASSES)
+            ]
+
+        def first_max_class(scores):
+            best = scores[0]
+            winner = 0
+            for cls in range(1, len(scores)):
+                if scores[cls] > best:
+                    best = scores[cls]
+                    winner = cls
+            return winner
+
+        # Explicit columns for packing boundaries, ties, negative-only scores,
+        # and token multiplicity.
+        reserved = {
+            0: (4, -2, 4, -5),       # tie: 0 vs 2
+            1: (3, 3, -4, -1),       # tie: 0 vs 1 (same int4 byte as 0)
+            2: (-1, -4, -2, -5),     # all negative, unique winner 0
+            3: (0, 0, 0, 0),         # four-way tie
+            10: (4, 0, -1, 1),       # multiplicity pair A
+            11: (-2, 3, 2, -1),      # multiplicity pair B
+            510: (2, 5, -3, 5),      # tie: 1 vs 3
+            511: (1, -6, 6, 6),      # tie: 2 vs 3 (midpoint boundary left)
+            512: (-3, 2, 7, -4),     # unique winner 2 (midpoint boundary right)
+            513: (6, 1, -2, 0),      # unique winner 0
+            1020: (0, -2, 3, -1),    # unique winner 2
+            1021: (5, -1, 2, 5),     # tie: 0 vs 3
+            1022: (-2, 4, 1, -3),    # unique winner 1 (last byte low nibble)
+            1023: (2, 2, 2, -6),     # three-way tie: 0, 1, 2 (row boundary)
+        }
+        weights = [[0] * model.FEATURES for _ in range(model.CLASSES)]
+        used_columns = set(reserved.values())
+        rng = Random(2027)
+        for feature in range(model.FEATURES):
+            if feature in reserved:
+                column = reserved[feature]
+            else:
+                while True:
+                    column = tuple(rng.randrange(-7, 8) for _ in range(model.CLASSES))
+                    if column not in used_columns:
+                        used_columns.add(column)
+                        break
+            for cls, value in enumerate(column):
+                weights[cls][feature] = value
+
+        # Every column is distinguishable and every class row is distinct.
+        columns = [tuple(weights[c][f] for c in range(model.CLASSES))
+                   for f in range(model.FEATURES)]
+        self.assertEqual(len(set(columns)), model.FEATURES)
+        self.assertEqual(len({tuple(row) for row in weights}), model.CLASSES)
+
+        # Build cases covering every feature 0..FEATURES-1, including explicit
+        # single-token cases on both sides of packing boundaries and ties.
+        boundary_features = [0, 1, 2, 3, 510, 511, 512, 513,
+                             1020, 1021, 1022, 1023]
+        token_lists = [[f] for f in boundary_features]
+        token_lists.extend([[10, 11], [10, 10, 11], [10, 11, 11]])
+        covered = {token for tokens in token_lists for token in tokens}
+        remaining = [f for f in range(model.FEATURES) if f not in covered]
+        for start in range(0, len(remaining), 8):
+            token_lists.append(remaining[start:start + 8])
+        self.assertEqual({token for tokens in token_lists for token in tokens},
+                         set(range(model.FEATURES)))
+
+        def make_cases(weight_matrix, sequences):
+            return [{'tokens': list(tokens),
+                     'label': first_max_class(expected_scores(weight_matrix, tokens))}
+                    for tokens in sequences]
+
+        def with_wrong_labels(cases, delta=1):
+            return [{'tokens': list(case['tokens']),
+                     'label': (case['label'] + delta) % model.CLASSES}
+                    for case in cases]
+
+        def make_manifest(weight_matrix, baseline_cases, dev_tokens):
+            dev_case = {
+                'tokens': list(dev_tokens),
+                'label': first_max_class(expected_scores(weight_matrix, dev_tokens)),
+            }
+            return {
+                'schema': 'device-lab/linear/1',
+                'weights': [list(row) for row in weight_matrix],
+                'cases': {'baseline': baseline_cases, 'dev': [dev_case]},
+            }
+
+        def measure_all(manifest, expected_correct, expected_digest, label):
+            base, axes = model.private_plan(manifest)
+            self.assertEqual(axes['engine'], ['dense', 'sparse'])
+            self.assertEqual(axes['precision'], ['i16', 'int8', 'int4'])
+            total = len(manifest['cases']['baseline'])
+            for engine in axes['engine']:
+                for precision in axes['precision']:
+                    with self.subTest(case=label, engine=engine, precision=precision):
+                        result = model.private_measure(
+                            manifest,
+                            {**base, 'engine': engine, 'precision': precision},
+                            'baseline', 17)
+                        self.assertEqual(result['correct'], expected_correct)
+                        self.assertEqual(result['total'], total)
+                        self.assertEqual(result['case_digest'], expected_digest)
+                        self.assertTrue(result['details']['quantization_verified'])
+
+        # 1. Original manifest: clean control and deliberately wrong labels.
+        orig_cases = make_cases(weights, token_lists)
+        orig_dev_tokens = [10, 10, 10]
+        orig_manifest = make_manifest(weights, orig_cases, orig_dev_tokens)
+        orig_digest = independent_digest(orig_cases)
+        self.assertNotEqual(orig_digest, independent_digest(list(reversed(orig_cases))))
+        measure_all(orig_manifest, len(orig_cases), orig_digest, 'orig-clean')
+
+        orig_wrong_cases = with_wrong_labels(orig_cases)
+        orig_wrong_manifest = make_manifest(weights, orig_wrong_cases, orig_dev_tokens)
+        measure_all(orig_wrong_manifest, 0, independent_digest(orig_wrong_cases),
+                    'orig-wrong')
+
+        # 2. Bijection on weight columns and corresponding token IDs.
+        # (f * 37 + 13) % 1024 is a bijection that flips every int4 nibble parity.
+        feat_perm = [(f * 37 + 13) % model.FEATURES for f in range(model.FEATURES)]
+        self.assertEqual(len(set(feat_perm)), model.FEATURES)
+        self.assertTrue(all((feat_perm[f] & 1) != (f & 1)
+                            for f in range(model.FEATURES)))
+
+        feat_weights = [[0] * model.FEATURES for _ in range(model.CLASSES)]
+        for old_f, new_f in enumerate(feat_perm):
+            for cls in range(model.CLASSES):
+                feat_weights[cls][new_f] = weights[cls][old_f]
+        feat_sequences = [[feat_perm[t] for t in tokens] for tokens in token_lists]
+        feat_dev_tokens = [feat_perm[t] for t in orig_dev_tokens]
+        feat_cases = [
+            {'tokens': list(new_tokens), 'label': orig_case['label']}
+            for new_tokens, orig_case in zip(feat_sequences, orig_cases)
+        ]
+        # Scores and winners must be identical under a matching feature bijection.
+        for orig_case, feat_case in zip(orig_cases, feat_cases):
+            self.assertEqual(expected_scores(feat_weights, feat_case['tokens']),
+                             expected_scores(weights, orig_case['tokens']))
+        feat_digest = independent_digest(feat_cases)
+        self.assertNotEqual(feat_digest, orig_digest)
+        measure_all(make_manifest(feat_weights, feat_cases, feat_dev_tokens),
+                    len(feat_cases), feat_digest, 'feat-clean')
+
+        # 3. Independently permute class rows and remap labels.
+        # Maps original class 0->2, 1->0, 2->3, 3->1.
+        new_from_old_class = [2, 0, 3, 1]
+        remapped_weights = [None] * model.CLASSES
+        for old_cls, new_cls in enumerate(new_from_old_class):
+            remapped_weights[new_cls] = list(feat_weights[old_cls])
+
+        remapped_cases = []
+        stale_tie_cases = []
+        unique_checked = 0
+        flipped_ties = 0
+        for orig_case, feat_tokens in zip(orig_cases, feat_sequences):
+            orig_s = expected_scores(weights, orig_case['tokens'])
+            new_s = expected_scores(remapped_weights, feat_tokens)
+            for old_cls, new_cls in enumerate(new_from_old_class):
+                self.assertEqual(new_s[new_cls], orig_s[old_cls])
+            expected_label = first_max_class(new_s)
+            mapped_old_winner = new_from_old_class[first_max_class(orig_s)]
+            if orig_s.count(max(orig_s)) == 1:
+                self.assertEqual(expected_label, mapped_old_winner)
+                unique_checked += 1
+            elif expected_label != mapped_old_winner:
+                flipped_ties += 1
+            remapped_cases.append({'tokens': list(feat_tokens), 'label': expected_label})
+            stale_tie_cases.append({'tokens': list(feat_tokens), 'label': mapped_old_winner})
+
+        self.assertGreater(unique_checked, 0)
+        self.assertGreaterEqual(flipped_ties, 5)
+        remapped_digest = independent_digest(remapped_cases)
+        self.assertNotEqual(remapped_digest, feat_digest)
+        measure_all(make_manifest(remapped_weights, remapped_cases, feat_dev_tokens),
+                    len(remapped_cases), remapped_digest, 'remapped-clean')
+        # Using mapped original winners misses every tie whose first max changed.
+        measure_all(make_manifest(remapped_weights, stale_tie_cases, feat_dev_tokens),
+                    len(remapped_cases) - flipped_ties,
+                    independent_digest(stale_tie_cases), 'remapped-stale-ties')
+        remapped_wrong_cases = with_wrong_labels(remapped_cases)
+        measure_all(make_manifest(remapped_weights, remapped_wrong_cases, feat_dev_tokens),
+                    0, independent_digest(remapped_wrong_cases), 'remapped-wrong')
+
+        # 4. One-sided permutation: permute weight columns without remapping
+        # token IDs and confirm a known prediction changes.
+        one_sided_manifest = make_manifest(feat_weights, orig_cases, orig_dev_tokens)
+        one_sided_correct = sum(
+            first_max_class(expected_scores(feat_weights, case['tokens'])) == case['label']
+            for case in orig_cases
+        )
+        self.assertLess(one_sided_correct, len(orig_cases))
+        measure_all(one_sided_manifest, one_sided_correct, orig_digest,
+                    'one-sided-feature-perm')
+
     def test_invalid_values(self):
         base, _ = model.plan()
         for config in ({**base, 'batch': True}, {**base, 'context': 3},
