@@ -138,6 +138,10 @@ class ScriptedService:
             return 'state_mismatch'
         if required_identity is not None and obs['identity'] != required_identity:
             return 'state_mismatch'
+        if self.state is None:
+            return 'missing_status'
+        if not observation_matches(self.state, self.EXPECTED):
+            return 'state_mismatch'
         try:
             resource_check = compare(self.record, self.operator_limits)
         except Invalid:
@@ -2333,6 +2337,132 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertIsNone(choice['paired_result'])
         self.assertEqual((control.requests, candidate.requests), (1, 1))
         self.assertEqual((control.history, candidate.history), (['dispatch'], ['dispatch']))
+
+    def test_matching_preflight_snapshot_cannot_mask_changed_or_missing_state(self):
+        matching_control = dict(ScriptedService.EXPECTED)
+        matching_candidate = dict(CandidateService.EXPECTED)
+        faults = (
+            ('busy', lambda expected: dict(expected, idle=False), 'state_mismatch'),
+            ('unloaded', lambda expected: dict(expected, loaded=False), 'state_mismatch'),
+            ('restarted', lambda expected: dict(expected, start_generation=2), 'state_mismatch'),
+            ('wrong_model', lambda expected: dict(expected, model='model-b'), 'state_mismatch'),
+            ('missing', lambda expected: None, 'missing_status'),
+        )
+        # Positive control: matching explicit observation and matching state dispatch once.
+        control = ScriptedService(preflight_observation=dict(matching_control))
+        self.assertEqual(control.request(), {'status': 'complete'})
+        self.assertEqual((control.requests, control.history), (1, ['dispatch']))
+        for chooser in (choose_baseline_only, choose_control_first):
+            with self.subTest(chooser=chooser.__name__, case='positive_control'):
+                control, candidate = self.capacity_pair()
+                control.observations['preflight'] = dict(matching_control)
+                candidate.observations['preflight'] = dict(matching_candidate)
+                choice = chooser(control, candidate, 2_000_000_000)
+                self.assertEqual(choice, {
+                    'history': [('control', {'status': 'complete'}),
+                                ('candidate', {'status': 'complete'})],
+                    'decision': 'paired', 'reason': None,
+                    'paired_result': ('complete', 'complete'),
+                })
+                self.assertEqual((control.requests, candidate.requests), (1, 1))
+                self.assertEqual((control.history, candidate.history),
+                                 (['dispatch'], ['dispatch']))
+
+        for label, mutate, expected_reason in faults:
+            with self.subTest(scope='direct', fault=label):
+                service = ScriptedService(
+                    state=mutate(ScriptedService.EXPECTED),
+                    preflight_observation=dict(matching_control))
+                self.failed_preflight(service, expected_reason)
+
+            # Initially unavailable candidate with matching snapshot preserves baseline_only.
+            for chooser in (choose_baseline_only, choose_control_first):
+                with self.subTest(chooser=chooser.__name__, scope='initial_candidate',
+                                  fault=label):
+                    control, candidate = self.capacity_pair()
+                    control.observations['preflight'] = dict(matching_control)
+                    candidate.observations['preflight'] = dict(matching_candidate)
+                    candidate.state = mutate(CandidateService.EXPECTED)
+                    choice = chooser(control, candidate, 2_000_000_000)
+                    self.assertEqual(choice, {
+                        'history': [('control', {'status': 'complete'})],
+                        'decision': 'baseline_only',
+                        'reason': f'candidate_not_ready:{expected_reason}',
+                        'paired_result': None,
+                    })
+                    self.assertEqual((control.requests, candidate.requests), (1, 0))
+                    self.assertEqual((control.history, candidate.history),
+                                     (['dispatch'], []))
+
+                # Change between chooser admission and control request preflight holds pair.
+                with self.subTest(chooser=chooser.__name__, scope='control_after_admission',
+                                  fault=label):
+                    control, candidate = self.capacity_pair()
+                    control.observations['preflight'] = dict(matching_control)
+                    candidate.observations['preflight'] = dict(matching_candidate)
+                    original_request = control.request
+
+                    def mutate_control_before_dispatch(*, interrupt=False):
+                        control.state = mutate(ScriptedService.EXPECTED)
+                        return original_request(interrupt=interrupt)
+
+                    with patch.object(control, 'request',
+                                      side_effect=mutate_control_before_dispatch):
+                        choice = chooser(control, candidate, 2_000_000_000)
+                    self.assertEqual(choice, {
+                        'history': [('control', {'status': 'hold',
+                                                 'reason': expected_reason})],
+                        'decision': 'hold',
+                        'reason': 'control_request_held:hold',
+                        'paired_result': None,
+                    })
+                    self.assertEqual((control.requests, candidate.requests), (0, 0))
+                    self.assertEqual((control.history, candidate.history), ([], []))
+
+                # Change between chooser admission and candidate request preflight holds pair.
+                with self.subTest(chooser=chooser.__name__, scope='candidate_after_admission',
+                                  fault=label):
+                    control, candidate = self.capacity_pair()
+                    control.observations['preflight'] = dict(matching_control)
+                    candidate.observations['preflight'] = dict(matching_candidate)
+                    original_request = candidate.request
+
+                    def mutate_candidate_before_dispatch(*, interrupt=False):
+                        candidate.state = mutate(CandidateService.EXPECTED)
+                        return original_request(interrupt=interrupt)
+
+                    with patch.object(candidate, 'request',
+                                      side_effect=mutate_candidate_before_dispatch):
+                        choice = chooser(control, candidate, 2_000_000_000)
+                    self.assertEqual(choice, {
+                        'history': [('control', {'status': 'complete'}),
+                                    ('candidate', {'status': 'hold',
+                                                   'reason': expected_reason})],
+                        'decision': 'hold',
+                        'reason': 'candidate_request_held:hold',
+                        'paired_result': None,
+                    })
+                    self.assertEqual((control.requests, candidate.requests), (1, 0))
+                    self.assertEqual((control.history, candidate.history),
+                                     (['dispatch'], []))
+
+        # Strict field and type checks also apply to current state when observation matches.
+        equal_key = dict(ScriptedService.EXPECTED)
+        equal_key[EqualString('identity')] = equal_key.pop('identity')
+        missing_key = dict(ScriptedService.EXPECTED)
+        del missing_key['model']
+        for bad_state in (
+                dict(ScriptedService.EXPECTED, start_generation=True),
+                dict(ScriptedService.EXPECTED, loaded=1),
+                dict(ScriptedService.EXPECTED, extra='unexpected'),
+                missing_key,
+                equal_key,
+        ):
+            with self.subTest(scope='strict_state_check', keys=tuple(bad_state)):
+                service = ScriptedService(
+                    state=bad_state,
+                    preflight_observation=dict(matching_control))
+                self.failed_preflight(service, 'state_mismatch')
 
 
 if __name__ == '__main__':
