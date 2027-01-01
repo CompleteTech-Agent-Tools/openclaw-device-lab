@@ -928,6 +928,213 @@ class RecoveryTests(Synthetic):
         self.assertIsNone(first['grade'])
         self.assertEqual(json.loads(Journal(f.base, f.realm).project())['confirmed_frontier'], [])
 
+    def test_grant_withdrawal_during_quarantine_recovery(self):
+        cases = (
+            ('unknown', 'direct', 'stop'),
+            ('unknown', 'shared', 'hold'),
+            ('mismatch', 'direct', 'reject'),
+            ('mismatch', 'shared', 'stop'),
+        )
+        for restore_status, revoke_mode, abort_choice in cases:
+            with self.subTest(restore_status=restore_status, revoke_mode=revoke_mode,
+                              abort_choice=abort_choice):
+                f = self.new('live')
+                fresh_grant = f.j.put_raw(b'synthetic:fresh-grant')
+                control_grant = f.j.put_raw(b'synthetic:control-grant')
+
+                def append_chain(mid, events):
+                    previous = None
+                    clock = f'synthetic-{mid}-clock'
+                    for number, (kind, data) in enumerate(events, 1):
+                        event = f.event(kind, data, event_id=f'e-{mid}-{number}',
+                                        measurement_id=mid, cause=previous,
+                                        clock_id=clock,
+                                        monotonic_ns=number * 1_000_000_000)
+                        previous = f.j.append(event)
+                    return previous
+
+                def start_attempt(mid, grant_proof, device_group):
+                    return append_chain(mid, (
+                        ('before', {**context(), 'device_group': device_group}),
+                        ('decision', decision('measure_once')),
+                        ('authority', {'status': 'granted', 'proof': grant_proof}),
+                    ))
+
+                def attempt_lease(mid, previous, lease_id, target_id, fence):
+                    return f.j.append(f.event(
+                        'lease', {'lease_id': lease_id, 'target_id': target_id,
+                                  'boot_id': 'synthetic-boot', 'fence': fence,
+                                  'proof': h('lease')},
+                        event_id=f'e-{mid}-lease-{fence}', measurement_id=mid,
+                        cause=previous, clock_id=f'synthetic-{mid}-clock',
+                        monotonic_ns=10 * 1_000_000_000))
+
+                # Build leased attempt with a snapshot and enter quarantine.
+                f.dispatch()
+                if restore_status == 'unknown':
+                    f.send('after', empty('interrupted'))
+                else:
+                    f.send('after', f.result())
+                f.restore(restore_status)
+                self.assertEqual(f.row()['stage'], 'quarantined')
+
+                # Revoke the grant while quarantined, directly or via shared proof.
+                if revoke_mode == 'direct':
+                    f.send('revoke', {'reason': 'withdrawn', 'proof': h('revoked')})
+                else:
+                    append_chain('m-cross-revoker', (
+                        ('before', {**context(), 'device_group': 'synthetic-revoker-group'}),
+                        ('decision', decision('measure_once')),
+                        ('authority', {'status': 'granted', 'proof': h('grant')}),
+                        ('revoke', {'reason': 'withdrawn', 'proof': h('revoked')}),
+                        ('after', empty('no_run')),
+                        ('next_decision', decision('stop')),
+                    ))
+
+                # Reopen after withdrawal.
+                f.j = Journal(f.base, f.realm)
+                first_row = json.loads(f.j.project())['history'][0]
+                self.assertEqual(first_row['stage'], 'quarantined')
+                self.assertTrue(first_row['revoked'])
+
+                # Withdrawal alone releases neither target nor device group.
+                c_target = start_attempt('m-conflict-target', fresh_grant,
+                                         'synthetic-other-group')
+                tip = f.j.verify()
+                with self.assertRaisesRegex(Invalid, 'unreconciled lease'):
+                    attempt_lease('m-conflict-target', c_target, 'l-conflict-target',
+                                  'synthetic-target', 2)
+                self.assertEqual(f.j.verify(), tip)
+
+                c_group = start_attempt('m-conflict-group', fresh_grant,
+                                        'synthetic-group')
+                tip = f.j.verify()
+                with self.assertRaisesRegex(Invalid, 'unreconciled lease'):
+                    attempt_lease('m-conflict-group', c_group, 'l-conflict-group',
+                                  'synthetic-other-target', 2)
+                self.assertEqual(f.j.verify(), tip)
+
+                # Cannot close while still quarantined.
+                with self.assertRaises(Invalid):
+                    f.close('stop')
+                self.assertEqual(f.j.verify(), tip)
+
+                # Unaffected control on separate target, device group and grant completes.
+                ctrl_prev = start_attempt('m-control', control_grant,
+                                          'synthetic-control-group')
+                ctrl_clock = 'synthetic-m-control-clock'
+                for number, (kind, data) in enumerate((
+                        ('lease', {'lease_id': 'l-control',
+                                   'target_id': 'synthetic-control-target',
+                                   'boot_id': 'synthetic-boot', 'fence': 1,
+                                   'proof': h('lease')}),
+                        ('snapshot', {'entry': h('entry'), 'armed': h('armed')}),
+                        ('action', {'job_id': 'j-control', 'binding': h('binding'),
+                                    'resolved': treatment()}),
+                        ('after', f.result()),
+                        ('restoration', {'status': 'match', 'readback': h('entry'),
+                                         'proof': h('restore')}),
+                        ('grade', grade())), 4):
+                    ctrl_prev = f.j.append(f.event(
+                        kind, data, event_id=f'e-m-control-{number}',
+                        measurement_id='m-control', cause=ctrl_prev,
+                        clock_id=ctrl_clock, monotonic_ns=number * 1_000_000_000))
+                ctrl_confirm = f.j.append(f.event(
+                    'confirmation', {'grade': ctrl_prev, 'status': 'confirmed',
+                                     'long_run': h('long_run'), 'proof': h('confirm')},
+                    event_id='e-m-control-10', measurement_id='m-control',
+                    cause=ctrl_prev, clock_id=ctrl_clock,
+                    monotonic_ns=10 * 1_000_000_000))
+                f.confirmations.add(ctrl_confirm)
+                f.j.append(f.event(
+                    'next_decision', decision('retain'),
+                    event_id='e-m-control-11', measurement_id='m-control',
+                    cause=ctrl_confirm, clock_id=ctrl_clock,
+                    monotonic_ns=11 * 1_000_000_000))
+
+                # Incorrect clearance readback and invalid clearance leave tip unchanged.
+                tip = f.j.verify()
+                valid_recovery = {'clearance': h('clearance'), 'readback': h('entry'),
+                                  'proof': h('restore')}
+                for bad in ({**valid_recovery, 'readback': None},
+                            {**valid_recovery, 'readback': h('readback')},
+                            {**valid_recovery, 'clearance': None}):
+                    with self.assertRaises(Invalid):
+                        f.send('recovery', bad)
+                    self.assertEqual(f.j.verify(), tip)
+                with self.assertRaises(Invalid):
+                    f.send('recovery', valid_recovery, producer='synthetic-controller')
+                self.assertEqual(f.j.verify(), tip)
+
+                # Valid recovery moves to recovered_abort; reopen before final disposition.
+                f.send('recovery', valid_recovery)
+                f.j = Journal(f.base, f.realm)
+                recovered_tip = f.j.verify()
+
+                # Recovery cannot lead to grading, confirmation, retention or next_candidate.
+                with self.assertRaises(Invalid):
+                    f.send('grade', grade())
+                self.assertEqual(f.j.verify(), recovered_tip)
+                with self.assertRaises(Invalid):
+                    f.send('confirmation', {'grade': f.last, 'status': 'confirmed',
+                                            'long_run': h('long_run'),
+                                            'proof': h('confirm')})
+                self.assertEqual(f.j.verify(), recovered_tip)
+                for forbidden in ('retain', 'next_candidate'):
+                    with self.assertRaises(Invalid):
+                        f.close(forbidden)
+                    self.assertEqual(f.j.verify(), recovered_tip)
+
+                # Conflicting lease with fresh grant still fails before closure.
+                c_recovered = start_attempt('m-conflict-recovered', fresh_grant,
+                                            'synthetic-group')
+                tip = f.j.verify()
+                with self.assertRaisesRegex(Invalid, 'unreconciled lease'):
+                    attempt_lease('m-conflict-recovered', c_recovered,
+                                  'l-conflict-recovered', 'synthetic-target', 3)
+                self.assertEqual(f.j.verify(), tip)
+
+                # Abort disposition closes the attempt; reopen before post-closure checks.
+                f.close(abort_choice)
+                f.j = Journal(f.base, f.realm)
+
+                # Fresh grant cannot reuse the old target fence, but succeeds with higher.
+                c_low = start_attempt('m-post-low', fresh_grant, 'synthetic-group')
+                tip = f.j.verify()
+                with self.assertRaisesRegex(Invalid, 'lease or fence reuse'):
+                    attempt_lease('m-post-low', c_low, 'l-post-low',
+                                  'synthetic-target', 1)
+                self.assertEqual(f.j.verify(), tip)
+
+                c_high = start_attempt('m-post-high', fresh_grant, 'synthetic-group')
+                attempt_lease('m-post-high', c_high, 'l-post-high',
+                              'synthetic-target', 2)
+
+                # Check projected flags, ineligibility and unaffected control.
+                projection = json.loads(Journal(f.base, f.realm).project(f.review()))
+                rows = projection['history']
+                quarantined_row = rows[0]
+                self.assertEqual(quarantined_row['stage'], 'closed')
+                self.assertEqual(quarantined_row['restoration'], restore_status)
+                self.assertTrue(quarantined_row['revoked'])
+                self.assertTrue(quarantined_row['recovered_abort'])
+                self.assertFalse(quarantined_row['eligible'])
+                self.assertEqual(quarantined_row['next_decision'], abort_choice)
+
+                if revoke_mode == 'shared':
+                    revoker_row = rows[1]
+                    self.assertTrue(revoker_row['revoked'])
+                    self.assertFalse(revoker_row['recovered_abort'])
+                    self.assertFalse(revoker_row['eligible'])
+
+                control_rows = [r for r in rows if r['next_decision'] == 'retain']
+                self.assertEqual(len(control_rows), 1)
+                ctrl_row = control_rows[0]
+                self.assertFalse(ctrl_row['revoked'])
+                self.assertFalse(ctrl_row['recovered_abort'])
+                self.assertTrue(ctrl_row['eligible'])
+                self.assertEqual(projection['confirmed_frontier'], [ctrl_row['ordinal']])
+
     def test_next_candidate_new_arm_fence_and_job(self):
         f = self.new()
         f.dispatch()
