@@ -1407,3 +1407,69 @@ class MetricTests(unittest.TestCase):
         history['fresh_minus_direct_vu_per_min_ratio'] = [-2 * numerator, 2 * denominator]
         with self.assertRaises(ValueError):
             encode_report(report)
+
+    def test_encode_report_detaches_before_validation(self):
+        import json
+        from copy import deepcopy
+        from unittest.mock import patch
+
+        from . import metrics
+
+        # One report shares its lane object, as projections are allowed to do.
+        # The canonical call is a deterministic validation-time hook: after
+        # capture it changes each class of caller-owned nested data.
+        for family in ('development', 'confirmation'):
+            lane = summarize([sample()])
+            report = (self._budget_report() if family == 'development'
+                      else comparison(family, lane, lane))
+            if family == 'development':
+                report[metrics.LANES[0]] = lane
+                report[metrics.LANES[1]] = lane
+            clean = deepcopy(report)
+            expected = json.dumps(clean, sort_keys=True, separators=(',', ':')).encode('ascii')
+
+            def mutate_after_capture(*_args):
+                lane['cases'] = 0
+                lane['phases']['queue_ns'] = 99
+                report['selection'][metrics.LANES[0]] = 'changed'
+                report[metrics._DELTA][:] = [7, 1]
+                if 'comparison_history' in report:
+                    hist = report['comparison_history']
+                    hist[metrics.LANES[0]]['attempts'] = 99
+                    hist[metrics._DELTA][:] = [9, 1]
+            # Preserve canonical behavior for validation calls while mutating
+            # exactly once, then delegate every call to the real encoder.
+            real_canonical = metrics.canonical
+            fired = False
+
+            def hooked(value):
+                nonlocal fired
+                if not fired:
+                    fired = True
+                    mutate_after_capture()
+                return real_canonical(value)
+
+            with patch.object(metrics, 'canonical', hooked):
+                self.assertEqual(metrics.encode_report(report), expected)
+
+    def test_encode_report_does_not_accept_late_repairs(self):
+        from unittest.mock import patch
+
+        from . import metrics
+
+        lane = summarize([sample()])
+        report = comparison('confirmation', lane, lane)
+        report[metrics.LANES[0]]['expired'] = 2
+        real_canonical = metrics.canonical
+        fired = False
+
+        def repair_after_capture(value):
+            nonlocal fired
+            if not fired:
+                fired = True
+                report[metrics.LANES[0]]['expired'] = 0
+            return real_canonical(value)
+
+        with patch.object(metrics, 'canonical', repair_after_capture):
+            with self.assertRaises(ValueError):
+                metrics.encode_report(report)

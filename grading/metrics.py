@@ -228,6 +228,20 @@ def comparison(split, direct, fresh):
 
 def encode_report(report):
     """Encode the current aggregate format only. Fixture verifies the evidence."""
+    def detach(value):
+        # Take one recursive snapshot before inspecting any field. Preserve
+        # container types here: canonical's JSON boundary must still reject
+        # tuples, non-string keys, and other values it has always rejected.
+        if type(value) is dict:
+            return {key: detach(item) for key, item in value.items()}
+        if type(value) is list:
+            return [detach(item) for item in value]
+        if type(value) is tuple:
+            return tuple(detach(item) for item in value)
+        return value
+
+    report = detach(report)
+
     def exact_keys(value, expected, label):
         if type(value) is not dict or value.keys() != set(expected):
             raise ValueError(f'invalid {label}')
