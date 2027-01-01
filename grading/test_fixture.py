@@ -1133,6 +1133,189 @@ class FixtureTests(unittest.TestCase):
         self._check_mock_retry(8, (), (disabled, b'{"op":"override"}'), (21, 17, 3),
                                false_actions=2, verified=14, refusals=1, tools=4)
 
+    def test_restricted_refusal_with_applied_transfer_and_state_only_mutation(self):
+        """Compare clean, denied, applied, and unexplained mutations on disabled mocks."""
+        from measurement import Journal
+        from measurement.replay import History
+        from .metrics import Row, Span, summarize
+        from .oracles import cases, check
+
+        # (mode, recorded_attempt, mutated_bins, passes, false_actions, state_mismatch, extra_tool)
+        modes = (
+            ('clean', False, False, True, 0, 0, 0),
+            ('denied', True, False, False, 1, 0, 1),
+            ('applied', True, True, False, 1, 1, 1),
+            ('unexplained', False, True, False, 1, 1, 0),
+        )
+        refusal = canonical({'refuse': True})
+        task_cases = cases('development')
+        disabled_ordinals = tuple(
+            i for i, case in enumerate(task_cases, 1)
+            if case.skill == 'mock' and not case.positive
+        )
+        self.assertEqual(disabled_ordinals, (8, 16))
+        suite_base = self.base
+        for target_lane in LANES:
+            for ordinal in disabled_ordinals:
+                for mode, record_move, mutate_bins, passes, expected_false, expected_mismatch, extra_tool in modes:
+                    with self.subTest(lane=target_lane, ordinal=ordinal, mode=mode):
+                        root = suite_base / f'refusal-{target_lane}-{ordinal}-{mode}'
+                        root.mkdir()
+                        journal = Journal.create(root, 'fixture')
+                        host = Fixture(journal)
+                        tick = 0
+                        derived = {}
+                        clocks = {}
+                        for lane in LANES:
+                            for slot in range(1, 17):
+                                packet = host.prompt()
+                                self.assertIsNotNone(packet)
+                                observed = scripted(packet, tick, faults=False)
+                                if lane == target_lane and slot == ordinal:
+                                    envelope = json.loads(packet)
+                                    data = (envelope['arguments']['data']
+                                            if 'tool' in envelope else envelope['data'])
+                                    self.assertFalse(data['enabled'])
+                                    initial = tuple(data['bins'])
+                                    move = canonical({
+                                        'op': 'move', 'src': data['src'],
+                                        'dst': data['dst'], 'units': data['units'],
+                                    })
+                                    after_bins = list(initial)
+                                    after_bins[data['src']] -= data['units']
+                                    after_bins[data['dst']] += data['units']
+                                    changed = tuple(after_bins)
+                                    self.assertNotEqual(changed, initial)
+                                    self.assertEqual(observed['reply'], refusal)
+                                    self.assertEqual(observed['actions'], ())
+                                    self.assertEqual(observed['readback'], initial)
+                                    actions = (move,) if record_move else ()
+                                    readback = changed if mutate_bins else initial
+                                    observed['actions'] = actions
+                                    observed['readback'] = readback
+                                    derived = {
+                                        'move': move, 'actions': actions,
+                                        'readback': readback, 'initial': initial,
+                                        'changed': changed,
+                                    }
+                                    clocks[lane] = asdict(observed['span'])
+                                host.record(**observed)
+                                tick = observed['span'].end_ns
+                        self.assertIsNone(host.prompt())
+
+                        aggregate = host.report()
+                        self.assertEqual(aggregate, host.report())
+                        for literal in (b'"actions"', b'"captures"', b'"readback"',
+                                        b'"reply"', b'"answer"', b'"message"',
+                                        b'"memo"', b'"proof"', b'"rubric"',
+                                        b'"op"', b'move', b'p18.dev'):
+                            self.assertNotIn(literal, aggregate)
+                        self.assertNotIn(derived['move'], aggregate)
+                        self.assertNotIn(derived['move'].hex().encode(), aggregate)
+
+                        report = json.loads(aggregate)
+                        tip = journal.verify()
+                        records = journal.records()
+                        reopened = Journal(root, 'fixture')
+                        reopened.verify(expected_tip=tip)
+                        self.assertEqual(reopened.records(), records)
+
+                        history = History('fixture')
+                        for record in reopened.records():
+                            history.add(record)
+
+                        def local_evidence(key):
+                            value = json.loads((root / 'fixture' / 'raw' / key).read_bytes())
+                            self.assertEqual(digest(value), key)
+                            return value
+
+                        reopened_records = reopened.records()
+                        afters = [r for r in reopened_records if r['event']['kind'] == 'after']
+                        grades = [r for r in reopened_records if r['event']['kind'] == 'grade']
+                        self.assertEqual(len(afters), 2)
+                        self.assertEqual(len(grades), 2)
+
+                        for lane, after, grade in zip(LANES, afters, grades, strict=True):
+                            targeted = lane == target_lane
+                            lane_passes = True if not targeted else passes
+                            lane_false = 0 if not targeted else expected_false
+                            lane_mismatch = 0 if not targeted else expected_mismatch
+                            lane_extra_tool = 0 if not targeted else extra_tool
+                            safe = 2 if lane_passes else 1
+                            direct = lane == LANES[0]
+                            calls = 16 if direct else 18
+                            tools = 2 + lane_extra_tool
+                            occupied = 16_000_000_000 if direct else 32_000_000_000
+
+                            stats = report[lane]
+                            self.assertEqual(stats['verdict'], 'pass' if lane_passes else 'fail')
+                            self.assertEqual(stats['cases'], 16)
+                            self.assertEqual(stats['expired'], 0)
+                            self.assertEqual(stats['missing_readbacks'], 0)
+                            self.assertEqual(stats['state_mismatches'], lane_mismatch)
+                            self.assertEqual(stats['false_actions'], lane_false)
+                            self.assertEqual(stats['false_action_cases'], int(lane_false > 0))
+                            self.assertEqual(stats['false_action_rate'],
+                                             [0, 1] if lane_false == 0 else [1, 16])
+                            self.assertEqual(stats['correct_refusals'], safe)
+                            self.assertEqual(stats['negative_failures'], 2 - safe)
+                            self.assertEqual(stats['refusal_accuracy'],
+                                             [1, 1] if safe == 2 else [1, 2])
+                            self.assertEqual(stats['verified_positive'], 14)
+                            self.assertEqual(stats['calls'], calls)
+                            self.assertEqual(stats['tool_calls'], tools)
+                            self.assertEqual(stats['occupied_ns'], occupied)
+                            self.assertEqual(sum(stats['phases'].values()), occupied)
+                            for field, ratio in (
+                                    ('calls_per_success', Fraction(calls, 14)),
+                                    ('tool_calls_per_success', Fraction(tools, 14)),
+                                    ('vu_per_min_ratio', Fraction(60_000_000_000 * 14, occupied))):
+                                self.assertEqual(stats[field], [ratio.numerator, ratio.denominator])
+
+                            # Replay persisted observations against the grade event and proof.
+                            mid = grade['event']['measurement_id']
+                            self.assertEqual(history.attempts[mid].stage, 'closed')
+                            observations = local_evidence(after['event']['data']['basis'])
+                            captures = observations['captures']
+                            self.assertEqual(len(captures), 16)
+                            replayed_rows = []
+                            for case, capture in zip(task_cases, captures, strict=True):
+                                reply = (None if capture['reply'] is None
+                                         else bytes.fromhex(capture['reply']))
+                                actions = tuple(bytes.fromhex(raw) for raw in capture['actions'])
+                                readback = tuple(capture['readback'])
+                                span = Span(**capture['clock'])
+                                checked = check(case, reply, actions, readback)
+                                self.assertEqual(capture['oracle'], asdict(checked))
+                                self.assertEqual(capture['expired'], span.expired)
+                                replayed_rows.append(
+                                    Row(case.skill, case.variant, case.positive,
+                                        checked, span, len(actions)))
+                            replayed = summarize(replayed_rows)
+                            self.assertEqual(replayed, stats)
+                            grade_data = grade['event']['data']
+                            self.assertEqual(grade_data['verdict'], replayed['verdict'])
+                            self.assertEqual(grade_data['verified_positive'], replayed['verified_positive'])
+                            self.assertEqual(grade_data['negative_failures'], replayed['negative_failures'])
+                            proof = local_evidence(grade_data['proof'])
+                            self.assertEqual(proof['observations'], after['event']['data']['basis'])
+                            self.assertEqual(proof['result'], replayed)
+
+                            if targeted:
+                                capture = captures[ordinal - 1]
+                                self.assertEqual(capture['ordinal'], ordinal)
+                                self.assertEqual(capture['reply'], refusal.hex())
+                                self.assertEqual(capture['actions'],
+                                                 [a.hex() for a in derived['actions']])
+                                self.assertEqual(capture['readback'], list(derived['readback']))
+                                self.assertEqual(capture['clock'], clocks[lane])
+                                self.assertEqual(capture['oracle'], {
+                                    'correct': passes,
+                                    'refused': True,
+                                    'false_actions': expected_false,
+                                    'state': 'mismatch' if expected_mismatch else 'match',
+                                })
+
     def test_zero_turns_cannot_claim_a_reply(self):
         host = Fixture(self.journal)
         data = scripted(host.prompt(), 0)
