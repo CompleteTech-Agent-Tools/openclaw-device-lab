@@ -54,20 +54,19 @@ def limits_since(start):
 def read_evidence(stream):
     """Read through EOF, retaining at most the wire limit plus one byte."""
     limit = LIMITS['max_wire_bytes'] + 1
-    chunks = []
-    size = 0
-    while size < limit:
-        chunk = stream.read(limit - size)
+    data = bytearray()
+    while len(data) < limit:
+        remaining = limit - len(data)
+        chunk = stream.read(remaining)
         if not isinstance(chunk, bytes):
             raise Invalid('invalid_evidence_input')
         if not chunk:
-            return b''.join(chunks)
-        chunks.append(chunk)
-        size += len(chunk)
-        if size > limit:
+            return bytes(data)
+        if len(chunk) > remaining:
             # A stream must honor its requested bound. Do not retain or parse
             # data beyond the explicit sentinel byte.
             raise Invalid('invalid_evidence_input')
+        data.extend(chunk)
     # The extra byte is the overflow sentinel. A valid record is accepted
     # only after EOF, so delayed trailing input cannot hide behind its seal.
     raise Invalid('invalid_evidence_input')
