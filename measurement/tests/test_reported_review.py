@@ -120,6 +120,104 @@ class ReportedReviewTests(Synthetic):
         self.assertEqual(json.loads(reopened.project(review)), view)
         self.assertEqual(view['history'][1]['corrections'], 1)
 
+    def test_report_revocation_distinguishes_provenance_from_confirmation(self):
+        flow = self.new('live')
+        local_result = flow.result()
+        flow.complete(result=local_result)
+        local_confirmation = next(iter(flow.confirmations))
+
+        shared_basis = flow.j.put_raw(b'synthetic:shared-report-basis')
+        independent_basis = flow.j.put_raw(b'synthetic:independent-report-basis')
+
+        specs = (
+            ('estimated', shared_basis, 100),
+            ('measured_elsewhere', shared_basis, 120),
+            ('measured_elsewhere', independent_basis, 140),
+        )
+        receipts = [(local_result['basis'], local_result['result']['readback'], local_confirmation)]
+        seen_confirmations = {local_confirmation}
+        for origin, basis, positive in specs:
+            payload = self.report(flow, origin, basis=basis)
+            flow.send('grade', grade(verified_positive=positive))
+            flow.confirm('confirmed')
+            confirmation = next(iter(flow.confirmations - seen_confirmations))
+            seen_confirmations.add(confirmation)
+            flow.close('retain')
+            receipts.append((payload['basis'], payload['result']['readback'], confirmation))
+
+        self.assertIsNone(receipts[1][1])
+        shared_readback = receipts[2][1]
+        self.assertEqual(shared_readback, receipts[3][1])
+        self.assertNotEqual(shared_readback, receipts[0][1])
+
+        tip = flow.j.verify()
+        base = flow.review()
+        all_confirmations = frozenset(seen_confirmations)
+        raw_dir = flow.path / 'raw'
+        for ref in (shared_basis, independent_basis, shared_readback):
+            self.assertTrue((raw_dir / ref).is_file())
+
+        def make_review(revoked=frozenset()):
+            return type(base)(tip, base.release_id, base.build_id, base.plan_id,
+                              base.plan_digest, base.registry_id, all_confirmations, revoked)
+
+        def expected_flags(target):
+            return [target in receipt for receipt in receipts]
+
+        single_confirmation = receipts[2][2]
+        snapshots = (
+            ('original', make_review(), [False] * len(receipts)),
+            ('shared_basis', make_review(frozenset({shared_basis})), expected_flags(shared_basis)),
+            ('confirmation', make_review(frozenset({single_confirmation})),
+             expected_flags(single_confirmation)),
+            ('shared_readback', make_review(frozenset({shared_readback})),
+             expected_flags(shared_readback)),
+            ('restored_original', make_review(), [False] * len(receipts)),
+        )
+        self.assertEqual(snapshots[1][2], [False, True, True, False])
+        self.assertEqual(snapshots[2][2], [False, False, True, False])
+        self.assertEqual(snapshots[3][2], [False, False, True, True])
+
+        event_bytes = (flow.path / 'events.jsonl').read_bytes()
+        private_markers = (
+            'synthetic-private', 'synthetic-report', 'shared-report-basis',
+            'independent-report-basis', 'report-readback',
+            'energy_uj', 'energy_domain', 'temperature_mc', 'tokens',
+            'engine_ns', 'operator_ns',
+            tip, shared_basis, independent_basis, shared_readback,
+            base.release_id, base.build_id, base.plan_digest, base.registry_id,
+            *seen_confirmations,
+        )
+
+        def check_projections(journal):
+            self.assertEqual(journal.verify(), tip)
+            views = {}
+            for name, review, expected_revoked in snapshots:
+                serialized = journal.project(review)
+                view = json.loads(serialized)
+                rows = view['history']
+                self.assertEqual([row['ordinal'] for row in rows], [1, 2, 3, 4], name)
+                self.assertEqual([row['origin'] for row in rows],
+                                 ['measured_here', 'estimated', 'measured_elsewhere',
+                                  'measured_elsewhere'], name)
+                self.assertEqual(view['confirmed_frontier'], [1], name)
+                self.assertEqual([row['eligible'] for row in rows],
+                                 [True, False, False, False], name)
+                self.assertEqual([row['missing_raw'] for row in rows],
+                                 [False, False, False, False], name)
+                self.assertEqual([row['revoked'] for row in rows], expected_revoked, name)
+                for marker in private_markers:
+                    self.assertNotIn(marker.encode(), serialized, (name, marker))
+                self.assertEqual((flow.path / 'events.jsonl').read_bytes(), event_bytes, name)
+                views[name] = view
+            self.assertEqual(views['restored_original'], views['original'])
+            return views
+
+        initial_views = check_projections(flow.j)
+        reopened = Journal(flow.base, 'live')
+        reopened_views = check_projections(reopened)
+        self.assertEqual(reopened_views, initial_views)
+
 
 if __name__ == '__main__':
     unittest.main()
