@@ -942,7 +942,7 @@ os._exit(73)'''
 
         routes = type('RoutesFixture', (), {
             'graph': {'Z90': [], 'Z91': [], 'Z92': [], 'Z93': [], 'Z94': ['Z92']},
-            'conditions': {'Z92': {}}, 'roles': {'identity': 'Z92'}})()
+            'conditions': {'Z92': {}}, 'roles': {'identity': 'Z92'}, 'alias': {}})()
         intent = dict(oc=current['id'], plan='Z94', parent=None, model='synthetic',
                       recorded=current['utc'])
         with journal(db, head=head) as log:

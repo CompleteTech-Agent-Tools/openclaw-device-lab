@@ -90,8 +90,9 @@ def bootstrap(routes, data, intent, reserved_kinds):
             turn['concurrency'] == 1 and utc(turn['utc']) <= utc(intent['recorded']))
     graph, accepted = routes.graph, data['prerequisites']
     tasks = ordered(graph, graph[turn['plan']])
-    require(set(tasks) == accepted.keys() and set(tasks) & routes.conditions.keys() ==
-            {routes.roles['identity']}, 'wrong bootstrap closure')
+    conditional = {task for task in tasks if routes.alias.get(task, task) in routes.conditions}
+    require(set(tasks) == accepted.keys() and conditional == {routes.roles['identity']},
+            'wrong bootstrap closure')
     previous, latest, reviewers = None, {}, set()
     for row in data['records']:
         require(row['plan'] in graph and row['base_revision'] is None)
