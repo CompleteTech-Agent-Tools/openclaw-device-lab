@@ -1,5 +1,6 @@
 """The repository grader and installable skill grader stay behaviorally aligned."""
 from copy import deepcopy
+from fractions import Fraction
 from hashlib import sha256
 import importlib.util
 from pathlib import Path
@@ -41,6 +42,72 @@ def grading_input(*, max_latency=100, max_occupied=1_000, max_peak=1_000,
     contract = {'cases': cases, 'max_latency_ns': max_latency,
                 'max_occupied_ns': max_occupied, 'max_peak_bytes': max_peak}
     return contract, result
+
+
+def shared_answer_manifest(size, *, wrong_indices=(), null_indices=(), error=5, peak=100):
+    """Build mixed positive/negative cases with repeated expected answers and distinct latencies."""
+    shared_positive = h('shared positive answer')
+    shared_negative = h('shared negative answer')
+    wrong_answer = h('wrong shared answer')
+    cases = []
+    samples = []
+    for i in range(size):
+        positive = i % 2 == 0
+        expected = shared_positive if positive else shared_negative
+        input_hash = h(f'shared manifest {size} input {i}')
+        cases.append({'input_sha256': input_hash, 'expected_sha256': expected,
+                      'positive': positive})
+        if i in null_indices:
+            answer = None
+        elif i in wrong_indices:
+            answer = wrong_answer
+        else:
+            answer = expected
+        samples.append({'input_sha256': input_hash, 'answer_sha256': answer,
+                        'latency_ns': 10 + i * 3})
+    latencies = [s['latency_ns'] for s in samples]
+    occupied = sum(latencies) + 50
+    result = {'samples': samples, 'occupied_ns': occupied, 'time_error_ns': error,
+              'peak_bytes': peak}
+    contract = {'cases': cases, 'max_latency_ns': max(latencies) + error,
+                'max_occupied_ns': occupied + error, 'max_peak_bytes': peak}
+    return contract, result
+
+
+def independent_grade(contract, result):
+    """Independently compute counts, max latency, exact rate bounds, and issues."""
+    cases, samples = contract['cases'], result['samples']
+    passed = [s['answer_sha256'] == c['expected_sha256'] for s, c in zip(samples, cases)]
+    positive = sum(ok and c['positive'] for ok, c in zip(passed, cases))
+    negative_failures = sum(not ok and not c['positive'] for ok, c in zip(passed, cases))
+    max_latency = max(s['latency_ns'] for s in samples)
+    occupied = result['occupied_ns']
+    error = result['time_error_ns']
+
+    def exact_rate(denom):
+        value = Fraction(60_000_000_000 * positive, denom)
+        return [value.numerator, value.denominator]
+
+    issues = []
+    if not all(passed):
+        issues.append('quality_failed')
+    if max_latency + error > contract['max_latency_ns']:
+        issues.append('latency_limit')
+    if occupied + error > contract['max_occupied_ns'] or result['peak_bytes'] > contract['max_peak_bytes']:
+        issues.append('resource_limit')
+    metrics = {
+        'samples': len(cases),
+        'verified_positive': positive,
+        'negative_failures': negative_failures,
+        'max_latency_ns': max_latency,
+        'peak_bytes': result['peak_bytes'],
+        'occupied_ns': occupied,
+        'time_error_ns': error,
+        'vu_per_min_ratio': exact_rate(occupied),
+        'rate_lower': exact_rate(occupied + error),
+        'rate_upper': exact_rate(occupied - error),
+    }
+    return metrics, issues
 
 
 def qualified_pair(*, baseline_occupied=2_000_000_000, candidate_occupied=1_000_000_000,
@@ -213,6 +280,65 @@ class PortableGradingTests(unittest.TestCase):
         contract, result = grading_input()
         result['samples'][1], result['samples'][2] = result['samples'][2], result['samples'][1]
         self.compare(contract, result, (None, ['input_manifest_mismatch']))
+
+    def test_shared_answer_manifest_mismatches_rejected_before_metrics(self):
+        for size in (6, 256):
+            contract, base_result = shared_answer_manifest(size)
+            mid = size // 2
+            # Keep duplicated neighbor and block-rotated rows matching expected answers.
+            neighbor_source = mid - 2
+            block_end = 5
+            mutations = {
+                'missing_interior': lambda rows: rows[:mid] + rows[mid + 1:],
+                'duplicated_neighbor': lambda rows: (
+                    rows[:mid] + [deepcopy(rows[neighbor_source])] + rows[mid + 1:]
+                ),
+                'extra_tail': lambda rows: rows + [deepcopy(rows[-1])],
+                'out_of_order_block': lambda rows: (
+                    rows[:1] + rows[3:block_end] + rows[1:3] + rows[block_end:]
+                ),
+            }
+            for kind, mutate in mutations.items():
+                for exceed_time in (False, True):
+                    with self.subTest(size=size, kind=kind, exceed_time=exceed_time):
+                        result = deepcopy(base_result)
+                        result['samples'] = mutate(result['samples'])
+                        if kind in ('duplicated_neighbor', 'out_of_order_block'):
+                            self.assertEqual(
+                                [s['answer_sha256'] for s in result['samples']],
+                                [c['expected_sha256'] for c in contract['cases']],
+                            )
+                        if exceed_time:
+                            # Ensure the malformed sequence also fails time reconciliation and quality.
+                            result['samples'][0]['answer_sha256'] = h('wrong quality answer')
+                            result['occupied_ns'] = sum(s['latency_ns'] for s in result['samples']) - 1
+                            result['time_error_ns'] = result['occupied_ns']
+                            self.assertGreater(
+                                sum(s['latency_ns'] for s in result['samples']),
+                                result['occupied_ns'],
+                            )
+                        self.compare(contract, result, (None, ['input_manifest_mismatch']))
+
+    def test_reordered_cases_and_samples_together_preserve_metrics(self):
+        for size in (6, 256):
+            with self.subTest(size=size):
+                contract, result = shared_answer_manifest(
+                    size,
+                    wrong_indices=(1, 2),
+                    null_indices=(3,),
+                )
+                expected = independent_grade(contract, result)
+                self.compare(contract, result, expected)
+
+                # Reorder cases and samples together while keeping index 0 positive.
+                order = [0] + list(reversed(range(1, size)))
+                reordered_contract = deepcopy(contract)
+                reordered_result = deepcopy(result)
+                reordered_contract['cases'] = [contract['cases'][i] for i in order]
+                reordered_result['samples'] = [result['samples'][i] for i in order]
+                self.assertTrue(reordered_contract['cases'][0]['positive'])
+                self.assertEqual(independent_grade(reordered_contract, reordered_result), expected)
+                self.compare(reordered_contract, reordered_result, expected)
 
     def test_impossible_time_accounting_is_rejected(self):
         for occupied, error, latencies in ((99, 5, [10, 20, 30, 40]),
