@@ -53,6 +53,7 @@
 !/measurement/tests/test_projection_privacy.py
 !/measurement/tests/test_server_recovery.py
 !/measurement/tests/test_server_record.py
+!/measurement/tests/test_server_suspend_deadlines.py
 !/openclaw/
 /openclaw/*
 !/openclaw/skills/

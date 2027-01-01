@@ -34,6 +34,7 @@
 /measurement/tests/test_measurement.py -export-ignore
 /measurement/tests/test_server_recovery.py -export-ignore
 /measurement/tests/test_server_record.py -export-ignore
+/measurement/tests/test_server_suspend_deadlines.py -export-ignore
 /openclaw -export-ignore
 /openclaw/skills -export-ignore
 /openclaw/skills/device-lab -export-ignore
