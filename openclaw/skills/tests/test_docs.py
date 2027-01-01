@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 
 
 SKILL_DIR = pathlib.Path(__file__).resolve().parents[1] / "device-lab"
@@ -760,6 +761,92 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertIn("make no claim that shutdown was verified", normalized_section)
         self.assertIn("shutdown", section.lower())
         self.assertIn("cleanup", section.lower())
+
+    def test_strata_separate_pre_prompt_observations(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+
+        def worked_example(heading):
+            self.assertEqual(models.count(heading), 1, heading)
+            section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+            blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+            self.assertEqual(len(blocks), 1)
+            return section, json.loads(blocks[0], object_pairs_hook=_unique_object)
+
+        _, service = worked_example("### Worked offline service comparison")
+        section, example = worked_example("### Worked separate pre-prompt observations")
+        cases = example["cases"]
+        expected = {"consistent": "allow", "split": "hold",
+                    "unbound": "hold", "fresh_after_hold": "allow"}
+        self.assertEqual(set(cases), set(expected))
+
+        # Use the existing service requirements, substituting precise UTC starts
+        # for the earlier example's ambiguous minute and supplementary evidence.
+        intended = service["intended"]
+        binding = {"identity", "started_at", "instance_evidence", "start_evidence"}
+        required = {k: v for k, v in intended.items() if k not in binding}
+        required["busy"] = False
+        memory = "available_service_memory_gib"
+
+        def complete(values):
+            return (
+                set(values) == set(required) | {memory}
+                and all(type(values[k]) is type(v) and values[k] == v
+                        for k, v in required.items())
+                and type(values[memory]) in (int, float) and values[memory] >= 6.0
+            )
+
+        def utc(value):
+            return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+
+        for name, decision in expected.items():
+            with self.subTest(case=name):
+                case = cases[name]
+                pin = case["intended"]
+                self.assertEqual(pin["identity"], intended["identity"])
+                target = (pin["identity"], utc(pin["started_at"]))
+                first, second = case["observations"]
+                self.assertLess(utc(first["observed_at"]), utc(second["observed_at"]))
+                self.assertTrue({"version", "model"} <= first["values"].keys())
+                self.assertEqual(set(second["values"]), {"text_slots", "context_tokens", "busy", memory})
+                self.assertTrue(first["values"].keys().isdisjoint(second["values"]))
+
+                # Ignoring provenance would admit even the split and unbound rows.
+                mixed = first["values"] | second["values"]
+                self.assertTrue(complete(mixed))
+                by_instance = {}
+                for row in case["observations"]:
+                    self.assertEqual(row["identity"], intended["identity"])
+                    if row["started_at"] is None:
+                        continue
+                    start = utc(row["started_at"])
+                    self.assertLessEqual(start, utc(row["observed_at"]))
+                    key = (row["identity"], start)
+                    by_instance.setdefault(key, {}).update(row["values"])
+                derived = "allow" if complete(by_instance.get(target, {})) else "hold"
+                self.assertEqual(derived, decision)
+                self.assertEqual(case["decision"], derived)
+                if name == "split":
+                    self.assertEqual(len(by_instance), 2)
+                    self.assertFalse(any(complete(values) for values in by_instance.values()))
+
+        before, after = cases["split"]["observations"]
+        original = cases["split"]["intended"]["started_at"]
+        self.assertEqual(before["started_at"], original)
+        self.assertLess(utc(before["observed_at"]), utc(after["started_at"]))
+        self.assertEqual(cases["consistent"]["intended"]["started_at"], original)
+        bound, unbound = cases["unbound"]["observations"]
+        self.assertEqual(cases["unbound"]["intended"]["started_at"], original)
+        self.assertEqual(bound["started_at"], original)
+        self.assertIsNone(unbound["started_at"])
+        fresh = cases["fresh_after_hold"]
+        self.assertEqual(fresh["intended"]["started_at"], after["started_at"])
+        for row in fresh["observations"]:
+            self.assertGreater(utc(row["observed_at"]), utc(after["observed_at"]))
+
+        instructions = " ".join(section.lower().split())
+        for phrase in ("hold and do not send prompts", "discard stale observations",
+                       "check every required field again", "intended instance"):
+            self.assertIn(phrase, instructions)
 
     def test_strata_pointer_targets_worksheet_heading(self):
         skill = (SKILL_DIR / "SKILL.md").read_text()
