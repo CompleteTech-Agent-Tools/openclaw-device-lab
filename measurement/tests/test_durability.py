@@ -9,6 +9,7 @@ import select
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -84,6 +85,55 @@ with j._locked():
     print('READY', flush=True)
     if sys.stdin.buffer.read(1) != b'x':
         raise SystemExit('release signal missing')
+'''
+
+_PAUSED_APPEND = '''
+import json, os, select, sys
+from measurement import Journal, journal
+j = Journal(sys.argv[2], 'fixture')
+event = json.loads(sys.argv[3])
+write = journal._append_bytes
+def pause(root, blob):
+    sys.stdout.buffer.write(b'PAUSED\\n')
+    sys.stdout.buffer.flush()
+    ready, _, _ = select.select([0], [], [], 10)
+    if not ready or os.read(0, 1) != b'x':
+        raise SystemExit('release signal missing')
+    write(root, blob)
+journal._append_bytes = pause
+digest = j.append(event)
+sys.stdout.buffer.write((json.dumps({'status': 'ok', 'digest': digest}) + '\\n').encode())
+sys.stdout.buffer.flush()
+'''
+
+_CONTENDING_WRITER = '''
+import json, os, select, sys
+from measurement import Invalid, Journal
+j = Journal(sys.argv[2], 'fixture')
+event = json.loads(sys.argv[3])
+if j.verify(expected_tip=sys.argv[4]) != sys.argv[4]:
+    raise SystemExit('unexpected initial tip')
+sys.stdout.buffer.write(b'READY\\n')
+sys.stdout.buffer.flush()
+while True:
+    ready, _, _ = select.select([0], [], [], 10)
+    if not ready:
+        raise SystemExit('writer command timed out')
+    cmd = os.read(0, 1)
+    if cmd in (b'', b'q'):
+        break
+    if cmd != b't':
+        raise SystemExit(f'unexpected writer command: {cmd!r}')
+    try:
+        digest = j.append(event)
+    except BlockingIOError:
+        reply = {'status': 'blocked'}
+    except Invalid as exc:
+        reply = {'status': 'invalid', 'error': str(exc)}
+    else:
+        reply = {'status': 'ok', 'digest': digest}
+    sys.stdout.buffer.write((json.dumps(reply) + '\\n').encode())
+    sys.stdout.buffer.flush()
 '''
 
 _REBUILD_REVIEWED = '''
@@ -1412,6 +1462,241 @@ class DurabilityTests(Synthetic):
         self.assertEqual(records[-1]['event'], action)
         self.assertEqual(j.recover(), recovered)
         self.assertEqual(j.records(), records)
+
+    def _spawn_child(self, code, *args):
+        repo = Path(__file__).resolve().parents[2]
+        cmd = [sys.executable, '-I', '-B', '-c',
+               'import sys; sys.path.insert(0, sys.argv[1])\n' + code,
+               str(repo), *map(str, args)]
+        return subprocess.Popen(
+            cmd, cwd=repo, bufsize=0,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def _read_child_line(self, proc, *, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        fd = proc.stdout.fileno()
+        buf = bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.fail(f'timed out waiting for child output (partial={bytes(buf)!r})')
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                self.fail(f'timed out waiting for child output (partial={bytes(buf)!r})')
+            chunk = os.read(fd, 1)
+            if not chunk:
+                err = b''
+                err_fd = proc.stderr.fileno()
+                if select.select([err_fd], [], [], 0.5)[0]:
+                    err = os.read(err_fd, 4096)
+                self.fail(f'child closed stdout early (partial={bytes(buf)!r}, '
+                          f'stderr={err.decode(errors="replace")!r})')
+            buf.extend(chunk)
+            if chunk == b'\n':
+                return bytes(buf)
+
+    def _close_child(self, proc):
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None and not proc.stdin.closed:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
+
+    def test_competing_journal_writers_on_same_intent(self):
+        cases = ('identical', 'conflicting_id', 'stale_cause')
+        for case in cases:
+            with self.subTest(case=case):
+                f = self.new()
+                intent = f.begin()
+                decision1 = f.event('decision', decision('measure_once', intent),
+                                    event_id='e1', measurement_id='m1', cause=intent)
+                if case == 'identical':
+                    decision2 = json.loads(canonical(decision1))
+                elif case == 'conflicting_id':
+                    decision2 = f.event('decision', decision('abstain', intent),
+                                        event_id='e1', measurement_id='m1', cause=intent)
+                else:
+                    decision2 = f.event('decision', decision('abstain', intent),
+                                        event_id='e1-writer2', measurement_id='m1', cause=intent)
+
+                writer1 = None
+                writer2 = None
+                try:
+                    writer2 = self._spawn_child(
+                        _CONTENDING_WRITER, f.base,
+                        canonical(decision2).decode('ascii'), intent)
+                    self.assertEqual(self._read_child_line(writer2), b'READY\n')
+
+                    writer1 = self._spawn_child(
+                        _PAUSED_APPEND, f.base,
+                        canonical(decision1).decode('ascii'))
+                    self.assertEqual(self._read_child_line(writer1), b'PAUSED\n')
+
+                    paused_files = files(f.path)
+                    writer2.stdin.write(b't')
+                    self.assertEqual(json.loads(self._read_child_line(writer2)),
+                                     {'status': 'blocked'})
+                    self.assertEqual(files(f.path), paused_files)
+
+                    writer1.stdin.write(b'x')
+                    first_reply = json.loads(self._read_child_line(writer1))
+                    self.assertEqual(first_reply.get('status'), 'ok')
+                    first_digest = first_reply['digest']
+                    self.assertEqual(writer1.wait(timeout=5), 0)
+                    self.assertEqual(writer1.stderr.read(), b'')
+
+                    checkpoint_bytes = (f.path / 'tip.json').read_bytes()
+                    log_bytes = (f.path / 'events.jsonl').read_bytes()
+                    committed_files = files(f.path)
+
+                    writer2.stdin.write(b't')
+                    second_reply = json.loads(self._read_child_line(writer2))
+                    if case == 'identical':
+                        expected = {'status': 'ok', 'digest': first_digest}
+                    elif case == 'conflicting_id':
+                        expected = {'status': 'invalid', 'error': 'conflicting retry'}
+                    else:
+                        expected = {'status': 'invalid', 'error': 'stale or unrelated cause'}
+                    self.assertEqual(second_reply, expected)
+                    self.assertEqual((f.path / 'tip.json').read_bytes(), checkpoint_bytes)
+                    self.assertEqual((f.path / 'events.jsonl').read_bytes(), log_bytes)
+                    self.assertEqual(files(f.path), committed_files)
+
+                    writer2.stdin.write(b'q')
+                    self.assertEqual(writer2.wait(timeout=5), 0)
+                    self.assertEqual(writer2.stderr.read(), b'')
+                finally:
+                    self._close_child(writer1)
+                    self._close_child(writer2)
+
+                records = [json.loads(line)
+                           for line in (f.path / 'events.jsonl').read_bytes().splitlines()]
+                self.assertEqual(len(records), 2)
+                self.assertEqual([r['seq'] for r in records], [1, 2])
+                self.assertEqual([r['event']['event_id'] for r in records], ['e0', 'e1'])
+                self.assertEqual([r['event']['measurement_id'] for r in records], ['m1', 'm1'])
+                self.assertEqual([r['event']['kind'] for r in records], ['before', 'decision'])
+                self.assertEqual(records[1]['event']['data']['choice'], 'measure_once')
+                self.assertEqual(records[1]['previous'], intent)
+                self.assertEqual(records[1]['digest'], first_digest)
+
+                reopened = Journal(f.base, 'fixture')
+                self.assertEqual(tuple(records), reopened.records())
+
+                tip_body = json.loads((f.path / 'tip.json').read_bytes())['body']
+                self.assertEqual(tip_body['seq'], 2)
+                self.assertEqual(tip_body['digest'], first_digest)
+                self.assertIsNone(tip_body['pending'])
+                self.assertEqual(tip_body['size'], len(log_bytes))
+
+                cold = self.child(_REBUILD, f.base, first_digest)
+                self.assertEqual(cold, reopened.project())
+                self.assertEqual(
+                    [(row['ordinal'], row['stage'], row['decision'])
+                     for row in json.loads(cold)['history']],
+                    [(1, 'decided', 'measure_once')])
+
+    def test_competing_journal_writers_control_other_open_intent(self):
+        for first_mid, second_mid in (('m1', 'm2'), ('m2', 'm1')):
+            with self.subTest(first_mid=first_mid, second_mid=second_mid):
+                f = self.new()
+                intent1 = f.begin()
+                intent2 = f.begin()
+                intents = {'m1': intent1, 'm2': intent2}
+                decisions = {
+                    'm1': f.event('decision', decision('measure_once', intent1),
+                                  event_id='e2-m1', measurement_id='m1', cause=intent1),
+                    'm2': f.event('decision', decision('abstain', intent2),
+                                  event_id='e3-m2', measurement_id='m2', cause=intent2),
+                }
+
+                writer1 = None
+                writer2 = None
+                try:
+                    writer2 = self._spawn_child(
+                        _CONTENDING_WRITER, f.base,
+                        canonical(decisions[second_mid]).decode('ascii'), intent2)
+                    self.assertEqual(self._read_child_line(writer2), b'READY\n')
+
+                    writer1 = self._spawn_child(
+                        _PAUSED_APPEND, f.base,
+                        canonical(decisions[first_mid]).decode('ascii'))
+                    self.assertEqual(self._read_child_line(writer1), b'PAUSED\n')
+
+                    paused_files = files(f.path)
+                    writer2.stdin.write(b't')
+                    self.assertEqual(json.loads(self._read_child_line(writer2)),
+                                     {'status': 'blocked'})
+                    self.assertEqual(files(f.path), paused_files)
+
+                    writer1.stdin.write(b'x')
+                    first_reply = json.loads(self._read_child_line(writer1))
+                    self.assertEqual(first_reply.get('status'), 'ok')
+                    first_digest = first_reply['digest']
+                    self.assertEqual(writer1.wait(timeout=5), 0)
+                    self.assertEqual(writer1.stderr.read(), b'')
+                    self.assertNotEqual(first_digest, intent2)
+
+                    writer2.stdin.write(b't')
+                    second_reply = json.loads(self._read_child_line(writer2))
+                    self.assertEqual(second_reply.get('status'), 'ok')
+                    second_digest = second_reply['digest']
+                    self.assertNotEqual(second_digest, first_digest)
+
+                    writer2.stdin.write(b'q')
+                    self.assertEqual(writer2.wait(timeout=5), 0)
+                    self.assertEqual(writer2.stderr.read(), b'')
+                finally:
+                    self._close_child(writer1)
+                    self._close_child(writer2)
+
+                log_bytes = (f.path / 'events.jsonl').read_bytes()
+                records = [json.loads(line) for line in log_bytes.splitlines()]
+                self.assertEqual(len(records), 4)
+                self.assertEqual([r['seq'] for r in records], [1, 2, 3, 4])
+                self.assertEqual(
+                    [(r['event']['event_id'], r['event']['measurement_id'], r['event']['kind'])
+                     for r in records],
+                    [('e0', 'm1', 'before'),
+                     ('e1', 'm2', 'before'),
+                     (decisions[first_mid]['event_id'], first_mid, 'decision'),
+                     (decisions[second_mid]['event_id'], second_mid, 'decision')])
+                self.assertEqual(records[1]['previous'], intent1)
+                self.assertEqual(records[2]['previous'], intent2)
+                self.assertEqual(records[3]['previous'], first_digest)
+                self.assertEqual(records[2]['digest'], first_digest)
+                self.assertEqual(records[3]['digest'], second_digest)
+                self.assertEqual(records[2]['event']['cause'], intents[first_mid])
+                self.assertEqual(records[3]['event']['cause'], intents[second_mid])
+
+                reopened = Journal(f.base, 'fixture')
+                self.assertEqual(tuple(records), reopened.records())
+
+                tip_body = json.loads((f.path / 'tip.json').read_bytes())['body']
+                self.assertEqual(tip_body['seq'], 4)
+                self.assertEqual(tip_body['digest'], second_digest)
+                self.assertIsNone(tip_body['pending'])
+                self.assertEqual(tip_body['size'], len(log_bytes))
+
+                cold = self.child(_REBUILD, f.base, second_digest)
+                self.assertEqual(cold, reopened.project())
+                self.assertEqual(
+                    [(row['ordinal'], row['stage'], row['decision'])
+                     for row in json.loads(cold)['history']],
+                    [(1, 'decided', 'measure_once'), (2, 'decided', 'abstain')])
 
     def crash(self, stage):
         f = self.new()
