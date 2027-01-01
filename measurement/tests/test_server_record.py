@@ -7,7 +7,7 @@ import re
 import unittest
 
 from measurement.schema import Invalid
-from measurement.tests.server_record import compare
+from measurement.tests.server_record import compare, compare_with_huge_pages
 
 
 class EqualString(str):
@@ -553,6 +553,325 @@ class ServerRecordTests(unittest.TestCase):
         self.assertEqual(sample, original_sample)
         self.assertEqual(cap, original_cap)
         self.assertEqual(compare(sample, cap), expected)
+
+
+TWO_MIB = 2 * 1024 * 1024
+ONE_GIB = 1024 * 1024 * 1024
+
+
+def huge_pages(page_size=TWO_MIB, free_pages=4, committed_other=0, reserved_for_server=0,
+               cold_pools=None, steady_pools=None):
+    default_pool = {
+        'page_size_bytes': page_size,
+        'free_pages': free_pages,
+        'committed_other_pages': committed_other,
+        'reserved_for_server_pages': reserved_for_server,
+    }
+    return {
+        'schema': 'lab/huge-pages/1.0.0',
+        'cold_start': {'pools': [deepcopy(default_pool)] if cold_pools is None else cold_pools},
+        'steady_state': {'pools': [deepcopy(default_pool)] if steady_pools is None else steady_pools},
+    }
+
+
+def huge_page_limits(page_size=TWO_MIB, required_bytes=4 * TWO_MIB,
+                     min_cold_free=0, min_steady_free=0):
+    return {
+        'required_page_size_bytes': page_size,
+        'required_bytes': required_bytes,
+        'min_cold_free_pages': min_cold_free,
+        'min_steady_free_pages': min_steady_free,
+    }
+
+
+class ServerHugePageTests(unittest.TestCase):
+    def test_exact_fit_is_ready_and_one_extra_byte_rounds_up_to_hold(self):
+        base = compare(record(), limits())
+        self.assertEqual(base['status'], 'ready')
+
+        exact = compare_with_huge_pages(
+            record(), limits(),
+            huge_pages(free_pages=4),
+            huge_page_limits(required_bytes=4 * TWO_MIB))
+        self.assertEqual(exact['status'], 'ready')
+        self.assertEqual(exact['hold_reasons'], [])
+        self.assertEqual(exact['huge_pages']['requirement'], 'required')
+        self.assertEqual(exact['huge_pages']['required_pages'], 4)
+        self.assertEqual(exact['huge_pages']['cold_start']['remaining_free_pages'], 0)
+        self.assertEqual(exact['huge_pages']['steady_state']['remaining_free_pages'], 0)
+
+        extra_byte = compare_with_huge_pages(
+            record(), limits(),
+            huge_pages(free_pages=4),
+            huge_page_limits(required_bytes=4 * TWO_MIB + 1))
+        self.assertEqual(extra_byte['status'], 'hold')
+        self.assertEqual(extra_byte['huge_pages']['required_pages'], 5)
+        self.assertEqual(extra_byte['hold_reasons'], [
+            'insufficient_cold_start_huge_pages',
+            'insufficient_steady_state_huge_pages',
+        ])
+        self.assertEqual(extra_byte['huge_pages']['cold_start']['remaining_free_pages'], -1)
+        self.assertEqual(extra_byte['huge_pages']['steady_state']['remaining_free_pages'], -1)
+
+    def test_zero_required_bytes_requires_zero_pages(self):
+        result = compare_with_huge_pages(
+            record(), limits(),
+            huge_pages(free_pages=0, committed_other=0, reserved_for_server=0),
+            huge_page_limits(required_bytes=0))
+        self.assertEqual(result['status'], 'ready')
+        self.assertEqual(result['huge_pages']['required_pages'], 0)
+        self.assertEqual(result['huge_pages']['cold_start']['remaining_free_pages'], 0)
+
+    def test_ready_ram_total_can_coexist_with_insufficient_huge_pages(self):
+        sample, cap = record(), limits()
+        sample['cold_start']['server_ram_bytes'] = 100
+        sample['cold_start']['available_headroom_bytes'] = 10**12
+        sample['steady_state']['server_ram_bytes'] = 100
+        sample['steady_state']['available_headroom_bytes'] = 10**12
+        self.assertEqual(compare(sample, cap)['status'], 'ready')
+
+        held = compare_with_huge_pages(
+            sample, cap,
+            huge_pages(free_pages=3),
+            huge_page_limits(required_bytes=4 * TWO_MIB))
+        self.assertEqual(held['status'], 'hold')
+        self.assertEqual(held['hold_reasons'], [
+            'insufficient_cold_start_huge_pages',
+            'insufficient_steady_state_huge_pages',
+        ])
+
+    def test_pages_committed_to_other_users_reduce_available_pool(self):
+        fit = compare_with_huge_pages(
+            record(), limits(),
+            huge_pages(free_pages=6, committed_other=2),
+            huge_page_limits(required_bytes=4 * TWO_MIB))
+        self.assertEqual(fit['status'], 'ready')
+        self.assertEqual(fit['huge_pages']['cold_start']['remaining_free_pages'], 0)
+
+        short = compare_with_huge_pages(
+            record(), limits(),
+            huge_pages(free_pages=6, committed_other=3),
+            huge_page_limits(required_bytes=4 * TWO_MIB))
+        self.assertEqual(short['status'], 'hold')
+        self.assertEqual(short['huge_pages']['cold_start']['remaining_free_pages'], -1)
+        self.assertEqual(short['hold_reasons'], [
+            'insufficient_cold_start_huge_pages',
+            'insufficient_steady_state_huge_pages',
+        ])
+
+        overcommitted = compare_with_huge_pages(
+            record(), limits(),
+            huge_pages(free_pages=2, committed_other=5, reserved_for_server=4),
+            huge_page_limits(required_bytes=4 * TWO_MIB))
+        self.assertEqual(overcommitted['status'], 'hold')
+        self.assertEqual(overcommitted['huge_pages']['cold_start']['additional_required_pages'], 0)
+        self.assertEqual(overcommitted['huge_pages']['cold_start']['remaining_free_pages'], -3)
+
+    def test_does_not_pool_different_page_sizes(self):
+        pools_with_large_pool = [
+            {'page_size_bytes': ONE_GIB, 'free_pages': 100,
+             'committed_other_pages': 0, 'reserved_for_server_pages': 0},
+            {'page_size_bytes': TWO_MIB, 'free_pages': 3,
+             'committed_other_pages': 0, 'reserved_for_server_pages': 0},
+        ]
+        result = compare_with_huge_pages(
+            record(), limits(),
+            huge_pages(cold_pools=pools_with_large_pool, steady_pools=deepcopy(pools_with_large_pool)),
+            huge_page_limits(page_size=TWO_MIB, required_bytes=4 * TWO_MIB))
+        self.assertEqual(result['status'], 'hold')
+        self.assertEqual(result['hold_reasons'], [
+            'insufficient_cold_start_huge_pages',
+            'insufficient_steady_state_huge_pages',
+        ])
+
+        only_large_pool = [
+            {'page_size_bytes': ONE_GIB, 'free_pages': 100,
+             'committed_other_pages': 0, 'reserved_for_server_pages': 0},
+        ]
+        missing = compare_with_huge_pages(
+            record(), limits(),
+            huge_pages(cold_pools=only_large_pool, steady_pools=deepcopy(only_large_pool)),
+            huge_page_limits(page_size=TWO_MIB, required_bytes=4 * TWO_MIB))
+        self.assertEqual(missing['status'], 'hold')
+        self.assertEqual(missing['hold_reasons'], [
+            'missing_cold_start_huge_page_pool',
+            'missing_steady_state_huge_page_pool',
+        ])
+
+    def test_server_reservation_is_not_deducted_twice(self):
+        partial = compare_with_huge_pages(
+            record(), limits(),
+            huge_pages(free_pages=2, committed_other=0, reserved_for_server=2),
+            huge_page_limits(required_bytes=4 * TWO_MIB))
+        self.assertEqual(partial['status'], 'ready')
+        self.assertEqual(partial['huge_pages']['cold_start']['additional_required_pages'], 2)
+        self.assertEqual(partial['huge_pages']['cold_start']['remaining_free_pages'], 0)
+
+        full = compare_with_huge_pages(
+            record(), limits(),
+            huge_pages(free_pages=0, committed_other=0, reserved_for_server=4),
+            huge_page_limits(required_bytes=4 * TWO_MIB))
+        self.assertEqual(full['status'], 'ready')
+        self.assertEqual(full['huge_pages']['cold_start']['additional_required_pages'], 0)
+        self.assertEqual(full['huge_pages']['cold_start']['remaining_free_pages'], 0)
+
+        excess_reserved = compare_with_huge_pages(
+            record(), limits(),
+            huge_pages(free_pages=1, committed_other=0, reserved_for_server=10),
+            huge_page_limits(required_bytes=4 * TWO_MIB, min_cold_free=2, min_steady_free=1))
+        self.assertEqual(excess_reserved['status'], 'hold')
+        self.assertEqual(excess_reserved['huge_pages']['cold_start']['additional_required_pages'], 0)
+        self.assertEqual(excess_reserved['huge_pages']['cold_start']['remaining_free_pages'], 1)
+        self.assertEqual(excess_reserved['hold_reasons'], ['insufficient_cold_start_huge_pages'])
+
+    def test_cold_failure_followed_by_healthy_steady_sample_and_independent_limits(self):
+        obs = huge_pages(
+            cold_pools=[{'page_size_bytes': TWO_MIB, 'free_pages': 3,
+                         'committed_other_pages': 0, 'reserved_for_server_pages': 0}],
+            steady_pools=[{'page_size_bytes': TWO_MIB, 'free_pages': 6,
+                           'committed_other_pages': 1, 'reserved_for_server_pages': 0}],
+        )
+        result = compare_with_huge_pages(
+            record(), limits(), obs,
+            huge_page_limits(required_bytes=4 * TWO_MIB, min_cold_free=0, min_steady_free=1))
+        self.assertEqual(result['status'], 'hold')
+        self.assertEqual(result['hold_reasons'], ['insufficient_cold_start_huge_pages'])
+        self.assertEqual(result['huge_pages']['cold_start']['remaining_free_pages'], -1)
+        self.assertEqual(result['huge_pages']['steady_state']['remaining_free_pages'], 1)
+
+    def test_distinguishes_undeclared_requirement_from_required_unknown_capacity(self):
+        undeclared_none = compare_with_huge_pages(record(), limits(), None, None)
+        self.assertEqual(undeclared_none['status'], 'ready')
+        self.assertEqual(undeclared_none['hold_reasons'], [])
+        self.assertEqual(undeclared_none['huge_pages']['requirement'], 'undeclared')
+
+        undeclared_explicit = compare_with_huge_pages(
+            record(), limits(), None,
+            huge_page_limits(page_size=None, required_bytes=None))
+        self.assertEqual(undeclared_explicit['status'], 'ready')
+        self.assertEqual(undeclared_explicit['hold_reasons'], [])
+        self.assertEqual(undeclared_explicit['huge_pages']['requirement'], 'undeclared')
+
+        required_missing = compare_with_huge_pages(
+            record(), limits(), None,
+            huge_page_limits(page_size=TWO_MIB, required_bytes=4 * TWO_MIB))
+        self.assertEqual(required_missing['status'], 'hold')
+        self.assertEqual(required_missing['huge_pages']['requirement'], 'required')
+        self.assertEqual(required_missing['hold_reasons'], ['missing_huge_pages_record'])
+
+    def test_missing_phase_pools_and_counts_hold_and_preserve_null(self):
+        no_phases = {
+            'schema': 'lab/huge-pages/1.0.0',
+            'cold_start': None,
+            'steady_state': {'pools': None},
+        }
+        result = compare_with_huge_pages(
+            record(), limits(), no_phases, huge_page_limits())
+        self.assertEqual(result['status'], 'hold')
+        self.assertEqual(result['hold_reasons'], [
+            'missing_cold_start_huge_pages',
+            'missing_steady_state_huge_pages',
+        ])
+
+        null_counts = huge_pages(
+            cold_pools=[{'page_size_bytes': TWO_MIB, 'free_pages': None,
+                         'committed_other_pages': 0, 'reserved_for_server_pages': 0}],
+            steady_pools=[{'page_size_bytes': TWO_MIB, 'free_pages': 4,
+                           'committed_other_pages': None, 'reserved_for_server_pages': None}],
+        )
+        result = compare_with_huge_pages(
+            record(), limits(), null_counts, huge_page_limits())
+        self.assertEqual(result['status'], 'hold')
+        self.assertEqual(result['hold_reasons'], [
+            'missing_cold_start_huge_page_free_pages',
+            'missing_steady_state_huge_page_committed_other_pages',
+            'missing_steady_state_huge_page_reserved_for_server_pages',
+        ])
+        self.assertIsNone(result['huge_pages']['cold_start']['free_pages'])
+        self.assertEqual(result['huge_pages']['cold_start']['committed_other_pages'], 0)
+        self.assertIsNone(result['huge_pages']['cold_start']['remaining_free_pages'])
+
+    def test_cannot_erase_existing_hold_reasons(self):
+        held_sample = record()
+        held_sample['cold_start']['storage_write_bytes'] = None
+        held_sample['placement']['observed'] = 'cpu'
+        base_reasons = compare(held_sample, limits())['hold_reasons']
+        self.assertEqual(base_reasons, [
+            'missing_cold_start_storage_write_bytes',
+            'contradictory_placement',
+            'required_placement_mismatch',
+        ])
+
+        healthy_hp = compare_with_huge_pages(
+            held_sample, limits(),
+            huge_pages(free_pages=100), huge_page_limits())
+        self.assertEqual(healthy_hp['status'], 'hold')
+        self.assertEqual(healthy_hp['hold_reasons'], base_reasons)
+
+        failing_hp = compare_with_huge_pages(
+            held_sample, limits(),
+            huge_pages(free_pages=1), huge_page_limits())
+        self.assertEqual(failing_hp['status'], 'hold')
+        self.assertEqual(failing_hp['hold_reasons'], base_reasons + [
+            'insufficient_cold_start_huge_pages',
+            'insufficient_steady_state_huge_pages',
+        ])
+
+    def test_malformed_huge_page_inputs_fail_closed(self):
+        maximum = 2**64 - 1
+        bad_obs = []
+
+        item = huge_pages(); item['schema'] = EqualString('lab/huge-pages/1.0.0'); bad_obs.append((item, 'unsupported_huge_page_schema'))
+        item = huge_pages(); item['extra'] = 1; bad_obs.append((item, 'invalid_fields'))
+        item = huge_pages(); item['cold_start']['pools'] = {}; bad_obs.append((item, 'invalid_huge_page_pools'))
+        item = huge_pages(); item['cold_start']['pools'][0]['page_size_bytes'] = 0; bad_obs.append((item, 'invalid_page_size'))
+        item = huge_pages(); item['cold_start']['pools'][0]['page_size_bytes'] = True; bad_obs.append((item, 'invalid_page_size'))
+        item = huge_pages(); item['cold_start']['pools'][0]['page_size_bytes'] = None; bad_obs.append((item, 'invalid_page_size'))
+        item = huge_pages(); item['cold_start']['pools'][0]['free_pages'] = -1; bad_obs.append((item, 'invalid_counter'))
+        item = huge_pages(); item['cold_start']['pools'][0]['free_pages'] = True; bad_obs.append((item, 'invalid_counter'))
+        item = huge_pages(); item['steady_state']['pools'][0]['committed_other_pages'] = maximum + 1; bad_obs.append((item, 'invalid_counter'))
+        item = huge_pages(); item['steady_state']['pools'][0]['reserved_for_server_pages'] = '4'; bad_obs.append((item, 'invalid_counter'))
+        item = huge_pages(cold_pools=[
+            {'page_size_bytes': TWO_MIB, 'free_pages': 4, 'committed_other_pages': 0, 'reserved_for_server_pages': 0},
+            {'page_size_bytes': TWO_MIB, 'free_pages': 8, 'committed_other_pages': 0, 'reserved_for_server_pages': 0},
+        ]); bad_obs.append((item, 'duplicate_huge_page_size'))
+        item = huge_pages(); item['cold_start']['pools'][0][EqualString('free_pages')] = item['cold_start']['pools'][0].pop('free_pages'); bad_obs.append((item, 'invalid_fields'))
+
+        for obs, expected_reason in bad_obs:
+            with self.subTest(obs=obs), self.assertRaises(Invalid) as raised:
+                compare_with_huge_pages(record(), limits(), obs, huge_page_limits())
+            self.assertEqual(str(raised.exception), expected_reason)
+
+        # Malformed observations are rejected even when no requirement is declared.
+        bad = huge_pages()
+        bad['cold_start']['pools'][0]['free_pages'] = -1
+        with self.assertRaises(Invalid) as raised:
+            compare_with_huge_pages(record(), limits(), bad, None)
+        self.assertEqual(str(raised.exception), 'invalid_counter')
+
+        bad_limits = [
+            (huge_page_limits(page_size=0), 'invalid_page_size'),
+            (huge_page_limits(page_size=None, required_bytes=TWO_MIB), 'unexpected_huge_page_requirement'),
+            (huge_page_limits(page_size=TWO_MIB, required_bytes=None), 'invalid_counter'),
+            (huge_page_limits(min_cold_free=-1), 'invalid_counter'),
+            (huge_page_limits(min_steady_free=True), 'invalid_counter'),
+            ({**huge_page_limits(), 'extra': 1}, 'invalid_fields'),
+        ]
+        for cap, expected_reason in bad_limits:
+            with self.subTest(cap=cap), self.assertRaises(Invalid) as raised:
+                compare_with_huge_pages(record(), limits(), huge_pages(), cap)
+            self.assertEqual(str(raised.exception), expected_reason)
+
+    def test_huge_page_comparison_does_not_mutate_inputs_and_roundtrips_json(self):
+        sample, cap = record(), limits()
+        obs, hp_cap = huge_pages(free_pages=6, committed_other=1, reserved_for_server=1), huge_page_limits()
+        before = (deepcopy(sample), deepcopy(cap), deepcopy(obs), deepcopy(hp_cap))
+        summary = compare_with_huge_pages(sample, cap, obs, hp_cap)
+        restored = json.loads(json.dumps(summary))
+        self.assertEqual(restored, summary)
+        summary['huge_pages']['cold_start']['remaining_free_pages'] = 999
+        summary['hold_reasons'].append('sentinel')
+        self.assertEqual((sample, cap, obs, hp_cap), before)
 
 
 if __name__ == '__main__':

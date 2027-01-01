@@ -132,3 +132,161 @@ def compare(record, limits):
         'hold_reasons': reasons,
     }
     return result
+
+
+HUGE_PAGE_SCHEMA = 'lab/huge-pages/1.0.0'
+HUGE_PAGE_RECORD_FIELDS = frozenset(('schema', 'cold_start', 'steady_state'))
+HUGE_PAGE_PHASE_FIELDS = frozenset(('pools',))
+HUGE_PAGE_POOL_FIELDS = frozenset((
+    'page_size_bytes', 'free_pages', 'committed_other_pages',
+    'reserved_for_server_pages'))
+HUGE_PAGE_LIMIT_FIELDS = frozenset((
+    'required_page_size_bytes', 'required_bytes',
+    'min_cold_free_pages', 'min_steady_free_pages'))
+
+
+def _page_size(value, nullable=False):
+    require((nullable and value is None) or
+            (type(value) is int and 1 <= value <= MAX_COUNTER), 'invalid_page_size')
+
+
+def _huge_page_limits(huge_page_limits):
+    if huge_page_limits is None:
+        return None
+    _fields(huge_page_limits, HUGE_PAGE_LIMIT_FIELDS)
+    _page_size(huge_page_limits['required_page_size_bytes'], nullable=True)
+    if huge_page_limits['required_page_size_bytes'] is None:
+        require(huge_page_limits['required_bytes'] is None,
+                'unexpected_huge_page_requirement')
+    else:
+        _counter(huge_page_limits['required_bytes'], nullable=False)
+    _counter(huge_page_limits['min_cold_free_pages'], nullable=False)
+    _counter(huge_page_limits['min_steady_free_pages'], nullable=False)
+    return huge_page_limits
+
+
+def _huge_pages(huge_pages):
+    if huge_pages is None:
+        return None
+    _fields(huge_pages, HUGE_PAGE_RECORD_FIELDS)
+    require(type(huge_pages['schema']) is str and huge_pages['schema'] == HUGE_PAGE_SCHEMA,
+            'unsupported_huge_page_schema')
+    for phase_name in ('cold_start', 'steady_state'):
+        phase = huge_pages[phase_name]
+        if phase is None:
+            continue
+        _fields(phase, HUGE_PAGE_PHASE_FIELDS)
+        pools = phase['pools']
+        if pools is None:
+            continue
+        require(type(pools) is list, 'invalid_huge_page_pools')
+        seen_sizes = set()
+        for pool in pools:
+            _fields(pool, HUGE_PAGE_POOL_FIELDS)
+            _page_size(pool['page_size_bytes'], nullable=False)
+            size = pool['page_size_bytes']
+            require(size not in seen_sizes, 'duplicate_huge_page_size')
+            seen_sizes.add(size)
+            _counter(pool['free_pages'], nullable=True)
+            _counter(pool['committed_other_pages'], nullable=True)
+            _counter(pool['reserved_for_server_pages'], nullable=True)
+    return huge_pages
+
+
+def _evaluate_huge_page_phase(phase_name, phase, required_size, required_pages, min_free_pages):
+    reasons = []
+    if phase is None or phase['pools'] is None:
+        reasons.append(f'missing_{phase_name}_huge_pages')
+        return reasons, None
+    pool = None
+    for candidate in phase['pools']:
+        if candidate['page_size_bytes'] == required_size:
+            pool = candidate
+            break
+    if pool is None:
+        reasons.append(f'missing_{phase_name}_huge_page_pool')
+        return reasons, {
+            'page_size_bytes': required_size,
+            'free_pages': None,
+            'committed_other_pages': None,
+            'reserved_for_server_pages': None,
+            'additional_required_pages': None,
+            'remaining_free_pages': None,
+        }
+    free_pages = pool['free_pages']
+    committed = pool['committed_other_pages']
+    reserved = pool['reserved_for_server_pages']
+    if free_pages is None:
+        reasons.append(f'missing_{phase_name}_huge_page_free_pages')
+    if committed is None:
+        reasons.append(f'missing_{phase_name}_huge_page_committed_other_pages')
+    if reserved is None:
+        reasons.append(f'missing_{phase_name}_huge_page_reserved_for_server_pages')
+    additional_required = None
+    remaining = None
+    if free_pages is not None and committed is not None and reserved is not None:
+        additional_required = max(0, required_pages - reserved)
+        remaining = free_pages - committed - additional_required
+        if remaining < min_free_pages:
+            reasons.append(f'insufficient_{phase_name}_huge_pages')
+    return reasons, {
+        'page_size_bytes': required_size,
+        'free_pages': free_pages,
+        'committed_other_pages': committed,
+        'reserved_for_server_pages': reserved,
+        'additional_required_pages': additional_required,
+        'remaining_free_pages': remaining,
+    }
+
+
+def compare_with_huge_pages(record, limits, huge_pages=None, huge_page_limits=None):
+    """Compare a server record and optional explicit huge-page pool readings.
+
+    Leaves compare() and its record/limits schema unchanged. Distinguishes an
+    undeclared huge-page requirement from a required pool with unknown capacity.
+    Never pools different page sizes, deducts a server reservation twice, or
+    infers huge-page availability from ordinary RAM or client RSS.
+    """
+    _huge_page_limits(huge_page_limits)
+    _huge_pages(huge_pages)
+    result = compare(record, limits)
+    if huge_page_limits is None or huge_page_limits['required_page_size_bytes'] is None:
+        result['huge_pages'] = {
+            'requirement': 'undeclared',
+            'required_page_size_bytes': None,
+            'required_bytes': None,
+            'required_pages': None,
+            'cold_start': None,
+            'steady_state': None,
+        }
+        return result
+
+    required_size = huge_page_limits['required_page_size_bytes']
+    required_bytes = huge_page_limits['required_bytes']
+    required_pages = (required_bytes + required_size - 1) // required_size
+    reasons = []
+    if huge_pages is None:
+        reasons.append('missing_huge_pages_record')
+        cold_summary = None
+        steady_summary = None
+    else:
+        cold_reasons, cold_summary = _evaluate_huge_page_phase(
+            'cold_start', huge_pages['cold_start'], required_size, required_pages,
+            huge_page_limits['min_cold_free_pages'])
+        steady_reasons, steady_summary = _evaluate_huge_page_phase(
+            'steady_state', huge_pages['steady_state'], required_size, required_pages,
+            huge_page_limits['min_steady_free_pages'])
+        reasons.extend(cold_reasons)
+        reasons.extend(steady_reasons)
+
+    result['hold_reasons'].extend(reasons)
+    result['status'] = 'hold' if result['hold_reasons'] else 'ready'
+    result['huge_pages'] = {
+        'requirement': 'required',
+        'required_page_size_bytes': required_size,
+        'required_bytes': required_bytes,
+        'required_pages': required_pages,
+        'cold_start': cold_summary,
+        'steady_state': steady_summary,
+    }
+    return result
