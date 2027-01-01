@@ -441,7 +441,7 @@ def measure(manifest, config, split, seed):
                 for _ in range(shape[1]):
                     value = next(iterator)
                     _need(isinstance(value, numbers.Real) and not isinstance(value, (bool, complex)), 'invalid_output')
-                    scores.append(float(value))
+                    scores.append(int(value) if isinstance(value, numbers.Integral) else float(value))
                 try:
                     next(iterator)
                 except StopIteration:
@@ -452,7 +452,7 @@ def measure(manifest, config, split, seed):
                 raise
             except Exception:
                 raise EngineError('invalid_output') from None
-            _need(all(math.isfinite(x) for x in scores), 'invalid_output')
+            _need(all(type(x) is int or math.isfinite(x) for x in scores), 'invalid_output')
             highest = max(scores)
             _need(scores.count(highest) == 1, 'ambiguous_output')
             correct += scores.index(highest) == row['expected']
