@@ -2305,5 +2305,493 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertEqual((control.history, candidate.history), (['dispatch'], ['dispatch']))
 
 
+class LoaderObservedService:
+    """Fixture-local script pairing ScriptedService with independent loader observations.
+
+    Keeps loader activity observations separate from ScriptedService.EXPECTED, the
+    published server_record format, and any real service API.
+    """
+    EXPECTED_LOADER = {
+        'identity': 'fixture-service',
+        'version': 'v1',
+        'start_generation': 1,
+        'activity': 'quiescent',
+    }
+    ACTIVE_STATES = ('pending', 'active', 'unknown')
+
+    def __init__(self, service, *, loader_scripts=None, service_scripts=None,
+                 default_loader=None):
+        self.service = service
+        self.loader_queues = {
+            point: list((loader_scripts or {}).get(point, ()))
+            for point in ('preflight', 'completion', 'operator')
+        }
+        self.default_loader = default_loader
+        self.loader_reads = {'preflight': 0, 'completion': 0, 'operator': 0}
+        self.service_reads = {'preflight': 0, 'completion': 0, 'operator': 0}
+        self.loader_held = False
+        self.observed_original_lost = False
+        self.last_loader_observation = None
+        if service_scripts is not None:
+            service_queues = {
+                point: list(service_scripts.get(point, ()))
+                for point in ('preflight', 'completion', 'operator')
+            }
+
+            def observe_scripted(point):
+                self.service_reads[point] += 1
+                queue = service_queues[point]
+                if not queue:
+                    return None
+                value = queue.pop(0)
+                if value is None:
+                    return None
+                if not observation_matches(value, ScriptedService.EXPECTED):
+                    return ScriptedService.INVALID
+                return dict(value)
+
+            self.service.observe = observe_scripted
+        else:
+            original_observe = self.service.observe
+
+            def observe_counted(point):
+                self.service_reads[point] += 1
+                return original_observe(point)
+
+            self.service.observe = observe_counted
+
+    @property
+    def EXPECTED(self):
+        return self.service.EXPECTED
+
+    @property
+    def state(self):
+        return self.service.state
+
+    @property
+    def record(self):
+        return self.service.record
+
+    @property
+    def completion_record(self):
+        return self.service.completion_record
+
+    @property
+    def operator_limits(self):
+        return self.service.operator_limits
+
+    @property
+    def requests(self):
+        return self.service.requests
+
+    @property
+    def history(self):
+        return self.service.history
+
+    @property
+    def original_lost(self):
+        return self.service.original_lost or self.observed_original_lost
+
+    def push_loader(self, point, *observations):
+        self.loader_queues[point].extend(observations)
+
+    def observe(self, point):
+        return self.service.observe(point)
+
+    def observe_loader(self, point):
+        self.loader_reads[point] += 1
+        queue = self.loader_queues[point]
+        if queue:
+            value = queue.pop(0)
+        else:
+            value = self.default_loader
+        self.last_loader_observation = value
+        return value
+
+    def check_loader(self, point):
+        obs = self.observe_loader(point)
+        if obs is None:
+            return 'loader_missing'
+        if type(obs) is not dict or any(type(key) is not str for key in obs):
+            return 'loader_mismatch'
+        if obs.keys() != self.EXPECTED_LOADER.keys():
+            return 'loader_mismatch'
+        for key in ('identity', 'version', 'start_generation'):
+            expected = self.EXPECTED_LOADER[key]
+            if type(obs[key]) is not type(expected) or obs[key] != expected:
+                return 'loader_mismatch'
+        activity = obs['activity']
+        if type(activity) is not str:
+            return 'loader_unknown' if activity is None else 'loader_mismatch'
+        if activity == 'quiescent':
+            return None
+        if activity in self.ACTIVE_STATES:
+            return f'loader_{activity}'
+        return 'loader_mismatch'
+
+    def preflight(self):
+        reason = self.service.preflight()
+        if reason is not None:
+            return reason
+        return self.check_loader('preflight')
+
+    def request(self, *, interrupt=False, restart_during=False, change_during=None):
+        reason = self.preflight()
+        if reason is not None:
+            return {'status': 'hold', 'reason': reason}
+        with patch.object(self.service, 'preflight', return_value=None):
+            result = self.service.request(
+                interrupt=interrupt,
+                restart_during=restart_during,
+                change_during=change_during,
+            )
+        if result['status'] == 'held_completion_state':
+            self.observed_original_lost = True
+            return result
+        if result['status'] != 'complete':
+            return result
+        loader_reason = self.check_loader('completion')
+        if loader_reason is not None:
+            self.loader_held = True
+            return {'status': 'held_completion_loader', 'reason': loader_reason}
+        return result
+
+    def operator_recheck(self):
+        if self.original_lost:
+            return False
+        obs = self.service.observe('operator')
+        if not observation_matches(obs, ScriptedService.EXPECTED):
+            return False
+        return self.check_loader('operator') is None
+
+    def current_role_binding(self):
+        return (not self.original_lost and not self.loader_held and
+                self.service.current_role_binding())
+
+
+class BackgroundModelLoadTests(unittest.TestCase):
+    @staticmethod
+    def loader_obs(activity='quiescent', **overrides):
+        obs = dict(LoaderObservedService.EXPECTED_LOADER, activity=activity)
+        obs.update(overrides)
+        return obs
+
+    @staticmethod
+    def service_obs(**overrides):
+        obs = dict(ScriptedService.EXPECTED)
+        obs.update(overrides)
+        return obs
+
+    def make_pair(self, *, control_loader=None, candidate_loader=None,
+                  control_service=None, candidate_service=None):
+        healthy = self.service_obs()
+        quiescent = self.loader_obs('quiescent')
+        control = LoaderObservedService(
+            ScriptedService(record=server_record(
+                memory=1_000_000_000, fixture_id='synthetic-control')),
+            loader_scripts=control_loader or {
+                'preflight': [quiescent, quiescent],
+                'completion': [quiescent],
+                'operator': [quiescent],
+            },
+            service_scripts=control_service or {
+                'preflight': [healthy, healthy],
+                'completion': [healthy],
+                'operator': [healthy],
+            },
+        )
+        candidate = LoaderObservedService(
+            ScriptedService(record=server_record(
+                memory=1_000_000_000, fixture_id='synthetic-candidate')),
+            loader_scripts=candidate_loader or {
+                'preflight': [quiescent, quiescent],
+                'completion': [quiescent],
+                'operator': [quiescent],
+            },
+            service_scripts=candidate_service or {
+                'preflight': [healthy, healthy],
+                'completion': [healthy],
+                'operator': [healthy],
+            },
+        )
+        return control, candidate
+
+    def test_unchanged_idle_control_with_quiescent_loader_completes_once(self):
+        service = ScriptedService()
+        wrapped = LoaderObservedService(
+            service,
+            service_scripts={
+                'preflight': [self.service_obs()],
+                'completion': [self.service_obs()],
+                'operator': [self.service_obs()],
+            },
+            loader_scripts={
+                'preflight': [self.loader_obs('quiescent')],
+                'completion': [self.loader_obs('quiescent')],
+                'operator': [self.loader_obs('quiescent')],
+            },
+        )
+        self.assertEqual(wrapped.request(), {'status': 'complete'})
+        self.assertEqual((wrapped.requests, wrapped.history), (1, ['dispatch']))
+        self.assertTrue(wrapped.operator_recheck())
+        self.assertEqual((wrapped.service_reads['operator'],
+                          wrapped.loader_reads['operator']), (1, 1))
+        self.assertNotIn('promote', wrapped.history)
+
+        control, candidate = self.make_pair()
+        choice = choose_baseline_only(control, candidate, 20_000_000_000)
+        self.assertEqual(choice, {
+            'history': [('control', {'status': 'complete'}),
+                        ('candidate', {'status': 'complete'})],
+            'decision': 'paired',
+            'reason': None,
+            'paired_result': ('complete', 'complete'),
+        })
+        self.assertEqual((control.requests, candidate.requests), (1, 1))
+        self.assertEqual((control.history, candidate.history),
+                         (['dispatch'], ['dispatch']))
+
+    def test_background_load_at_preflight_blocks_dispatch_while_service_reports_idle(self):
+        equal_activity = EqualString('quiescent')
+        equal_key = dict(LoaderObservedService.EXPECTED_LOADER)
+        equal_key[EqualString('activity')] = equal_key.pop('activity')
+        cases = (
+            ('pending', self.loader_obs('pending'), 'loader_pending'),
+            ('active', self.loader_obs('active'), 'loader_active'),
+            ('unknown', self.loader_obs('unknown'), 'loader_unknown'),
+            ('none_activity', self.loader_obs(None), 'loader_unknown'),
+            ('missing_observation', None, 'loader_missing'),
+            ('wrong_generation', self.loader_obs('quiescent', start_generation=2),
+             'loader_mismatch'),
+            ('wrong_identity', self.loader_obs('quiescent', identity='other-service'),
+             'loader_mismatch'),
+            ('wrong_version', self.loader_obs('quiescent', version='v2'),
+             'loader_mismatch'),
+            ('bool_generation', self.loader_obs('quiescent', start_generation=True),
+             'loader_mismatch'),
+            ('extra_field', dict(self.loader_obs('quiescent'), extra='private'),
+             'loader_mismatch'),
+            ('equal_string_activity', self.loader_obs(equal_activity),
+             'loader_mismatch'),
+            ('equal_string_key', equal_key, 'loader_mismatch'),
+            ('non_dict', 'active', 'loader_mismatch'),
+        )
+        for label, loader_state, expected_reason in cases:
+            with self.subTest(case=label):
+                wrapped = LoaderObservedService(
+                    ScriptedService(),
+                    service_scripts={'preflight': [self.service_obs()]},
+                    loader_scripts={'preflight': [loader_state]},
+                )
+                result = wrapped.request()
+                self.assertEqual(result, {'status': 'hold', 'reason': expected_reason})
+                self.assertEqual((wrapped.requests, wrapped.history), (0, []))
+                self.assertEqual(wrapped.state, ScriptedService.EXPECTED)
+                self.assertNotIn('private', repr(result))
+                self.assertNotIn('promote', wrapped.history)
+
+    def test_loading_discovered_at_completion_holds_single_request_and_blocks_next_arm(self):
+        for activity, expected_reason in (
+                ('pending', 'loader_pending'),
+                ('active', 'loader_active'),
+                ('unknown', 'loader_unknown'),
+                (None, 'loader_unknown')):
+            with self.subTest(arm='single', activity=activity):
+                wrapped = LoaderObservedService(
+                    ScriptedService(),
+                    service_scripts={
+                        'preflight': [self.service_obs()],
+                        'completion': [self.service_obs()],
+                    },
+                    loader_scripts={
+                        'preflight': [self.loader_obs('quiescent')],
+                        'completion': [self.loader_obs(activity)],
+                    },
+                )
+                result = wrapped.request()
+                self.assertEqual(result, {
+                    'status': 'held_completion_loader', 'reason': expected_reason})
+                self.assertEqual((wrapped.requests, wrapped.history), (1, ['dispatch']))
+                self.assertFalse(wrapped.current_role_binding())
+                self.assertNotIn('promote', wrapped.history)
+
+            with self.subTest(arm='control_in_pair', activity=activity):
+                quiescent = self.loader_obs('quiescent')
+                control, candidate = self.make_pair(control_loader={
+                    'preflight': [quiescent, quiescent],
+                    'completion': [self.loader_obs(activity)],
+                    'operator': [quiescent],
+                })
+                choice = choose_baseline_only(control, candidate, 20_000_000_000)
+                self.assertEqual(choice, {
+                    'history': [('control', {'status': 'held_completion_loader',
+                                             'reason': expected_reason})],
+                    'decision': 'hold',
+                    'reason': 'control_request_held:held_completion_loader',
+                    'paired_result': None,
+                })
+                self.assertEqual((control.requests, candidate.requests), (1, 0))
+                self.assertEqual((control.history, candidate.history),
+                                 (['dispatch'], []))
+                self.assertEqual(candidate.service_reads['preflight'], 1)
+                self.assertEqual(candidate.loader_reads['preflight'], 1)
+                self.assertEqual(candidate.service_reads['completion'], 0)
+                self.assertEqual(candidate.loader_reads['completion'], 0)
+
+            with self.subTest(arm='candidate_in_pair', activity=activity):
+                quiescent = self.loader_obs('quiescent')
+                control, candidate = self.make_pair(candidate_loader={
+                    'preflight': [quiescent, quiescent],
+                    'completion': [self.loader_obs(activity)],
+                    'operator': [quiescent],
+                })
+                choice = choose_baseline_only(control, candidate, 20_000_000_000)
+                self.assertEqual(choice, {
+                    'history': [
+                        ('control', {'status': 'complete'}),
+                        ('candidate', {'status': 'held_completion_loader',
+                                       'reason': expected_reason}),
+                    ],
+                    'decision': 'hold',
+                    'reason': 'candidate_request_held:held_completion_loader',
+                    'paired_result': None,
+                })
+                self.assertEqual((control.requests, candidate.requests), (1, 1))
+                self.assertEqual((control.history, candidate.history),
+                                 (['dispatch'], ['dispatch']))
+
+    def test_interrupted_recovery_requires_quiescence_and_fresh_matching_evidence(self):
+        idle = self.service_obs()
+        wrapped = LoaderObservedService(
+            ScriptedService(),
+            service_scripts={
+                'preflight': [idle],
+                'operator': [idle, idle, idle, idle, idle],
+            },
+            loader_scripts={
+                'preflight': [self.loader_obs('quiescent')],
+                'operator': [
+                    self.loader_obs('active'),
+                    self.loader_obs('active'),
+                    self.loader_obs('pending'),
+                    self.loader_obs('unknown'),
+                    self.loader_obs('quiescent'),
+                ],
+            },
+        )
+        attempt = wrapped.request(interrupt=True)
+        self.assertEqual(attempt, {'status': 'held_interrupted'})
+        self.assertEqual((wrapped.requests, wrapped.history), (1, ['dispatch']))
+
+        # Repeated idle slot reports cannot confirm recovery while loader is active,
+        # pending, or unknown.
+        for step in range(4):
+            with self.subTest(step=step):
+                self.assertFalse(wrapped.operator_recheck())
+                self.assertEqual(attempt, {'status': 'held_interrupted'})
+                self.assertEqual((wrapped.requests, wrapped.history), (1, ['dispatch']))
+
+        # Explicit quiescence with fresh matching model and generation confirms idle
+        # without retrying or promoting.
+        self.assertTrue(wrapped.operator_recheck())
+        self.assertEqual((wrapped.service_reads['operator'],
+                          wrapped.loader_reads['operator']), (5, 5))
+        self.assertEqual(attempt, {'status': 'held_interrupted'})
+        self.assertEqual((wrapped.requests, wrapped.history), (1, ['dispatch']))
+        self.assertNotIn('promote', wrapped.history)
+
+        # Without another fresh observation pair, confirmation does not carry forward.
+        self.assertFalse(wrapped.operator_recheck())
+        self.assertEqual((wrapped.requests, wrapped.history), (1, ['dispatch']))
+
+    def test_operator_recheck_rejects_stale_or_mismatched_model_and_generation(self):
+        cases = (
+            ('missing_service', None, self.loader_obs('quiescent')),
+            ('missing_loader', self.service_obs(), None),
+            ('wrong_model', self.service_obs(model='model-b'),
+             self.loader_obs('quiescent')),
+            ('wrong_generation', self.service_obs(start_generation=2),
+             self.loader_obs('quiescent')),
+            ('loader_generation_mismatch', self.service_obs(start_generation=1),
+             self.loader_obs('quiescent', start_generation=2)),
+            ('wrong_identity', self.service_obs(identity='replacement-service'),
+             self.loader_obs('quiescent')),
+            ('still_busy', self.service_obs(idle=False),
+             self.loader_obs('quiescent')),
+        )
+        for label, service_obs, loader_obs in cases:
+            with self.subTest(case=label):
+                wrapped = LoaderObservedService(
+                    ScriptedService(),
+                    service_scripts={
+                        'preflight': [self.service_obs()],
+                        'operator': [service_obs],
+                    },
+                    loader_scripts={
+                        'preflight': [self.loader_obs('quiescent')],
+                        'operator': [loader_obs],
+                    },
+                )
+                attempt = wrapped.request(interrupt=True)
+                self.assertEqual(attempt, {'status': 'held_interrupted'})
+                self.assertFalse(wrapped.operator_recheck())
+                self.assertEqual((wrapped.requests, wrapped.history), (1, ['dispatch']))
+                self.assertEqual(attempt, {'status': 'held_interrupted'})
+                self.assertNotIn('promote', wrapped.history)
+
+    def test_completed_switch_to_wrong_model_cannot_confirm_original_service(self):
+        wrong_model = self.service_obs(model='model-b')
+        quiescent = self.loader_obs('quiescent')
+        wrapped = LoaderObservedService(
+            ScriptedService(),
+            service_scripts={
+                'preflight': [self.service_obs()],
+                'completion': [wrong_model],
+                'operator': [wrong_model, self.service_obs()],
+            },
+            loader_scripts={
+                'preflight': [quiescent],
+                'completion': [quiescent],
+                'operator': [quiescent, quiescent],
+            },
+        )
+        result = wrapped.request()
+        self.assertEqual(result, {'status': 'held_completion_state'})
+        self.assertEqual((wrapped.requests, wrapped.history), (1, ['dispatch']))
+        self.assertFalse(wrapped.operator_recheck())
+        # Even a later stale observation claiming model-a cannot confirm recovery
+        # once the completed switch to model-b was observed.
+        self.assertFalse(wrapped.operator_recheck())
+        self.assertEqual((wrapped.requests, wrapped.history), (1, ['dispatch']))
+        self.assertFalse(wrapped.current_role_binding())
+        self.assertNotIn('promote', wrapped.history)
+
+    def test_restart_cannot_confirm_original_service_even_when_loader_is_quiescent(self):
+        quiescent = self.loader_obs('quiescent')
+        stale_idle = self.service_obs()
+        restarted_idle = self.service_obs(start_generation=2)
+        wrapped = LoaderObservedService(
+            ScriptedService(),
+            service_scripts={
+                'preflight': [stale_idle],
+                'completion': [stale_idle],
+                'operator': [stale_idle, restarted_idle],
+            },
+            loader_scripts={
+                'preflight': [quiescent],
+                'completion': [quiescent],
+                'operator': [quiescent, self.loader_obs('quiescent', start_generation=2)],
+            },
+        )
+        result = wrapped.request(restart_during=True)
+        self.assertEqual(result, {'status': 'held_completion_state'})
+        self.assertEqual((wrapped.requests, wrapped.history), (1, ['dispatch']))
+        self.assertEqual(wrapped.state['start_generation'], 2)
+        self.assertFalse(wrapped.operator_recheck())
+        self.assertFalse(wrapped.operator_recheck())
+        self.assertFalse(wrapped.current_role_binding())
+        self.assertNotIn('promote', wrapped.history)
+
+
 if __name__ == '__main__':
     unittest.main()
