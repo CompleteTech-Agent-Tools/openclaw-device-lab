@@ -581,31 +581,42 @@ def execute(args, profile, mode, plan, missing, build, state, masks, inventory, 
 
 
 def main():
+    seen = set()
+
+    class StoreOnce(argparse.Action):
+        def __call__(self, parser, namespace, values, option_string=None):
+            if self.dest in seen:
+                raise argparse.ArgumentError(self, 'may only be specified once')
+            seen.add(self.dest)
+            setattr(namespace, self.dest, values)
+
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     sub = parser.add_subparsers(dest='action', required=True)
     sub.add_parser('detect', allow_abbrev=False, help='passive hardware inventory with no GPU initialization')
     verify = sub.add_parser('verify', allow_abbrev=False, help='replay stdin without invoking a worker')
-    verify.add_argument('--tip', help='optional independent final record SHA-256')
+    verify.add_argument('--tip', action=StoreOnce, help='optional independent final record SHA-256')
     for action in ('plan', 'baseline', 'run'):
         p = sub.add_parser(action, allow_abbrev=False)
         policy = p.add_mutually_exclusive_group()
-        policy.add_argument('--backend', choices=('cpu', 'auto', 'cuda', 'rocm'),
+        policy.add_argument('--backend', action=StoreOnce, choices=('cpu', 'auto', 'cuda', 'rocm'),
                             help='CPU by default, auto compares authorized GPUs, pins refuse fallback')
-        p.add_argument('--device-index', type=int, help='GPU ordinal within current visibility masks')
+        p.add_argument('--device-index', action=StoreOnce, type=int,
+                       help='GPU ordinal within current visibility masks')
         if action != 'baseline':
             p.add_argument('--host-controls', action='store_true',
                            help='include separately enrolled Linux controls, preview only in plan')
-            p.add_argument('--trials', type=int, default=12)
-            p.add_argument('--plateau', type=int, default=10)
-            p.add_argument('--gain-pct', type=int, default=5)
-            p.add_argument('--axes', help='comma-separated subset of plan fields')
+            p.add_argument('--trials', action=StoreOnce, type=int, default=12)
+            p.add_argument('--plateau', action=StoreOnce, type=int, default=10)
+            p.add_argument('--gain-pct', action=StoreOnce, type=int, default=5)
+            p.add_argument('--axes', action=StoreOnce, help='comma-separated subset of plan fields')
             policy.add_argument('--cuda', action='store_true', help='legacy opt-in CPU plus CUDA')
         else:
             p.set_defaults(trials=0, plateau=1, gain_pct=5, axes=None, cuda=False, host_controls=False)
-        p.add_argument('--seconds', type=int, default=60)
-        p.add_argument('--manifest-sha256', metavar='PIN',
+        p.add_argument('--seconds', action=StoreOnce, type=int, default=60)
+        p.add_argument('--manifest-sha256', action=StoreOnce, metavar='PIN',
                        help='read private ONNX or GGUF manifest from stdin with a trusted SHA-256 pin')
-        p.add_argument('--peak-mib', type=int, default=512, help='per-worker peak RSS rejection limit')
+        p.add_argument('--peak-mib', action=StoreOnce, type=int, default=512,
+                       help='per-worker peak RSS rejection limit')
     args = parser.parse_args()
     try:
         if args.action == 'detect':
