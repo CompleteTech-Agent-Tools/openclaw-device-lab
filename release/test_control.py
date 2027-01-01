@@ -2299,3 +2299,133 @@ class OfflineGate(unittest.TestCase):
         with patch.dict(os.environ, {'GIT_INDEX_FILE': str(index)}):
             self.gate('manifest')
         assert_unchanged()
+
+    def test_local_text_attribute_conversion_on_signed_parent(self):
+        crlf = b'# line one\r\n# line two\r\n'
+        lf = b'# line one\n# line two\n'
+        relpath = WIDER[0]
+        cases = (
+            ('crlf_converted', crlf, f'{relpath} text eol=lf\n'.encode(), lf, False),
+            ('already_normalized_lf', lf, f'{relpath} text eol=lf\n'.encode(), lf, True),
+            ('byte_preserving_control', crlf, f'{relpath} -text\n'.encode(), crlf, True),
+        )
+        self.prepare(wider=True)
+        attrs = self.root / '.git/info/attributes'
+        attrs.parent.mkdir(parents=True, exist_ok=True)
+        for label, source_bytes, attr_line, expected_staged, accepted in cases:
+            with self.subTest(case=label):
+                self.git('read-tree', self.parent)
+                attrs.write_bytes(attr_line)
+                target = self.root / relpath
+                target.write_bytes(source_bytes)
+                target.chmod(0o644)
+                manifest = self.snapshot()
+                _assert_staging_conversion(
+                    self, self.repo, self.root, relpath,
+                    self.intent, self.pin, manifest,
+                    source_bytes, expected_staged, accepted=accepted,
+                )
+
+
+def _staged_entry(repo, path):
+    raw = repo.git('ls-files', '--stage', '-z', '--', path)
+    entries = [item for item in raw.split(b'\0') if item]
+    assert len(entries) == 1, entries
+    info, name = entries[0].split(b'\t', 1)
+    assert name.decode() == path, name
+    mode, oid, stage = info.decode().split()
+    assert stage == '0', stage
+    return mode, oid, repo.git('cat-file', 'blob', oid)
+
+
+def _assert_staging_conversion(test, repo, root, relpath, intent, pin, manifest,
+                               source_bytes, expected_staged, *, accepted):
+    target = root / relpath
+    index_path = root / '.git/index'
+    expected_row = next(row for row in manifest['files'] if row['path'] == relpath)
+    test.assertEqual(expected_row['bytes'], len(source_bytes))
+    test.assertEqual(expected_row['sha256'], sha(source_bytes))
+    test.assertEqual(expected_row['mode'], '100644')
+    test.assertEqual(encode(repo.snapshot(intent, pin, clean=True)), encode(manifest))
+
+    if accepted:
+        repo.check(intent, pin, manifest, stage=True)
+        mode, oid, staged = _staged_entry(repo, relpath)
+        test.assertEqual(mode, '100644')
+        test.assertEqual(staged, expected_staged)
+        test.assertEqual(staged, source_bytes)
+        test.assertEqual(target.read_bytes(), source_bytes)
+        test.assertEqual(stat.S_IMODE(target.lstat().st_mode), 0o644)
+        index_bytes = index_path.read_bytes()
+        for _ in range(2):
+            repo.check(intent, pin, manifest, stage=False)
+            test.assertEqual(_staged_entry(repo, relpath), (mode, oid, expected_staged))
+            test.assertEqual(index_path.read_bytes(), index_bytes)
+            test.assertEqual(target.read_bytes(), source_bytes)
+    else:
+        with test.assertRaisesRegex(Hold, 'index differs from approved manifest'):
+            repo.check(intent, pin, manifest, stage=True)
+        mode, oid, staged = _staged_entry(repo, relpath)
+        test.assertEqual(mode, '100644')
+        test.assertEqual(staged, expected_staged)
+        test.assertNotEqual(staged, source_bytes)
+        test.assertEqual(target.read_bytes(), source_bytes)
+        test.assertEqual(stat.S_IMODE(target.lstat().st_mode), 0o644)
+        index_bytes = index_path.read_bytes()
+        for _ in range(2):
+            with test.assertRaisesRegex(Hold, 'index differs from approved manifest'):
+                repo.check(intent, pin, manifest, stage=False)
+            test.assertEqual(_staged_entry(repo, relpath), (mode, oid, expected_staged))
+            test.assertEqual(index_path.read_bytes(), index_bytes)
+            test.assertEqual(target.read_bytes(), source_bytes)
+            test.assertEqual(stat.S_IMODE(target.lstat().st_mode), 0o644)
+
+
+class StagingConversions(unittest.TestCase):
+    def test_local_text_attribute_conversion_on_unborn_repo(self):
+        crlf = b'synthetic line one\r\nsynthetic line two\r\n'
+        lf = b'synthetic line one\nsynthetic line two\n'
+        relpath = 'README.md'
+        url = 'https://github.com/synthetic-example/conversion-fixture.git'
+        env = dict(
+            GIT_CONFIG_NOSYSTEM='1',
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_ALLOW_PROTOCOL='',
+            GIT_NO_LAZY_FETCH='1',
+            GIT_AUTHOR_NAME='Synthetic',
+            GIT_COMMITTER_NAME='Synthetic',
+            GIT_AUTHOR_EMAIL='fixture@example.invalid',
+            GIT_COMMITTER_EMAIL='fixture@example.invalid',
+        )
+        cases = (
+            ('crlf_converted', crlf, f'{relpath} text eol=lf\n'.encode(), lf, False),
+            ('already_normalized_lf', lf, f'{relpath} text eol=lf\n'.encode(), lf, True),
+            ('byte_preserving_control', crlf, f'{relpath} -text\n'.encode(), crlf, True),
+        )
+        with patch.dict(os.environ, env):
+            for label, source_bytes, attr_line, expected_staged, accepted in cases:
+                with self.subTest(case=label):
+                    tmp = tempfile.TemporaryDirectory(dir=os.environ['LAB_SCRATCH'], prefix='conv-')
+                    self.addCleanup(tmp.cleanup)
+                    root = Path(tmp.name)
+                    repo = Repo(root)
+                    repo.git('init', '-b', 'main', '--template=')
+                    repo.git('remote', 'add', 'origin', url)
+                    attrs = root / '.git/info/attributes'
+                    attrs.parent.mkdir(parents=True, exist_ok=True)
+                    attrs.write_bytes(attr_line)
+                    target = root / relpath
+                    target.write_bytes(source_bytes)
+                    target.chmod(0o644)
+                    intent = dict(
+                        recorded='2000-01-01T00:00:00Z',
+                        parent=None,
+                        paths=[relpath],
+                        recheck=dict(destination=dict(clone_url=url)),
+                    )
+                    pin = sha(encode(intent))
+                    manifest = repo.snapshot(intent, pin, clean=True)
+                    _assert_staging_conversion(
+                        self, repo, root, relpath, intent, pin, manifest,
+                        source_bytes, expected_staged, accepted=accepted,
+                    )
