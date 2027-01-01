@@ -211,6 +211,8 @@ class Journal:
         for i, row in enumerate(data['records'], 1):
             base = {k: row[k] for k in ('id ' + BASE).split()}
             self.apply('reserve', i, base)
+            if 'interruption' in row:
+                self.apply('interrupt', i, row['interruption'])
             if 'native' in row:
                 self.apply('outcome', i, {k: row[k] for k in RESULT.split()})
                 if 'verdict' in row:

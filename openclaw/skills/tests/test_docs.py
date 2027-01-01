@@ -761,15 +761,38 @@ class DocumentationLinkTests(unittest.TestCase):
         self.assertIn("shutdown", section.lower())
         self.assertIn("cleanup", section.lower())
 
-    def test_strata_pointer_targets_worksheet_heading(self):
+    def test_operation_chooser_separates_strata_prep_from_profiles(self):
         skill = (SKILL_DIR / "SKILL.md").read_text()
         models = (SKILL_DIR / "MODELS.md").read_text()
 
-        match = re.search(r"\]\(MODELS\.md#([^)]*)\)", skill)
+        chooser = skill.split("## Choose the requested operation", 1)[1].split("\n## ", 1)[0]
+        match = re.search(r"\]\((MODELS\.md)#([^)]*)\)", chooser)
         self.assertIsNotNone(match)
-        heading_anchor = "strata-preparation-worksheet"
-        self.assertEqual(match.group(1), heading_anchor)
+        target, heading_anchor = match.groups()
+        self.assertEqual(heading_anchor, "strata-preparation-worksheet")
         self.assertRegex(models, r"(?m)^## Strata preparation worksheet$")
+
+        normalized = " ".join(chooser.split()).lower()
+        self.assertIn("offline strata preparation", normalized)
+        self.assertIn("does not run strata", normalized)
+        self.assertIn("stop before any strata run", normalized)
+        self.assertIn("independent", normalized)
+        self.assertIn("manifest", normalized)
+        self.assertIn("pin", normalized)
+        self.assertIn("generated classifier", normalized)
+        self.assertIn("synthetic hardware dry run", models.lower())
+        dry_run = models.split("### Offline synthetic hardware dry run", 1)[1].split("\n### ", 1)[0]
+        self.assertEqual(len(re.findall(r"```json\s*([\s\S]*?)\s*```", dry_run)), 2)
+
+        # Resolve the link as an operator would after copying the installed skill.
+        with tempfile.TemporaryDirectory(prefix="copied skill ") as scratch:
+            copied = pathlib.Path(scratch) / "device-lab"
+            copied.mkdir()
+            for name in ("SKILL.md", "MODELS.md"):
+                (copied / name).write_text((SKILL_DIR / name).read_text())
+            resolved = copied / target
+            self.assertTrue(resolved.is_file())
+            self.assertRegex(resolved.read_text(), rf"(?m)^## {re.escape('Strata preparation worksheet')}$")
 
     def test_worked_model_bundle_comparison_recomputes_pins_and_decisions(self):
         models = (SKILL_DIR / "MODELS.md").read_text()

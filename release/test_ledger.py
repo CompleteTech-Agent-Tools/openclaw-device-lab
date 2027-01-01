@@ -96,6 +96,41 @@ class LedgerTests(unittest.TestCase):
             self.assertEqual(log.index(), index)
             log.compare(original, pin)
 
+    def test_migration_preserves_reserved_and_reconciled_interruptions(self):
+        data = register()
+        first, _, pending = data['records']
+        # The native run ended before the operator annotated it.
+        first['interruption'] = dict(utc='2001-01-01T00:00:10Z', evidence_sha256=h('first-stop'))
+        pending['interruption'] = dict(utc='2001-01-01T00:00:20Z', evidence_sha256=h('open-stop'))
+        source = self.root / 'interrupted-projection'
+        pin = save(source, data)
+        db = self.root / 'interrupted-ledger'
+        with journal(db, create=True) as log:
+            log.migrate(load(source, pin), pin)
+            head = log.head
+
+        entries = [
+            dict(position=1, kind='turn', state='completed', prompt='recorded'),
+            dict(position=2, kind='turn', state='abandoned', prompt='no-gateway-event'),
+            dict(position=3, kind='turn', state='interrupted', prompt='unknown'),
+        ]
+        expected_index = dict(publication='PENDING INDEPENDENT REVIEW', entries=entries)
+        later = outcome('open-reconciled')
+        with journal(db, head=head, write=True) as log:
+            log.compare(data, pin)
+            self.assertEqual(log.projection(), data)
+            self.assertEqual(log.index(), expected_index)
+            log.append('outcome', dict(id=pending['id'], value=later))
+            head = log.head
+
+        with journal(db, head=head) as log:
+            log.compare(load(source, pin), pin)
+            self.assertEqual(log.records[first['id']]['interruption'], first['interruption'])
+            self.assertEqual(log.records[pending['id']]['interruption'], pending['interruption'])
+            self.assertEqual(log.records[pending['id']]['native'], later['native'])
+            entries[-1].update(state='completed', prompt='recorded')
+            self.assertEqual(log.index(), expected_index)
+
     def test_reservation_and_interruption_detach_supplied_values(self):
         body = request('detached') | {'paths': ['original']}
         interruption = dict(utc=WHEN, evidence_sha256=h('original'))
@@ -466,6 +501,27 @@ os._exit(73)'''
         mismatch = register()
         mismatch['records'][-1]['status'] = 'completed'
         cases['projection-mismatch'] = (mismatch, 'projection mismatch')
+
+        annotation = dict(utc=WHEN, evidence_sha256=h('stop'))
+        for label, value, reason in (
+            ('null', None, 'missing or unexpected field'),
+            ('missing-digest', dict(utc=WHEN), 'missing or unexpected field'),
+            ('extra-field', annotation | dict(extra=True), 'missing or unexpected field'),
+            ('bad-digest', annotation | dict(evidence_sha256='bad'), 'invalid evidence'),
+            ('early', annotation | dict(utc='2000-12-31T23:59:59Z'), 'invalid evidence'),
+            ('future', annotation | dict(utc='9999-01-01T00:00:00Z'), 'invalid evidence'),
+        ):
+            data = register()
+            data['records'][-1]['interruption'] = value
+            cases[label] = (data, reason)
+
+        label_only = register()
+        label_only['records'][-1]['status'] = 'interrupted'
+        cases['label-only'] = (label_only, 'projection mismatch')
+
+        contradictory = register()
+        contradictory['records'][0].update(interruption=annotation, status='reserved')
+        cases['reserved-with-outcome'] = (contradictory, 'projection mismatch')
 
         for label, (data, reason) in cases.items():
             with self.subTest(label=label):
@@ -1109,6 +1165,65 @@ os._exit(73)'''
                     self.assertEqual(log.head, checkpoint)
                     self.assertNotIn('native', log.records[number(3)])
                     self.assertEqual(log.index()['entries'][-1], reserved)
+
+    def test_out_of_order_outcomes_preserve_reservations_across_replay(self):
+        original = load(self.root / 'projection', self.pin)
+        entries = [
+            dict(position=1, kind='turn', state='completed', prompt='recorded'),
+            dict(position=2, kind='turn', state='abandoned', prompt='no-gateway-event'),
+            dict(position=3, kind='turn', state='reserved', prompt='unknown'),
+        ]
+        native = {row['id']: row.get('native') for row in original['records']}
+
+        def checkpoint(head):
+            with journal(self.db, head=head) as log:
+                self.assertEqual(log.head, head)
+                log.compare(original, self.pin)
+                self.assertEqual({ref: row.get('native') for ref, row in log.records.items()}, native)
+                index = log.index()
+                self.assertEqual(index, dict(publication='PENDING INDEPENDENT REVIEW', entries=entries))
+                public = encode(index)
+                for private in (b'OC-', b'sample-', b'overlap-', b'privateReference',
+                                b'sessionId', b'session_key', b'runId', b'sha256'):
+                    self.assertNotIn(private, public)
+
+        def reserve(position, body):
+            ref = self.append('reserve', body)
+            self.assertEqual(ref, number(position))
+            entries.append(dict(position=position, kind=body['kind'], state='reserved', prompt='unknown'))
+            native[ref] = None
+            checkpoint(self.head)
+            return ref
+
+        def finish(position, body, state, prompt):
+            ref = number(position)
+            self.assertEqual(self.append('outcome', dict(id=ref, value=body)), ref)
+            entries[position - 1].update(state=state, prompt=prompt)
+            native[ref] = body['native']
+            checkpoint(self.head)
+
+        checkpoint(self.head)
+        first = reserve(4, request('overlap-first') | {'effort': 'extended'})
+        reserve(5, request('overlap-second'))
+        reserve(6, request('overlap-child', 'child', first))
+        child = outcome('overlap-child')
+        finish(6, child, 'completed', 'recorded')
+
+        # Both new turns are still open, but the child's run ID is already taken.
+        failed = outcome('overlap-first')
+        failed['native'].update(effort='extended', terminalStop='fixture failure', response_sha256=None)
+        head = self.head
+        for field, wrong in (('effort', 'fixture'), ('runId', child['native']['runId'])):
+            with self.subTest(field=field):
+                invalid = failed | {'native': failed['native'] | {field: wrong}}
+                with self.assertRaises(Hold):
+                    self.append('outcome', dict(id=first, value=invalid))
+                self.assertEqual(self.head, head)
+                checkpoint(head)
+
+        finish(5, outcome('overlap-second', empty=True), 'abandoned', 'no-gateway-event')
+        finish(4, failed, 'failed', 'recorded')
+        finish(3, outcome('overlap-imported'), 'completed', 'recorded')
 
     def test_failed_nonempty_request_differs_from_zero_event_after_reopen(self):
         failed = outcome('legitimate-failure')
