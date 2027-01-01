@@ -567,6 +567,81 @@ Before selecting a target, compare the bytes actually present on the local machi
 
 Select a native target only from capabilities verified for the exact local build and machine. Record the evidence source for each capability. Leave support, build flags, and tested revisions explicitly `unknown` unless local evidence establishes them. Do not infer support from a target name, a successful download, or another machine's result.
 
+### Worked offline ABI comparison
+
+A binary can target the right CPU and still require a dynamic loader that
+the intended runtime cannot provide. Before service review, check each
+output's requirements against the operating system's application binary
+interface (ABI). Use offline records only and keep real evidence private.
+Do not build or run a binary for this check.
+
+| Evidence | What to record |
+| --- | --- |
+| Synthetic inventory above | Copy `platform.os`, `platform.architecture`, `cpu.affinity_count` and the shared `cpu.features`. The probe's `platform.supported` describes the Linux worker check only. Neither inventory identifies a loader or ABI. |
+| Pinned instructions | Read the native or optional Nix instructions for the pinned source revision. Record the chosen target OS, architecture, required CPU features and target ABI with the instruction digest. |
+| Selected artifact | Tie the output reference to its verified digest. Read the architecture, requested loader and library ABI requirements from static metadata for those exact bytes. Check them against the pinned target. |
+| Intended runtime | Use the deployment's filesystem and package records to verify which loader and library versions the service would see. The build host may expose a different set. |
+
+Check that the OS and architecture agree and every required CPU feature
+appears in the shared list. Confirm that the artifact matches the pinned
+target. Stop on a conflict. Then compare `required_abi` with `available_abi`.
+The placeholder ABIs in this exercise are mutually incompatible, and the
+known runtime provides only the listed loader and library ABI. In real
+records a different label alone cannot establish incompatibility.
+
+The extra requirements for `native-a` and `nix-a` are synthetic records for
+the outputs above. The tiny byte fixtures contain no executable metadata.
+`native-b` is a separate synthetic ARM output.
+
+```json
+{
+  "x86_64": {
+    "inventory": {"os": "linux", "architecture": "x86_64", "affinity_count": 4, "features": ["avx2", "sse4_2"]},
+    "runtime": {"available_abi": "<abi-a>"},
+    "outputs": {
+      "native-a": {
+        "instructions": {"os": "linux", "architecture": "x86_64", "required_features": ["avx2"], "target_abi": "<abi-a>"},
+        "artifact": {"output_ref": "<synthetic-output-native>", "architecture": "x86_64", "required_abi": "<abi-a>"},
+        "outcome": "match",
+        "decision": "continue offline checks only"
+      },
+      "nix-a": {
+        "instructions": {"os": "linux", "architecture": "x86_64", "required_features": ["avx2"], "target_abi": "<abi-b>"},
+        "artifact": {"output_ref": "<synthetic-output-nix>", "architecture": "x86_64", "required_abi": "<abi-b>"},
+        "outcome": "mismatch",
+        "decision": "stop before service review"
+      }
+    }
+  },
+  "aarch64": {
+    "inventory": {"os": "linux", "architecture": "aarch64", "affinity_count": 4, "features": ["asimd", "neon"]},
+    "runtime": {"available_abi": null},
+    "outputs": {
+      "native-b": {
+        "instructions": {"os": "linux", "architecture": "aarch64", "required_features": ["asimd"], "target_abi": "<abi-c>"},
+        "artifact": {"output_ref": "<synthetic-output-arm>", "architecture": "aarch64", "required_abi": "<abi-c>"},
+        "outcome": "unknown",
+        "decision": "stop before service review"
+      }
+    }
+  }
+}
+```
+
+Both x86 outputs target Linux `x86_64` and require `avx2`, which all four
+allowed CPUs share. The runtime supplies `<abi-a>`, so `native-a` matches.
+`nix-a` requires `<abi-b>`, which this runtime cannot supply. Stop before
+service review even though its earlier output selection was complete.
+Repeat the comparison whenever the output or runtime changes.
+
+The ARM inventory also fits its declared CPU target, including `asimd`.
+Here `null` means the operator lacks evidence about the runtime. Leave
+compatibility with `<abi-c>` unknown and stop before service review until
+that evidence is available. Apply the same hold if the instructions or
+artifact requirements are missing or unresolved. Even a match only permits
+further offline checks. Target support, memory fit and service readiness
+remain unverified. No case authorizes a service start or prompt.
+
 ### Review local operation before any prompt
 
 Use the help available from the pinned local build to determine whether its documented operation can remain offline, enforce strict model matching, and reject overlong input. Record the relevant help text or local documentation reference and the tested build revision. Do not invent flags or assume that a feature exists. If any requirement cannot be verified, leave it unknown and stop before sending prompts.
