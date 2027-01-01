@@ -169,6 +169,83 @@ class ContractTests(Synthetic):
         f.send('action', action)  # Same event and job IDs, independent worker.
         self.assertTrue(f.row()['action_recorded'])
 
+    def test_history_snapshots_each_record_when_the_caller_reuses_a_dict(self):
+        f = self.new('live')
+        f.complete()
+        f.send('correction', {'supersedes': f.hashes['grade'], 'reason': 'regrade',
+                              'grade': grade(verified_positive=4, proof=h('corrected'))})
+        f.confirm()
+        f.close('retain')
+        review = f.review()
+        history, clean = History(f.realm), History(f.realm)
+        incoming = {}
+        for record in f.j.records():
+            clean.add(record)
+            incoming.update(deepcopy(record))
+            event = incoming['event']
+            kind, data = event['kind'], event['data']
+            history.add(incoming)
+
+            event['clock_id'] = 'edited-clock'
+            if kind == 'before':
+                data['requested']['parameters']['threads'] = 99
+                data['inputs']['work'] = h('edited-work')
+            elif kind in ('decision', 'next_decision'):
+                data['inputs'].append(h('edited-input'))
+            elif kind == 'authority':
+                data['proof'] = h('edited-grant')
+            elif kind == 'action':
+                data['resolved']['parameters']['threads'] = 98
+            elif kind == 'after':
+                data['result']['observed']['parameters']['threads'] = 97
+                data['result']['resources']['peak_bytes'] = 9999
+                data['result']['resources']['occupied_ns'] = 1
+            elif kind in ('grade', 'correction'):
+                graded = data['grade'] if kind == 'correction' else data
+                graded['verdict'] = 'fail'
+                graded['uncertainty']['samples'] = 99
+            incoming.clear()
+
+            mid = event['measurement_id']
+            self.assertEqual(vars(history.attempts[mid]), vars(clean.attempts[mid]), kind)
+            self.assertEqual(history.by_id, clean.by_id, kind)
+
+        projected = render(history, f.last, set(), review)
+        self.assertEqual(projected, render(clean, f.last, set(), review))
+        self.assertEqual(json.loads(projected)['confirmed_frontier'], [1])
+
+    def test_history_revokes_the_original_grant_after_caller_edits(self):
+        f = self.new('live')
+        f.complete()
+        f.begin()
+        f.request()
+        f.send('revoke', {'reason': 'withdrawn', 'proof': h('revoked')})
+        f.begin()
+        f.request()
+        review = f.review()
+        history, clean = History(f.realm), History(f.realm)
+        for record in f.j.records():
+            clean.add(record)
+            incoming = deepcopy(record)
+            history.add(incoming)
+            event = incoming['event']
+            if event['kind'] == 'authority':
+                event['data']['proof'] = h(event['event_id'])
+
+        self.assertEqual(history.revoked_proofs, {h('grant')})
+        self.assertTrue(all(history.revoked(a) for a in history.attempts.values()))
+        lease = f.event('lease', {'lease_id': 'l3', 'target_id': 'synthetic-target',
+                                  'boot_id': 'synthetic-boot', 'fence': 3, 'proof': h('lease')})
+        with self.assertRaisesRegex(Invalid, 'revoked'):
+            history.add({'event': lease, 'digest': digest(lease)})
+        mid = lease['measurement_id']
+        self.assertEqual(vars(history.attempts[mid]), vars(clean.attempts[mid]))
+        self.assertEqual(history.leases, clean.leases)
+        self.assertEqual(history.fences, clean.fences)
+        self.assertEqual(history.by_id, clean.by_id)
+        self.assertEqual(render(history, f.last, set(), review),
+                         render(clean, f.last, set(), review))
+
     def test_rejected_transitions_leave_reused_history_unchanged(self):
         f = self.new()
         f.complete()
