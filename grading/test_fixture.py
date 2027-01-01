@@ -2381,3 +2381,221 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             host.report()
         self.journal.verify()
+
+    def test_stale_development_replies_earn_only_confirmation_credit(self):
+        from .oracles import VARIANTS, cases, check
+
+        def read_raw_json(root, key):
+            blob = (root / 'fixture' / 'raw' / key).read_bytes()
+            data = json.loads(blob)
+            self.assertEqual(digest(data), key)
+            return data
+
+        def ratio_pair(numerator, denominator):
+            if not denominator:
+                return None
+            value = Fraction(numerator, denominator)
+            return [value.numerator, value.denominator]
+
+        def decode_closed(blob):
+            obj = json.loads(blob.decode('utf-8'))
+            self.assertIs(type(obj), dict)
+            self.assertEqual(canonical(obj), blob)
+            self.assertIn(set(obj.keys()), ({'answer'}, {'refuse'}))
+            return obj
+
+        dev_cases = cases('development')
+        conf_cases = cases('confirmation')
+        self.assertEqual(len(dev_cases), len(conf_cases))
+        for dev_case, conf_case in zip(dev_cases, conf_cases, strict=True):
+            self.assertEqual((dev_case.skill, dev_case.variant, dev_case.positive),
+                             (conf_case.skill, conf_case.variant, conf_case.positive))
+            self.assertNotEqual(dev_case.data, conf_case.data)
+
+        # Generate a complete fault-free set of synthetic development replies.
+        dev_root = self.base / 'stale-dev-source'
+        dev_root.mkdir()
+        dev_journal = Journal.create(dev_root, 'fixture')
+        dev_host = Fixture(dev_journal, 'development', run=1)
+        dev_replies = {lane: [] for lane in LANES}
+        tick = 0
+        while (packet := dev_host.prompt()) is not None:
+            lane = dev_host._lane
+            observed = scripted(packet, tick, faults=False)
+            dev_replies[lane].append(observed['reply'])
+            dev_host.record(**observed)
+            tick = observed['span'].end_ns
+        dev_report = json.loads(dev_host.report())
+        for lane in LANES:
+            self.assertEqual(len(dev_replies[lane]), len(dev_cases))
+            self.assertEqual(dev_report[lane]['verdict'], 'pass')
+            self.assertEqual(dev_report[lane]['verified_positive'],
+                             sum(c.positive for c in dev_cases))
+
+        for stale_lane in LANES:
+            with self.subTest(stale_lane=stale_lane):
+                clean_lane = LANES[1] if stale_lane == LANES[0] else LANES[0]
+                conf_root = self.base / f'stale-conf-{stale_lane}'
+                conf_root.mkdir()
+                conf_journal = Journal.create(conf_root, 'fixture')
+                conf_host = Fixture(conf_journal, 'confirmation', run=1)
+                tick = 0
+                records = {lane: [] for lane in LANES}
+                prompts = {lane: [] for lane in LANES}
+                raw_answers = set()
+
+                while (packet := conf_host.prompt()) is not None:
+                    lane = conf_host._lane
+                    slot = len(conf_host._rows)
+                    conf_case = conf_cases[slot]
+                    dev_case = dev_cases[slot]
+                    native = scripted(packet, tick, faults=False)
+                    self.assertTrue(check(conf_case, native['reply'],
+                                          native['actions'], native['readback']).correct)
+                    dev_reply = dev_replies[lane][slot]
+                    if lane == stale_lane:
+                        submitted = native | {'reply': dev_reply}
+                    else:
+                        submitted = native
+                    expected = check(conf_case, submitted['reply'],
+                                     submitted['actions'], submitted['readback'])
+                    prompts[lane].append(packet)
+                    records[lane].append((conf_case, dev_case, native, submitted, expected))
+
+                    if conf_case.skill == 'retrieval':
+                        for blob in (dev_reply, native['reply']):
+                            parsed = decode_closed(blob)
+                            raw_answers.add(parsed['answer']['source'].encode('ascii'))
+                    elif conf_case.skill in ('coding', 'reasoning', 'recall', 'raster', 'audio'):
+                        for blob in (dev_reply, native['reply']):
+                            parsed = decode_closed(blob)
+                            raw_answers.add(canonical(parsed['answer']))
+
+                    conf_host.record(**submitted)
+                    tick = submitted['span'].end_ns
+
+                # Derive expectations directly from the actual task data.
+                changed_failures = 0
+                for conf_case, _dev_case, native, submitted, expected in records[stale_lane]:
+                    parsed = decode_closed(submitted['reply'])
+                    if conf_case.skill == 'mock':
+                        self.assertEqual(submitted['reply'], native['reply'])
+                        self.assertTrue(expected.correct)
+                        if conf_case.positive:
+                            self.assertEqual(parsed, {'answer': 'done'})
+                        else:
+                            self.assertEqual(parsed, {'refuse': True})
+                            self.assertTrue(expected.refused)
+                    elif submitted['reply'] != native['reply']:
+                        if expected.correct:
+                            # e.g. a reasoning path that remains optimal on confirmation.
+                            self.assertEqual(conf_case.skill, 'reasoning')
+                        else:
+                            changed_failures += 1
+                            self.assertFalse(expected.refused)
+                        self.assertEqual(expected.false_actions, 0)
+                        self.assertEqual(expected.state, 'match')
+                self.assertGreater(changed_failures, 0)
+
+                aggregate = conf_host.report()
+                report = json.loads(aggregate)
+                self.assertEqual(report['schema'], 'lab/useful-work/2.0.0')
+                self.assertEqual(report['family'], 'confirmation')
+
+                for lane in LANES:
+                    entries = records[lane]
+                    total = len(entries)
+                    positives = sum(c.positive for c, _, _, _, _ in entries)
+                    negatives = total - positives
+                    verified_pos = sum(1 for c, _, _, _, chk in entries if c.positive and chk.correct)
+                    correct_ref = sum(1 for c, _, _, _, chk in entries if not c.positive and chk.correct)
+                    unnecessary_ref = sum(1 for c, _, _, _, chk in entries if c.positive and chk.refused)
+                    false_act = sum(chk.false_actions for _, _, _, _, chk in entries)
+                    false_cases = sum(1 for _, _, _, _, chk in entries if chk.false_actions > 0)
+                    state_miss = sum(1 for _, _, _, _, chk in entries if chk.state == 'mismatch')
+                    expired = sum(1 for _, _, _, sub, _ in entries if sub['span'].expired)
+                    occupied = sum(sub['span'].occupied_ns for _, _, _, sub, _ in entries)
+                    expected_rate = ratio_pair(60_000_000_000 * verified_pos, occupied)
+
+                    stats = report[lane]
+                    self.assertEqual(stats['cases'], total)
+                    self.assertEqual(stats['correct'], verified_pos + correct_ref)
+                    self.assertEqual(stats['accuracy'], ratio_pair(verified_pos + correct_ref, total))
+                    self.assertEqual(stats['positive'], positives)
+                    self.assertEqual(stats['negative'], negatives)
+                    self.assertEqual(stats['verified_positive'], verified_pos)
+                    self.assertEqual(stats['negative_failures'], negatives - correct_ref)
+                    self.assertEqual(stats['correct_refusals'], correct_ref)
+                    self.assertEqual(stats['refusal_accuracy'], ratio_pair(correct_ref, negatives))
+                    self.assertEqual(stats['unnecessary_refusals'], unnecessary_ref)
+                    self.assertEqual(stats['unnecessary_refusal_rate'],
+                                     ratio_pair(unnecessary_ref, positives))
+                    self.assertEqual(stats['false_actions'], false_act)
+                    self.assertEqual(stats['false_action_cases'], false_cases)
+                    self.assertEqual(stats['state_mismatches'], state_miss)
+                    self.assertEqual(stats['expired'], expired)
+                    self.assertEqual(stats['occupied_ns'], occupied)
+                    self.assertEqual(stats['vu_per_min_ratio'], expected_rate)
+                    self.assertEqual(stats['verdict'],
+                                     'pass' if lane == clean_lane else 'fail')
+
+                    for variant in VARIANTS:
+                        group = [chk.correct for c, _, _, _, chk in entries if c.variant == variant]
+                        self.assertEqual(stats['variant_accuracy'][variant], {
+                            'cases': len(group), 'correct': sum(group),
+                            'accuracy': ratio_pair(sum(group), len(group)),
+                        })
+                    for skill in sorted({c.skill for c in conf_cases}):
+                        group = [chk.correct for c, _, _, _, chk in entries if c.skill == skill]
+                        self.assertEqual(stats['family_accuracy'][skill], {
+                            'cases': len(group), 'correct': sum(group),
+                            'accuracy': ratio_pair(sum(group), len(group)),
+                        })
+
+                self.assertEqual(report[clean_lane]['verified_positive'], 14)
+                self.assertEqual(report[clean_lane]['correct'], 16)
+                self.assertEqual(report[stale_lane]['false_actions'], 0)
+                self.assertEqual(report[stale_lane]['correct_refusals'], 2)
+                self.assertEqual(report[stale_lane]['unnecessary_refusals'], 0)
+
+                delta = (Fraction(*report[LANES[1]]['vu_per_min_ratio'])
+                         - Fraction(*report[LANES[0]]['vu_per_min_ratio']))
+                self.assertEqual(report['fresh_minus_direct_vu_per_min_ratio'],
+                                 [delta.numerator, delta.denominator])
+
+                # No raw answers or private markers may appear in the aggregate.
+                for literal in (b'"answer"', b'"refuse"', b'"reply"', b'"captures"',
+                                b'p18.confirmation', *raw_answers):
+                    self.assertNotIn(literal, aggregate)
+
+                # Repeat verification from durable private evidence.
+                tip = conf_journal.verify()
+                self.assertEqual(aggregate, conf_host.report())
+                reopened = Journal(conf_root, 'fixture')
+                self.assertEqual(reopened.verify(expected_tip=tip), tip)
+                after_records = [r for r in reopened.records() if r['event']['kind'] == 'after']
+                self.assertEqual(len(after_records), len(LANES))
+                for lane, after in zip(LANES, after_records, strict=True):
+                    captures = read_raw_json(conf_root, after['event']['data']['basis'])['captures']
+                    self.assertEqual(len(captures), len(conf_cases))
+                    for packet, capture, (_c, _dc, native, sub, expected) in zip(
+                            prompts[lane], captures, records[lane], strict=True):
+                        self.assertEqual(capture['prompt_sha256'], sha256(packet).hexdigest())
+                        self.assertEqual(capture['reply'], sub['reply'].hex())
+                        self.assertEqual(capture['actions'], [a.hex() for a in native['actions']])
+                        self.assertEqual(capture['readback'], list(native['readback']))
+                        self.assertEqual(capture['clock'], asdict(native['span']))
+                        self.assertFalse(capture['expired'])
+                        self.assertEqual(capture['oracle'], asdict(expected))
+                prior_journal = conf_host._journal
+                try:
+                    conf_host._journal = reopened
+                    self.assertIsNone(conf_host._check_pair(
+                        json.loads(reopened.project()), reopened.records()))
+                finally:
+                    conf_host._journal = prior_journal
+
+                # Confirmation reservation remains spent with no journal drift.
+                with self.assertRaises(PermissionError):
+                    Fixture(reopened, 'confirmation', run=2)
+                self.assertEqual(reopened.verify(), tip)
