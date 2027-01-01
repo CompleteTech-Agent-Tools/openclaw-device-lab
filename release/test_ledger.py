@@ -354,6 +354,127 @@ class LedgerTests(unittest.TestCase):
                     log.compare(self.data, self.pin)
                     self.assertEqual(log.imported, self.data)
 
+    def test_competing_outcomes_same_run_id_reconcile_distinctly(self):
+        cases = (
+            ('two-recorded', None, False, False),
+            ('recorded-wins-over-abandoned', 'first', False, True),
+            ('abandoned-wins-over-recorded', 'first', True, False),
+        )
+        for label, designated_winner, first_empty, second_empty in cases:
+            with self.subTest(case=label):
+                db = self.root / ('run-race-' + label)
+                with journal(db, create=True) as log:
+                    log.migrate(self.data, self.pin)
+                    first = log.append('reserve', request(label + '-first'))
+                    second = log.append('reserve', request(label + '-second'))
+                    checkpoint, base_seq = log.head, log.seq
+                self.assertEqual((first, second), (number(4), number(5)))
+
+                shared_run = 'shared-run-' + label
+                payloads = {}
+                for slot, allocation, empty in (('first', first, first_empty),
+                                                ('second', second, second_empty)):
+                    body = outcome(f'{label}-{slot}', empty=empty)
+                    body['native']['runId'] = shared_run
+                    payloads[allocation] = (body, empty)
+
+                start = threading.Barrier(2)
+                winner_done = threading.Event()
+
+                def writer(slot, allocation):
+                    start.wait(5)
+                    if designated_winner is not None and slot != designated_winner:
+                        if not winner_done.wait(5):
+                            raise RuntimeError('winner timed out')
+                    try:
+                        with journal(db, head=checkpoint, write=True) as log:
+                            log.append('outcome', dict(id=allocation, value=payloads[allocation][0]))
+                            new_head = log.head
+                        return slot, allocation, new_head
+                    except Hold as exc:
+                        return slot, allocation, exc
+                    finally:
+                        if designated_winner is not None and slot == designated_winner:
+                            winner_done.set()
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    futures = [pool.submit(writer, slot, allocation)
+                               for slot, allocation in (('first', first), ('second', second))]
+                    results = [future.result(timeout=10) for future in futures]
+
+                winners = [r for r in results if isinstance(r[2], str)]
+                losers = [r for r in results if isinstance(r[2], Hold)]
+                self.assertEqual(len(winners), 1)
+                self.assertEqual(len(losers), 1)
+                _, winner_id, winning_head = winners[0]
+                _, loser_id, stale_error = losers[0]
+                self.assertIn('stale', str(stale_error))
+                if designated_winner == 'first':
+                    self.assertEqual(winner_id, first)
+
+                winner_body, winner_empty = payloads[winner_id]
+                loser_body, loser_empty = payloads[loser_id]
+
+                # Reopen at the winning head and retry the losing allocation with
+                # the same native runId. This must hit runId uniqueness after
+                # replay, independently of stale checkpoint detection.
+                with self.assertRaisesRegex(Hold, 'invalid or repeated native run'):
+                    with journal(db, head=winning_head, write=True) as log:
+                        log.append('outcome', dict(id=loser_id, value=loser_body))
+
+                expected_winner_index = (
+                    ('abandoned', 'no-gateway-event') if winner_empty else ('completed', 'recorded')
+                )
+                expected_loser_reconciled_index = (
+                    ('abandoned', 'no-gateway-event') if loser_empty else ('completed', 'recorded')
+                )
+
+                with journal(db, head=winning_head) as log:
+                    self.assertEqual(log.head, winning_head)
+                    self.assertEqual(log.seq, base_seq + 1)
+                    with closing(sqlite3.connect(db)) as connection:
+                        self.assertEqual(connection.execute('SELECT COUNT(*) FROM events').fetchone()[0],
+                                         base_seq + 1)
+                    self.assertNotIn('native', log.records[loser_id])
+                    self.assertEqual(log.records[winner_id]['native']['runId'], shared_run)
+                    self.assertEqual(log.records[winner_id]['native']['response_sha256'],
+                                     winner_body['native']['response_sha256'])
+                    self.assertIn(shared_run, log.seen)
+                    entries = log.index()['entries']
+                    winner_entry = entries[int(winner_id[3:]) - 1]
+                    loser_entry = entries[int(loser_id[3:]) - 1]
+                    self.assertEqual((winner_entry['state'], winner_entry['prompt']),
+                                     expected_winner_index)
+                    self.assertEqual((loser_entry['state'], loser_entry['prompt']),
+                                     ('reserved', 'unknown'))
+                    log.compare(self.data, self.pin)
+
+                # A genuinely distinct native run reconciles the remaining reservation.
+                distinct_body = outcome(f'{label}-distinct', empty=loser_empty)
+                with journal(db, head=winning_head, write=True) as log:
+                    log.append('outcome', dict(id=loser_id, value=distinct_body))
+                    final_head = log.head
+
+                with journal(db, head=final_head) as log:
+                    self.assertEqual(log.seq, base_seq + 2)
+                    with closing(sqlite3.connect(db)) as connection:
+                        self.assertEqual(connection.execute('SELECT COUNT(*) FROM events').fetchone()[0],
+                                         base_seq + 2)
+                    self.assertEqual(log.records[winner_id]['native']['runId'], shared_run)
+                    self.assertEqual(log.records[winner_id]['native']['response_sha256'],
+                                     winner_body['native']['response_sha256'])
+                    self.assertEqual(log.records[loser_id]['native']['runId'], f'{label}-distinct')
+                    self.assertEqual(log.records[loser_id]['native']['response_sha256'],
+                                     distinct_body['native']['response_sha256'])
+                    entries = log.index()['entries']
+                    winner_entry = entries[int(winner_id[3:]) - 1]
+                    loser_entry = entries[int(loser_id[3:]) - 1]
+                    self.assertEqual((winner_entry['state'], winner_entry['prompt']),
+                                     expected_winner_index)
+                    self.assertEqual((loser_entry['state'], loser_entry['prompt']),
+                                     expected_loser_reconciled_index)
+                    log.compare(self.data, self.pin)
+
     def test_process_death_after_reservation_does_not_recycle(self):
         script = '''import os, sys
 from ledger import journal
