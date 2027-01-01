@@ -667,6 +667,85 @@ inventory, independently verify the source records and per-slot budget before
 using a case; the synthetic probe output itself contains no model or backend
 context limit and does not establish affordability.
 
+### Worked address-space fit decision
+
+The first synthetic inventory reports `memory.address_limit_bytes` as
+6,000,000. That is the address-space limit observed for the probing process
+(the worker running the inventory), not a limit reported by an external
+service running inference. A worker's limit cannot establish what a separately
+started service can map. Obtain the service's own limit and mapping evidence
+from an independent, trusted source for the exact intended service instance.
+If that evidence is missing, hold even when resident RAM appears sufficient.
+
+This paper example keeps resident RAM, storage, accelerator capacity, and
+virtual address space as separate budgets. Resident estimates are hypothetical
+6 GiB (or 5.5 GiB after a context reduction); mapping ranges and limits below
+are separate synthetic byte values and do not come from Strata or the probe.
+The existing mappings, two additional nonoverlapping pinned-artifact ranges,
+and reserved address space are summed as bytes. No memory is allocated, no
+files are mapped, and no service is started. This is a paper exercise: do not
+allocate memory, do not map files, and do not start a service.
+
+```json
+{
+  "address_limit_bytes": 6000000,
+  "cases": {
+    "exact_fit": {
+      "worker_limit_bytes": 6000000,
+      "resident_bytes": 6442450944,
+      "service_limit_bytes": 6442450944,
+      "existing_mappings_bytes": 1073741824,
+      "additional_mapped_ranges_bytes": [2147483648, 1073741824],
+      "reserved_address_bytes": 2147483648,
+      "decision": "fit"
+    },
+    "one_byte_short": {
+      "worker_limit_bytes": 6000000,
+      "resident_bytes": 6442450944,
+      "service_limit_bytes": 6442450943,
+      "existing_mappings_bytes": 1073741824,
+      "additional_mapped_ranges_bytes": [2147483648, 1073741824],
+      "reserved_address_bytes": 2147483648,
+      "decision": "cannot_map"
+    },
+    "missing_service_evidence": {
+      "worker_limit_bytes": 6000000,
+      "resident_bytes": 6442450944,
+      "service_limit_bytes": null,
+      "existing_mappings_bytes": 1073741824,
+      "additional_mapped_ranges_bytes": [2147483648, 1073741824],
+      "reserved_address_bytes": 2147483648,
+      "decision": "missing_evidence"
+    },
+    "lower_context": {
+      "worker_limit_bytes": 6000000,
+      "resident_bytes": 5905580032,
+      "service_limit_bytes": 6442450943,
+      "existing_mappings_bytes": 1073741824,
+      "additional_mapped_ranges_bytes": [2147483648, 1073741824],
+      "reserved_address_bytes": 2147483648,
+      "decision": "cannot_map"
+    }
+  }
+}
+```
+
+For each case, add existing mappings, both additional ranges, and reserved
+space: 1,073,741,824 + 2,147,483,648 + 1,073,741,824 + 2,147,483,648 =
+6,442,450,944 bytes. That is an exact fit for the first service limit; the
+second is one byte short. Missing service evidence means the decision is
+unknown in practice (`missing_evidence`), even though the resident estimate
+is at least the mapped total and worker limit evidence is present. For
+`lower_context`, resident bytes fall by 536,870,912, but the fixed mappings
+remain 4,294,967,296 bytes and the 2,147,483,648-byte reserve still needs
+space. The combined mapping and reserve total remains one byte over the service
+limit; reducing the resident estimate cannot make those fixed ranges fit. Do
+not borrow RAM, storage, or accelerator budget numbers to fill a missing virtual
+address-space limit. This keeps both original inventory holds in place:
+`x86_64` remains held because effective available memory is unknown, and
+`aarch64` remains held because memory and accelerator placement evidence are
+missing.
+
 ### Pin comparison walkthrough
 
 For example, if an independently recorded model digest and the digest of the local model bytes are identical, mark the model `match`, retain both values in the private record, and continue checking the other pins. If the tokenizer digest differs, mark it `mismatch`; stop, preserve the discrepancy for the operator, and do not send prompts or call the model matched. If either digest cannot be obtained, mark it `unknown` and leave the preparation incomplete. Apply the same comparison to source, toolchain, dependency locks, optional Nix inputs, template, and built artifacts.
