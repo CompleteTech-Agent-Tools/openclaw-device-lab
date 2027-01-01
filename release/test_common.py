@@ -354,6 +354,109 @@ class PrivateExportTests(unittest.TestCase):
                 with patch.object(common, 'MAX_FILE_BYTES', max(1, len(raw))):
                     self.assertEqual(common.raw_file(path), raw)
 
+    def test_load_rejects_equal_size_path_replacement_before_decoding_and_closes(self):
+        path = self.root / 'identity-input.json'
+        replacement_path = self.root / 'replacement.json'
+        original = b'{"value":1}'
+        changed = b'{"value":2}'
+        self.assertEqual(len(original), len(changed))
+        real_open = os.open
+
+        for label, replacement in (('same-bytes', original), ('different-bytes', changed)):
+            with self.subTest(replacement=label):
+                path.write_bytes(original)
+                replacement_path.write_bytes(replacement)
+                before = path.stat()
+                opened = []
+
+                def replace_before_open(target, flags, mode=0o777):
+                    if Path(target) == path and not opened:
+                        os.replace(replacement_path, path)
+                    fd = real_open(target, flags, mode)
+                    if Path(target) == path:
+                        opened.append(fd)
+                    return fd
+
+                with patch.object(common.os, 'open', side_effect=replace_before_open), \
+                        patch.object(common, 'decode', side_effect=AssertionError('decoder was called')):
+                    with self.assertRaises(common.Hold):
+                        common.load(path, common.sha(replacement))
+                self.assertNotEqual((path.stat().st_dev, path.stat().st_ino),
+                                    (before.st_dev, before.st_ino))
+                self.assertEqual(len(opened), 1)
+                with self.assertRaises(OSError):
+                    os.fstat(opened[0])
+                path.write_bytes(original)
+                self.assertEqual(common.load(path, common.sha(original)), {'value': 1})
+
+    def test_raw_file_rejects_link_added_after_initial_check_and_closes(self):
+        path = self.root / 'link-before-open.json'
+        linked = self.root / 'link-before-open-alias.json'
+        raw = b'{"value":1}'
+        path.write_bytes(raw)
+        real_open = os.open
+        opened = []
+
+        def link_before_open(target, flags, mode=0o777):
+            if Path(target) == path and not linked.exists():
+                os.link(path, linked)
+            fd = real_open(target, flags, mode)
+            if Path(target) == path:
+                opened.append(fd)
+            return fd
+
+        with patch.object(common.os, 'open', side_effect=link_before_open), \
+                patch.object(common, 'decode', side_effect=AssertionError('decoder was called')):
+            with self.assertRaises(common.Hold):
+                common.load(path, common.sha(raw))
+        self.assertEqual(linked.read_bytes(), raw)
+        self.assertEqual(len(opened), 1)
+        with self.assertRaises(OSError):
+            os.fstat(opened[0])
+        linked.unlink()
+        self.assertEqual(common.load(path, common.sha(raw)), {'value': 1})
+
+    def test_raw_file_rejects_link_added_during_bounded_read_and_closes(self):
+        path = self.root / 'link-during-read.json'
+        linked = self.root / 'link-during-read-alias.json'
+        raw = b'{"value":1}'
+        path.write_bytes(raw)
+        real_fdopen = os.fdopen
+        opened = []
+
+        class LinkedFile:
+            def __init__(self, stream):
+                self.stream = stream
+
+            def __enter__(self):
+                self.stream.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                return self.stream.__exit__(*exc)
+
+            def fileno(self):
+                return self.stream.fileno()
+
+            def read(self, size=-1):
+                os.link(path, linked)
+                return self.stream.read(size)
+
+        def fdopen_with_link(fd, *args, **kwargs):
+            opened.append(fd)
+            return LinkedFile(real_fdopen(fd, *args, **kwargs))
+
+        with patch.object(common.os, 'fdopen', side_effect=fdopen_with_link), \
+                patch.object(common, 'decode', side_effect=AssertionError('decoder was called')):
+            with self.assertRaises(common.Hold):
+                common.load(path, common.sha(raw))
+        self.assertEqual(linked.read_bytes(), raw)
+        self.assertEqual(len(opened), 1)
+        with self.assertRaises(OSError):
+            os.fstat(opened[0])
+        linked.unlink()
+        self.assertEqual(common.load(path, common.sha(raw)), {'value': 1})
+
     def test_cli_holds_safely_when_input_grows_past_limit_before_read(self):
         path = self.root / 'growing-private.json'
         original = b'{"value":1}'
