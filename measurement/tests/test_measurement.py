@@ -2614,3 +2614,166 @@ class ProjectionTests(Synthetic):
         self.assertEqual(reopened.records(), records)
         self.assertEqual(json.loads(reopened.project(review))['confirmed_frontier'], [1, 5])
         self.assertEqual((f.path / 'events.jsonl').read_bytes(), original_bytes)
+
+    def test_interrupted_dispatch_with_full_review_correction_and_completed_twin(self):
+        f = self.new('live')
+
+        def expected_row(ordinal, *, outcome, occupied_ns, peak_bytes, verified_positive,
+                         rate, eligible, stage='closed', corrections=0,
+                         reported_confirmation='confirmed', next_decision='retain'):
+            return {
+                'ordinal': ordinal, 'stage': stage, 'attempt_ns': 6_000_000_000,
+                'origin': 'measured_here', 'outcome': outcome, 'decision': 'measure_once',
+                'action_recorded': True, 'authority': 'granted', 'restoration': 'match',
+                'recovered_abort': False, 'next_decision': next_decision, 'grade': 'pass',
+                'corrections': corrections, 'reported_confirmation': reported_confirmation,
+                'missing_raw': False, 'revoked': False, 'eligible': eligible,
+                'occupied_ns': occupied_ns, 'peak_bytes': peak_bytes,
+                'verified_positive': verified_positive, 'negative_failures': 0,
+                'samples': 5, 'relative_ppm': 1700, 'vu_per_min_ratio': rate,
+            }
+
+        def assert_reviewed_projection(review, expected_rows, expected_frontier):
+            events_bytes = (f.path / 'events.jsonl').read_bytes()
+            tip_bytes = (f.path / 'tip.json').read_bytes()
+            warm_reviewed = f.j.project(review)
+            warm_unreviewed = f.j.project()
+
+            reopened = Journal(f.base, 'live')
+            self.assertEqual(reopened.verify(expected_tip=review.tip), review.tip)
+            cold_reviewed = reopened.project(review)
+            cold_unreviewed = reopened.project()
+            self.assertEqual(cold_reviewed, warm_reviewed)
+            self.assertEqual(cold_unreviewed, warm_unreviewed)
+
+            for raw_export in (warm_reviewed, cold_reviewed):
+                view = json.loads(raw_export)
+                self.assertEqual(view['history'], expected_rows)
+                for row, expected in zip(view['history'], expected_rows, strict=True):
+                    for flag in ('action_recorded', 'recovered_abort', 'missing_raw',
+                                 'revoked', 'eligible'):
+                        self.assertIs(row[flag], expected[flag])
+                self.assertEqual(view['confirmed_frontier'], expected_frontier)
+
+            for raw_unreviewed in (warm_unreviewed, cold_unreviewed):
+                unreviewed = json.loads(raw_unreviewed)
+                self.assertEqual(unreviewed['confirmed_frontier'], [])
+                self.assertTrue(all(row['eligible'] is False for row in unreviewed['history']))
+
+            self.assertEqual((f.path / 'events.jsonl').read_bytes(), events_bytes)
+            self.assertEqual((f.path / 'tip.json').read_bytes(), tip_bytes)
+            return warm_reviewed
+
+        # 1. Dispatched interruption with valid partial costs, matched restoration,
+        # passing grade, independent confirmation, and retain disposition.
+        f.dispatch()
+        interrupted_after = {
+            **f.result(occupied_ns=1_400_000_000, peak_bytes=250),
+            'outcome': 'interrupted',
+            'reason': 'synthetic-interrupt',
+        }
+        self.assertEqual(interrupted_after['origin'], 'measured_here')
+        f.send('after', interrupted_after)
+        f.restore()
+        original_grade = f.send('grade', grade(verified_positive=7))
+        f.confirm()
+        original_confirmation = f.hashes['confirmation']
+        f.close('retain')
+        interrupted_cause = f.last
+
+        # 2. Comparable completed point in the same cohort with worse rate and peak.
+        f.complete(result=f.result(occupied_ns=2_000_000_000, peak_bytes=500),
+                   grading=grade(verified_positive=7))
+        completed_confirmation = f.hashes['confirmation']
+
+        # 3. Current review covering both confirmations: interrupted row stays ineligible.
+        initial_review = f.review()
+        self.assertEqual(initial_review.confirmations,
+                         frozenset({original_confirmation, completed_confirmation}))
+        initial_interrupted_row = expected_row(
+            1, outcome='interrupted', occupied_ns=1_400_000_000, peak_bytes=250,
+            verified_positive=7, rate=[300, 1], eligible=False)
+        completed_row = expected_row(
+            2, outcome='completed', occupied_ns=2_000_000_000, peak_bytes=500,
+            verified_positive=7, rate=[210, 1], eligible=True)
+        assert_reviewed_projection(initial_review,
+                                   [initial_interrupted_row, completed_row], [2])
+
+        # 4. Grade correction on the interrupted attempt, fresh confirmation, and retain.
+        corrected_grade = f.send(
+            'correction',
+            {'reason': 'synthetic-regrade', 'supersedes': original_grade,
+             'grade': grade(verified_positive=10, proof=h('corrected'))},
+            measurement_id='m1', cause=interrupted_cause)
+        intermediate_review = replace(
+            initial_review, tip=corrected_grade,
+            confirmations=frozenset({original_confirmation, completed_confirmation}))
+        intermediate_interrupted = expected_row(
+            1, outcome='interrupted', occupied_ns=1_400_000_000, peak_bytes=250,
+            verified_positive=10, rate=[3000, 7], eligible=False, stage='graded',
+            corrections=1, reported_confirmation=None, next_decision=None)
+        assert_reviewed_projection(intermediate_review,
+                                   [intermediate_interrupted, completed_row], [2])
+
+        fresh_long_run = f.j.put_raw(b'synthetic:interrupted-fresh-long-run')
+        fresh_confirm_proof = f.j.put_raw(b'synthetic:interrupted-fresh-confirm')
+        fresh_interrupted_confirmation = f.send(
+            'confirmation',
+            {'grade': corrected_grade, 'status': 'confirmed',
+             'long_run': fresh_long_run, 'proof': fresh_confirm_proof},
+            measurement_id='m1', cause=corrected_grade)
+        self.assertNotEqual(fresh_interrupted_confirmation, original_confirmation)
+        f.send('next_decision', decision('retain', fresh_interrupted_confirmation),
+               measurement_id='m1', cause=fresh_interrupted_confirmation)
+
+        refreshed_review = replace(
+            initial_review, tip=f.j.verify(),
+            confirmations=frozenset({fresh_interrupted_confirmation, completed_confirmation}))
+        events_bytes = (f.path / 'events.jsonl').read_bytes()
+        tip_bytes = (f.path / 'tip.json').read_bytes()
+        self.assertEqual(json.loads(f.j.project(initial_review))['confirmed_frontier'], [])
+        self.assertEqual(
+            json.loads(Journal(f.base, 'live').project(initial_review))['confirmed_frontier'], [])
+        self.assertEqual((f.path / 'events.jsonl').read_bytes(), events_bytes)
+        self.assertEqual((f.path / 'tip.json').read_bytes(), tip_bytes)
+
+        corrected_interrupted_row = expected_row(
+            1, outcome='interrupted', occupied_ns=1_400_000_000, peak_bytes=250,
+            verified_positive=10, rate=[3000, 7], eligible=False, corrections=1)
+        assert_reviewed_projection(refreshed_review,
+                                   [corrected_interrupted_row, completed_row], [2])
+
+        # 5. Completed twin matching the corrected interrupted row's exact costs and grade.
+        f.complete(result=f.result(occupied_ns=1_400_000_000, peak_bytes=250),
+                   grading=grade(verified_positive=10))
+        twin_confirmation = f.hashes['confirmation']
+
+        final_review = replace(
+            initial_review, tip=f.j.verify(),
+            confirmations=frozenset({
+                fresh_interrupted_confirmation, completed_confirmation, twin_confirmation}))
+        twin_row = expected_row(
+            3, outcome='completed', occupied_ns=1_400_000_000, peak_bytes=250,
+            verified_positive=10, rate=[3000, 7], eligible=True)
+        final_export = assert_reviewed_projection(
+            final_review, [corrected_interrupted_row, completed_row, twin_row], [3])
+
+        final_rows = json.loads(final_export)['history']
+        for metric in ('occupied_ns', 'peak_bytes', 'verified_positive', 'vu_per_min_ratio'):
+            self.assertEqual(final_rows[0][metric], final_rows[2][metric])
+        self.assertEqual(final_rows[0]['vu_per_min_ratio'], [3000, 7])
+
+        without_twin = replace(
+            final_review,
+            confirmations=frozenset({fresh_interrupted_confirmation, completed_confirmation}))
+        twin_unapproved_row = {**twin_row, 'eligible': False}
+        assert_reviewed_projection(
+            without_twin, [corrected_interrupted_row, completed_row, twin_unapproved_row], [2])
+
+        for private in (b'synthetic', b'synthetic-interrupt', b'synthetic-regrade',
+                        fresh_long_run.encode(), fresh_confirm_proof.encode(),
+                        original_grade.encode(), corrected_grade.encode(),
+                        original_confirmation.encode(), fresh_interrupted_confirmation.encode(),
+                        completed_confirmation.encode(), twin_confirmation.encode(),
+                        h('basis').encode(), h('corrected').encode()):
+            self.assertNotIn(private, final_export)
