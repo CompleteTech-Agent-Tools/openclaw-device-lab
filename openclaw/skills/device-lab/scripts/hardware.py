@@ -105,6 +105,22 @@ def _absolute(path):
     return p
 
 
+def _mount_identity(mount_id, device):
+    # Retain canonical mount ID and major:minor pair to detect mount
+    # replacements at the same visible path without exporting them.
+    def parse_part(text):
+        if (not text or len(text) > _MAX_DECIMAL_DIGITS or
+                not text.isascii() or not text.isdecimal() or
+                (len(text) > 1 and text.startswith('0'))):
+            raise ValueError('invalid mount identity')
+        return int(text)
+
+    major, sep, minor = device.partition(':')
+    if not sep or ':' in minor:
+        raise ValueError('invalid mount identity')
+    return parse_part(mount_id), (parse_part(major), parse_part(minor))
+
+
 def _hierarchy(src, controller):
     memberships = []
     for line in src.read('/proc/self/cgroup').splitlines():
@@ -140,21 +156,24 @@ def _hierarchy(src, controller):
             raise ValueError('invalid mountinfo')
         unified = tail[0] == 'cgroup2'
         if unified or (tail[0] == 'cgroup' and controller in tail[2].split(',')):
-            mounts.append((unified, _absolute(_unescape(fields[3])), _absolute(_unescape(fields[4]))))
+            mount_id, device = _mount_identity(fields[0], fields[2])
+            mounts.append((unified, mount_id, device,
+                           _absolute(_unescape(fields[3])),
+                           _absolute(_unescape(fields[4]))))
     matches = []
     for unified, hierarchy, member in memberships:
-        for mount_unified, root, mount in mounts:
+        for mount_unified, mount_id, device, root, mount in mounts:
             if unified != mount_unified:
                 continue
             try:
                 relative = member.relative_to(root)
             except ValueError:
                 continue
-            matches.append((unified, hierarchy, member, root, mount, relative,
-                            root == PurePosixPath('/')))
+            matches.append((unified, hierarchy, member, mount_id, device, root,
+                            mount, relative, root == PurePosixPath('/')))
     if len(matches) != 1:
         raise ValueError('ambiguous cgroup')
-    unified, hierarchy, member, root, mount, relative, apparent_root = matches[0]
+    unified, hierarchy, member, mount_id, device, root, mount, relative, apparent_root = matches[0]
     current = mount / relative
     paths = []
     while True:
@@ -162,9 +181,9 @@ def _hierarchy(src, controller):
         if current == mount:
             break
         current = current.parent
-    # Preserve just this controller's membership and matching mount in the
-    # signature. Unrelated mount table changes do not invalidate the reading.
-    mapping = (unified, hierarchy, str(member), str(root), str(mount))
+    # Preserve just this controller's membership and matching mount identity in
+    # the signature. Unrelated mount table changes do not invalidate the reading.
+    mapping = (unified, hierarchy, str(member), mount_id, device, str(root), str(mount))
     return unified, paths, apparent_root, mapping
 
 
