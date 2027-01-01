@@ -1,6 +1,7 @@
 """One bounded scan or one comparison. No services, files of results or tuning state."""
 import sys
 sys.dont_write_bytecode = True
+from copy import deepcopy
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -182,12 +183,12 @@ def experiment(plan, stream, state):
     elif graded['issues']:
         verdict = {'choice': 'stop', 'reason': graded['issues'][0]}
     else:
-        verdict = BASE_DECISION
+        verdict = deepcopy(BASE_DECISION)
     return {'kind': 'baseline' if plan == 'scan' else 'comparison', 'context': c, 'before': before,
             'after': {'utc': end_utc, 'monotonic_ns': end, 'origin': 'measured_here',
                       'outcome': 'completed', 'result': result}, 'grading': graded, 'decision': verdict,
-            **state, 'authority': 'none', 'confirmation': 'not_verified', 'persistence': 'none',
-            'confirmed_frontier': [], 'evidence': EVIDENCE, 'baseline_grade': old,
+            **deepcopy(state), 'authority': 'none', 'confirmation': 'not_verified', 'persistence': 'none',
+            'confirmed_frontier': [], 'evidence': deepcopy(EVIDENCE), 'baseline_grade': old,
             'next_decision': 'stop_or_choose_one' if verdict == BASE_DECISION else 'stop'}
 
 
