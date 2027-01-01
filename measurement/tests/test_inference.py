@@ -360,6 +360,147 @@ class PairTests(unittest.TestCase):
         self.rebind(p, candidate_setting=('cpu', 2))
         self.held(p, 'candidate_observed_profile_mismatch')
 
+    def test_cpu_fallback_eligibility_transitions_across_sealed_pairs(self):
+        # Independently pinned synthetic pairs only; no hardware or live capture.
+        def pins_for(packet, origin):
+            return MeasurementPins(origin, digest(packet['baseline']), digest(packet))
+
+        def assert_no_captures(verdict, *packets):
+            encoded = json.dumps(verdict)
+            captures = set()
+            for packet in packets:
+                captures.add(packet['baseline']['result']['capture_sha256'])
+                captures.add(packet['candidate']['run']['result']['capture_sha256'])
+                for profile in packet['capability']['profiles']:
+                    if profile['probe_capture_sha256'] is not None:
+                        captures.add(profile['probe_capture_sha256'])
+            for capture in captures:
+                self.assertNotIn(capture, encoded)
+
+        for origin in ('measured_here', 'measured_elsewhere'):
+            with self.subTest(origin=origin):
+                # Start: qualified cpu/1 incumbent, incompatible cuda/2 probe,
+                # qualified cpu/2 fallback, candidate observed on cpu/2.
+                initial = fixture(requested='cuda', accelerator='cuda', observed='cpu',
+                                  accel_probe='wrong', cpu_probe='match',
+                                  origin=origin, realm='live')
+                self.rebind(initial, baseline_setting=('cpu', 1), candidate_setting=('cpu', 2))
+                initial_pins = pins_for(initial, origin)
+                verdict = verify(initial, pins=initial_pins)
+                self.assertEqual(
+                    (verdict['decision'], verdict['reasons'], verdict['benchmark_admissibility']),
+                    ('prefer_candidate', ['bounded_correct_work_gain'], 'independently_pinned_measurement'))
+                self.assertEqual(verdict['support'], {
+                    'status': 'cpu_fallback', 'backend': 'cpu',
+                    'reasons': ['requested_incompatible_probe', 'cpu_probe_match']})
+                self.assertIsNotNone(verdict['metrics'])
+                assert_no_captures(verdict, initial)
+
+                # Promote cuda/2 probe to match while leaving the observed candidate on cpu/2.
+                promoted = deepcopy(initial)
+                cuda_profile = next(row for row in promoted['capability']['profiles']
+                                    if (row['backend'], row['batch']) == ('cuda', 2))
+                cuda_profile['probe_answer_sha256'] = promoted['contract']['cases'][0]['expected_sha256']
+                self.rebind(promoted, baseline_setting=('cpu', 1), candidate_setting=('cpu', 2))
+                held_stale = self.held(promoted, 'independent_pins_mismatch', pins=initial_pins)
+                self.assertEqual(held_stale['support'], {
+                    'status': 'not_evaluated', 'backend': None, 'reasons': []})
+                assert_no_captures(held_stale, initial, promoted)
+
+                promoted_pins = pins_for(promoted, origin)
+                held_mismatch = self.held(promoted, 'candidate_observed_profile_mismatch',
+                                          pins=promoted_pins)
+                self.assertEqual(held_mismatch['support'], {
+                    'status': 'supported', 'backend': 'cuda',
+                    'reasons': ['requested_probe_match']})
+                assert_no_captures(held_mismatch, initial, promoted)
+
+                # Only the consistently rebound accelerator result reaches grading.
+                accel_pair = deepcopy(promoted)
+                self.rebind(accel_pair, baseline_setting=('cpu', 1), candidate_setting=('cuda', 2))
+                for stale_pins in (initial_pins, promoted_pins):
+                    held_accel_stale = self.held(accel_pair, 'independent_pins_mismatch',
+                                                 pins=stale_pins)
+                    self.assertEqual(held_accel_stale['support'], {
+                        'status': 'not_evaluated', 'backend': None, 'reasons': []})
+                    assert_no_captures(held_accel_stale, initial, promoted, accel_pair)
+
+                accel_pins = pins_for(accel_pair, origin)
+                graded = verify(accel_pair, pins=accel_pins)
+                self.assertEqual(
+                    (graded['decision'], graded['reasons'], graded['benchmark_admissibility']),
+                    ('prefer_candidate', ['bounded_correct_work_gain'], 'independently_pinned_measurement'))
+                self.assertEqual(graded['support'], {
+                    'status': 'supported', 'backend': 'cuda',
+                    'reasons': ['requested_probe_match']})
+                self.assertIsNotNone(graded['metrics'])
+                assert_no_captures(graded, initial, promoted, accel_pair)
+
+                # Reverse: remove cuda/2 probe evidence while observed candidate stays on cuda/2.
+                for missing_field in ('probe_capture_sha256', 'probe_answer_sha256'):
+                    with self.subTest(missing_field=missing_field):
+                        demoted = deepcopy(accel_pair)
+                        cuda_row = next(row for row in demoted['capability']['profiles']
+                                        if (row['backend'], row['batch']) == ('cuda', 2))
+                        cuda_row[missing_field] = None
+                        self.rebind(demoted, baseline_setting=('cpu', 1), candidate_setting=('cuda', 2))
+                        held_demoted_stale = self.held(demoted, 'independent_pins_mismatch',
+                                                       pins=accel_pins)
+                        self.assertEqual(held_demoted_stale['support'], {
+                            'status': 'not_evaluated', 'backend': None, 'reasons': []})
+                        assert_no_captures(held_demoted_stale, accel_pair, demoted)
+
+                        demoted_pins = pins_for(demoted, origin)
+                        held_demoted = self.held(demoted, 'candidate_observed_profile_mismatch',
+                                                 pins=demoted_pins)
+                        self.assertEqual(held_demoted['support'], {
+                            'status': 'cpu_fallback', 'backend': 'cpu',
+                            'reasons': ['requested_probe_missing', 'cpu_probe_match']})
+                        assert_no_captures(held_demoted, accel_pair, demoted)
+
+                        # Rebinding to the qualified same-batch CPU fallback reaches grading.
+                        fallback = deepcopy(demoted)
+                        self.rebind(fallback, baseline_setting=('cpu', 1), candidate_setting=('cpu', 2))
+                        fallback_pins = pins_for(fallback, origin)
+                        fallback_verdict = verify(fallback, pins=fallback_pins)
+                        self.assertEqual(
+                            (fallback_verdict['decision'], fallback_verdict['reasons'],
+                             fallback_verdict['benchmark_admissibility']),
+                            ('prefer_candidate', ['bounded_correct_work_gain'],
+                             'independently_pinned_measurement'))
+                        self.assertEqual(fallback_verdict['support'], {
+                            'status': 'cpu_fallback', 'backend': 'cpu',
+                            'reasons': ['requested_probe_missing', 'cpu_probe_match']})
+                        self.assertIsNotNone(fallback_verdict['metrics'])
+                        assert_no_captures(fallback_verdict, accel_pair, demoted, fallback)
+
+                        # Observed CPU profile at batch 1 cannot stand in for requested batch 2.
+                        wrong_batch = deepcopy(demoted)
+                        self.rebind(wrong_batch, baseline_setting=('cpu', 1),
+                                    candidate_setting=('cpu', 1))
+                        wrong_batch_verdict = self.held(
+                            wrong_batch, 'candidate_observed_profile_mismatch',
+                            pins=pins_for(wrong_batch, origin))
+                        self.assertEqual(wrong_batch_verdict['support'], {
+                            'status': 'cpu_fallback', 'backend': 'cpu',
+                            'reasons': ['requested_probe_missing', 'cpu_probe_match']})
+                        assert_no_captures(wrong_batch_verdict, accel_pair, wrong_batch)
+
+                        # Removing cpu/2 leaves no qualified fallback even though cpu/1 is qualified.
+                        no_same_batch = deepcopy(demoted)
+                        no_same_batch['capability']['profiles'] = [
+                            row for row in no_same_batch['capability']['profiles']
+                            if (row['backend'], row['batch']) != ('cpu', 2)]
+                        self.rebind(no_same_batch, baseline_setting=('cpu', 1),
+                                    candidate_setting=('cpu', 1))
+                        no_batch_verdict = self.held(
+                            no_same_batch, 'no_qualified_candidate_profile',
+                            pins=pins_for(no_same_batch, origin))
+                        self.assertEqual(no_batch_verdict['support'], {
+                            'status': 'insufficient_evidence', 'backend': None,
+                            'reasons': ['requested_probe_missing', 'cpu_profile_missing']})
+                        assert_no_captures(no_batch_verdict, accel_pair, no_same_batch)
+
     def test_probe_captures_are_setting_specific_and_not_benchmark_captures(self):
         # A direct candidate profile cannot reuse evidence also claimed by a
         # different setting, even when both readbacks match the known answer.
