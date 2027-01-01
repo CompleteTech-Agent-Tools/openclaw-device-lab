@@ -1002,6 +1002,102 @@ class Checker(unittest.TestCase):
         del self.data['task/hot']
         self.held()
 
+    def test_combination_receipts_and_acceptance_follow_latest_class_acceptance(self):
+        combine = self.roles['combine']
+        operation = self.roles['operation']
+        class_tasks = {'speed': 'hot', 'restart': 'cold'}
+        treatment_tags = ('class-controls actual-treatment independent-readback '
+                          'recovery-reserve operation-recheck fresh-grant fenced-lease')
+        combine_tags = ('actual-compatible-treatments sustained-proof '
+                        'fresh-grant fenced-lease').split()
+        devices = [h('unit'), h('second-unit')]
+        op_time = '2001-01-02T00:00:00Z'
+        class_check_time = '2001-01-03T00:00:00Z'
+        early_accept = '2001-02-01T00:00:00Z'
+        before_cutoff = '2001-02-01T23:59:59Z'
+        cutoff = '2001-02-02T00:00:00Z'
+        mid = '2001-02-02T12:00:00Z'
+        before_late = '2001-02-02T23:59:59Z'
+        late = '2001-02-03T00:00:00Z'
+
+        def build(class_order, device_order, last_class):
+            self.select('task', combine, classes=list(class_order),
+                        devices=list(device_order), release=h('active'))
+            self.add('task/' + operation, issued=op_time)
+            for device in device_order:
+                for tag in SIMPLE['operation'].split():
+                    self.add('check/' + operation + '/' + device + '/' + tag,
+                             issued='2001-01-01T00:00:00Z')
+            for cls, task in class_tasks.items():
+                tags = treatment_tags + (' boot-inverse' if task == 'cold' else '')
+                for device in device_order:
+                    for tag in tags.split():
+                        self.add('check/' + task + '/' + device + '/' + tag,
+                                 issued=class_check_time)
+                accepted = cutoff if cls == last_class else early_accept
+                self.add('task/' + task, issued=accepted)
+            for device in device_order:
+                for tag in combine_tags:
+                    self.add('check/' + combine + '/' + device + '/' + tag,
+                             issued=cutoff)
+            self.add('task/' + combine, issued=cutoff)
+
+        # Vary which class is accepted last independently of class list order
+        # and device list order. Every combine receipt on every device must
+        # equal or follow the latest selected class acceptance.
+        for class_order in (('speed', 'restart'), ('restart', 'speed')):
+            for device_order in (devices, list(reversed(devices))):
+                for last_class in ('speed', 'restart'):
+                    with self.subTest(class_order=class_order,
+                                      device_order=device_order,
+                                      last_class=last_class):
+                        build(class_order, device_order, last_class)
+                        # Equality at both the combine checks and task acceptance passes.
+                        self.check()
+
+                        # Move each receipt just before the latest class acceptance
+                        # in isolation, refreshing its catalog pin so the hold
+                        # tests chronology rather than pinning.
+                        for device in device_order:
+                            for tag in combine_tags:
+                                key = 'check/' + combine + '/' + device + '/' + tag
+                                self.add(key, issued=before_cutoff)
+                                self.held(reason='premature')
+                                self.add(key, issued=cutoff)
+                                self.check()
+
+        # Independent sibling receipts may arrive out of order across devices
+        # and check tags; the combination task acceptance must follow the
+        # latest device receipt regardless of arrival or list order.
+        for device_order in (devices, list(reversed(devices))):
+            for last_device in device_order:
+                for last_tag in combine_tags:
+                    with self.subTest(order=device_order,
+                                      last_device=last_device,
+                                      last_tag=last_tag):
+                        build(('speed', 'restart'), device_order, 'speed')
+                        # Rebuild combine sibling receipts in reversed arrival
+                        # order with staggered timestamps >= cutoff.
+                        for device in device_order:
+                            for tag in combine_tags:
+                                key = 'check/' + combine + '/' + device + '/' + tag
+                                del self.data[key]
+                                del self.catalog['receipts'][key]
+                        for idx, device in enumerate(reversed(device_order)):
+                            for tag in reversed(combine_tags):
+                                key = 'check/' + combine + '/' + device + '/' + tag
+                                if device == last_device and tag == last_tag:
+                                    when = late
+                                elif idx == 0:
+                                    when = mid
+                                else:
+                                    when = cutoff
+                                self.add(key, issued=when)
+                        self.add('task/' + combine, issued=before_late)
+                        self.held(reason='premature')
+                        self.add('task/' + combine, issued=late)
+                        self.check()
+
     def test_production_per_device_per_class_no_order_between_siblings(self):
         self.select('scope', 'claims', classes=['speed', 'restart'], devices=[h('unit'), h('second')],
                     release=h('live'), source='sample')
