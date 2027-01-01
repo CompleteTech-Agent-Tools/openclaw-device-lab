@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import unittest
 
-from measurement.schema import Invalid
+from measurement.schema import Invalid, require
 from measurement.tests.server_record import compare
 
 
@@ -553,6 +553,415 @@ class ServerRecordTests(unittest.TestCase):
         self.assertEqual(sample, original_sample)
         self.assertEqual(cap, original_cap)
         self.assertEqual(compare(sample, cap), expected)
+
+
+MAX_STORAGE_OP_COUNTER = 2**64 - 1
+STORAGE_OP_PHASES = ('cold_start', 'steady_state')
+STORAGE_OP_FIELDS = frozenset(('storage_read_ops', 'storage_write_ops'))
+STORAGE_OP_LIMIT_FIELDS = frozenset((
+    'max_cold_storage_read_ops',
+    'max_cold_storage_write_ops',
+    'max_steady_storage_read_ops',
+    'max_steady_storage_write_ops',
+))
+SHARED_OP_LIMIT_FIELDS = frozenset((
+    'max_shared_storage_read_ops',
+    'max_shared_storage_write_ops',
+))
+
+
+def _check_op_fields(value, expected_fields):
+    require(type(value) is dict and all(type(name) is str for name in value),
+            'invalid_fields')
+    require(value.keys() == expected_fields, 'invalid_fields')
+
+
+def _check_op_counter(value, nullable=True):
+    require((nullable and value is None) or
+            (type(value) is int and 0 <= value <= MAX_STORAGE_OP_COUNTER),
+            'invalid_counter')
+
+
+def _validate_op_limits(op_limits):
+    _check_op_fields(op_limits, STORAGE_OP_LIMIT_FIELDS)
+    for name in STORAGE_OP_LIMIT_FIELDS:
+        _check_op_counter(op_limits[name], nullable=False)
+
+
+def _validate_op_counts(op_counts):
+    _check_op_fields(op_counts, frozenset(STORAGE_OP_PHASES))
+    for phase in STORAGE_OP_PHASES:
+        _check_op_fields(op_counts[phase], STORAGE_OP_FIELDS)
+        for field in STORAGE_OP_FIELDS:
+            _check_op_counter(op_counts[phase][field], nullable=True)
+
+
+def evaluate_storage_ops(summary, op_counts, op_limits):
+    """Optional in-memory policy checking read/write operation counts alongside bytes.
+
+    Extends an existing compare() summary without modifying server_record.py,
+    collecting host data, calling services, or making throughput claims.
+    """
+    _validate_op_limits(op_limits)
+    reasons = list(summary['hold_reasons'])
+    if op_counts is None:
+        reasons.append('storage_op_counts_missing')
+        storage_ops = None
+    else:
+        _validate_op_counts(op_counts)
+        checks = (
+            ('cold_start', 'storage_read_ops', 'max_cold_storage_read_ops'),
+            ('cold_start', 'storage_write_ops', 'max_cold_storage_write_ops'),
+            ('steady_state', 'storage_read_ops', 'max_steady_storage_read_ops'),
+            ('steady_state', 'storage_write_ops', 'max_steady_storage_write_ops'),
+        )
+        for phase, field, limit_name in checks:
+            value = op_counts[phase][field]
+            if value is None:
+                reasons.append(f'missing_{phase}_{field}')
+            elif value > op_limits[limit_name]:
+                reasons.append(f'insufficient_{phase}_{field}')
+        storage_ops = {
+            phase: {field: op_counts[phase][field] for field in sorted(STORAGE_OP_FIELDS)}
+            for phase in STORAGE_OP_PHASES
+        }
+    return {
+        'status': 'hold' if reasons else 'ready',
+        'fixture_id': summary['fixture_id'],
+        'placement': deepcopy(summary['placement']),
+        'cold_start': deepcopy(summary['cold_start']),
+        'steady_state': deepcopy(summary['steady_state']),
+        'storage_ops': storage_ops,
+        'hold_reasons': reasons,
+    }
+
+
+def evaluate_shared_storage_ops(member_results, shared_limits, *, interval_ms):
+    """Check combined steady-state read/write operation counts over one declared interval."""
+    require(type(interval_ms) is int and 1 <= interval_ms <= MAX_STORAGE_OP_COUNTER,
+            'invalid_interval')
+    _check_op_fields(shared_limits, SHARED_OP_LIMIT_FIELDS)
+    for name in SHARED_OP_LIMIT_FIELDS:
+        _check_op_counter(shared_limits[name], nullable=False)
+    require(type(member_results) in (list, tuple) and len(member_results) >= 1,
+            'invalid_members')
+
+    reasons = []
+    for member in member_results:
+        reasons.extend(member['hold_reasons'])
+
+    totals = {}
+    for field, limit_name in (
+        ('storage_read_ops', 'max_shared_storage_read_ops'),
+        ('storage_write_ops', 'max_shared_storage_write_ops'),
+    ):
+        values = []
+        missing = False
+        for member in member_results:
+            ops = member['storage_ops']
+            if ops is None or ops['steady_state'][field] is None:
+                missing = True
+                break
+            values.append(ops['steady_state'][field])
+        if missing:
+            totals[field] = None
+            reasons.append(f'missing_shared_steady_state_{field}')
+        else:
+            total = sum(values)
+            totals[field] = total
+            if total > shared_limits[limit_name]:
+                reasons.append(f'insufficient_shared_steady_state_{field}')
+
+    return {
+        'status': 'hold' if reasons else 'ready',
+        'interval_ms': interval_ms,
+        'fixture_ids': [member['fixture_id'] for member in member_results],
+        'shared_steady_state_ops': totals,
+        'hold_reasons': reasons,
+    }
+
+
+def op_counts(cold_read=16, cold_write=4, steady_read=8, steady_write=2):
+    return {
+        'cold_start': {
+            'storage_read_ops': cold_read,
+            'storage_write_ops': cold_write,
+        },
+        'steady_state': {
+            'storage_read_ops': steady_read,
+            'storage_write_ops': steady_write,
+        },
+    }
+
+
+def op_limits(cold_read=64, cold_write=16, steady_read=32, steady_write=8):
+    return {
+        'max_cold_storage_read_ops': cold_read,
+        'max_cold_storage_write_ops': cold_write,
+        'max_steady_storage_read_ops': steady_read,
+        'max_steady_storage_write_ops': steady_write,
+    }
+
+
+class StorageOperationBudgetTests(unittest.TestCase):
+    def _equal_byte_record(self, fixture_id):
+        sample = record()
+        sample['fixture_id'] = fixture_id
+        sample['cold_start']['storage_read_bytes'] = 16_777_216
+        sample['cold_start']['storage_write_bytes'] = 1_048_576
+        sample['steady_state']['storage_read_bytes'] = 8_388_608
+        sample['steady_state']['storage_write_bytes'] = 2_097_152
+        return sample
+
+    def test_identical_byte_totals_with_different_op_counts_hold_many_small_ops(self):
+        few_large_rec = self._equal_byte_record('synthetic-control')
+        many_small_rec = self._equal_byte_record('synthetic-candidate')
+        for phase in STORAGE_OP_PHASES:
+            for field in ('storage_read_bytes', 'storage_write_bytes'):
+                self.assertEqual(few_large_rec[phase][field], many_small_rec[phase][field])
+
+        byte_cap = limits()
+        few_summary = compare(few_large_rec, byte_cap)
+        many_summary = compare(many_small_rec, byte_cap)
+        self.assertEqual(few_summary['status'], 'ready')
+        self.assertEqual(few_summary['hold_reasons'], [])
+        self.assertEqual(many_summary['status'], 'ready')
+        self.assertEqual(many_summary['hold_reasons'], [])
+
+        cap = op_limits(cold_read=64, cold_write=16, steady_read=32, steady_write=8)
+        few_ops = op_counts(cold_read=16, cold_write=4, steady_read=8, steady_write=2)
+        many_ops = op_counts(cold_read=4096, cold_write=1024, steady_read=2048, steady_write=512)
+        before = (deepcopy(few_summary), deepcopy(many_summary), deepcopy(few_ops),
+                  deepcopy(many_ops), deepcopy(cap))
+
+        few_result = evaluate_storage_ops(few_summary, few_ops, cap)
+        many_result = evaluate_storage_ops(many_summary, many_ops, cap)
+
+        self.assertEqual(few_result['status'], 'ready')
+        self.assertEqual(few_result['hold_reasons'], [])
+        self.assertEqual(few_result['storage_ops'], few_ops)
+        self.assertEqual(many_result['status'], 'hold')
+        self.assertEqual(many_result['hold_reasons'], [
+            'insufficient_cold_start_storage_read_ops',
+            'insufficient_cold_start_storage_write_ops',
+            'insufficient_steady_state_storage_read_ops',
+            'insufficient_steady_state_storage_write_ops',
+        ])
+        self.assertEqual(many_result['storage_ops'], many_ops)
+        self.assertEqual((few_summary, many_summary, few_ops, many_ops, cap), before)
+
+    def test_storage_op_count_equality_one_over_zero_and_missing(self):
+        base_summary = compare(record(), limits())
+        checks = (
+            ('cold_start', 'storage_read_ops', 'max_cold_storage_read_ops'),
+            ('cold_start', 'storage_write_ops', 'max_cold_storage_write_ops'),
+            ('steady_state', 'storage_read_ops', 'max_steady_storage_read_ops'),
+            ('steady_state', 'storage_write_ops', 'max_steady_storage_write_ops'),
+        )
+        for phase, field, limit_name in checks:
+            with self.subTest(phase=phase, field=field, case='equality'):
+                counts, cap = op_counts(), op_limits()
+                cap[limit_name] = 137
+                counts[phase][field] = 137
+                result = evaluate_storage_ops(base_summary, counts, cap)
+                self.assertEqual(result['status'], 'ready')
+                self.assertEqual(result['hold_reasons'], [])
+                self.assertEqual(result['storage_ops'][phase][field], 137)
+
+            with self.subTest(phase=phase, field=field, case='one_over'):
+                counts, cap = op_counts(), op_limits()
+                cap[limit_name] = 137
+                counts[phase][field] = 138
+                result = evaluate_storage_ops(base_summary, counts, cap)
+                self.assertEqual(result['status'], 'hold')
+                self.assertEqual(result['hold_reasons'], [f'insufficient_{phase}_{field}'])
+                self.assertEqual(result['storage_ops'][phase][field], 138)
+
+            with self.subTest(phase=phase, field=field, case='observed_zero'):
+                counts, cap = op_counts(), op_limits()
+                cap[limit_name] = 0
+                counts[phase][field] = 0
+                result = evaluate_storage_ops(base_summary, counts, cap)
+                self.assertEqual(result['status'], 'ready')
+                self.assertEqual(result['hold_reasons'], [])
+                self.assertEqual(result['storage_ops'][phase][field], 0)
+                self.assertIsNotNone(result['storage_ops'][phase][field])
+
+            with self.subTest(phase=phase, field=field, case='missing'):
+                counts, cap = op_counts(), op_limits()
+                cap[limit_name] = 0
+                counts[phase][field] = None
+                result = evaluate_storage_ops(base_summary, counts, cap)
+                self.assertEqual(result['status'], 'hold')
+                self.assertEqual(result['hold_reasons'], [f'missing_{phase}_{field}'])
+                self.assertIsNone(result['storage_ops'][phase][field])
+
+        omitted = evaluate_storage_ops(base_summary, None, op_limits())
+        self.assertEqual(omitted['status'], 'hold')
+        self.assertEqual(omitted['hold_reasons'], ['storage_op_counts_missing'])
+        self.assertIsNone(omitted['storage_ops'])
+
+    def test_independent_failures_preserve_existing_hold_reasons(self):
+        sample = record()
+        sample['cold_start']['storage_write_bytes'] = None
+        sample['placement']['observed'] = 'cpu'
+        existing_summary = compare(sample, limits())
+        expected_existing = [
+            'missing_cold_start_storage_write_bytes',
+            'contradictory_placement',
+            'required_placement_mismatch',
+        ]
+        self.assertEqual(existing_summary['hold_reasons'], expected_existing)
+
+        counts = op_counts(cold_read=None, cold_write=0, steady_read=33, steady_write=8)
+        cap = op_limits(cold_read=64, cold_write=16, steady_read=32, steady_write=8)
+        result = evaluate_storage_ops(existing_summary, counts, cap)
+        self.assertEqual(result['status'], 'hold')
+        self.assertEqual(result['hold_reasons'], expected_existing + [
+            'missing_cold_start_storage_read_ops',
+            'insufficient_steady_state_storage_read_ops',
+        ])
+        self.assertIsNone(result['storage_ops']['cold_start']['storage_read_ops'])
+        self.assertEqual(result['storage_ops']['cold_start']['storage_write_ops'], 0)
+        self.assertEqual(result['storage_ops']['steady_state']['storage_read_ops'], 33)
+        self.assertEqual(result['storage_ops']['steady_state']['storage_write_ops'], 8)
+        self.assertEqual(existing_summary['hold_reasons'], expected_existing)
+
+    def test_malformed_storage_op_counts_and_limits_fail_closed(self):
+        base_summary = compare(record(), limits())
+        maximum = MAX_STORAGE_OP_COUNTER
+
+        # Boundary max uint64 is accepted.
+        max_counts = op_counts(maximum, maximum, maximum, maximum)
+        max_caps = op_limits(maximum, maximum, maximum, maximum)
+        self.assertEqual(evaluate_storage_ops(base_summary, max_counts, max_caps)['status'], 'ready')
+
+        bad_values = (-1, True, False, 1.5, '10', maximum + 1)
+        for bad in bad_values:
+            with self.subTest(target='counts', value=bad):
+                counts = op_counts()
+                counts['cold_start']['storage_read_ops'] = bad
+                with self.assertRaises(Invalid):
+                    evaluate_storage_ops(base_summary, counts, op_limits())
+            with self.subTest(target='limits', value=bad):
+                cap = op_limits()
+                cap['max_steady_storage_write_ops'] = bad
+                with self.assertRaises(Invalid):
+                    evaluate_storage_ops(base_summary, op_counts(), cap)
+
+        # Limits cannot be None.
+        cap = op_limits()
+        cap['max_cold_storage_read_ops'] = None
+        with self.assertRaises(Invalid):
+            evaluate_storage_ops(base_summary, op_counts(), cap)
+
+        # Structural / EqualString failures.
+        bad_counts_containers = [
+            [],
+            {'cold_start': op_counts()['cold_start']},
+            {**op_counts(), 'extra': {}},
+            {**op_counts(), 'cold_start': {'storage_read_ops': 1}},
+            {**op_counts(), 'steady_state': {**op_counts()['steady_state'], 'extra': 0}},
+            {EqualString('cold_start'): op_counts()['cold_start'],
+             'steady_state': op_counts()['steady_state']},
+            {'cold_start': {EqualString('storage_read_ops'): 1, 'storage_write_ops': 1},
+             'steady_state': op_counts()['steady_state']},
+        ]
+        for bad in bad_counts_containers:
+            with self.subTest(target='counts_structure', bad=bad):
+                with self.assertRaises(Invalid):
+                    evaluate_storage_ops(base_summary, bad, op_limits())
+
+        bad_limit_containers = [
+            [],
+            {k: v for k, v in op_limits().items() if k != 'max_cold_storage_write_ops'},
+            {**op_limits(), 'extra': 1},
+            {**{k: v for k, v in op_limits().items() if k != 'max_cold_storage_read_ops'},
+             EqualString('max_cold_storage_read_ops'): 10},
+        ]
+        for bad in bad_limit_containers:
+            with self.subTest(target='limits_structure', bad=bad):
+                with self.assertRaises(Invalid):
+                    evaluate_storage_ops(base_summary, op_counts(), bad)
+
+        with self.assertRaises(Invalid):
+            evaluate_storage_ops(base_summary, None, bad_limit_containers[1])
+
+    def test_shared_operation_allowance_control_fits_resident_pair_exhausts(self):
+        interval_ms = 60_000
+        control_rec = self._equal_byte_record('synthetic-control')
+        candidate_rec = self._equal_byte_record('synthetic-candidate')
+        control_summary = compare(control_rec, limits())
+        candidate_summary = compare(candidate_rec, limits())
+
+        # Both pass individually under their own per-record budgets.
+        per_record_cap = op_limits(cold_read=64, cold_write=16, steady_read=40, steady_write=20)
+        control_eval = evaluate_storage_ops(
+            control_summary, op_counts(cold_read=16, cold_write=4, steady_read=30, steady_write=12),
+            per_record_cap)
+        candidate_eval = evaluate_storage_ops(
+            candidate_summary, op_counts(cold_read=16, cold_write=4, steady_read=25, steady_write=11),
+            per_record_cap)
+        self.assertEqual(control_eval['status'], 'ready')
+        self.assertEqual(candidate_eval['status'], 'ready')
+
+        # Control alone fits shared allowance; resident pair exhausts both directions.
+        shared_cap = {
+            'max_shared_storage_read_ops': 54,   # 30 <= 54, 30 + 25 = 55 > 54
+            'max_shared_storage_write_ops': 22,  # 12 <= 22, 12 + 11 = 23 > 22
+        }
+        alone = evaluate_shared_storage_ops([control_eval], shared_cap, interval_ms=interval_ms)
+        self.assertEqual(alone['status'], 'ready')
+        self.assertEqual(alone['interval_ms'], interval_ms)
+        self.assertEqual(alone['shared_steady_state_ops'], {
+            'storage_read_ops': 30,
+            'storage_write_ops': 12,
+        })
+        self.assertEqual(alone['hold_reasons'], [])
+
+        pair = evaluate_shared_storage_ops([control_eval, candidate_eval], shared_cap,
+                                           interval_ms=interval_ms)
+        self.assertEqual(pair['status'], 'hold')
+        self.assertEqual(pair['interval_ms'], interval_ms)
+        self.assertEqual(pair['fixture_ids'], ['synthetic-control', 'synthetic-candidate'])
+        self.assertEqual(pair['shared_steady_state_ops'], {
+            'storage_read_ops': 55,
+            'storage_write_ops': 23,
+        })
+        self.assertEqual(pair['hold_reasons'], [
+            'insufficient_shared_steady_state_storage_read_ops',
+            'insufficient_shared_steady_state_storage_write_ops',
+        ])
+
+        # Exact shared equality fits.
+        exact_cap = {'max_shared_storage_read_ops': 55, 'max_shared_storage_write_ops': 23}
+        exact = evaluate_shared_storage_ops([control_eval, candidate_eval], exact_cap,
+                                            interval_ms=interval_ms)
+        self.assertEqual(exact['status'], 'ready')
+        self.assertEqual(exact['hold_reasons'], [])
+
+        # Unknown count in one member stays None and holds instead of counting as zero.
+        unknown_candidate = evaluate_storage_ops(
+            candidate_summary, op_counts(cold_read=16, cold_write=4, steady_read=None, steady_write=0),
+            per_record_cap)
+        self.assertEqual(unknown_candidate['hold_reasons'], ['missing_steady_state_storage_read_ops'])
+        pair_unknown = evaluate_shared_storage_ops(
+            [control_eval, unknown_candidate], exact_cap, interval_ms=interval_ms)
+        self.assertEqual(pair_unknown['status'], 'hold')
+        self.assertIsNone(pair_unknown['shared_steady_state_ops']['storage_read_ops'])
+        self.assertEqual(pair_unknown['shared_steady_state_ops']['storage_write_ops'], 12)
+        self.assertEqual(pair_unknown['hold_reasons'], [
+            'missing_steady_state_storage_read_ops',
+            'missing_shared_steady_state_storage_read_ops',
+        ])
+
+        # Invalid interval or shared limits fail closed.
+        for bad_interval in (0, -1, True, 60.0):
+            with self.subTest(bad_interval=bad_interval), self.assertRaises(Invalid):
+                evaluate_shared_storage_ops([control_eval], shared_cap, interval_ms=bad_interval)
+        for bad_cap in ({}, {'max_shared_storage_read_ops': True, 'max_shared_storage_write_ops': 1}):
+            with self.subTest(bad_cap=bad_cap), self.assertRaises(Invalid):
+                evaluate_shared_storage_ops([control_eval], bad_cap, interval_ms=interval_ms)
 
 
 if __name__ == '__main__':
