@@ -1042,6 +1042,92 @@ class DocumentationLinkTests(unittest.TestCase):
             self.assertNotIn(str(scratch), result.stdout + result.stderr)
             self.assertNotRegex(result.stdout + result.stderr, r"/[A-Za-z0-9 _.-]+/")
 
+    def test_strata_native_elf_page_size_check_recomputes_congruence(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Worked native ELF page-size check"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0], object_pairs_hook=_unique_object)
+        self.assertEqual(set(example), {"cases"})
+        cases = example["cases"]
+        self.assertEqual(set(cases), {
+            "compatible_build", "incompatible_library",
+            "unknown_target_page_size", "missing_library_segments",
+        })
+
+        def evaluate(case):
+            page_size = case["target_page_size_bytes"]
+            page_evidence = case["target_page_size_evidence"]
+            if (type(page_size) is not int or page_size <= 0
+                    or not isinstance(page_evidence, str) or not page_evidence):
+                return "hold"
+            for role in ("executable", "required_library"):
+                artifact = case[role]
+                if not isinstance(artifact, dict):
+                    return "hold"
+                evidence = artifact["metadata_evidence"]
+                segments = artifact["loadable_segments"]
+                if (not isinstance(evidence, str) or not evidence
+                        or type(segments) is not list or not segments):
+                    return "hold"
+                for segment in segments:
+                    self.assertEqual(set(segment), {"id", "p_offset", "p_vaddr", "p_align"})
+                    self.assertIs(type(segment["p_offset"]), int)
+                    self.assertIs(type(segment["p_vaddr"]), int)
+                    self.assertIs(type(segment["p_align"]), int)
+                    self.assertGreaterEqual(segment["p_offset"], 0)
+                    self.assertGreaterEqual(segment["p_vaddr"], 0)
+                    self.assertGreater(segment["p_align"], 0)
+                    if segment["p_offset"] % page_size != segment["p_vaddr"] % page_size:
+                        return "hold"
+            return "compatible"
+
+        expected_decisions = {
+            "compatible_build": "compatible",
+            "incompatible_library": "hold",
+            "unknown_target_page_size": "hold",
+            "missing_library_segments": "hold",
+        }
+        expected_fields = {
+            "inventory", "target_page_size_bytes", "target_page_size_evidence",
+            "executable", "required_library", "expected_decision",
+        }
+        for name, case in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(set(case), expected_fields)
+                self.assertRegex(case["inventory"], r"^<synthetic-(?:x86|arm)-inventory>$")
+                self.assertEqual(case["expected_decision"], expected_decisions[name])
+                self.assertEqual(evaluate(case), case["expected_decision"])
+
+        # Verify the 4096-vs-16384 contrast and compatible executable with incompatible library.
+        incompat = cases["incompatible_library"]
+        page_16k = incompat["target_page_size_bytes"]
+        self.assertEqual(page_16k, 16384)
+        for seg in incompat["executable"]["loadable_segments"]:
+            self.assertEqual(seg["p_offset"] % page_16k, seg["p_vaddr"] % page_16k)
+        lib_segments = incompat["required_library"]["loadable_segments"]
+        self.assertTrue(any(
+            seg["p_offset"] % 4096 == seg["p_vaddr"] % 4096
+            and seg["p_offset"] % 16384 != seg["p_vaddr"] % 16384
+            for seg in lib_segments
+        ))
+
+        # Verify unknown page size and missing library segment metadata cases.
+        unknown_ps = cases["unknown_target_page_size"]
+        self.assertIsNone(unknown_ps["target_page_size_bytes"])
+        self.assertIsNone(unknown_ps["target_page_size_evidence"])
+        missing_lib = cases["missing_library_segments"]
+        self.assertIsNone(missing_lib["required_library"]["metadata_evidence"])
+        self.assertIsNone(missing_lib["required_library"]["loadable_segments"])
+
+        # Verify loader support caveat and non-inference from architecture.
+        normalized = " ".join(section.split()).lower()
+        self.assertIn("cannot establish loader support", normalized)
+        self.assertIn("do not infer the target page size", normalized)
+        self.assertIn("holds remain intact", normalized)
+
     def test_this_test_is_included_in_source_archives(self):
         repo = SKILL_DIR.parents[2]
         if not (repo / ".git").exists():
