@@ -202,6 +202,192 @@ class ScriptedService:
                 observation_matches(self.state, self.EXPECTED))
 
 
+class ScriptedWorkerService:
+    """Closed synthetic service distinguishing supervisor start from worker generation."""
+    EXPECTED = {
+        'identity': 'fixture-service',
+        'version': 'v1',
+        'model': 'model-a',
+        'context': 'ctx-a',
+        'start_generation': 1,
+        'worker_generation': 1,
+        'loaded': True,
+        'idle': True,
+    }
+    INDEPENDENT_END_FIELDS = (
+        'request_id',
+        'worker_generation',
+        'start_generation',
+        'model',
+        'ended',
+        'source',
+    )
+    MISSING = object()
+    INVALID = object()
+
+    def __init__(self, *, state=MISSING, preflight_observation=MISSING,
+                 completion_observation=MISSING, operator_observation=MISSING,
+                 record=MISSING, completion_record=MISSING, operator_limits=MISSING,
+                 memory=8_000_000_000, deadline=100,
+                 ticks=(10, 20, 30, 40, 50, 60, 70, 80),
+                 request_id='synthetic-req-1'):
+        self.state = dict(self.EXPECTED) if state is self.MISSING else state
+        self.observations = {
+            'preflight': preflight_observation,
+            'completion': completion_observation,
+            'operator': operator_observation,
+        }
+        self.memory = memory
+        self.record = (server_record(memory=memory) if record is self.MISSING
+                       else record)
+        self.completion_record = (self.record if completion_record is self.MISSING
+                                  else completion_record)
+        self.operator_limits = limits() if operator_limits is self.MISSING else operator_limits
+        self.deadline = deadline
+        self.clock = Clock(ticks)
+        self.request_id = request_id
+        self.accepted_request_id = None
+        self.accepted_worker_generation = None
+        self.requests = 0
+        self.history = []
+        self.held_result = None
+        self.original_lost = False
+        self.worker_replaced = False
+        self.late_replies = []
+        self.original_work_ended = False
+
+    def observe(self, point):
+        observation = self.observations[point]
+        if observation is not self.MISSING:
+            if observation is None:
+                return None
+            if not observation_matches(observation, self.EXPECTED):
+                return self.INVALID
+            return dict(observation)
+        if self.state is None:
+            return None
+        if not observation_matches(self.state, self.EXPECTED):
+            return self.INVALID
+        return dict(self.state)
+
+    def preflight(self):
+        obs = self.observe('preflight')
+        if obs is None:
+            return 'missing_status'
+        if not observation_matches(obs, self.EXPECTED):
+            return 'state_mismatch'
+        try:
+            resource_check = compare(self.record, self.operator_limits)
+        except Invalid:
+            return 'server_evidence_invalid'
+        if resource_check['status'] != 'ready':
+            return resource_check['hold_reasons'][0]
+        if type(self.deadline) is not int or self.deadline < 0:
+            return 'invalid_timing'
+        tick = self.clock.now()
+        if tick is None:
+            return 'invalid_timing'
+        if tick >= self.deadline:
+            return 'deadline'
+        return None
+
+    def replace_worker(self, *, new_generation=None, idle=True):
+        """Replace only the synthetic worker while keeping supervisor and model unchanged."""
+        if self.state is None:
+            return
+        if new_generation is None:
+            new_generation = self.state['worker_generation'] + 1
+        self.state['worker_generation'] = new_generation
+        self.state['idle'] = idle
+        self.worker_replaced = True
+        self.original_lost = True
+
+    def request(self, *, interrupt=False, replace_worker_during=False,
+                replace_during_idle_check=False):
+        reason = self.preflight()
+        if reason:
+            return {'status': 'hold', 'reason': reason}
+        self.requests += 1
+        self.history.append('dispatch')
+        self.accepted_request_id = self.request_id
+        self.accepted_worker_generation = self.state['worker_generation']
+        if replace_worker_during and self.state is not None:
+            self.replace_worker(idle=True)
+        if interrupt:
+            if self.state is not None:
+                self.state['idle'] = False
+            if replace_during_idle_check and self.state is not None:
+                self.replace_worker(idle=True)
+            self.held_result = {'status': 'held_interrupted'}
+            return dict(self.held_result)
+        tick = self.clock.now()
+        if tick is None or type(self.deadline) is not int or self.deadline < 0:
+            self.held_result = {'status': 'held_completion_timing'}
+            return dict(self.held_result)
+        if tick >= self.deadline:
+            self.held_result = {'status': 'held_completion_deadline'}
+            return dict(self.held_result)
+        after = self.observe('completion')
+        if self.worker_replaced or not observation_matches(after, self.EXPECTED):
+            self.held_result = {'status': 'held_completion_state'}
+            return dict(self.held_result)
+        try:
+            resource_check = compare(self.completion_record, self.operator_limits)
+        except Invalid:
+            self.held_result = {'status': 'held_completion_resources',
+                                'reason': 'server_evidence_invalid'}
+            return dict(self.held_result)
+        if resource_check['status'] != 'ready':
+            self.held_result = {'status': 'held_completion_resources',
+                                'reason': resource_check['hold_reasons'][0]}
+            return dict(self.held_result)
+        if resource_check['fixture_id'] != self.record['fixture_id']:
+            self.held_result = {'status': 'held_completion_resources',
+                                'reason': 'fixture_id_mismatch'}
+            return dict(self.held_result)
+        return {'status': 'complete'}
+
+    def operator_recheck(self):
+        if self.original_lost or self.worker_replaced:
+            return False
+        observation = self.observe('operator')
+        return observation_matches(observation, self.EXPECTED)
+
+    def current_role_binding(self):
+        return (not self.original_lost and
+                not self.worker_replaced and
+                observation_matches(self.state, self.EXPECTED))
+
+    def deliver_late_reply(self, *, request_id, worker_generation, status='complete'):
+        """Record a late reply without revising a held result, retrying, or clearing."""
+        if (type(request_id) is not str or
+                type(worker_generation) is not int or
+                type(status) is not str):
+            self.late_replies.append('invalid_late_reply')
+            return {'status': 'ignored_late_reply', 'accepted': False}
+        if self.held_result is None or self.worker_replaced or self.original_lost:
+            self.late_replies.append((request_id, worker_generation, status))
+            return {'status': 'ignored_late_reply', 'accepted': False}
+        return {'status': 'ignored_late_reply', 'accepted': False}
+
+    def record_independent_end(self, evidence):
+        """Accept only closed, synthetic independent proof that the original work ended."""
+        expected = {
+            'request_id': self.accepted_request_id,
+            'worker_generation': self.accepted_worker_generation,
+            'start_generation': self.EXPECTED['start_generation'],
+            'model': self.EXPECTED['model'],
+            'ended': True,
+            'source': 'synthetic-independent-source',
+        }
+        if self.accepted_request_id is None or self.held_result is None:
+            return False
+        if not observation_matches(evidence, expected):
+            return False
+        self.original_work_ended = True
+        return True
+
+
 def choose_baseline_only(control, candidate, budget, *, shared_accelerator_budget=None,
                          control_interrupt=False, candidate_interrupt=False):
     """Run an in-memory capacity decision using synthetic server records only."""
@@ -2303,6 +2489,253 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertIsNone(choice['paired_result'])
         self.assertEqual((control.requests, candidate.requests), (1, 1))
         self.assertEqual((control.history, candidate.history), (['dispatch'], ['dispatch']))
+
+
+class WorkerGenerationRecoveryTests(unittest.TestCase):
+    """Scripted tests separating stable supervisor identity from worker generation."""
+
+    @staticmethod
+    def replacement_observation(*, worker_generation=2, idle=True):
+        observation = dict(ScriptedWorkerService.EXPECTED)
+        observation['worker_generation'] = worker_generation
+        observation['idle'] = idle
+        return observation
+
+    @staticmethod
+    def independent_end_evidence(*, request_id='synthetic-req-1', worker_generation=1,
+                                 start_generation=1, model='model-a', ended=True,
+                                 source='synthetic-independent-source'):
+        return {
+            'request_id': request_id,
+            'worker_generation': worker_generation,
+            'start_generation': start_generation,
+            'model': model,
+            'ended': ended,
+            'source': source,
+        }
+
+    def assert_supervisor_and_model_unchanged(self, service):
+        self.assertEqual(service.state['identity'], 'fixture-service')
+        self.assertEqual(service.state['version'], 'v1')
+        self.assertEqual(service.state['model'], 'model-a')
+        self.assertEqual(service.state['context'], 'ctx-a')
+        self.assertEqual(service.state['start_generation'], 1)
+        self.assertIs(service.state['loaded'], True)
+
+    def test_unchanged_worker_control_completes_and_confirms_interrupted_idle(self):
+        service = ScriptedWorkerService()
+        self.assertEqual(service.request(), {'status': 'complete'})
+        self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+        self.assertEqual(service.accepted_worker_generation, 1)
+        self.assertEqual(service.state['worker_generation'], 1)
+        self.assert_supervisor_and_model_unchanged(service)
+        self.assertTrue(service.current_role_binding())
+        self.assertTrue(service.operator_recheck())
+        self.assertIsNone(service.held_result)
+
+        interrupted = ScriptedWorkerService(
+            operator_observation=dict(ScriptedWorkerService.EXPECTED))
+        result = interrupted.request(interrupt=True)
+        self.assertEqual(result, {'status': 'held_interrupted'})
+        self.assertEqual((interrupted.requests, interrupted.history), (1, ['dispatch']))
+        self.assertTrue(interrupted.operator_recheck())
+        self.assertEqual(interrupted.held_result, {'status': 'held_interrupted'})
+        self.assert_supervisor_and_model_unchanged(interrupted)
+
+        control = ScriptedWorkerService(record=server_record(
+            memory=1_000_000_000, fixture_id='synthetic-control'))
+        candidate = ScriptedWorkerService(record=server_record(
+            memory=1_000_000_000, fixture_id='synthetic-candidate'))
+        choice = choose_baseline_only(control, candidate, 2_000_000_000)
+        self.assertEqual(choice['decision'], 'paired')
+        self.assertEqual(choice['paired_result'], ('complete', 'complete'))
+        self.assertEqual((control.requests, candidate.requests), (1, 1))
+
+    def test_worker_replacement_before_acceptance_holds_with_zero_dispatch(self):
+        bad_values = (2, 0, True, '1', None)
+        for value in bad_values:
+            with self.subTest(worker_generation=value):
+                obs = dict(ScriptedWorkerService.EXPECTED, worker_generation=value)
+                service = ScriptedWorkerService(preflight_observation=obs)
+                result = service.request()
+                self.assertEqual(result, {'status': 'hold', 'reason': 'state_mismatch'})
+                self.assertEqual((service.requests, service.history), (0, []))
+                self.assertIsNone(service.accepted_request_id)
+                self.assertIsNone(service.accepted_worker_generation)
+                self.assertNotIn('promote', service.history)
+                self.assert_supervisor_and_model_unchanged(service)
+
+        missing = dict(ScriptedWorkerService.EXPECTED)
+        del missing['worker_generation']
+        service = ScriptedWorkerService(preflight_observation=missing)
+        self.assertEqual(service.request(), {'status': 'hold', 'reason': 'state_mismatch'})
+        self.assertEqual((service.requests, service.history), (0, []))
+
+        unaccounted = dict(self.replacement_observation(),
+                           accounts_for_original_work=False)
+        service = ScriptedWorkerService(preflight_observation=unaccounted)
+        self.assertEqual(service.request(), {'status': 'hold', 'reason': 'state_mismatch'})
+        self.assertEqual((service.requests, service.history), (0, []))
+
+        replaced_state = dict(ScriptedWorkerService.EXPECTED, worker_generation=2)
+        service = ScriptedWorkerService(state=replaced_state)
+        self.assertEqual(service.request(), {'status': 'hold', 'reason': 'state_mismatch'})
+        self.assertEqual((service.requests, service.history), (0, []))
+        self.assert_supervisor_and_model_unchanged(service)
+
+        self.assertEqual(
+            ScriptedWorkerService(preflight_observation=None).request(),
+            {'status': 'hold', 'reason': 'missing_status'})
+
+    def test_worker_replacement_between_acceptance_and_completion_holds_once(self):
+        observations = (
+            ('stale clean', dict(ScriptedWorkerService.EXPECTED)),
+            ('accurate replacement', self.replacement_observation()),
+            ('missing', None),
+            ('boolean worker_generation',
+             dict(ScriptedWorkerService.EXPECTED, worker_generation=True)),
+        )
+        for label, completion in observations:
+            with self.subTest(completion=label):
+                service = ScriptedWorkerService(
+                    completion_observation=completion,
+                    operator_observation=dict(ScriptedWorkerService.EXPECTED))
+                result = service.request(replace_worker_during=True)
+                self.assertEqual(result, {'status': 'held_completion_state'})
+                self.assertEqual(service.held_result, {'status': 'held_completion_state'})
+                self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+                self.assertEqual(service.accepted_worker_generation, 1)
+                self.assertEqual(service.state['worker_generation'], 2)
+                self.assert_supervisor_and_model_unchanged(service)
+                self.assertFalse(service.operator_recheck())
+                self.assertFalse(service.current_role_binding())
+                self.assertNotIn('promote', service.history)
+
+    def test_worker_replacement_between_acceptance_and_completion_holds_both_capacity_lanes(self):
+        for side in ('control', 'candidate'):
+            with self.subTest(side=side):
+                control = ScriptedWorkerService(record=server_record(
+                    memory=1_000_000_000, fixture_id='synthetic-control'))
+                candidate = ScriptedWorkerService(record=server_record(
+                    memory=1_000_000_000, fixture_id='synthetic-candidate'))
+                target = control if side == 'control' else candidate
+                target.observations['completion'] = dict(ScriptedWorkerService.EXPECTED)
+                target.observations['operator'] = self.replacement_observation()
+                target.request = lambda **kwargs: ScriptedWorkerService.request(
+                    target, replace_worker_during=True, **kwargs)
+                choice = choose_baseline_only(control, candidate, 2_000_000_000)
+                self.assertEqual(choice['decision'], 'hold')
+                self.assertIsNone(choice['paired_result'])
+                self.assertEqual(
+                    choice['reason'],
+                    'control_request_held:held_completion_state'
+                    if side == 'control'
+                    else 'candidate_request_held:held_completion_state')
+                self.assertEqual(target.state['worker_generation'], 2)
+                self.assert_supervisor_and_model_unchanged(target)
+                self.assertEqual((control.requests, candidate.requests),
+                                 (1, 0) if side == 'control' else (1, 1))
+                self.assertFalse(target.operator_recheck())
+                self.assertFalse(target.current_role_binding())
+
+    def test_worker_replacement_during_interrupted_idle_check_cannot_clear(self):
+        stale_original = dict(ScriptedWorkerService.EXPECTED)
+        idle_replacement = self.replacement_observation(worker_generation=2, idle=True)
+        busy_replacement = self.replacement_observation(worker_generation=2, idle=False)
+        unaccounted_replacement = dict(
+            idle_replacement, accounts_for_original_work=False)
+
+        service = ScriptedWorkerService(operator_observation=stale_original)
+        result = service.request(interrupt=True, replace_during_idle_check=True)
+        self.assertEqual(result, {'status': 'held_interrupted'})
+        self.assertEqual(service.accepted_worker_generation, 1)
+        self.assertEqual(service.state['worker_generation'], 2)
+        self.assert_supervisor_and_model_unchanged(service)
+        self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+
+        for label, obs in (
+                ('stale original', stale_original),
+                ('idle replacement', idle_replacement),
+                ('busy replacement', busy_replacement),
+                ('unaccounted idle replacement', unaccounted_replacement),
+                ('missing', None)):
+            with self.subTest(observation=label):
+                service.observations['operator'] = obs
+                self.assertFalse(service.operator_recheck())
+                self.assertFalse(service.operator_recheck())
+                self.assertFalse(service.current_role_binding())
+                self.assertEqual(service.held_result, {'status': 'held_interrupted'})
+                self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+
+    def test_late_reply_from_departed_worker_cannot_revise_held_result_or_clear(self):
+        for interrupt, expected_status in (
+                (False, 'held_completion_state'),
+                (True, 'held_interrupted')):
+            with self.subTest(held_status=expected_status):
+                service = ScriptedWorkerService(
+                    completion_observation=dict(ScriptedWorkerService.EXPECTED),
+                    operator_observation=self.replacement_observation())
+                result = service.request(
+                    interrupt=interrupt,
+                    replace_worker_during=not interrupt,
+                    replace_during_idle_check=interrupt)
+                self.assertEqual(result, {'status': expected_status})
+
+                late = service.deliver_late_reply(
+                    request_id='synthetic-req-1', worker_generation=1, status='complete')
+                self.assertEqual(late, {'status': 'ignored_late_reply', 'accepted': False})
+
+                malformed_late = service.deliver_late_reply(
+                    request_id='synthetic-req-1', worker_generation=True, status='complete')
+                self.assertEqual(malformed_late,
+                                 {'status': 'ignored_late_reply', 'accepted': False})
+
+                self.assertEqual(service.held_result, {'status': expected_status})
+                self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+                self.assertFalse(service.operator_recheck())
+                self.assertFalse(service.current_role_binding())
+                self.assertFalse(service.original_work_ended)
+                self.assert_supervisor_and_model_unchanged(service)
+                self.assertNotIn('promote', service.history)
+
+    def test_independent_end_evidence_records_end_without_revising_held_result(self):
+        service = ScriptedWorkerService(
+            operator_observation=self.replacement_observation())
+        self.assertFalse(service.record_independent_end(self.independent_end_evidence()))
+
+        result = service.request(interrupt=True, replace_during_idle_check=True)
+        self.assertEqual(result, {'status': 'held_interrupted'})
+
+        invalid_evidence = (
+            ('wrong request_id', self.independent_end_evidence(request_id='synthetic-other')),
+            ('replacement generation', self.independent_end_evidence(worker_generation=2)),
+            ('wrong start_generation', self.independent_end_evidence(start_generation=2)),
+            ('wrong model', self.independent_end_evidence(model='model-b')),
+            ('not ended', self.independent_end_evidence(ended=False)),
+            ('boolean worker_generation',
+             self.independent_end_evidence(worker_generation=True)),
+            ('integer ended', self.independent_end_evidence(ended=1)),
+            ('replacement source',
+             self.independent_end_evidence(source='replacement-worker')),
+            ('extra private field',
+             dict(self.independent_end_evidence(), private_note='private-detail')),
+            ('none', None),
+        )
+        for label, evidence in invalid_evidence:
+            with self.subTest(evidence=label):
+                self.assertFalse(service.record_independent_end(evidence))
+                self.assertFalse(service.original_work_ended)
+                self.assertEqual(service.held_result, {'status': 'held_interrupted'})
+
+        valid = self.independent_end_evidence()
+        self.assertTrue(service.record_independent_end(valid))
+        self.assertTrue(service.original_work_ended)
+        self.assertEqual(service.held_result, {'status': 'held_interrupted'})
+        self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+        self.assertFalse(service.operator_recheck())
+        self.assertFalse(service.current_role_binding())
+        self.assert_supervisor_and_model_unchanged(service)
+        self.assertNotIn('promote', service.history)
 
 
 if __name__ == '__main__':
