@@ -1042,6 +1042,205 @@ class DocumentationLinkTests(unittest.TestCase):
             self.assertNotIn(str(scratch), result.stdout + result.stderr)
             self.assertNotRegex(result.stdout + result.stderr, r"/[A-Za-z0-9 _.-]+/")
 
+    def test_worked_generation_stop_rule_comparison(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        heading = "### Worked generation stop rule comparison"
+        self.assertIn(heading, models)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), 1)
+        example = json.loads(blocks[0], object_pairs_hook=_unique_object)
+        self.assertEqual(set(example), {
+            "intended", "pinned_build", "cases", "traces", "inventories",
+        })
+
+        intended = example["intended"]
+        self.assertEqual(set(intended), {
+            "model", "tokenizer", "template",
+            "termination_ids", "text_stops", "generation_limit_tokens",
+            "documented_behavior",
+        })
+        for key in ("model", "tokenizer", "template", "documented_behavior"):
+            self.assertRegex(intended[key], r"^<synthetic-[^>]+>$")
+        self.assertEqual(type(intended["termination_ids"]), list)
+        self.assertTrue(intended["termination_ids"])
+        self.assertTrue(all(type(tid) is int for tid in intended["termination_ids"]))
+        self.assertEqual(type(intended["text_stops"]), list)
+        self.assertTrue(all(type(stop) is str and stop for stop in intended["text_stops"]))
+        self.assertEqual(type(intended["generation_limit_tokens"]), int)
+        self.assertGreater(intended["generation_limit_tokens"], 0)
+
+        pinned = example["pinned_build"]
+        self.assertEqual(set(pinned), {
+            "build_id", "source_revision", "local_doc_ref",
+            "documented_behavior", "support_status",
+        })
+        self.assertEqual(pinned["documented_behavior"], intended["documented_behavior"])
+        self.assertIn("unknown", pinned["support_status"])
+
+        cases = example["cases"]
+        expected_cases = {
+            "exact_match", "extra_early_stop",
+            "missing_terminator", "unknown_effective_behavior",
+        }
+        self.assertEqual(set(cases), expected_cases)
+        case_fields = {
+            "model", "tokenizer", "template",
+            "termination_ids", "text_stops", "generation_limit_tokens",
+            "effective_behavior", "classification", "decision",
+        }
+
+        def classify_case(case):
+            if (case["termination_ids"] is None
+                    or case["text_stops"] is None
+                    or case["effective_behavior"] == "unknown"):
+                return "unknown_effective_behavior", "hold"
+            intended_ids = set(intended["termination_ids"])
+            effective_ids = set(case["termination_ids"])
+            intended_stops = set(intended["text_stops"])
+            effective_stops = set(case["text_stops"])
+            if (effective_ids == intended_ids
+                    and effective_stops == intended_stops
+                    and case["generation_limit_tokens"] == intended["generation_limit_tokens"]
+                    and case["effective_behavior"] == pinned["documented_behavior"]):
+                return "exact_match", "match"
+            if effective_ids > intended_ids or effective_stops > intended_stops:
+                return "extra_early_stop", "hold"
+            if effective_ids < intended_ids or effective_stops < intended_stops:
+                return "missing_terminator", "hold"
+            return "mismatch", "hold"
+
+        for name, case in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(set(case), case_fields)
+                # Same tokenizer, template, and model across all cases.
+                for shared in ("model", "tokenizer", "template"):
+                    self.assertEqual(case[shared], intended[shared])
+                expected_class, expected_decision = classify_case(case)
+                self.assertEqual(case["classification"], expected_class)
+                self.assertEqual(case["decision"], expected_decision)
+                self.assertEqual(name, expected_class)
+
+        # Independent token-sequence tracer returning the first stopping event.
+        def trace_sequence(tokens, rule):
+            term_ids = set(rule["termination_ids"])
+            text_stops = set(rule["text_stops"])
+            limit = rule["generation_limit_tokens"]
+            intended_ids = set(intended["termination_ids"])
+            for index, token in enumerate(tokens):
+                step = index + 1
+                events = []
+                if token["id"] in term_ids:
+                    events.append("termination_id")
+                if token["text"] in text_stops:
+                    events.append("text_stop")
+                if step == limit:
+                    events.append("length_cap")
+                if events:
+                    events.sort()
+                    return {
+                        "tokens_generated": step,
+                        "event": "tie" if len(events) > 1 else events[0],
+                        "tied_events": events if len(events) > 1 else [],
+                        "observed_intended_terminator": token["id"] in intended_ids and "termination_id" in events,
+                        "reached_cap": "length_cap" in events,
+                        "stopped_by_extra_id": token["id"] in term_ids and token["id"] not in intended_ids,
+                    }
+                if step >= limit:
+                    return {
+                        "tokens_generated": step,
+                        "event": "length_cap",
+                        "tied_events": [],
+                        "observed_intended_terminator": False,
+                        "reached_cap": True,
+                        "stopped_by_extra_id": False,
+                    }
+            return {
+                "tokens_generated": len(tokens),
+                "event": "none",
+                "tied_events": [],
+                "observed_intended_terminator": False,
+                "reached_cap": False,
+                "stopped_by_extra_id": False,
+            }
+
+        traces = example["traces"]
+        expected_traces = {
+            "intended_terminator",
+            "text_stop",
+            "cap_without_terminator",
+            "terminator_at_cap_tie",
+            "terminator_and_text_stop_tie",
+            "extra_early_stop_trace",
+            "missing_terminator_trace",
+        }
+        self.assertEqual(set(traces), expected_traces)
+        for name, trace in traces.items():
+            with self.subTest(trace=name):
+                self.assertEqual(set(trace), {"rule_case", "tokens", "expected"})
+                rule_case = trace["rule_case"]
+                self.assertIn(rule_case, cases)
+                rule = cases[rule_case]
+                self.assertIsNotNone(rule["termination_ids"])
+                self.assertIsNotNone(rule["text_stops"])
+                self.assertTrue(all(
+                    set(tok) == {"id", "text"}
+                    and type(tok["id"]) is int
+                    and type(tok["text"]) is str
+                    for tok in trace["tokens"]
+                ))
+                actual = trace_sequence(trace["tokens"], rule)
+                self.assertEqual(actual, trace["expected"], name)
+
+        # Ensure key distinctions are explicitly demonstrated.
+        self.assertTrue(traces["intended_terminator"]["expected"]["observed_intended_terminator"])
+        self.assertFalse(traces["intended_terminator"]["expected"]["reached_cap"])
+        self.assertTrue(traces["cap_without_terminator"]["expected"]["reached_cap"])
+        self.assertFalse(traces["cap_without_terminator"]["expected"]["observed_intended_terminator"])
+        self.assertEqual(traces["terminator_at_cap_tie"]["expected"]["event"], "tie")
+        self.assertEqual(
+            traces["terminator_at_cap_tie"]["expected"]["tied_events"],
+            ["length_cap", "termination_id"],
+        )
+        self.assertEqual(traces["terminator_and_text_stop_tie"]["expected"]["event"], "tie")
+        self.assertEqual(
+            traces["terminator_and_text_stop_tie"]["expected"]["tied_events"],
+            ["termination_id", "text_stop"],
+        )
+        self.assertTrue(traces["extra_early_stop_trace"]["expected"]["stopped_by_extra_id"])
+        self.assertFalse(traces["extra_early_stop_trace"]["expected"]["observed_intended_terminator"])
+        self.assertTrue(traces["missing_terminator_trace"]["expected"]["reached_cap"])
+        self.assertFalse(traces["missing_terminator_trace"]["expected"]["observed_intended_terminator"])
+
+        # Both synthetic inventories must be carried through with earlier holds preserved.
+        inventories = example["inventories"]
+        self.assertEqual(set(inventories), {"x86_64", "aarch64"})
+        for arch, inv in inventories.items():
+            with self.subTest(inventory=arch):
+                self.assertEqual(set(inv), {
+                    "inventory", "prior_hold", "stop_rule_case",
+                    "stop_rule_outcome", "overall_decision", "reason",
+                })
+                self.assertEqual(inv["stop_rule_case"], "exact_match")
+                self.assertEqual(inv["stop_rule_outcome"], "match")
+                self.assertEqual(inv["overall_decision"], "hold")
+                self.assertIn("hold", inv["prior_hold"].lower())
+                self.assertIn("hold", inv["reason"].lower())
+        self.assertEqual(inventories["x86_64"]["inventory"], "<synthetic-x86-inventory>")
+        self.assertEqual(inventories["aarch64"]["inventory"], "<synthetic-arm-inventory>")
+
+        # Keep the example conditional on local documentation.
+        normalized = " ".join(section.split()).lower()
+        for phrase in (
+            "local documentation",
+            "length cap",
+            "terminator",
+            "placeholder",
+            "unknown",
+            "earlier hold",
+        ):
+            self.assertIn(phrase, normalized)
+
     def test_this_test_is_included_in_source_archives(self):
         repo = SKILL_DIR.parents[2]
         if not (repo / ".git").exists():
