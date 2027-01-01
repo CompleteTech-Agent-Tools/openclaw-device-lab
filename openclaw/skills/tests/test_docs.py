@@ -85,6 +85,13 @@ def _assert_published_inventory(expected, actual, required_paths):
 
 
 class DocumentationLinkTests(unittest.TestCase):
+    def _worksheet_records(self, models, heading, count=1):
+        self.assertEqual(models.count(heading), 1, heading)
+        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
+        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
+        self.assertEqual(len(blocks), count, heading)
+        return [json.loads(block, object_pairs_hook=_unique_object) for block in blocks]
+
     def test_sanitized_preparation_summary_preserves_only_safe_decisions(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
         heading = "### Sanitized preparation summary"
@@ -134,12 +141,7 @@ class DocumentationLinkTests(unittest.TestCase):
             })
             self.assertTrue(case["capabilities"])
 
-        inventories = models.split("### Offline synthetic hardware dry run", 1)[1]
-        inventories = inventories.split("\n### ", 1)[0]
-        inventory_blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", inventories)
-        self.assertEqual(len(inventory_blocks), 2)
-        published = [json.loads(block, object_pairs_hook=_unique_object)
-                     for block in inventory_blocks]
+        published = self._worksheet_records(models, "### Offline synthetic hardware dry run", 2)
         by_architecture = {item["platform"]["architecture"]: item for item in published}
         self.assertEqual(set(by_architecture), {"x86_64", "aarch64"})
         for case in cases:
@@ -832,11 +834,7 @@ class DocumentationLinkTests(unittest.TestCase):
 
     def test_published_strata_inventories_match_synthetic_probe(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
-        dry_run = models.split("### Offline synthetic hardware dry run", 1)[1]
-        dry_run = dry_run.split("\n### ", 1)[0]
-        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", dry_run)
-        self.assertEqual(len(blocks), 2)
-        published = [json.loads(block, object_pairs_hook=_unique_object) for block in blocks]
+        published = self._worksheet_records(models, "### Offline synthetic hardware dry run", 2)
 
         intel = Fake()
         intel.files["/proc/cpuinfo"] = "\n\n".join(
@@ -939,12 +937,7 @@ class DocumentationLinkTests(unittest.TestCase):
 
     def test_strata_synthetic_build_selection_keeps_evidence_together(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
-        heading = "### Synthetic native and Nix output selection"
-        self.assertIn(heading, models)
-        section = models.split(heading, 1)[1].split("\n### ", 1)[0]
-        blocks = re.findall(r"```json\s*([\s\S]*?)\s*```", section)
-        self.assertEqual(len(blocks), 1)
-        example = json.loads(blocks[0], object_pairs_hook=_unique_object)
+        example, = self._worksheet_records(models, "### Synthetic native and Nix output selection")
         builds = {build["id"]: build for build in example["builds"]}
         native_id = next(key for key in builds if key.startswith("native"))
         nix_id = next(key for key in builds if key.startswith("nix"))
@@ -1012,6 +1005,65 @@ class DocumentationLinkTests(unittest.TestCase):
         bad_output["output_ref"] = builds[other]["output_ref"]
         self.assertNotEqual(conclusion(bad_output), conclusion(selected))
         self.assertEqual(conclusion(bad_output), "inconsistent")
+
+    def test_strata_offline_abi_comparison(self):
+        models = (SKILL_DIR / "MODELS.md").read_text()
+        published = self._worksheet_records(models, "### Offline synthetic hardware dry run", 2)
+        inventories = {item["platform"]["architecture"]: item for item in published}
+        selection, = self._worksheet_records(models, "### Synthetic native and Nix output selection")
+        refs = {build["id"]: build["output_ref"] for build in selection["builds"]}
+        cases, = self._worksheet_records(models, "### Worked offline ABI comparison")
+        self.assertEqual(set(cases), set(inventories))
+        self.assertEqual(set(cases["x86_64"]["outputs"]), set(refs))
+        self.assertEqual(set(cases["aarch64"]["outputs"]), {"native-b"})
+
+        derived = {}
+        for arch, case in cases.items():
+            inventory = inventories[arch]
+            platform, cpu = inventory["platform"], inventory["cpu"]
+            self.assertEqual(case["inventory"], {
+                "os": platform["os"], "architecture": platform["architecture"],
+                "affinity_count": cpu["affinity_count"], "features": cpu["features"],
+            })
+            available = case["runtime"]["available_abi"]
+            if available is not None:
+                self.assertRegex(available, r"^<abi-[a-z]+>$")
+
+            for build_id, output in case["outputs"].items():
+                with self.subTest(architecture=arch, build=build_id):
+                    target, artifact = output["instructions"], output["artifact"]
+                    if build_id in refs:
+                        self.assertEqual(artifact["output_ref"], refs[build_id])
+                    else:
+                        self.assertRegex(artifact["output_ref"], r"^<synthetic-output-[a-z-]+>$")
+                        self.assertNotIn(artifact["output_ref"], refs.values())
+
+                    # Isolate the ABI comparison. Even the mismatch must fit the CPU.
+                    self.assertEqual(target["os"], platform["os"])
+                    self.assertEqual(target["architecture"], arch)
+                    self.assertEqual(artifact["architecture"], arch)
+                    self.assertIsInstance(target["required_features"], list)
+                    self.assertTrue(target["required_features"])
+                    self.assertLessEqual(set(target["required_features"]), set(cpu["features"]))
+                    required = artifact["required_abi"]
+                    self.assertRegex(required, r"^<abi-[a-z]+>$")
+                    self.assertEqual(target["target_abi"], required)
+
+                    if available is None:
+                        outcome = "unknown"
+                    elif required == available:
+                        outcome = "match"
+                    else:
+                        outcome = "mismatch"
+                    derived[build_id] = outcome
+                    self.assertEqual(output["outcome"], outcome)
+                    decision = ("continue offline checks only" if outcome == "match"
+                                else "stop before service review")
+                    self.assertEqual(output["decision"], decision)
+
+        self.assertEqual(derived, {
+            "native-a": "match", "nix-a": "mismatch", "native-b": "unknown",
+        })
 
     def test_strata_offline_relocation_worksheet(self):
         models = (SKILL_DIR / "MODELS.md").read_text()
