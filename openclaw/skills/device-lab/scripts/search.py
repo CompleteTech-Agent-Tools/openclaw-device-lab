@@ -45,10 +45,11 @@ def _config(v):
 
 def validate_plan(base, space, max_trials, seconds, plateau, min_gain_pct, max_peak_bytes,
                   strategy='classic', cohort_policy=COHORT_POLICY):
-    if cohort_policy not in _SUPPORTED_COHORT_POLICIES:
+    if type(cohort_policy) is not str or cohort_policy not in _SUPPORTED_COHORT_POLICIES:
         raise ValueError('invalid_cohort_policy')
     _config(base)
-    if type(space) is not dict or not space or set(space) != set(base):
+    if (type(space) is not dict or not space
+            or any(type(k) is not str for k in space) or set(space) != set(base)):
         raise ValueError('invalid_space')
     for key, values in space.items():
         if type(values) is not list or not 1 <= len(values) <= 32:
@@ -64,7 +65,7 @@ def validate_plan(base, space, max_trials, seconds, plateau, min_gain_pct, max_p
     _integer(plateau, 1, 128)
     _integer(min_gain_pct, 1, 100)
     _integer(max_peak_bytes, 1, 2**63-1)
-    if strategy not in ('classic', 'coverage') or type(strategy) is not str:
+    if type(strategy) is not str or strategy not in ('classic', 'coverage'):
         raise ValueError('invalid_strategy')
 
 
@@ -110,7 +111,7 @@ def search(base, space, runner, *, max_trials=8, seconds=60, plateau=6,
            min_gain_pct=5, max_peak_bytes=8 * 1024 * 1024,
            clock=time.monotonic_ns, on_event=None, strategy='classic',
            cohort_policy=COHORT_POLICY):
-    if cohort_policy != COHORT_POLICY:
+    if type(cohort_policy) is not str or cohort_policy != COHORT_POLICY:
         raise ValueError('invalid_cohort_policy')
     return _search(base, space, runner, max_trials=max_trials, seconds=seconds,
                    plateau=plateau, min_gain_pct=min_gain_pct, max_peak_bytes=max_peak_bytes,

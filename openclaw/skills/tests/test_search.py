@@ -6,7 +6,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'device-lab' / 'scripts'))
-from search import _search, search, verify_report
+from search import _search, search, validate_plan, verify_report
 from tune import summary
 
 
@@ -1438,6 +1438,150 @@ class SearchTests(unittest.TestCase):
                     next(event for event in contradicted['events']
                          if event['kind'] == 'after' and event['result'] == expected)['status'] = 'runner_error'
                     self.assertFalse(verify_report(contradicted))
+
+    def test_non_wire_axis_names_rejected_without_callbacks(self):
+        class AxisKey(str):
+            pass
+
+        class MatchingKey:
+            def __hash__(self):
+                return hash('x')
+
+            def __eq__(self, other):
+                return other == 'x'
+
+        cases = (
+            ('space_str_subclass', {'x': 1}, {AxisKey('x'): [1, 2]}),
+            ('base_str_subclass', {AxisKey('x'): 1}, {'x': [1, 2]}),
+            ('space_non_str_key', {'x': 1}, {MatchingKey(): [1, 2]}),
+            ('base_non_str_key', {MatchingKey(): 1}, {'x': [1, 2]}),
+        )
+        for name, base, space in cases:
+            for strategy in ('classic', 'coverage'):
+                with self.subTest(case=name, strategy=strategy):
+                    with self.assertRaises(ValueError):
+                        validate_plan(base, space, 8, 60, 6, 5, 1024,
+                                      strategy=strategy)
+                    calls = {'clock': 0, 'on_event': 0, 'runner': 0}
+
+                    def count_clock():
+                        calls['clock'] += 1
+                        return calls['clock']
+
+                    def count_event(event):
+                        calls['on_event'] += 1
+
+                    def count_runner(config, split, seed, timeout):
+                        calls['runner'] += 1
+                        return runner(config, split, seed, timeout)
+
+                    with self.assertRaises(ValueError):
+                        search(base, space, count_runner, clock=count_clock,
+                               on_event=count_event, strategy=strategy)
+                    self.assertEqual(calls, {'clock': 0, 'on_event': 0, 'runner': 0})
+
+    def test_non_wire_cohort_policy_rejected_without_callbacks(self):
+        class PolicyStr(str):
+            pass
+
+        policies = (
+            ('run2_subclass', PolicyStr('run/2')),
+            ('run1_subclass', PolicyStr('run/1')),
+            ('list', ['run/2']),
+            ('dict', {'policy': 'run/2'}),
+        )
+        for name, policy in policies:
+            for strategy in ('classic', 'coverage'):
+                with self.subTest(policy=name, strategy=strategy):
+                    with self.assertRaisesRegex(ValueError, '^invalid_cohort_policy$'):
+                        validate_plan({'x': 1}, {'x': [1, 2]}, 8, 60, 6, 5, 1024,
+                                      strategy=strategy, cohort_policy=policy)
+                    calls = {'clock': 0, 'on_event': 0, 'runner': 0}
+
+                    def count_clock():
+                        calls['clock'] += 1
+                        return calls['clock']
+
+                    def count_event(event):
+                        calls['on_event'] += 1
+
+                    def count_runner(config, split, seed, timeout):
+                        calls['runner'] += 1
+                        return runner(config, split, seed, timeout)
+
+                    with self.assertRaisesRegex(ValueError, '^invalid_cohort_policy$'):
+                        search({'x': 1}, {'x': [1, 2]}, count_runner,
+                               clock=count_clock, on_event=count_event,
+                               strategy=strategy, cohort_policy=policy)
+                    self.assertEqual(calls, {'clock': 0, 'on_event': 0, 'runner': 0})
+
+    def test_non_wire_strategy_rejected_without_callbacks(self):
+        class StrategyStr(str):
+            pass
+
+        class FailEq:
+            def __eq__(self, other):
+                raise AssertionError('strategy equality must not be called')
+
+        strategies = (
+            ('classic_subclass', StrategyStr('classic')),
+            ('coverage_subclass', StrategyStr('coverage')),
+            ('fail_eq_object', FailEq()),
+        )
+        for name, strategy in strategies:
+            with self.subTest(strategy=name):
+                with self.assertRaisesRegex(ValueError, '^invalid_strategy$'):
+                    validate_plan({'x': 1}, {'x': [1, 2]}, 8, 60, 6, 5, 1024,
+                                  strategy=strategy)
+                calls = {'clock': 0, 'on_event': 0, 'runner': 0}
+
+                def count_clock():
+                    calls['clock'] += 1
+                    return calls['clock']
+
+                def count_event(event):
+                    calls['on_event'] += 1
+
+                def count_runner(config, split, seed, timeout):
+                    calls['runner'] += 1
+                    return runner(config, split, seed, timeout)
+
+                with self.assertRaisesRegex(ValueError, '^invalid_strategy$'):
+                    search({'x': 1}, {'x': [1, 2]}, count_runner,
+                           clock=count_clock, on_event=count_event,
+                           strategy=strategy)
+                self.assertEqual(calls, {'clock': 0, 'on_event': 0, 'runner': 0})
+
+    def test_reordered_axes_preserve_priority_and_round_trip(self):
+        base_a = {'scheduler': 0, 'context': 0, 'memory': 0, 'precision': 0,
+                  'model': 0, 'engine': 0}
+        space_a = {k: [0, 1] for k in base_a}
+        base_b = dict(reversed(list(base_a.items())))
+        space_b = {k: [0, 1] for k in base_b}
+        expected_order = ['engine', 'model', 'precision', 'context', 'memory', 'scheduler']
+
+        def tie(c, s, seed, timeout):
+            return dict(elapsed_ns=100, correct=1, total=1, peak_bytes=1,
+                        effective=c, case_digest=hashlib.sha256(s.encode()).hexdigest(),
+                        restored=True, details={})
+
+        for strategy in ('classic', 'coverage'):
+            with self.subTest(strategy=strategy):
+                report_a = search(base_a, space_a, tie, strategy=strategy,
+                                  clock=Ticks(), max_trials=6, plateau=10)
+                report_b = search(base_b, space_b, tie, strategy=strategy,
+                                  clock=Ticks(), max_trials=6, plateau=10)
+                changed_a = [next(k for k in base_a if t['candidate'][k] != t['before'][k])
+                             for t in report_a['trials']]
+                changed_b = [next(k for k in base_b if t['candidate'][k] != t['before'][k])
+                             for t in report_b['trials']]
+                self.assertEqual(changed_a, expected_order)
+                self.assertEqual(changed_b, expected_order)
+                round_tripped_a = json.loads(json.dumps(report_a, sort_keys=True))
+                round_tripped_b = json.loads(json.dumps(report_b, sort_keys=True))
+                self.assertEqual(round_tripped_a, round_tripped_b)
+                self.assertTrue(verify_report(round_tripped_a))
+                self.assertTrue(verify_report(round_tripped_b))
 
 if __name__ == '__main__':
     unittest.main()
