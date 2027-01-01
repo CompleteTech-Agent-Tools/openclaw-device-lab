@@ -685,6 +685,139 @@ class ModelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             model.plan(rocm=1)
 
+    def test_private_measure_partial_batch_boundaries_and_isolation(self):
+        from hashlib import sha256
+        import json
+
+        patterns = (
+            (4, 1, -2, -3),     # clear class 0
+            (-2, 5, 0, -1),     # clear class 1
+            (-3, 0, 4, 1),      # clear class 2
+            (-1, -2, 1, 6),     # clear class 3
+            (-1, -3, -2, -4),   # all negative, class 0 wins
+            (-4, -2, -5, -3),   # all negative, class 1 wins
+            (-5, -3, -1, -4),   # all negative, class 2 wins
+            (-3, -5, -4, -2),   # all negative, class 3 wins
+            (2, -1, 2, -3),     # tie between classes 0 and 2 -> class 0
+            (-1, 3, 0, 3),      # tie between classes 1 and 3 -> class 1
+            (-2, -2, -2, -2),   # all-negative four-way tie -> class 0
+            (0, 0, 0, 0),       # zero four-way tie -> class 0
+        )
+        weights = [[patterns[f % len(patterns)][c] for f in range(model.FEATURES)]
+                   for c in range(model.CLASSES)]
+
+        def independent_scores(tokens):
+            return [sum(weights[c][token] for token in tokens)
+                    for c in range(model.CLASSES)]
+
+        def independent_label(tokens):
+            scores = independent_scores(tokens)
+            return scores.index(max(scores))
+
+        def independent_digest(cases):
+            encoded = json.dumps(cases, sort_keys=True,
+                                 separators=(',', ':')).encode('utf-8')
+            return sha256(encoded).hexdigest()
+
+        # Assign disjoint token ranges so every cohort has unique multisets.
+        next_token = 0
+
+        def build_cohort(size, error_indices):
+            nonlocal next_token
+            cases = []
+            for idx in range(size):
+                if idx == size - 1 and size >= 31:
+                    # Pair two distinct fresh tokens so multiplicity flips the
+                    # winner from class 0 ([a, b]) to class 3 ([a, b, b]).
+                    first = next_token + ((0 - next_token) % len(patterns))
+                    second = first + 3
+                    next_token = second + 1
+                    tokens = [first, second, second]
+                    self.assertEqual(independent_label([first, second]), 0)
+                    self.assertEqual(independent_label(tokens), 3)
+                else:
+                    token = next_token
+                    next_token += 1
+                    tokens = [token, token] if idx % 7 == 0 else [token]
+                true_label = independent_label(tokens)
+                label = (true_label + 1) % model.CLASSES if idx in error_indices else true_label
+                cases.append({'tokens': tokens, 'label': label})
+            return cases
+
+        # Cover sizes immediately below, at, and above 32, plus a cohort
+        # spanning two full batches and ending partway through a third batch.
+        cohort_specs = (
+            ('baseline', 31, (30,)),
+            ('dev', 32, (31,)),
+            ('confirm-1', 33, (31, 32)),
+            ('confirm-2', 67, (31, 32, 63, 64, 66)),
+        )
+        groups = {split: build_cohort(size, errors)
+                  for split, size, errors in cohort_specs}
+        self.assertLess(next_token, model.FEATURES)
+        manifest = {'schema': 'device-lab/linear/1', 'weights': weights, 'cases': groups}
+        base, axes = model.private_plan(manifest)
+        self.assertEqual(axes['batch'], [1, 32])
+        self.assertEqual(axes['engine'], ['dense', 'sparse'])
+        self.assertEqual(axes['precision'], ['i16', 'int8', 'int4'])
+
+        # Confirm the synthetic cohorts actually exercise all-negative winners
+        # and tied winners, and that injected errors match the requested slots.
+        all_cases = [case for split, _, _ in cohort_specs for case in groups[split]]
+        self.assertTrue(any(max(independent_scores(c['tokens'])) < 0 for c in all_cases))
+        self.assertTrue(any(independent_scores(c['tokens']).count(
+            max(independent_scores(c['tokens']))) > 1 for c in all_cases))
+
+        expected_sizes = {'i16': 8192, 'int8': 4096, 'int4': 2048}
+        for split, size, error_indices in cohort_specs:
+            cases = groups[split]
+            expected_correct = sum(independent_label(c['tokens']) == c['label'] for c in cases)
+            self.assertEqual(expected_correct, size - len(error_indices))
+            digest = independent_digest(cases)
+            for engine in ('dense', 'sparse'):
+                for batch in (1, 32):
+                    for precision in ('i16', 'int8', 'int4'):
+                        config = {**base, 'engine': engine, 'batch': batch,
+                                  'precision': precision}
+                        with self.subTest(split=split, engine=engine,
+                                          batch=batch, precision=precision):
+                            result = model.private_measure(manifest, config, split, 17)
+                            self.assertEqual(result['correct'], expected_correct)
+                            self.assertEqual(result['total'], size)
+                            self.assertEqual(result['case_digest'], digest)
+                            self.assertEqual(result['effective'], config)
+                            details = result['details']
+                            self.assertTrue(details['quantization_verified'])
+                            self.assertEqual(details['packed_bytes'], expected_sizes[precision])
+                            self.assertEqual(details['batch'], batch)
+                            self.assertEqual(details['engine'], engine)
+                            self.assertEqual(details['context'], 64)
+                            self.assertEqual(details['memory'], 'stream')
+                            self.assertEqual(details['cache_hits'], 0)
+                            self.assertEqual(details['cache_entries'], 0)
+                            self.assertFalse(any(k.startswith('kernel_') for k in details))
+
+        # Reorder the multi-batch short-tail cohort and repeat the original
+        # call to catch digest ordering bugs and carryover between calls.
+        reordered_groups = copy.deepcopy(groups)
+        reordered_groups['confirm-2'] = list(reversed(groups['confirm-2']))
+        reordered_manifest = {'schema': 'device-lab/linear/1',
+                              'weights': weights, 'cases': reordered_groups}
+        original_config = {**base, 'engine': 'dense', 'batch': 32, 'precision': 'int4'}
+        first = model.private_measure(manifest, original_config, 'confirm-2', 29)
+        reordered = model.private_measure(reordered_manifest, original_config, 'confirm-2', 29)
+        repeated = model.private_measure(manifest, original_config, 'confirm-2', 29)
+
+        self.assertNotEqual(reordered['case_digest'], first['case_digest'])
+        self.assertEqual(reordered['case_digest'], independent_digest(reordered_groups['confirm-2']))
+        self.assertEqual(reordered['correct'], 62)
+        self.assertEqual(reordered['total'], 67)
+        self.assertEqual(reordered['effective'], original_config)
+        self.assertEqual(repeated['correct'], first['correct'])
+        self.assertEqual(repeated['total'], first['total'])
+        self.assertEqual(repeated['case_digest'], first['case_digest'])
+        self.assertEqual(repeated['effective'], first['effective'])
+
 
 if __name__ == '__main__':
     unittest.main()
