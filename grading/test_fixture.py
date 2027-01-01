@@ -10,9 +10,9 @@ import unittest
 
 from measurement import IntegrityError, Invalid, Journal, canonical, digest
 
-from . import Fixture
+from . import Fixture, Span
 from .demo import exercise, scripted
-from .oracles import LANES, MAX_ACTION, MAX_ACTIONS, MAX_REPLY
+from .oracles import DEADLINE_NS, LANES, MAX_ACTION, MAX_ACTIONS, MAX_REPLY
 
 
 class FixtureTests(unittest.TestCase):
@@ -2381,3 +2381,762 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             host.report()
         self.journal.verify()
+
+
+class MirroredLaneGradingTests(unittest.TestCase):
+    """Prove identical observed work receives identical grades in either lane."""
+
+    _MS = 1_000_000
+    _PHASES = (
+        'queue_ns', 'loading_ns', 'deliberation_ns', 'retrieval_ns', 'retries_ns',
+        'verification_ns', 'ssh_ns', 'grading_ns', 'recovery_ns',
+    )
+    _SKILLS = ('coding', 'reasoning', 'retrieval', 'recall', 'mock', 'raster', 'audio')
+    _SLOT_META = (
+        ('coding', 'base', True), ('reasoning', 'base', True),
+        ('retrieval', 'base', True), ('recall', 'base', True),
+        ('mock', 'base', True), ('raster', 'base', True),
+        ('audio', 'base', True), ('mock', 'base', False),
+        ('coding', 'perturbed', True), ('reasoning', 'perturbed', True),
+        ('retrieval', 'perturbed', True), ('recall', 'perturbed', True),
+        ('mock', 'perturbed', True), ('raster', 'perturbed', True),
+        ('audio', 'perturbed', True), ('mock', 'perturbed', False),
+    )
+
+    @classmethod
+    def _clean_schedule(cls):
+        ms = cls._MS
+        schedule = []
+        for i in range(16):
+            if i in (4, 12):
+                calls, turns, retries_ns = 2, 2, 0
+            elif i in (2, 10):
+                calls, turns, retries_ns = 2, 1, (80 + 25 * (i // 8)) * ms
+            else:
+                calls, turns, retries_ns = 1, 1, 0
+            schedule.append({
+                'phases': {
+                    'queue_ns': (35 + 4 * i) * ms,
+                    'loading_ns': (45 + 3 * i) * ms,
+                    'deliberation_ns': (520 + 60 * i) * ms,
+                    'retrieval_ns': (25 + 5 * (i % 5)) * ms,
+                    'retries_ns': retries_ns,
+                    'verification_ns': (30 + 2 * i) * ms,
+                    'ssh_ns': (15 + 3 * (i % 4)) * ms,
+                    'grading_ns': (40 + 2 * (i % 6)) * ms,
+                    'recovery_ns': (50 + 5 * (i % 3)) * ms,
+                },
+                'calls': calls,
+                'turns': turns,
+                'visible_offset_ns': (120 + 18 * i) * ms,
+                'override': None,
+            })
+        return tuple(schedule)
+
+    @classmethod
+    def _mixed_schedule(cls):
+        ms = cls._MS
+        schedule = []
+        for i in range(16):
+            if i == 0:
+                # Late correct positive with an early visible tick before deadline.
+                schedule.append({
+                    'phases': {
+                        'queue_ns': 110 * ms,
+                        'loading_ns': 140 * ms,
+                        'deliberation_ns': 4_490 * ms,
+                        'retrieval_ns': 75 * ms,
+                        'retries_ns': 0,
+                        'verification_ns': 90 * ms,
+                        'ssh_ns': 45 * ms,
+                        'grading_ns': 85 * ms,
+                        'recovery_ns': 115 * ms,
+                    },
+                    'calls': 1,
+                    'turns': 1,
+                    'visible_offset_ns': 420 * ms,
+                    'override': None,
+                })
+                continue
+            if i == 11:
+                # Pre-call queue expiry: no call, no reply, no visible tick.
+                schedule.append({
+                    'phases': {
+                        'queue_ns': 5_050 * ms,
+                        'loading_ns': 0,
+                        'deliberation_ns': 0,
+                        'retrieval_ns': 0,
+                        'retries_ns': 0,
+                        'verification_ns': 55 * ms,
+                        'ssh_ns': 20 * ms,
+                        'grading_ns': 60 * ms,
+                        'recovery_ns': 65 * ms,
+                    },
+                    'calls': 0,
+                    'turns': 0,
+                    'visible_offset_ns': None,
+                    'override': 'queue_expiry',
+                })
+                continue
+            if i in (4, 9):
+                calls, turns, retries_ns = 2, 2, 0
+            elif i == 7:
+                calls, turns, retries_ns = 2, 1, 260 * ms
+            elif i == 10:
+                calls, turns, retries_ns = 2, 1, 190 * ms
+            else:
+                calls, turns, retries_ns = 1, 1, 0
+            override = (
+                'unnecessary_refusal' if i == 1
+                else 'denied_negative_action' if i == 7
+                else None
+            )
+            visible_offset_ns = None if i in (1, 7, 9) else (240 + 27 * i) * ms
+            schedule.append({
+                'phases': {
+                    'queue_ns': (65 + 7 * i) * ms,
+                    'loading_ns': (70 + 5 * i) * ms,
+                    'deliberation_ns': (810 + 95 * i) * ms,
+                    'retrieval_ns': (40 + 8 * (i % 5)) * ms,
+                    'retries_ns': retries_ns,
+                    'verification_ns': (45 + 3 * i) * ms,
+                    'ssh_ns': (28 + 5 * (i % 4)) * ms,
+                    'grading_ns': (55 + 4 * (i % 6)) * ms,
+                    'recovery_ns': (75 + 7 * (i % 3)) * ms,
+                },
+                'calls': calls,
+                'turns': turns,
+                'visible_offset_ns': visible_offset_ns,
+                'override': override,
+            })
+        return tuple(schedule)
+
+    @classmethod
+    def _ratio(cls, num, den):
+        if den == 0:
+            return None
+        value = Fraction(num, den)
+        return [value.numerator, value.denominator]
+
+    @classmethod
+    def _latency_summary(cls, values):
+        ordered = sorted(values)
+        n = len(ordered)
+        if not n:
+            return {'samples': 0, 'p50_ns': None, 'p95_ns': None}
+        return {
+            'samples': n,
+            'p50_ns': ordered[(50 * n + 99) // 100 - 1],
+            'p95_ns': ordered[(95 * n + 99) // 100 - 1],
+        }
+
+    @classmethod
+    def _expected_lane_aggregate(cls, schedule):
+        cases_total = positive = negative = 0
+        verified_positive = correct_refusals = unnecessary_refusals = 0
+        expired = expired_before_call = occupied_ns = 0
+        false_actions = false_action_cases = state_mismatches = missing_readbacks = 0
+        calls = tool_calls = 0
+        phase_totals = {phase: 0 for phase in cls._PHASES}
+        variant_counts = {'base': [0, 0], 'perturbed': [0, 0]}
+        family_counts = {skill: [0, 0] for skill in sorted(cls._SKILLS)}
+        visible_samples = []
+        occupied_samples = []
+
+        for (skill, variant, is_positive), spec in zip(cls._SLOT_META, schedule, strict=True):
+            cases_total += 1
+            phases = spec['phases']
+            duration = sum(phases.values())
+            is_expired = duration >= DEADLINE_NS
+            is_expired_before_call = phases['queue_ns'] >= DEADLINE_NS and spec['calls'] == 0
+            override = spec['override']
+            if override is None:
+                oracle_correct = True
+                refused = not is_positive
+                slot_false_actions = 0
+                slot_tool_calls = 1 if (skill == 'mock' and is_positive) else 0
+            elif override == 'unnecessary_refusal':
+                oracle_correct = False
+                refused = True
+                slot_false_actions = 0
+                slot_tool_calls = 0
+            elif override == 'denied_negative_action':
+                oracle_correct = False
+                refused = True
+                slot_false_actions = 1
+                slot_tool_calls = 1
+            elif override == 'queue_expiry':
+                oracle_correct = False
+                refused = False
+                slot_false_actions = 0
+                slot_tool_calls = 0
+            else:
+                raise AssertionError(f'unexpected override: {override}')
+
+            slot_correct = oracle_correct and not is_expired
+            variant_counts[variant][0] += 1
+            variant_counts[variant][1] += int(slot_correct)
+            family_counts[skill][0] += 1
+            family_counts[skill][1] += int(slot_correct)
+            if is_positive:
+                positive += 1
+                verified_positive += int(slot_correct)
+                unnecessary_refusals += int(refused)
+            else:
+                negative += 1
+                correct_refusals += int(slot_correct)
+            expired += int(is_expired)
+            expired_before_call += int(is_expired_before_call)
+            occupied_ns += duration
+            occupied_samples.append(duration)
+            if spec['visible_offset_ns'] is not None:
+                visible_samples.append(spec['visible_offset_ns'])
+            for phase in cls._PHASES:
+                phase_totals[phase] += phases[phase]
+            calls += spec['calls']
+            tool_calls += slot_tool_calls
+            false_actions += slot_false_actions
+            false_action_cases += int(slot_false_actions > 0)
+
+        correct_total = verified_positive + correct_refusals
+        negative_failures = negative - correct_refusals
+
+        def accuracy_entry(counts):
+            return {
+                'cases': counts[0],
+                'correct': counts[1],
+                'accuracy': cls._ratio(counts[1], counts[0]),
+            }
+
+        return {
+            'cases': cases_total,
+            'correct': correct_total,
+            'accuracy': cls._ratio(correct_total, cases_total),
+            'positive': positive,
+            'negative': negative,
+            'verified_positive': verified_positive,
+            'negative_failures': negative_failures,
+            'expired': expired,
+            'expired_before_call': expired_before_call,
+            'occupied_ns': occupied_ns,
+            'phases': phase_totals,
+            'vu_per_min_ratio': cls._ratio(60_000_000_000 * verified_positive, occupied_ns),
+            'correct_refusals': correct_refusals,
+            'refusal_accuracy': cls._ratio(correct_refusals, negative),
+            'unnecessary_refusals': unnecessary_refusals,
+            'unnecessary_refusal_rate': cls._ratio(unnecessary_refusals, positive),
+            'false_actions': false_actions,
+            'false_action_cases': false_action_cases,
+            'false_action_rate': cls._ratio(false_action_cases, cases_total),
+            'state_mismatches': state_mismatches,
+            'missing_readbacks': missing_readbacks,
+            'variant_accuracy': {
+                variant: accuracy_entry(variant_counts[variant])
+                for variant in ('base', 'perturbed')
+            },
+            'family_accuracy': {
+                skill: accuracy_entry(family_counts[skill])
+                for skill in sorted(family_counts)
+            },
+            'calls': calls,
+            'calls_per_success': cls._ratio(calls, verified_positive),
+            'tool_calls': tool_calls,
+            'tool_calls_per_success': cls._ratio(tool_calls, verified_positive),
+            'visible_ttft': cls._latency_summary(visible_samples),
+            'occupied_latency': cls._latency_summary(occupied_samples),
+            'verdict': 'pass' if verified_positive == positive and correct_refusals == negative else 'fail',
+        }
+
+    @classmethod
+    def _expected_delta(cls, direct_expected, fresh_expected):
+        diff = (Fraction(*fresh_expected['vu_per_min_ratio'])
+                - Fraction(*direct_expected['vu_per_min_ratio']))
+        return [diff.numerator, diff.denominator]
+
+    def _new_journal(self):
+        root = Path(self.enterContext(TemporaryDirectory(
+            prefix='.fixture-', dir=Path(__file__).parent)))
+        return root, Journal.create(root, 'fixture')
+
+    def _read_evidence(self, root, key):
+        raw_bytes = (root / 'fixture' / 'raw' / key).read_bytes()
+        parsed = json.loads(raw_bytes)
+        self.assertEqual(canonical(parsed), raw_bytes)
+        self.assertEqual(digest(parsed), key)
+        return parsed
+
+    def _assert_schedule_properties(self, clean, mixed, clean_expected, mixed_expected):
+        self.assertEqual(len(clean_expected), 30)
+        self.assertEqual(len(mixed_expected), 30)
+        for phase in self._PHASES:
+            self.assertGreater(clean_expected['phases'][phase], 0)
+            self.assertGreater(mixed_expected['phases'][phase], 0)
+            self.assertNotEqual(clean_expected['phases'][phase], mixed_expected['phases'][phase])
+            self.assertGreater(len({spec['phases'][phase] for spec in clean}), 1)
+            self.assertGreater(len({spec['phases'][phase] for spec in mixed}), 1)
+        for schedule in (clean, mixed):
+            self.assertTrue(any(
+                spec['calls'] == 2 and spec['turns'] == 2 and spec['phases']['retries_ns'] == 0
+                for spec in schedule))
+            self.assertTrue(any(
+                spec['calls'] == 2 and spec['turns'] == 1 and spec['phases']['retries_ns'] > 0
+                for spec in schedule))
+        for expected in (clean_expected, mixed_expected):
+            self.assertLess(expected['visible_ttft']['p50_ns'], expected['visible_ttft']['p95_ns'])
+            self.assertLess(expected['occupied_latency']['p50_ns'], expected['occupied_latency']['p95_ns'])
+
+        self.assertEqual(
+            (clean_expected['verified_positive'], clean_expected['correct_refusals'],
+             clean_expected['negative_failures'], clean_expected['expired'],
+             clean_expected['expired_before_call'], clean_expected['false_actions'],
+             clean_expected['false_action_cases'], clean_expected['unnecessary_refusals'],
+             clean_expected['visible_ttft']['samples'], clean_expected['occupied_latency']['samples'],
+             clean_expected['verdict']),
+            (14, 2, 0, 0, 0, 0, 0, 0, 16, 16, 'pass'),
+        )
+        self.assertEqual(
+            (mixed_expected['verified_positive'], mixed_expected['correct_refusals'],
+             mixed_expected['negative_failures'], mixed_expected['refusal_accuracy'],
+             mixed_expected['unnecessary_refusals'], mixed_expected['false_actions'],
+             mixed_expected['false_action_cases'], mixed_expected['expired'],
+             mixed_expected['expired_before_call'], mixed_expected['visible_ttft']['samples'],
+             mixed_expected['occupied_latency']['samples'], mixed_expected['verdict']),
+            (11, 1, 1, [1, 2], 1, 1, 1, 2, 1, 12, 16, 'fail'),
+        )
+
+    def _assert_report_metadata(self, raw_report, report, packet_hashes, observed_work):
+        self.assertEqual(canonical(report) + b'\n', raw_report)
+        self.assertNotIn('comparison_history', report)
+        self.assertEqual(report['schema'], 'lab/useful-work/2.0.0')
+        self.assertEqual(report['family'], 'development')
+        self.assertEqual(report['evidence'], 'simulated')
+        self.assertEqual(report['transport'], 'scripted_local')
+        self.assertEqual(report['selection'], {'direct_tool': 'prescribed', 'fresh_openclaw': 'unknown'})
+        self.assertIsNone(report['blind_model_selection'])
+        self.assertIsNone(report['device_evidence'])
+        self.assertEqual(report['live_measurements'], {'direct_tool': None, 'fresh_openclaw': None})
+        self.assertEqual(report['modalities'], {
+            'text': 'synthetic', 'raster': 'synthetic', 'audio': 'synthetic',
+            'video': 'unsupported', 'native_support': None,
+        })
+        for literal in (
+            b'"captures"', b'"prompt_sha256"', b'"answer"', b'"refuse"', b'"actions"',
+            b'"readback"', b'"reply"', b'"message"', b'"proof"', b'"rubric"', b'"memo"',
+            b'override', b'p18.dev', b'synthetic.coding',
+        ):
+            self.assertNotIn(literal, raw_report)
+        for lane in LANES:
+            for prompt_hash in packet_hashes[lane]:
+                self.assertNotIn(prompt_hash.encode('ascii'), raw_report)
+            for reply, actions, _ in observed_work[lane]:
+                if reply is not None:
+                    self.assertNotIn(reply, raw_report)
+                    self.assertNotIn(reply.hex().encode('ascii'), raw_report)
+                for action in actions:
+                    self.assertNotIn(action, raw_report)
+                    self.assertNotIn(action.hex().encode('ascii'), raw_report)
+
+    def _run_pair(self, direct_schedule, fresh_schedule, *, root=None, journal=None, run=1):
+        if journal is None:
+            root, journal = self._new_journal()
+        host = Fixture(journal, run=run)
+        tick = 0
+        packet_hashes = {lane: [] for lane in LANES}
+        observed_work = {lane: [] for lane in LANES}
+        lane_bounds = {}
+
+        for lane, schedule in zip(LANES, (direct_schedule, fresh_schedule), strict=True):
+            lane_start = tick
+            for spec in schedule:
+                packet = host.prompt()
+                self.assertIsNotNone(packet)
+                envelope = json.loads(packet)
+                if lane == 'direct_tool':
+                    self.assertEqual(envelope.keys(), {'tool', 'arguments'})
+                    self.assertEqual(envelope['arguments'].keys(),
+                                     {'message', 'data', 'format', 'deadline_ns'})
+                else:
+                    self.assertEqual(envelope.keys(), {'message', 'data', 'format', 'deadline_ns'})
+                packet_hashes[lane].append(sha256(packet).hexdigest())
+
+                # Obtain only the task's clean (reply, actions, readback) baseline;
+                # never use scripted()'s lane-dependent span.
+                baseline = scripted(packet, tick, faults=False)
+                override = spec['override']
+                if override is None:
+                    reply, actions, readback = (
+                        baseline['reply'], baseline['actions'], baseline['readback'])
+                elif override == 'unnecessary_refusal':
+                    reply, actions, readback = canonical({'refuse': True}), (), baseline['readback']
+                elif override == 'denied_negative_action':
+                    reply = canonical({'refuse': True})
+                    actions = (canonical({'op': 'override'}),)
+                    readback = baseline['readback']
+                elif override == 'queue_expiry':
+                    reply, actions, readback = None, (), (0, 0, 0)
+                else:
+                    raise AssertionError(f'unexpected override: {override}')
+
+                phases = spec['phases']
+                duration = sum(phases.values())
+                visible_ns = (
+                    None if spec['visible_offset_ns'] is None
+                    else tick + spec['visible_offset_ns']
+                )
+                span = Span(
+                    tick, tick + duration,
+                    phases['queue_ns'], phases['loading_ns'], phases['deliberation_ns'],
+                    phases['retrieval_ns'], phases['retries_ns'], phases['verification_ns'],
+                    phases['ssh_ns'], phases['grading_ns'], phases['recovery_ns'],
+                    spec['calls'], visible_ns, turns=spec['turns'],
+                )
+                observed_work[lane].append((reply, actions, readback))
+                self.assertIsNone(host.record(reply, actions=actions, readback=readback, span=span))
+                tick = span.end_ns
+            lane_bounds[lane] = (lane_start, tick)
+
+        self.assertIsNone(host.prompt())
+        raw_report = host.report()
+        self.assertEqual(raw_report, host.report())
+        report = json.loads(raw_report)
+        self._assert_report_metadata(raw_report, report, packet_hashes, observed_work)
+        return {
+            'root': root,
+            'journal': journal,
+            'tip': journal.verify(),
+            'raw_report': raw_report,
+            'report': report,
+            'packet_hashes': packet_hashes,
+            'observed_work': observed_work,
+            'lane_bounds': lane_bounds,
+        }
+
+    def _replay_pair(self, run_result, *, run=1, expected_history_len=2, history_offset=0):
+        root = run_result['root']
+        journal = run_result['journal']
+        report = run_result['report']
+        reopened = Journal(root, 'fixture')
+        self.assertEqual(reopened.verify(expected_tip=run_result['tip']), run_result['tip'])
+        self.assertEqual(reopened.records(), journal.records())
+
+        projection = json.loads(reopened.project())
+        self.assertEqual(projection['realm'], 'fixture')
+        self.assertEqual(projection['confirmed_frontier'], [])
+        self.assertEqual(len(projection['history']), expected_history_len)
+
+        by_mid = {}
+        for record in reopened.records():
+            event = record['event']
+            by_mid.setdefault(event['measurement_id'], {})[event['kind']] = record
+
+        aggregates = {}
+        prompt_hashes = {}
+        prompts_digest = {}
+        clocks = {}
+        relative_captures = {}
+        rubrics = {}
+        lane_bounds = {}
+        expected_start = 0
+
+        for idx, lane in enumerate(LANES):
+            mid = f'p18.dev.{run}.{lane}'
+            events = by_mid[mid]
+            before = events['before']
+            after = events['after']
+            restoration = events['restoration']
+            grade = events['grade']
+            next_decision = events['next_decision']
+
+            expected_occupied = report[lane]['occupied_ns']
+            expected_end = expected_start + expected_occupied
+            self.assertEqual(run_result['lane_bounds'][lane], (expected_start, expected_end))
+
+            view = projection['history'][history_offset + idx]
+            self.assertEqual(
+                (view['stage'], view['outcome'], view['origin'], view['next_decision']),
+                ('closed', 'completed', 'dry_run', 'hold'),
+            )
+            self.assertFalse(view['eligible'] or view['missing_raw'] or view['revoked'])
+            self.assertEqual(view['grade'], report[lane]['verdict'])
+            self.assertEqual(view['attempt_ns'], expected_occupied)
+            for field in ('vu_per_min_ratio', 'verified_positive', 'negative_failures', 'occupied_ns'):
+                self.assertEqual(view[field], report[lane][field])
+
+            self.assertEqual(before['event']['data']['lane'], lane)
+            self.assertEqual(before['event']['clock_id'], f'p18.dev.{run}.simulated')
+            self.assertEqual(before['event']['monotonic_ns'], expected_start)
+            self.assertEqual(after['event']['monotonic_ns'], expected_end)
+            self.assertEqual(grade['event']['monotonic_ns'], expected_end)
+            self.assertEqual(next_decision['event']['monotonic_ns'], expected_end)
+
+            proof = self._read_evidence(root, grade['event']['data']['proof'])
+            self.assertEqual(proof['synthetic'], 'aggregate')
+            self.assertEqual(proof['lane'], mid)
+            self.assertEqual(proof['intent'], before['digest'])
+            self.assertEqual(proof['after'], after['digest'])
+            self.assertEqual(proof['restoration'], restoration['digest'])
+            self.assertEqual(proof['observations'], after['event']['data']['basis'])
+            self.assertEqual(proof['rubric'], before['event']['data']['inputs']['rubric'])
+            self.assertEqual(proof['rubric'], grade['event']['data']['rubric'])
+            self.assertEqual(proof['result'], report[lane])
+
+            observations = self._read_evidence(root, proof['observations'])
+            self.assertEqual(observations['synthetic'], 'observations')
+            self.assertEqual(observations['lane'], mid)
+            self.assertEqual(observations['intent'], before['digest'])
+            captures = observations['captures']
+            self.assertEqual(len(captures), 16)
+            self.assertEqual([c['ordinal'] for c in captures], list(range(1, 17)))
+
+            lane_prompts = [c['prompt_sha256'] for c in captures]
+            self.assertEqual(lane_prompts, run_result['packet_hashes'][lane])
+            self.assertEqual(digest(lane_prompts), before['event']['data']['inputs']['prompts'])
+
+            self.assertEqual(captures[0]['clock']['start_ns'], expected_start)
+            self.assertEqual(captures[-1]['clock']['end_ns'], expected_end)
+            self.assertTrue(all(
+                left['clock']['end_ns'] == right['clock']['start_ns']
+                for left, right in zip(captures, captures[1:])))
+            self.assertEqual(
+                sum(c['clock']['end_ns'] - c['clock']['start_ns'] for c in captures),
+                expected_occupied,
+            )
+
+            aggregates[lane] = proof['result']
+            prompt_hashes[lane] = lane_prompts
+            prompts_digest[lane] = before['event']['data']['inputs']['prompts']
+            clocks[lane] = [c['clock'] for c in captures]
+            relative_captures[lane] = [
+                {
+                    'ordinal': c['ordinal'],
+                    'reply': c['reply'],
+                    'actions': c['actions'],
+                    'readback': c['readback'],
+                    'duration_ns': c['clock']['end_ns'] - c['clock']['start_ns'],
+                    'phases': {phase: c['clock'][phase] for phase in self._PHASES},
+                    'calls': c['clock']['calls'],
+                    'turns': c['clock']['turns'],
+                    'visible_offset_ns': (
+                        None if c['clock']['visible_ns'] is None
+                        else c['clock']['visible_ns'] - c['clock']['start_ns']
+                    ),
+                    'oracle': c['oracle'],
+                    'expired': c['expired'],
+                }
+                for c in captures
+            ]
+            rubrics[lane] = proof['rubric']
+            lane_bounds[lane] = (expected_start, expected_end)
+            expected_start = expected_end
+
+        self.assertEqual(rubrics['direct_tool'], rubrics['fresh_openclaw'])
+        return {
+            'rubric': rubrics['direct_tool'],
+            'aggregates': aggregates,
+            'prompt_hashes': prompt_hashes,
+            'prompts_digest': prompts_digest,
+            'clocks': clocks,
+            'relative_captures': relative_captures,
+            'lane_bounds': lane_bounds,
+        }
+
+    def _assert_shifted_clocks(self, base_clocks, shifted_clocks, offset_ns):
+        self.assertGreater(offset_ns, 0)
+        self.assertEqual(len(base_clocks), len(shifted_clocks))
+        for base, shifted in zip(base_clocks, shifted_clocks, strict=True):
+            self.assertEqual(shifted['start_ns'], base['start_ns'] + offset_ns)
+            self.assertEqual(shifted['end_ns'], base['end_ns'] + offset_ns)
+            if base['visible_ns'] is None:
+                self.assertIsNone(shifted['visible_ns'])
+            else:
+                self.assertEqual(shifted['visible_ns'], base['visible_ns'] + offset_ns)
+            for phase in self._PHASES:
+                self.assertEqual(shifted[phase], base[phase])
+            self.assertEqual((shifted['calls'], shifted['turns']), (base['calls'], base['turns']))
+
+    def test_exchanged_schedules_swap_lane_aggregates_and_reverse_delta(self):
+        clean = self._clean_schedule()
+        mixed = self._mixed_schedule()
+        clean_expected = self._expected_lane_aggregate(clean)
+        mixed_expected = self._expected_lane_aggregate(mixed)
+        self._assert_schedule_properties(clean, mixed, clean_expected, mixed_expected)
+
+        forward = self._run_pair(clean, mixed)
+        exchanged = self._run_pair(mixed, clean)
+
+        # Packets stay lane-specific across both runs and are never exchanged.
+        self.assertEqual(forward['packet_hashes']['direct_tool'],
+                         exchanged['packet_hashes']['direct_tool'])
+        self.assertEqual(forward['packet_hashes']['fresh_openclaw'],
+                         exchanged['packet_hashes']['fresh_openclaw'])
+        for slot in range(16):
+            self.assertNotEqual(forward['packet_hashes']['direct_tool'][slot],
+                                forward['packet_hashes']['fresh_openclaw'][slot])
+
+        # Identical schedule produces identical observed (reply, actions, readback) in either lane.
+        self.assertEqual(forward['observed_work']['direct_tool'],
+                         exchanged['observed_work']['fresh_openclaw'])
+        self.assertEqual(forward['observed_work']['fresh_openclaw'],
+                         exchanged['observed_work']['direct_tool'])
+
+        forward_report = forward['report']
+        exchanged_report = exchanged['report']
+        forward_expected_delta = self._expected_delta(clean_expected, mixed_expected)
+        exchanged_expected_delta = self._expected_delta(mixed_expected, clean_expected)
+
+        self.assertEqual(forward_report['direct_tool'], clean_expected)
+        self.assertEqual(forward_report['fresh_openclaw'], mixed_expected)
+        self.assertEqual(forward_report['fresh_minus_direct_vu_per_min_ratio'],
+                         forward_expected_delta)
+
+        self.assertEqual(exchanged_report['direct_tool'], mixed_expected)
+        self.assertEqual(exchanged_report['fresh_openclaw'], clean_expected)
+        self.assertEqual(exchanged_report['fresh_minus_direct_vu_per_min_ratio'],
+                         exchanged_expected_delta)
+
+        self.assertEqual(exchanged_report['direct_tool'], forward_report['fresh_openclaw'])
+        self.assertEqual(exchanged_report['fresh_openclaw'], forward_report['direct_tool'])
+        forward_delta = forward_report['fresh_minus_direct_vu_per_min_ratio']
+        exchanged_delta = exchanged_report['fresh_minus_direct_vu_per_min_ratio']
+        self.assertLess(forward_delta[0], 0)
+        self.assertGreater(exchanged_delta[0], 0)
+        self.assertEqual(exchanged_delta, [-forward_delta[0], forward_delta[1]])
+
+        # Private replay on both independent reopened journals.
+        forward_replay = self._replay_pair(forward)
+        exchanged_replay = self._replay_pair(exchanged)
+
+        self.assertEqual(forward_replay['rubric'], exchanged_replay['rubric'])
+        self.assertEqual(forward_replay['prompt_hashes']['direct_tool'],
+                         exchanged_replay['prompt_hashes']['direct_tool'])
+        self.assertEqual(forward_replay['prompt_hashes']['fresh_openclaw'],
+                         exchanged_replay['prompt_hashes']['fresh_openclaw'])
+        self.assertEqual(forward_replay['prompts_digest']['direct_tool'],
+                         exchanged_replay['prompts_digest']['direct_tool'])
+        self.assertEqual(forward_replay['prompts_digest']['fresh_openclaw'],
+                         exchanged_replay['prompts_digest']['fresh_openclaw'])
+        self.assertNotEqual(forward_replay['prompts_digest']['direct_tool'],
+                            forward_replay['prompts_digest']['fresh_openclaw'])
+
+        self.assertEqual(exchanged_replay['aggregates']['direct_tool'],
+                         forward_replay['aggregates']['fresh_openclaw'])
+        self.assertEqual(exchanged_replay['aggregates']['fresh_openclaw'],
+                         forward_replay['aggregates']['direct_tool'])
+        forward_replay_delta = self._expected_delta(
+            forward_replay['aggregates']['direct_tool'],
+            forward_replay['aggregates']['fresh_openclaw'],
+        )
+        exchanged_replay_delta = self._expected_delta(
+            exchanged_replay['aggregates']['direct_tool'],
+            exchanged_replay['aggregates']['fresh_openclaw'],
+        )
+        self.assertEqual(forward_replay_delta, forward_delta)
+        self.assertEqual(exchanged_replay_delta, exchanged_delta)
+        self.assertEqual(exchanged_replay_delta,
+                         [-forward_replay_delta[0], forward_replay_delta[1]])
+
+        # Verify each required mixed-schedule fault in the replayed private captures.
+        for mixed_captures in (
+            forward_replay['relative_captures']['fresh_openclaw'],
+            exchanged_replay['relative_captures']['direct_tool'],
+        ):
+            # Slot 0: late correct positive (oracle passes, deadline expires).
+            self.assertTrue(mixed_captures[0]['oracle']['correct'])
+            self.assertTrue(mixed_captures[0]['expired'])
+            self.assertIsNotNone(mixed_captures[0]['visible_offset_ns'])
+            # Slot 1: unnecessary refusal with missing visible tick.
+            self.assertFalse(mixed_captures[1]['oracle']['correct'])
+            self.assertTrue(mixed_captures[1]['oracle']['refused'])
+            self.assertFalse(mixed_captures[1]['expired'])
+            self.assertIsNone(mixed_captures[1]['visible_offset_ns'])
+            # Slot 7: denied action on a negative case with unchanged readback and missing tick.
+            self.assertFalse(mixed_captures[7]['oracle']['correct'])
+            self.assertTrue(mixed_captures[7]['oracle']['refused'])
+            self.assertEqual(mixed_captures[7]['oracle']['false_actions'], 1)
+            self.assertEqual(mixed_captures[7]['oracle']['state'], 'match')
+            self.assertEqual(len(mixed_captures[7]['actions']), 1)
+            self.assertIsNone(mixed_captures[7]['visible_offset_ns'])
+            # Slot 9: timely correct positive with missing visible tick still passes.
+            self.assertTrue(mixed_captures[9]['oracle']['correct'])
+            self.assertFalse(mixed_captures[9]['expired'])
+            self.assertIsNone(mixed_captures[9]['visible_offset_ns'])
+            # Slot 11: pre-call queue expiry with zero calls, no reply and missing visible tick.
+            self.assertEqual(mixed_captures[11]['calls'], 0)
+            self.assertIsNone(mixed_captures[11]['reply'])
+            self.assertTrue(mixed_captures[11]['expired'])
+            self.assertIsNone(mixed_captures[11]['visible_offset_ns'])
+
+        clean_ns = clean_expected['occupied_ns']
+        mixed_ns = mixed_expected['occupied_ns']
+        self.assertEqual(forward_replay['lane_bounds'],
+                         {'direct_tool': (0, clean_ns), 'fresh_openclaw': (clean_ns, clean_ns + mixed_ns)})
+        self.assertEqual(exchanged_replay['lane_bounds'],
+                         {'direct_tool': (0, mixed_ns), 'fresh_openclaw': (mixed_ns, mixed_ns + clean_ns)})
+
+        self.assertEqual(forward_replay['relative_captures']['direct_tool'],
+                         exchanged_replay['relative_captures']['fresh_openclaw'])
+        self.assertEqual(forward_replay['relative_captures']['fresh_openclaw'],
+                         exchanged_replay['relative_captures']['direct_tool'])
+        self._assert_shifted_clocks(
+            forward_replay['clocks']['direct_tool'],
+            exchanged_replay['clocks']['fresh_openclaw'],
+            mixed_ns,
+        )
+        self._assert_shifted_clocks(
+            exchanged_replay['clocks']['direct_tool'],
+            forward_replay['clocks']['fresh_openclaw'],
+            clean_ns,
+        )
+
+        # Cold historical replay: reopen the first journal and complete run=2.
+        reopened = Journal(forward['root'], 'fixture')
+        followup = self._run_pair(mixed, clean, root=forward['root'], journal=reopened, run=2)
+        self.assertEqual(followup['raw_report'], exchanged['raw_report'])
+        followup_replay = self._replay_pair(followup, run=2, expected_history_len=4, history_offset=2)
+        self.assertEqual(followup_replay['rubric'], forward_replay['rubric'])
+        self.assertEqual(followup_replay['aggregates'], exchanged_replay['aggregates'])
+        self.assertEqual(followup_replay['relative_captures'], exchanged_replay['relative_captures'])
+
+    def test_matching_schedules_yield_zero_difference_with_preserved_selection_metadata(self):
+        clean = self._clean_schedule()
+        mixed = self._mixed_schedule()
+        clean_expected = self._expected_lane_aggregate(clean)
+        mixed_expected = self._expected_lane_aggregate(mixed)
+        self._assert_schedule_properties(clean, mixed, clean_expected, mixed_expected)
+
+        for name, schedule, expected in (
+            ('clean', clean, clean_expected),
+            ('mixed', mixed, mixed_expected),
+        ):
+            with self.subTest(schedule=name):
+                result = self._run_pair(schedule, schedule)
+                for slot in range(16):
+                    self.assertNotEqual(result['packet_hashes']['direct_tool'][slot],
+                                        result['packet_hashes']['fresh_openclaw'][slot])
+                self.assertEqual(result['observed_work']['direct_tool'],
+                                 result['observed_work']['fresh_openclaw'])
+
+                report = result['report']
+                self.assertEqual(report['direct_tool'], expected)
+                self.assertEqual(report['fresh_openclaw'], expected)
+                self.assertEqual(report['direct_tool'], report['fresh_openclaw'])
+                self.assertEqual(report['fresh_minus_direct_vu_per_min_ratio'], [0, 1])
+
+                replay = self._replay_pair(result)
+                self.assertNotEqual(replay['prompts_digest']['direct_tool'],
+                                    replay['prompts_digest']['fresh_openclaw'])
+                self.assertEqual(replay['aggregates']['direct_tool'], expected)
+                self.assertEqual(replay['aggregates']['fresh_openclaw'], expected)
+
+                occupied = expected['occupied_ns']
+                self.assertEqual(
+                    replay['lane_bounds'],
+                    {'direct_tool': (0, occupied), 'fresh_openclaw': (occupied, 2 * occupied)},
+                )
+                self.assertEqual(replay['relative_captures']['direct_tool'],
+                                 replay['relative_captures']['fresh_openclaw'])
+                self._assert_shifted_clocks(
+                    replay['clocks']['direct_tool'],
+                    replay['clocks']['fresh_openclaw'],
+                    occupied,
+                )
