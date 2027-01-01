@@ -576,6 +576,244 @@ class HardwareTests(unittest.TestCase):
                 self.assertEqual(inventory['cpu']['cgroup_status'], 'visible_only')
                 self.assertIsNone(hardware.validate_inventory(inventory))
 
+    def test_cgroup_mount_identity_changes_discard_only_affected_controller(self):
+        v1_membership = '5:memory:/tenant/job\n4:cpu,cpuacct:/tenant/job\n'
+        v2_membership = '0::/tenant/job\n'
+
+        def make_v1_source(snapshots):
+            f = ScriptedCgroupSnapshots(snapshots)
+            f.files.update({
+                '/mem/job/memory.limit_in_bytes': '3000000',
+                '/mem/job/memory.usage_in_bytes': '1000000',
+                '/mem/memory.limit_in_bytes': '2500000',
+                '/mem/memory.usage_in_bytes': '1500000',
+                '/cpu/job/cpu.cfs_quota_us': '200000',
+                '/cpu/job/cpu.cfs_period_us': '100000',
+                '/cpu/cpu.cfs_quota_us': '-1',
+                '/cpu/cpu.cfs_period_us': '100000',
+            })
+            return f
+
+        def make_v2_source(snapshots):
+            f = ScriptedCgroupSnapshots(snapshots)
+            f.files.update({
+                '/cg/tenant/job/memory.max': '3000000',
+                '/cg/tenant/job/memory.current': '1000000',
+                '/cg/tenant/memory.max': '2500000',
+                '/cg/tenant/memory.current': '1500000',
+                '/cg/tenant/job/cpu.max': '200000 100000',
+                '/cg/tenant/cpu.max': '150000 100000',
+            })
+            return f
+
+        def v1_mounts(mem_id='701', mem_dev='901:902', cpu_id='702', cpu_dev='903:904',
+                      extra=''):
+            return (
+                f'{mem_id} 0 {mem_dev} /tenant /mem rw - cgroup cgroup rw,memory\n'
+                f'{cpu_id} 0 {cpu_dev} /tenant /cpu rw - cgroup cgroup rw,cpu,cpuacct\n'
+                + extra
+            )
+
+        def v2_mounts(mount_id='801', dev='911:912', extra=''):
+            return f'{mount_id} 0 {dev} / /cg rw - cgroup2 cgroup rw\n' + extra
+
+        def assert_no_mount_ids_exported(inventory, *forbidden):
+            self.assertIsNone(hardware.validate_inventory(inventory))
+            self.assertEqual(inventory['schema'], hardware.SCHEMA)
+            wire = core.canonical(inventory).decode('ascii')
+            for token in ('mount_id', 'mount_device', 'major', 'minor', *forbidden):
+                self.assertNotIn(token, wire)
+
+        # Stable controls with unrelated mount churn (including malformed
+        # unrelated mount identity fields) preserve both controllers.
+        unrelated_1 = '990 0 8:1 / /data rw - ext4 /dev/sda1 rw\n'
+        unrelated_2 = (
+            '995 0 8:9 / /data rw - ext4 /dev/sda2 rw\n'
+            'bad 0 baddev / /other rw - tmpfs tmpfs rw\n'
+        )
+        v1_stable = hardware.probe(make_v1_source([
+            {'/proc/self/cgroup': v1_membership,
+             '/proc/self/mountinfo': v1_mounts(extra=unrelated_1)},
+            {'/proc/self/cgroup': v1_membership,
+             '/proc/self/mountinfo': v1_mounts(extra=unrelated_2)},
+            {'/proc/self/cgroup': v1_membership,
+             '/proc/self/mountinfo': v1_mounts(extra=unrelated_1)},
+            {'/proc/self/cgroup': v1_membership,
+             '/proc/self/mountinfo': v1_mounts(extra=unrelated_2)},
+        ]))
+        v1_alt_ids = hardware.probe(make_v1_source([
+            {'/proc/self/cgroup': v1_membership,
+             '/proc/self/mountinfo': v1_mounts(mem_id='1701', mem_dev='1901:1902',
+                                               cpu_id='1702', cpu_dev='1903:1904')},
+        ]))
+        self.assertEqual(v1_stable['memory']['cgroup_status'], 'visible_only')
+        self.assertEqual(v1_stable['cpu']['cgroup_status'], 'visible_only')
+        self.assertEqual(v1_stable['memory']['visible_cgroup_limit_bytes'], 2500000)
+        self.assertEqual(v1_stable['cpu']['visible_quota_cores'], [2, 1])
+        # Mount identifiers do not participate in the hardware digest.
+        self.assertEqual(hardware.identity(v1_stable), hardware.identity(v1_alt_ids))
+        assert_no_mount_ids_exported(v1_stable, '701', '702', '901:902', '903:904')
+
+        v2_stable = hardware.probe(make_v2_source([
+            {'/proc/self/cgroup': v2_membership,
+             '/proc/self/mountinfo': v2_mounts(extra=unrelated_1)},
+            {'/proc/self/cgroup': v2_membership,
+             '/proc/self/mountinfo': v2_mounts(extra=unrelated_2)},
+            {'/proc/self/cgroup': v2_membership,
+             '/proc/self/mountinfo': v2_mounts(extra=unrelated_1)},
+            {'/proc/self/cgroup': v2_membership,
+             '/proc/self/mountinfo': v2_mounts(extra=unrelated_2)},
+        ]))
+        v2_alt_ids = hardware.probe(make_v2_source([
+            {'/proc/self/cgroup': v2_membership,
+             '/proc/self/mountinfo': v2_mounts(mount_id='1801', dev='1911:1912')},
+        ]))
+        self.assertEqual(v2_stable['memory']['cgroup_status'], 'visible_only')
+        self.assertEqual(v2_stable['cpu']['cgroup_status'], 'visible_only')
+        self.assertEqual(v2_stable['memory']['visible_cgroup_limit_bytes'], 2500000)
+        self.assertEqual(v2_stable['cpu']['visible_quota_cores'], [3, 2])
+        self.assertEqual(hardware.identity(v2_stable), hardware.identity(v2_alt_ids))
+        assert_no_mount_ids_exported(v2_stable, '801', '911:912')
+
+        # Independent v1 failures: each identifier changes while all path
+        # strings stay fixed.
+        v1_changes = [
+            ('mount id', dict(mem_id='777'), dict(cpu_id='778')),
+            ('device major', dict(mem_dev='999:902'), dict(cpu_dev='998:904')),
+            ('device minor', dict(mem_dev='901:999'), dict(cpu_dev='903:998')),
+        ]
+        for label, mem_kw, cpu_kw in v1_changes:
+            with self.subTest(version=1, controller='memory', change=label):
+                base = {'/proc/self/cgroup': v1_membership,
+                        '/proc/self/mountinfo': v1_mounts()}
+                changed = {'/proc/self/cgroup': v1_membership,
+                           '/proc/self/mountinfo': v1_mounts(**mem_kw)}
+                inventory = hardware.probe(make_v1_source([base, changed, base, base]))
+                self.assertEqual(inventory['memory']['cgroup_status'], 'unknown')
+                self.assertIsNone(inventory['memory']['visible_cgroup_limit_bytes'])
+                self.assertIsNone(inventory['memory']['visible_cgroup_headroom_bytes'])
+                self.assertEqual(inventory['cpu']['cgroup_status'], 'visible_only')
+                self.assertEqual(inventory['cpu']['visible_quota_cores'], [2, 1])
+                self.assertEqual(inventory['memory']['total_bytes'], 8388608)
+                self.assertEqual(inventory['cpu']['logical_count'], 8)
+                assert_no_mount_ids_exported(inventory, '701', '777', '901:902', '999:902', '901:999')
+
+            with self.subTest(version=1, controller='cpu', change=label):
+                base = {'/proc/self/cgroup': v1_membership,
+                        '/proc/self/mountinfo': v1_mounts()}
+                changed = {'/proc/self/cgroup': v1_membership,
+                           '/proc/self/mountinfo': v1_mounts(**cpu_kw)}
+                inventory = hardware.probe(make_v1_source([base, base, base, changed]))
+                self.assertEqual(inventory['cpu']['cgroup_status'], 'unknown')
+                self.assertIsNone(inventory['cpu']['visible_quota_cores'])
+                self.assertEqual(inventory['memory']['cgroup_status'], 'visible_only')
+                self.assertEqual(inventory['memory']['visible_cgroup_limit_bytes'], 2500000)
+                self.assertEqual(inventory['memory']['visible_cgroup_headroom_bytes'], 1000000)
+                self.assertEqual(inventory['memory']['total_bytes'], 8388608)
+                self.assertEqual(inventory['cpu']['logical_count'], 8)
+                assert_no_mount_ids_exported(inventory, '702', '778', '903:904', '998:904', '903:998')
+
+        # Independent v2 failures: each identifier changes while all path
+        # strings stay fixed.
+        v2_changes = [
+            ('mount id', dict(mount_id='888')),
+            ('device major', dict(dev='999:912')),
+            ('device minor', dict(dev='911:999')),
+        ]
+        for label, kw in v2_changes:
+            with self.subTest(version=2, controller='memory', change=label):
+                base = {'/proc/self/cgroup': v2_membership,
+                        '/proc/self/mountinfo': v2_mounts()}
+                changed = {'/proc/self/cgroup': v2_membership,
+                           '/proc/self/mountinfo': v2_mounts(**kw)}
+                inventory = hardware.probe(make_v2_source([base, changed, base, base]))
+                self.assertEqual(inventory['memory']['cgroup_status'], 'unknown')
+                self.assertIsNone(inventory['memory']['visible_cgroup_limit_bytes'])
+                self.assertIsNone(inventory['memory']['visible_cgroup_headroom_bytes'])
+                self.assertEqual(inventory['cpu']['cgroup_status'], 'visible_only')
+                self.assertEqual(inventory['cpu']['visible_quota_cores'], [3, 2])
+                assert_no_mount_ids_exported(inventory, '801', '888', '911:912', '999:912', '911:999')
+
+            with self.subTest(version=2, controller='cpu', change=label):
+                base = {'/proc/self/cgroup': v2_membership,
+                        '/proc/self/mountinfo': v2_mounts()}
+                changed = {'/proc/self/cgroup': v2_membership,
+                           '/proc/self/mountinfo': v2_mounts(**kw)}
+                inventory = hardware.probe(make_v2_source([base, base, base, changed]))
+                self.assertEqual(inventory['cpu']['cgroup_status'], 'unknown')
+                self.assertIsNone(inventory['cpu']['visible_quota_cores'])
+                self.assertEqual(inventory['memory']['cgroup_status'], 'visible_only')
+                self.assertEqual(inventory['memory']['visible_cgroup_limit_bytes'], 2500000)
+                self.assertEqual(inventory['memory']['visible_cgroup_headroom_bytes'], 1000000)
+                assert_no_mount_ids_exported(inventory, '801', '888', '911:912', '999:912', '911:999')
+
+    def test_cgroup_malformed_mount_identity_discards_only_affected_controller(self):
+        v1_membership = '5:memory:/tenant/job\n4:cpu,cpuacct:/tenant/job\n'
+        valid_mounts = (
+            '701 0 901:902 /tenant /mem rw - cgroup cgroup rw,memory\n'
+            '702 0 903:904 /tenant /cpu rw - cgroup cgroup rw,cpu,cpuacct\n'
+        )
+        malformed_cases = [
+            ('nonnumeric mount id', 'bad', '901:902'),
+            ('signed mount id', '+701', '901:902'),
+            ('negative mount id', '-1', '901:902'),
+            ('leading zero mount id', '0701', '901:902'),
+            ('underscore mount id', '7_01', '901:902'),
+            ('oversized mount id', '9' * (hardware._MAX_DECIMAL_DIGITS + 1), '901:902'),
+            ('missing colon', '701', '901'),
+            ('extra colon', '701', '901:902:903'),
+            ('empty major', '701', ':902'),
+            ('empty minor', '701', '901:'),
+            ('nonnumeric major', '701', 'a:902'),
+            ('nonnumeric minor', '701', '901:b'),
+            ('leading zero major', '701', '0901:902'),
+            ('leading zero minor', '701', '901:0902'),
+            ('signed minor', '701', '901:+902'),
+        ]
+        for label, bad_id, bad_dev in malformed_cases:
+            bad_mounts = (
+                f'{bad_id} 0 {bad_dev} /tenant /mem rw - cgroup cgroup rw,memory\n'
+                '702 0 903:904 /tenant /cpu rw - cgroup cgroup rw,cpu,cpuacct\n'
+            )
+            for phase in ('initial', 'confirm'):
+                with self.subTest(case=label, phase=phase):
+                    if phase == 'initial':
+                        snapshots = [
+                            {'/proc/self/cgroup': v1_membership,
+                             '/proc/self/mountinfo': bad_mounts},
+                            {'/proc/self/cgroup': v1_membership,
+                             '/proc/self/mountinfo': valid_mounts},
+                        ]
+                    else:
+                        snapshots = [
+                            {'/proc/self/cgroup': v1_membership,
+                             '/proc/self/mountinfo': valid_mounts},
+                            {'/proc/self/cgroup': v1_membership,
+                             '/proc/self/mountinfo': bad_mounts},
+                            {'/proc/self/cgroup': v1_membership,
+                             '/proc/self/mountinfo': valid_mounts},
+                        ]
+                    f = ScriptedCgroupSnapshots(snapshots)
+                    f.files.update({
+                        '/mem/job/memory.limit_in_bytes': '3000000',
+                        '/mem/job/memory.usage_in_bytes': '1000000',
+                        '/mem/memory.limit_in_bytes': '2500000',
+                        '/mem/memory.usage_in_bytes': '1500000',
+                        '/cpu/job/cpu.cfs_quota_us': '200000',
+                        '/cpu/job/cpu.cfs_period_us': '100000',
+                        '/cpu/cpu.cfs_quota_us': '-1',
+                        '/cpu/cpu.cfs_period_us': '100000',
+                    })
+                    inventory = hardware.probe(f)
+                    self.assertEqual(inventory['memory']['cgroup_status'], 'unknown')
+                    self.assertIsNone(inventory['memory']['visible_cgroup_limit_bytes'])
+                    self.assertIsNone(inventory['memory']['visible_cgroup_headroom_bytes'])
+                    self.assertEqual(inventory['cpu']['cgroup_status'], 'visible_only')
+                    self.assertEqual(inventory['cpu']['visible_quota_cores'], [2, 1])
+                    self.assertEqual(inventory['memory']['total_bytes'], 8388608)
+                    self.assertEqual(inventory['cpu']['logical_count'], 8)
+                    self.assertIsNone(hardware.validate_inventory(inventory))
+
     def test_v1_membership_requires_positive_decimal_id_and_unambiguous_controllers(self):
         invalid_memberships = {
             'nonnumeric hierarchy id': 'bad:memory:/tenant/job\n',
