@@ -54,6 +54,61 @@ def fixture(*, requested='cuda', accelerator='cuda', observed='cuda', accel_prob
                                run=run('candidate', observed, 2, SECOND, SECOND//4)))
 
 
+def _preselection_cases():
+    """Synthetic competing-fault packets peeled back one outer seal at a time.
+
+    Starts with a missing requested accelerator, a qualified same-batch CPU
+    fallback and a faster candidate. Repairing each outer commitment exposes
+    the next pre-selection check until the final packet reaches fallback.
+    """
+    base_packet = fixture(requested='cuda', accelerator=None, observed='cpu')
+    cand_result = base_packet['candidate']['run']['result']
+    cand_result['occupied_ns'] = SECOND // 2
+    for sample in cand_result['samples']:
+        sample['latency_ns'] = SECOND // 4
+    PairTests().rebind(base_packet, baseline_setting=('cpu', 1), candidate_setting=('cpu', 2))
+
+    p = deepcopy(base_packet)
+    p['candidate']['batch'] = p['contract']['max_batch'] + 1
+    p['candidate']['run']['result']['capture_sha256'] = p['baseline']['result']['capture_sha256']
+    p['candidate']['run']['contract_sha256'] = h('stale candidate contract')
+    p['candidate']['run']['capability_sha256'] = h('stale candidate capability')
+    p['baseline']['contract_sha256'] = h('stale baseline contract')
+    p['baseline']['capability_sha256'] = h('stale baseline capability')
+    p['capability']['contract_sha256'] = h('stale capability contract')
+    p['candidate']['baseline_sha256'] = h('stale baseline seal')
+
+    cd = digest(p['contract'])
+    stages = [('baseline_seal_mismatch', deepcopy(p), 'hold', ['baseline_seal_mismatch'])]
+
+    p['candidate']['baseline_sha256'] = digest(p['baseline'])
+    stages.append(('capability_contract_mismatch', deepcopy(p), 'hold',
+                   ['capability_contract_mismatch']))
+
+    p['capability']['contract_sha256'] = cd
+    hd = digest(p['capability'])
+    stages.append(('baseline_context_mismatch', deepcopy(p), 'hold',
+                   ['baseline_context_mismatch']))
+
+    p['baseline']['contract_sha256'] = cd
+    p['baseline']['capability_sha256'] = hd
+    p['candidate']['baseline_sha256'] = digest(p['baseline'])
+    stages.append(('candidate_context_mismatch', deepcopy(p), 'hold',
+                   ['candidate_context_mismatch']))
+
+    p['candidate']['run']['contract_sha256'] = cd
+    p['candidate']['run']['capability_sha256'] = hd
+    stages.append(('reused_benchmark_capture', deepcopy(p), 'hold',
+                   ['reused_benchmark_capture']))
+
+    p['candidate']['run']['result']['capture_sha256'] = h('candidate immutable capture')
+    stages.append(('candidate_batch_limit', deepcopy(p), 'reject_candidate',
+                   ['candidate_batch_limit']))
+
+    p['candidate']['batch'] = 2
+    return stages, deepcopy(p)
+
+
 class PairTests(unittest.TestCase):
     def held(self, p, reason, *, pins=None):
         v = verify(p, pins=pins)
@@ -1257,6 +1312,66 @@ class PairTests(unittest.TestCase):
         assert_fixture_verdict(result, 'prefer_candidate', ['bounded_correct_work_gain'])
         self.assertEqual(set(result['metrics']), {'baseline', 'candidate'})
 
+    def test_preselection_checks_stop_before_selection_and_grading(self):
+        stages, repaired = _preselection_cases()
+        for label, packet, decision, reasons in stages:
+            with self.subTest(stage=label):
+                with patch('measurement.inference._select') as select_mock, \
+                     patch('measurement.inference._grade') as grade_mock:
+                    result = verify(packet)
+                select_mock.assert_not_called()
+                grade_mock.assert_not_called()
+                self.assertEqual((result['decision'], result['reasons']), (decision, reasons))
+                self.assertEqual(result['support'], {
+                    'status': 'not_evaluated', 'backend': None, 'reasons': []})
+                self.assertIsNone(result['metrics'])
+                self.assertEqual(result['benchmark_admissibility'], 'inadmissible')
+                self.assertEqual(result['origins'], {
+                    'capability': 'dry_run', 'baseline': 'dry_run', 'candidate': 'dry_run'})
+                self.assertEqual((result['action'], result['device_authority'],
+                                  result['restoration'], result['confirmation']),
+                                 ('none', 'none', 'not_verified', 'not_verified'))
+
+        # Once all pre-selection faults are repaired, the same tempting packet
+        # reaches CPU fallback selection and grades both arms.
+        with patch('measurement.inference._select', wraps=__import__(
+                'measurement.inference', fromlist=['_select'])._select) as select_mock, \
+             patch('measurement.inference._grade', wraps=__import__(
+                'measurement.inference', fromlist=['_grade'])._grade) as grade_mock:
+            result = verify(repaired)
+        self.assertEqual(select_mock.call_count, 1)
+        self.assertEqual(grade_mock.call_count, 2)
+        self.assertEqual((result['decision'], result['reasons']),
+                         ('prefer_candidate', ['bounded_correct_work_gain']))
+        self.assertEqual(result['support'], {
+            'status': 'cpu_fallback', 'backend': 'cpu',
+            'reasons': ['requested_profile_missing', 'cpu_probe_match']})
+        self.assertEqual(result['benchmark_admissibility'], 'fixture_only')
+        self.assertEqual(set(result['metrics']), {'baseline', 'candidate'})
+        self.assertEqual(result['metrics']['baseline']['vu_per_min_ratio'], [30, 1])
+        self.assertEqual(result['metrics']['candidate']['vu_per_min_ratio'], [120, 1])
+
+    def test_malformed_nested_field_raises_invalid_before_preselection_hold(self):
+        stages, _ = _preselection_cases()
+        multi_fault = stages[0][1]
+        for label, mutate, error in [
+            ('missing sample latency',
+             lambda p: p['candidate']['run']['result']['samples'][0].pop('latency_ns'),
+             'invalid_fields'),
+            ('invalid profile backend',
+             lambda p: p['capability']['profiles'][1].update(backend='INVALID'),
+             'invalid_backend'),
+        ]:
+            with self.subTest(case=label):
+                packet = deepcopy(multi_fault)
+                mutate(packet)
+                with patch('measurement.inference._select') as select_mock, \
+                     patch('measurement.inference._grade') as grade_mock, \
+                     self.assertRaisesRegex(Invalid, error):
+                    verify(packet)
+                select_mock.assert_not_called()
+                grade_mock.assert_not_called()
+
 
 class CliTests(Synthetic):
     def test_output_delivery_handles_short_writes_and_flushes_each_document(self):
@@ -1518,6 +1633,52 @@ class CliTests(Synthetic):
             child = subprocess.run(argv, input=raw, cwd=root, capture_output=True, timeout=15)
             self.assertEqual((child.returncode, child.stderr), (code, b''))
             self.assertEqual(json.loads(child.stdout)[key], val)
+
+    def test_preselection_ordering_and_sanitized_output_through_module_cli(self):
+        stages, repaired = _preselection_cases()
+        selected = {label: (packet, decision, reasons)
+                    for label, packet, decision, reasons in stages}
+        cases = [
+            ('baseline_seal_mismatch', *selected['baseline_seal_mismatch']),
+            ('capability_contract_mismatch', *selected['capability_contract_mismatch']),
+            ('candidate_context_mismatch', *selected['candidate_context_mismatch']),
+            ('reused_benchmark_capture', *selected['reused_benchmark_capture']),
+            ('candidate_batch_limit', *selected['candidate_batch_limit']),
+            ('repaired cpu_fallback', repaired, 'prefer_candidate', ['bounded_correct_work_gain']),
+        ]
+        sensitive = [
+            repaired['capability']['machine_sha256'],
+            repaired['capability']['environment_sha256'],
+            repaired['baseline']['result']['capture_sha256'],
+            repaired['candidate']['run']['result']['capture_sha256'],
+            repaired['capability']['profiles'][1]['probe_capture_sha256'],
+        ]
+        root = Path(__file__).resolve().parents[2]
+        argv = [sys.executable, '-IB', '-c',
+                'import sys,runpy; sys.path.insert(0,sys.argv[1]); del sys.argv[1]; '
+                'runpy.run_module("measurement.inference",run_name="__main__",alter_sys=True)',
+                str(root)]
+        for label, packet, decision, reasons in cases:
+            with self.subTest(case=label):
+                expected = verify(packet)
+                self.assertEqual((expected['decision'], expected['reasons']), (decision, reasons))
+                child = subprocess.run(argv, input=canonical(packet), cwd=self.area,
+                                       capture_output=True, timeout=15)
+                self.assertEqual((child.returncode, child.stdout, child.stderr),
+                                 (0, canonical(expected) + b'\n', b''))
+                decoded = child.stdout.decode('utf-8')
+                for digest_value in sensitive:
+                    self.assertNotIn(digest_value, decoded)
+                self.assertEqual(list(self.area.iterdir()), [])
+
+        malformed = deepcopy(selected['baseline_seal_mismatch'][0])
+        del malformed['candidate']['run']['result']['samples'][0]['latency_ns']
+        child = subprocess.run(argv, input=canonical(malformed), cwd=self.area,
+                               capture_output=True, timeout=15)
+        expected_error = canonical({'schema': VERDICT, 'error': 'invalid_fields'}) + b'\n'
+        self.assertEqual((child.returncode, child.stdout, child.stderr),
+                         (2, expected_error, b''))
+        self.assertEqual(list(self.area.iterdir()), [])
 
 
 if __name__ == '__main__':
