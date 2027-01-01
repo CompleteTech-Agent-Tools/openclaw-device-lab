@@ -530,6 +530,132 @@ class PairTests(unittest.TestCase):
                 p['candidate']['run']['capability_sha256'] = digest(cap)
                 self.held(p, 'baseline_context_mismatch')
 
+    def test_rebound_capability_rejects_stale_observed_target_or_runtime_digest(self):
+        def check_no_leaked_digests(result, secrets):
+            encoded = json.dumps(result)
+            for value in secrets:
+                self.assertNotIn(value, encoded)
+
+        scenarios = [
+            ('direct_accelerator',
+             dict(requested='cuda', accelerator='cuda', observed='cuda'),
+             ('cpu', 1), ('cuda', 2), ('rocm', 3),
+             {'status': 'supported', 'backend': 'cuda', 'reasons': ['requested_probe_match']}),
+            ('cpu_fallback',
+             dict(requested='cuda', accelerator=None, observed='cpu'),
+             ('cpu', 1), ('cpu', 2), ('rocm', 3),
+             {'status': 'cpu_fallback', 'backend': 'cpu',
+              'reasons': ['requested_profile_missing', 'cpu_probe_match']}),
+            ('shared_setting',
+             dict(requested='cuda', accelerator='cuda', observed='cuda'),
+             ('cuda', 2), ('cuda', 2), ('cpu', 1),
+             {'status': 'supported', 'backend': 'cuda', 'reasons': ['requested_probe_match']}),
+        ]
+
+        def make_packet(kwargs, base_setting, cand_setting, unrelated_setting):
+            p = fixture(**kwargs)
+            if not any((row['backend'], row['batch']) == unrelated_setting
+                       for row in p['capability']['profiles']):
+                p['capability']['profiles'].append(dict(
+                    backend=unrelated_setting[0], batch=unrelated_setting[1],
+                    target_sha256=h('unrelated target'),
+                    runtime_sha256=h('unrelated runtime'),
+                    probe_capture_sha256=h('unrelated probe capture'),
+                    probe_answer_sha256=p['contract']['cases'][0]['expected_sha256']))
+            self.rebind(p, baseline_setting=base_setting, candidate_setting=cand_setting)
+            self.assertNotEqual(p['baseline']['result']['capture_sha256'],
+                                p['candidate']['run']['result']['capture_sha256'])
+            return p
+
+        def edit_profile(p, setting, field, tag):
+            profile = next(row for row in p['capability']['profiles']
+                           if (row['backend'], row['batch']) == setting)
+            previous = dict(profile)
+            previous_digest = digest(profile)
+            profile[field] = h(tag)
+            updated_digest = digest(profile)
+            self.assertNotEqual(updated_digest, previous_digest)
+            for unchanged in ('backend', 'batch', 'probe_answer_sha256', 'probe_capture_sha256'):
+                self.assertEqual(profile[unchanged], previous[unchanged])
+            other = 'runtime_sha256' if field == 'target_sha256' else 'target_sha256'
+            self.assertEqual(profile[other], previous[other])
+            return {previous[field], profile[field], previous_digest, updated_digest,
+                    p['capability']['machine_sha256'], p['capability']['environment_sha256'],
+                    p['capability']['contract_sha256'], profile['probe_capture_sha256'],
+                    p['baseline']['result']['capture_sha256'],
+                    p['candidate']['run']['result']['capture_sha256']}
+
+        def refresh_context_only(p):
+            cap_sha = digest(p['capability'])
+            p['baseline']['capability_sha256'] = cap_sha
+            p['candidate']['run']['capability_sha256'] = cap_sha
+            p['candidate']['baseline_sha256'] = digest(p['baseline'])
+            return {cap_sha, p['candidate']['baseline_sha256']}
+
+        for name, kwargs, base_setting, cand_setting, unrelated_setting, expected_support in scenarios:
+            for field in ('target_sha256', 'runtime_sha256'):
+                with self.subTest(scenario=name, field=field, role='incumbent_stale'):
+                    p = make_packet(kwargs, base_setting, cand_setting, unrelated_setting)
+                    secrets = edit_profile(p, base_setting, field, f'{name} incumbent new {field}')
+                    if base_setting == cand_setting:
+                        new_profile = next(row for row in p['capability']['profiles']
+                                           if (row['backend'], row['batch']) == cand_setting)
+                        p['candidate']['run']['result']['profile_sha256'] = digest(new_profile)
+                    secrets |= refresh_context_only(p)
+                    before = deepcopy(p)
+                    result = self.held(p, 'baseline_profile_unqualified')
+                    self.assertEqual(result['support'], expected_support)
+                    self.assertEqual(p, before)
+                    check_no_leaked_digests(result, secrets)
+
+                with self.subTest(scenario=name, field=field, role='candidate_stale'):
+                    p = make_packet(kwargs, base_setting, cand_setting, unrelated_setting)
+                    secrets = edit_profile(p, cand_setting, field, f'{name} candidate new {field}')
+                    if base_setting == cand_setting:
+                        new_profile = next(row for row in p['capability']['profiles']
+                                           if (row['backend'], row['batch']) == base_setting)
+                        p['baseline']['result']['profile_sha256'] = digest(new_profile)
+                    secrets |= refresh_context_only(p)
+                    before = deepcopy(p)
+                    result = self.held(p, 'candidate_observed_profile_mismatch')
+                    self.assertEqual(result['support'], expected_support)
+                    self.assertEqual(p, before)
+                    check_no_leaked_digests(result, secrets)
+
+                with self.subTest(scenario=name, field=field, role='fully_rebound_control'):
+                    p = make_packet(kwargs, base_setting, cand_setting, unrelated_setting)
+                    secrets = edit_profile(p, cand_setting, field, f'{name} rebound {field}')
+                    self.rebind(p, baseline_setting=base_setting, candidate_setting=cand_setting)
+                    secrets.add(digest(p['capability']))
+                    secrets.add(p['candidate']['baseline_sha256'])
+                    before = deepcopy(p)
+                    result = verify(p)
+                    self.assertEqual((result['decision'], result['reasons']),
+                                     ('prefer_candidate', ['bounded_correct_work_gain']))
+                    self.assertEqual(result['support'], expected_support)
+                    self.assertEqual(result['benchmark_admissibility'], 'fixture_only')
+                    self.assertIsNotNone(result['metrics'])
+                    self.assertEqual(p, before)
+                    check_no_leaked_digests(result, secrets)
+
+                with self.subTest(scenario=name, field=field, role='unrelated_profile_change'):
+                    p = make_packet(kwargs, base_setting, cand_setting, unrelated_setting)
+                    base_profile_sha = p['baseline']['result']['profile_sha256']
+                    cand_profile_sha = p['candidate']['run']['result']['profile_sha256']
+                    secrets = edit_profile(p, unrelated_setting, field, f'{name} unrelated {field}')
+                    secrets |= refresh_context_only(p)
+                    self.assertEqual(p['baseline']['result']['profile_sha256'], base_profile_sha)
+                    self.assertEqual(p['candidate']['run']['result']['profile_sha256'], cand_profile_sha)
+                    before = deepcopy(p)
+                    result = verify(p)
+                    self.assertEqual((result['decision'], result['reasons']),
+                                     ('prefer_candidate', ['bounded_correct_work_gain']))
+                    self.assertEqual(result['support'], expected_support)
+                    self.assertEqual(result['benchmark_admissibility'], 'fixture_only')
+                    self.assertIsNotNone(result['metrics'])
+                    self.assertEqual(p, before)
+                    check_no_leaked_digests(result, secrets)
+
     def test_common_contract_binds_model_inputs_workload_rubric_seed_and_limits(self):
         for field in ('model_sha256', 'workload_sha256', 'rubric_sha256', 'context_sha256', 'seed',
                       'max_latency_ns', 'cases'):
