@@ -324,6 +324,237 @@ and lock revisions, every dependency input pin, selected target and options,
 and the output digest. Nix availability alone does not prove that the build
 is supported or reproducible.
 
+### Synthetic arithmetic settings reproducibility check
+
+A pinned model quantization and matching compiler revision alone leave the
+arithmetic used to build inference kernels unspecified. Record the intended
+arithmetic settings independently from the effective settings observed in
+the local build output, including settings for any separately compiled
+dependency. This example carries the two existing synthetic inventories
+(`x86_64` and `aarch64`) through a native path and an optional Nix path
+where declared available. Every label and mode below is a placeholder
+conditional on local documentation. This worksheet does not invent Strata
+options, prescribe a numerical mode, compile software, or infer answer
+quality, and it does not resolve the hardware, memory, or accelerator holds
+recorded for either inventory.
+
+```json
+{
+  "builds": {
+    "native-x86_64": {
+      "inventory": "x86_64",
+      "build_path": "native",
+      "nix_availability": "not-used-native-path",
+      "quantization": "<q4-synthetic>",
+      "compiler_revision": "<synthetic-compiler-r1>",
+      "top_level_options": "<synthetic-top-level-options-a>",
+      "output_ref": "<synthetic-output-native-x86_64>",
+      "intended": {
+        "kernel": {
+          "fp_contraction": "<synthetic-fp-contraction-a>",
+          "relaxed_arithmetic": "<synthetic-relaxed-arithmetic-a>"
+        },
+        "dependency": {
+          "component": "<synthetic-dep-a>",
+          "fp_contraction": "<synthetic-dep-fp-contraction-a>",
+          "relaxed_arithmetic": "<synthetic-dep-relaxed-arithmetic-a>"
+        }
+      }
+    },
+    "nix-aarch64": {
+      "inventory": "aarch64",
+      "build_path": "nix",
+      "nix_availability": "declared-available",
+      "quantization": "<q4-synthetic>",
+      "compiler_revision": "<synthetic-compiler-r1>",
+      "top_level_options": "<synthetic-top-level-options-a>",
+      "output_ref": "<synthetic-output-nix-aarch64>",
+      "intended": {
+        "kernel": {
+          "fp_contraction": "<synthetic-fp-contraction-a>",
+          "relaxed_arithmetic": "<synthetic-relaxed-arithmetic-a>"
+        },
+        "dependency": {
+          "component": "<synthetic-dep-a>",
+          "fp_contraction": "<synthetic-dep-fp-contraction-a>",
+          "relaxed_arithmetic": "<synthetic-dep-relaxed-arithmetic-a>"
+        }
+      }
+    }
+  },
+  "cases": {
+    "matching_native": {
+      "build_id": "native-x86_64",
+      "quantization": "<q4-synthetic>",
+      "compiler_revision": "<synthetic-compiler-r1>",
+      "top_level_options": "<synthetic-top-level-options-a>",
+      "output_ref": "<synthetic-output-native-x86_64>",
+      "effective": {
+        "kernel": {
+          "fp_contraction": "<synthetic-fp-contraction-a>",
+          "relaxed_arithmetic": "<synthetic-relaxed-arithmetic-a>"
+        },
+        "dependency": {
+          "component": "<synthetic-dep-a>",
+          "fp_contraction": "<synthetic-dep-fp-contraction-a>",
+          "relaxed_arithmetic": "<synthetic-dep-relaxed-arithmetic-a>"
+        }
+      },
+      "corrected": false,
+      "output_comparison_repeated": false,
+      "decision": "continue",
+      "reason": "match"
+    },
+    "matching_nix": {
+      "build_id": "nix-aarch64",
+      "quantization": "<q4-synthetic>",
+      "compiler_revision": "<synthetic-compiler-r1>",
+      "top_level_options": "<synthetic-top-level-options-a>",
+      "output_ref": "<synthetic-output-nix-aarch64>",
+      "effective": {
+        "kernel": {
+          "fp_contraction": "<synthetic-fp-contraction-a>",
+          "relaxed_arithmetic": "<synthetic-relaxed-arithmetic-a>"
+        },
+        "dependency": {
+          "component": "<synthetic-dep-a>",
+          "fp_contraction": "<synthetic-dep-fp-contraction-a>",
+          "relaxed_arithmetic": "<synthetic-dep-relaxed-arithmetic-a>"
+        }
+      },
+      "corrected": false,
+      "output_comparison_repeated": false,
+      "decision": "continue",
+      "reason": "match"
+    },
+    "implicit_default": {
+      "build_id": "native-x86_64",
+      "quantization": "<q4-synthetic>",
+      "compiler_revision": "<synthetic-compiler-r1>",
+      "top_level_options": "<synthetic-top-level-options-a>",
+      "output_ref": "<synthetic-output-native-x86_64>",
+      "effective": {
+        "kernel": {
+          "fp_contraction": "<implicit-default>",
+          "relaxed_arithmetic": "<synthetic-relaxed-arithmetic-a>"
+        },
+        "dependency": {
+          "component": "<synthetic-dep-a>",
+          "fp_contraction": "<synthetic-dep-fp-contraction-a>",
+          "relaxed_arithmetic": "<synthetic-dep-relaxed-arithmetic-a>"
+        }
+      },
+      "corrected": false,
+      "output_comparison_repeated": false,
+      "decision": "stop",
+      "reason": "implicit_default:kernel.fp_contraction"
+    },
+    "dependency_differs": {
+      "build_id": "nix-aarch64",
+      "quantization": "<q4-synthetic>",
+      "compiler_revision": "<synthetic-compiler-r1>",
+      "top_level_options": "<synthetic-top-level-options-a>",
+      "output_ref": "<synthetic-output-nix-aarch64>",
+      "effective": {
+        "kernel": {
+          "fp_contraction": "<synthetic-fp-contraction-a>",
+          "relaxed_arithmetic": "<synthetic-relaxed-arithmetic-a>"
+        },
+        "dependency": {
+          "component": "<synthetic-dep-a>",
+          "fp_contraction": "<synthetic-dep-fp-contraction-a>",
+          "relaxed_arithmetic": "<synthetic-dep-relaxed-arithmetic-b>"
+        }
+      },
+      "corrected": false,
+      "output_comparison_repeated": false,
+      "decision": "stop",
+      "reason": "mismatch:dependency.relaxed_arithmetic"
+    },
+    "effective_unavailable": {
+      "build_id": "native-x86_64",
+      "quantization": "<q4-synthetic>",
+      "compiler_revision": "<synthetic-compiler-r1>",
+      "top_level_options": "<synthetic-top-level-options-a>",
+      "output_ref": "<synthetic-output-native-x86_64>",
+      "effective": {
+        "kernel": {
+          "fp_contraction": "<synthetic-fp-contraction-a>",
+          "relaxed_arithmetic": null
+        },
+        "dependency": {
+          "component": "<synthetic-dep-a>",
+          "fp_contraction": "<synthetic-dep-fp-contraction-a>",
+          "relaxed_arithmetic": "<synthetic-dep-relaxed-arithmetic-a>"
+        }
+      },
+      "corrected": false,
+      "output_comparison_repeated": false,
+      "decision": "stop",
+      "reason": "unavailable:kernel.relaxed_arithmetic"
+    },
+    "dependency_effective_unavailable": {
+      "build_id": "nix-aarch64",
+      "quantization": "<q4-synthetic>",
+      "compiler_revision": "<synthetic-compiler-r1>",
+      "top_level_options": "<synthetic-top-level-options-a>",
+      "output_ref": "<synthetic-output-nix-aarch64>",
+      "effective": {
+        "kernel": {
+          "fp_contraction": "<synthetic-fp-contraction-a>",
+          "relaxed_arithmetic": "<synthetic-relaxed-arithmetic-a>"
+        },
+        "dependency": {
+          "component": "<synthetic-dep-a>",
+          "fp_contraction": null,
+          "relaxed_arithmetic": "<synthetic-dep-relaxed-arithmetic-a>"
+        }
+      },
+      "corrected": false,
+      "output_comparison_repeated": false,
+      "decision": "stop",
+      "reason": "unavailable:dependency.fp_contraction"
+    },
+    "corrected_repeat": {
+      "build_id": "native-x86_64",
+      "quantization": "<q4-synthetic>",
+      "compiler_revision": "<synthetic-compiler-r1>",
+      "top_level_options": "<synthetic-top-level-options-a>",
+      "output_ref": "<synthetic-output-native-x86_64-corrected>",
+      "effective": {
+        "kernel": {
+          "fp_contraction": "<synthetic-fp-contraction-a>",
+          "relaxed_arithmetic": "<synthetic-relaxed-arithmetic-a>"
+        },
+        "dependency": {
+          "component": "<synthetic-dep-a>",
+          "fp_contraction": "<synthetic-dep-fp-contraction-a>",
+          "relaxed_arithmetic": "<synthetic-dep-relaxed-arithmetic-a>"
+        }
+      },
+      "corrected": true,
+      "output_comparison_repeated": true,
+      "decision": "continue",
+      "reason": "match"
+    }
+  }
+}
+```
+
+Compare each effective floating point contraction and relaxed arithmetic
+setting against the intended value for both the inference kernel and the
+separately compiled dependency. Do not treat an implicit default as a match;
+stop and resolve what the pinned local build documentation actually selects.
+A dependency can differ despite matching top-level options, quantization, and
+compiler revision, so check it as its own record. When an effective setting
+is unavailable (`null`), stop and leave it unknown rather than inferring it
+from top-level options or another build. After correcting a mismatch or
+resolving an unknown, rebuild or reselect the local output as needed and
+repeat the output comparison against the new output reference before
+continuing. Matching these records establishes consistency with the recorded
+arithmetic settings only; it does not establish numerical equivalence or
+answer quality.
+
 ### Synthetic native and Nix output selection
 
 This offline example compares two already recorded synthetic outputs for one
