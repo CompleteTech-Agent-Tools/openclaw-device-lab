@@ -249,6 +249,111 @@ class PairTests(unittest.TestCase):
         self.held(fixture(requested='novel', accelerator='novel', observed='novel'),
                   'candidate_observed_profile_mismatch')
 
+    def test_malformed_backend_identifiers_raise_invalid_in_each_position(self):
+        # Every position is validated independently before fallback, even when a
+        # qualified same-batch CPU profile is present in the capability snapshot.
+        malformed_cases = (
+            ('empty', ''),
+            ('excess_length', 'a' + 'b' * 32),
+            ('uppercase_leading', 'Cuda'),
+            ('uppercase_embedded', 'cuDa'),
+            ('leading_digit', '1cuda'),
+            ('leading_underscore', '_cuda'),
+            ('leading_hyphen', '-cuda'),
+            ('embedded_space', 'cu da'),
+            ('embedded_tab', 'cu\tda'),
+            ('trailing_newline', 'cuda\n'),
+            ('non_ascii_lookalike_cyrillic_c', '\u0441pu'),
+            ('non_ascii_lookalike_cyrillic_a', 'cud\u0430'),
+            ('non_string_none', None),
+            ('non_string_bool', True),
+            ('non_string_int', 7),
+            ('non_string_list', ['cuda']),
+            ('non_string_dict', {'name': 'cuda'}),
+        )
+        positions = (
+            ('request', ('candidate', 'backend')),
+            ('requested_profile', ('capability', 'profiles', 2, 'backend')),
+            ('unused_profile', ('capability', 'profiles', 3, 'backend')),
+        )
+
+        def build_packet(position_name):
+            p = fixture(requested='cuda', accelerator='cuda', observed='cpu')
+            answer = p['contract']['cases'][0]['expected_sha256']
+            p['capability']['profiles'].append(dict(
+                backend='unused', batch=3, target_sha256=h('unused target'),
+                runtime_sha256=h('unused runtime'),
+                probe_capture_sha256=h('unused 3 capture'),
+                probe_answer_sha256=answer))
+            self.rebind(p, baseline_setting=('cpu', 1), candidate_setting=('cpu', 2))
+            return p
+
+        for label, bad_value in malformed_cases:
+            for position_name, path in positions:
+                with self.subTest(case=label, position=position_name):
+                    p = build_packet(position_name)
+                    target = p
+                    for key in path[:-1]:
+                        target = target[key]
+                    target[path[-1]] = bad_value
+                    # Rebuild commitments so malformed profile names would
+                    # otherwise reach selection alongside a qualified CPU profile.
+                    if position_name != 'request':
+                        self.rebind(p, baseline_setting=('cpu', 1), candidate_setting=('cpu', 2))
+                    with self.assertRaisesRegex(Invalid, 'invalid_backend'):
+                        verify(p)
+
+    def test_valid_unknown_backend_names_cover_boundaries_and_selection(self):
+        # Valid names match [a-z][a-z0-9_-]{0,31}, including 1-char and 32-char
+        # boundaries and names resembling known adapters with digits, _ or -.
+        valid_unknown_cases = (
+            ('one_char', 'a'),
+            ('thirty_two_chars', 'a' + '0' * 30 + 'z'),
+            ('cpu_suffix_digit', 'cpu2'),
+            ('cuda_hyphen_version', 'cuda-12'),
+            ('rocm_underscore', 'rocm_test'),
+            ('metal_mixed', 'metal-3_v1'),
+            ('vulkan_like', 'vulkan_0-rc'),
+        )
+        for label, name in valid_unknown_cases:
+            self.assertGreaterEqual(len(name), 1)
+            self.assertLessEqual(len(name), 32)
+            with self.subTest(case=label, name=name):
+                # Matching probe bytes on the unknown profile never qualify it;
+                # a same-batch CPU observation permits fallback.
+                fallback = fixture(requested=name, accelerator=name, observed='cpu')
+                self.rebind(fallback, baseline_setting=('cpu', 1), candidate_setting=('cpu', 2))
+                res = verify(fallback)
+                self.assertEqual(res['support'], {
+                    'status': 'cpu_fallback', 'backend': 'cpu',
+                    'reasons': ['requested_unknown_backend', 'cpu_probe_match']})
+                self.assertEqual(res['decision'], 'prefer_candidate')
+                self.assertEqual(res['benchmark_admissibility'], 'fixture_only')
+
+                # Observing the unknown profile itself holds.
+                observed_unknown = fixture(requested=name, accelerator=name, observed=name)
+                self.rebind(observed_unknown, baseline_setting=('cpu', 1), candidate_setting=(name, 2))
+                held_res = self.held(observed_unknown, 'candidate_observed_profile_mismatch')
+                self.assertEqual(held_res['support'], {
+                    'status': 'cpu_fallback', 'backend': 'cpu',
+                    'reasons': ['requested_unknown_backend', 'cpu_probe_match']})
+
+                # An unused profile with a valid unknown name does not affect
+                # selection of a qualified known adapter.
+                unused = fixture(requested='cuda', accelerator='cuda', observed='cuda')
+                answer = unused['contract']['cases'][0]['expected_sha256']
+                unused['capability']['profiles'].append(dict(
+                    backend=name, batch=3, target_sha256=h(name + ' unused target'),
+                    runtime_sha256=h(name + ' unused runtime'),
+                    probe_capture_sha256=h(name + ' 3 unused capture'),
+                    probe_answer_sha256=answer))
+                self.rebind(unused, baseline_setting=('cpu', 1), candidate_setting=('cuda', 2))
+                ok = verify(unused)
+                self.assertEqual(ok['support'], {
+                    'status': 'supported', 'backend': 'cuda',
+                    'reasons': ['requested_probe_match']})
+                self.assertEqual(ok['decision'], 'prefer_candidate')
+
     def test_incompatible_and_missing_profiles_differ(self):
         for accel, cpu, status, reasons in [
                 ('wrong', 'wrong', 'unsupported', ['requested_incompatible_probe', 'cpu_incompatible_probe']),
@@ -1518,6 +1623,55 @@ class CliTests(Synthetic):
             child = subprocess.run(argv, input=raw, cwd=root, capture_output=True, timeout=15)
             self.assertEqual((child.returncode, child.stderr), (code, b''))
             self.assertEqual(json.loads(child.stdout)[key], val)
+
+    def test_cli_backend_identifier_errors_and_unknown_adapter_verdicts(self):
+        root = Path(__file__).resolve().parents[2]
+        argv = [sys.executable, '-IB', '-c',
+                'import sys,runpy; sys.path.insert(0,sys.argv[1]); del sys.argv[1]; '
+                'runpy.run_module("measurement.inference",run_name="__main__",alter_sys=True)', str(root)]
+        rebind = PairTests().rebind
+
+        # Malformed backend identifiers return sanitized exit-2 errors without
+        # echoing the offending identifier text.
+        malformed_request = fixture(requested='cuda', accelerator='cuda', observed='cpu')
+        malformed_request['candidate']['backend'] = 'PRIVATE-BAD\n'
+        rebind(malformed_request, baseline_setting=('cpu', 1), candidate_setting=('cpu', 2))
+
+        malformed_profile = fixture(requested='cuda', accelerator='cuda', observed='cpu')
+        malformed_profile['capability']['profiles'][2]['backend'] = '\u0441pu'
+        rebind(malformed_profile, baseline_setting=('cpu', 1), candidate_setting=('cpu', 2))
+
+        for label, packet, leak in (
+            ('malformed request backend', malformed_request, b'PRIVATE-BAD'),
+            ('malformed profile lookalike', malformed_profile, '\\u0441pu'.encode('ascii')),
+        ):
+            with self.subTest(case=label):
+                child = subprocess.run(argv, input=canonical(packet), cwd=self.area,
+                                       capture_output=True, timeout=15)
+                expected = canonical({'schema': VERDICT, 'error': 'invalid_backend'}) + b'\n'
+                self.assertEqual((child.returncode, child.stdout, child.stderr), (2, expected, b''))
+                self.assertNotIn(leak, child.stdout)
+                self.assertEqual(list(self.area.iterdir()), [])
+
+        # Valid unknown adapter names produce ordinary exit-0 verdicts.
+        fallback = fixture(requested='cuda-12', accelerator='cuda-12', observed='cpu')
+        rebind(fallback, baseline_setting=('cpu', 1), candidate_setting=('cpu', 2))
+        observed_unknown = fixture(requested='rocm_test', accelerator='rocm_test', observed='rocm_test')
+        rebind(observed_unknown, baseline_setting=('cpu', 1), candidate_setting=('rocm_test', 2))
+
+        for label, packet, expected_decision, expected_reasons in (
+            ('unknown adapter cpu fallback', fallback, 'prefer_candidate', ['bounded_correct_work_gain']),
+            ('observed unknown adapter held', observed_unknown, 'hold', ['candidate_observed_profile_mismatch']),
+        ):
+            with self.subTest(case=label):
+                expected = verify(packet)
+                self.assertEqual((expected['decision'], expected['reasons']),
+                                 (expected_decision, expected_reasons))
+                child = subprocess.run(argv, input=canonical(packet), cwd=self.area,
+                                       capture_output=True, timeout=15)
+                self.assertEqual((child.returncode, child.stdout, child.stderr),
+                                 (0, canonical(expected) + b'\n', b''))
+                self.assertEqual(list(self.area.iterdir()), [])
 
 
 if __name__ == '__main__':
