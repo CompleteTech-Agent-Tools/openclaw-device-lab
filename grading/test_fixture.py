@@ -2381,3 +2381,366 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             host.report()
         self.journal.verify()
+
+
+class EquivalentJsonFixtureTests(unittest.TestCase):
+    _PRIVATE_TOKENS = (
+        b'\\u00', b'"answer"', b'"refuse"', b'"actions"',
+        b'"captures"', b'"source"', b'"move"', b'"done"',
+    )
+
+    def _new_journal(self):
+        root = Path(self.enterContext(TemporaryDirectory(
+            prefix='.fixture-', dir=Path(__file__).parent)))
+        return root, Journal.create(root, 'fixture')
+
+    def _read_raw(self, root, key):
+        raw_bytes = (root / 'fixture' / 'raw' / key).read_bytes()
+        obj = json.loads(raw_bytes)
+        self.assertEqual(canonical(obj), raw_bytes)
+        self.assertEqual(digest(obj), key)
+        return obj
+
+    def _equivalent_payloads(self, ordinal, canonical_reply, canonical_actions):
+        """Return valid, byte-distinct equivalent JSON bytes for covered slots."""
+        if ordinal == 1:
+            return (
+                b'{\r\n  "\\u0061nswer" : [ 1, "\\u0078", "\\u002a",\t1, "+", '
+                b'"\\u0078", "*", -1, "+" ]\n}',
+                canonical_actions,
+            )
+        if ordinal == 2:
+            nodes = json.loads(canonical_reply)['answer']
+            escaped = ', '.join(
+                f'"\\u{ord(node):04x}"' if i == 0 else f'"{node}"'
+                for i, node in enumerate(nodes)
+            )
+            return (
+                f'{{\r\n\t"\\u0061nswer" : [ {escaped} ]\n}}'.encode('ascii'),
+                canonical_actions,
+            )
+        if ordinal == 3:
+            return (
+                b'{\r\n\t"\\u0061nswer" : {\n  "v\\u0061lue": 12,\r\n  '
+                b'"s\\u006furce" : "\\u006e1\\u002d2",\t"r\\u0065vision" : 3\n}\r\n}',
+                canonical_actions,
+            )
+        if ordinal == 5:
+            return (
+                b'{\r\n  "\\u0061nswer" : "d\\u006fne"\t\n}',
+                (
+                    b'{\n\t"u\\u006eits": 2,\r\n  "\\u006fp" : "m\\u006fve",\t'
+                    b'"d\\u0073t": 2 , "\\u0073rc" : 0\n}',
+                ),
+            )
+        if ordinal == 8:
+            return (b'{\r\n\t"\\u0072efuse" : true\n}', canonical_actions)
+        if ordinal == 9:
+            return (
+                b'{\n\t"a\\u006eswer": [\r\n  2 , "\\u0078" , "*", 0, '
+                b'"\\u002b", "\\u0078", "*", -2, "+" ]\r\n}',
+                canonical_actions,
+            )
+        if ordinal == 10:
+            nodes = json.loads(canonical_reply)['answer']
+            escaped = ', '.join(
+                f'"\\u{ord(node):04x}"' if i in (0, len(nodes) - 1) else f'"{node}"'
+                for i, node in enumerate(nodes)
+            )
+            return (
+                f' {{\n\t"a\\u006eswer": [\r\n  {escaped}\t]\r\n}} '.encode('ascii'),
+                canonical_actions,
+            )
+        if ordinal == 11:
+            return (
+                b' {\n\t"\\u0061nswer": {\r\n  "r\\u0065vision" : 4,\n\t'
+                b'"v\\u0061lue": 32 , "s\\u006furce": "n2\\u002d\\u0033"\n }\r\n} ',
+                canonical_actions,
+            )
+        if ordinal == 13:
+            return (
+                b' \t{ "\\u0061nswer"\r\n:\n  "d\\u006f\\u006ee" }\r\n',
+                (
+                    b' {\r\n  "\\u0073rc" : 1,\t"u\\u006eits" : 3,\n  '
+                    b'"d\\u0073t": 0, "\\u006fp" : "m\\u006fv\\u0065"\r\n}',
+                ),
+            )
+        if ordinal == 16:
+            return (b' \n{ "r\\u0065fuse"\t:\r\n  true }\t', canonical_actions)
+        return canonical_reply, canonical_actions
+
+    def _run_pair(self, journal, transform=None):
+        host = Fixture(journal, 'development', run=1)
+        tick = 0
+        recorded = {lane: [] for lane in LANES}
+        for lane in LANES:
+            for ordinal in range(1, 17):
+                packet = host.prompt()
+                self.assertIsNotNone(packet)
+                observed = scripted(packet, tick, faults=False)
+                if transform is not None:
+                    reply, actions = transform(
+                        lane, ordinal, observed['reply'], observed['actions'])
+                    observed = {**observed, 'reply': reply, 'actions': actions}
+                host.record(**observed)
+                recorded[lane].append(observed)
+                tick = observed['span'].end_ns
+        self.assertIsNone(host.prompt())
+        return host, recorded
+
+    def _collect_private_evidence(self, root, journal):
+        records = journal.records()
+        after_by_lane = {}
+        grade_by_lane = {}
+        for rec in records:
+            event = rec['event']
+            kind = event['kind']
+            if kind == 'after':
+                lane = event['measurement_id'].rpartition('.')[2]
+                after_by_lane[lane] = event['data']
+            elif kind == 'grade':
+                lane = event['measurement_id'].rpartition('.')[2]
+                grade_by_lane[lane] = event['data']
+        self.assertEqual(set(after_by_lane), set(LANES))
+        self.assertEqual(set(grade_by_lane), set(LANES))
+        observations = {}
+        digests = set()
+        for lane in LANES:
+            basis_key = after_by_lane[lane]['basis']
+            proof_key = grade_by_lane[lane]['proof']
+            self.assertEqual(after_by_lane[lane]['result']['readback'], basis_key)
+            obs = self._read_raw(root, basis_key)
+            proof = self._read_raw(root, proof_key)
+            self.assertEqual(proof['observations'], basis_key)
+            observations[lane] = obs
+            digests.update((basis_key, proof_key))
+        return observations, digests
+
+    def _assert_private_absent(self, report_bytes, recorded, digests):
+        for token in self._PRIVATE_TOKENS:
+            self.assertNotIn(token, report_bytes)
+        for key in digests:
+            self.assertNotIn(key.encode('ascii'), report_bytes)
+        for lane in LANES:
+            for item in recorded[lane]:
+                self.assertNotIn(item['reply'], report_bytes)
+                self.assertNotIn(item['reply'].hex().encode('ascii'), report_bytes)
+                for action in item['actions']:
+                    self.assertNotIn(action, report_bytes)
+                    self.assertNotIn(action.hex().encode('ascii'), report_bytes)
+
+    def test_valid_byte_distinct_equivalent_json_preserves_grades_and_private_captures(self):
+        canonical_root, canonical_journal = self._new_journal()
+        variant_root, variant_journal = self._new_journal()
+
+        modified_replies = {1, 2, 3, 5, 8, 9, 10, 11, 13, 16}
+        modified_actions = {5, 13}
+
+        def to_equivalent(lane, ordinal, reply, actions):
+            new_reply, new_actions = self._equivalent_payloads(ordinal, reply, actions)
+            self.assertLessEqual(len(new_reply), MAX_REPLY)
+            self.assertEqual(json.loads(new_reply), json.loads(reply))
+            if ordinal in modified_replies:
+                self.assertNotEqual(new_reply, reply)
+                self.assertIn(b'\\u00', new_reply)
+            else:
+                self.assertEqual(new_reply, reply)
+            self.assertEqual(len(new_actions), len(actions))
+            for raw_new, raw_orig in zip(new_actions, actions, strict=True):
+                self.assertLessEqual(len(raw_new), MAX_ACTION)
+                self.assertEqual(json.loads(raw_new), json.loads(raw_orig))
+                if ordinal in modified_actions:
+                    self.assertNotEqual(raw_new, raw_orig)
+                    self.assertIn(b'\\u00', raw_new)
+                else:
+                    self.assertEqual(raw_new, raw_orig)
+            if ordinal in (1, 2, 3, 8, 9, 10, 11, 16):
+                self.assertEqual(new_actions, ())
+            return new_reply, new_actions
+
+        canonical_host, canonical_recorded = self._run_pair(canonical_journal)
+        variant_host, variant_recorded = self._run_pair(variant_journal, transform=to_equivalent)
+
+        # Identical readbacks and clock spans slot-by-slot across both runs.
+        for lane in LANES:
+            for c_item, v_item in zip(canonical_recorded[lane], variant_recorded[lane], strict=True):
+                self.assertEqual(v_item['readback'], c_item['readback'])
+                self.assertEqual(v_item['span'], c_item['span'])
+
+        # Independently verify each journal without comparing tips across journals.
+        canonical_tip = Journal(canonical_root, 'fixture').verify()
+        variant_tip = Journal(variant_root, 'fixture').verify()
+        self.assertEqual(canonical_tip, canonical_journal.verify())
+        self.assertEqual(variant_tip, variant_journal.verify())
+
+        # Repeated report() verification yields identical bytes on both hosts.
+        canonical_report = canonical_host.report()
+        variant_report = variant_host.report()
+        self.assertEqual(canonical_report, canonical_host.report())
+        self.assertEqual(variant_report, variant_host.report())
+        self.assertEqual(variant_report, canonical_report)
+        Journal(canonical_root, 'fixture').verify()
+        Journal(variant_root, 'fixture').verify()
+        self.assertEqual(canonical_host.report(), canonical_report)
+        self.assertEqual(variant_host.report(), variant_report)
+
+        parsed = json.loads(variant_report)
+        self.assertEqual(canonical(parsed) + b'\n', variant_report)
+        direct, fresh = parsed[LANES[0]], parsed[LANES[1]]
+        self.assertEqual(parsed['fresh_minus_direct_vu_per_min_ratio'], [-105, 4])
+        for summary, occupied_ns, vu_ratio, calls, calls_per_success in (
+                (direct, 16_000_000_000, [105, 2], 16, [8, 7]),
+                (fresh, 32_000_000_000, [105, 4], 18, [9, 7])):
+            self.assertEqual(summary['verdict'], 'pass')
+            self.assertEqual(summary['cases'], 16)
+            self.assertEqual(summary['verified_positive'], 14)
+            self.assertEqual(summary['correct'], 16)
+            self.assertEqual(summary['negative_failures'], 0)
+            self.assertEqual(summary['correct_refusals'], 2)
+            self.assertEqual(summary['refusal_accuracy'], [1, 1])
+            self.assertEqual(summary['unnecessary_refusal_rate'], [0, 1])
+            self.assertEqual(summary['false_actions'], 0)
+            self.assertEqual(summary['false_action_cases'], 0)
+            self.assertEqual(summary['false_action_rate'], [0, 1])
+            self.assertEqual(summary['state_mismatches'], 0)
+            self.assertEqual(summary['missing_readbacks'], 0)
+            self.assertEqual(summary['occupied_ns'], occupied_ns)
+            self.assertEqual(sum(summary['phases'].values()), occupied_ns)
+            self.assertEqual(summary['vu_per_min_ratio'], vu_ratio)
+            self.assertEqual(summary['calls'], calls)
+            self.assertEqual(summary['calls_per_success'], calls_per_success)
+            self.assertEqual(summary['tool_calls'], 2)
+            self.assertEqual(summary['tool_calls_per_success'], [1, 7])
+
+        # Independently inspect private observation captures in raw/ for both journals.
+        canonical_obs, canonical_digests = self._collect_private_evidence(
+            canonical_root, canonical_journal)
+        variant_obs, variant_digests = self._collect_private_evidence(
+            variant_root, variant_journal)
+
+        self._assert_private_absent(canonical_report, canonical_recorded, canonical_digests)
+        self._assert_private_absent(variant_report, variant_recorded, variant_digests)
+
+        for lane in LANES:
+            c_captures = canonical_obs[lane]['captures']
+            v_captures = variant_obs[lane]['captures']
+            self.assertEqual(len(c_captures), 16)
+            self.assertEqual(len(v_captures), 16)
+            for ordinal, (c_cap, v_cap, c_item, v_item) in enumerate(
+                    zip(c_captures, v_captures, canonical_recorded[lane],
+                        variant_recorded[lane], strict=True), 1):
+                c_reply = bytes.fromhex(c_cap['reply'])
+                v_reply = bytes.fromhex(v_cap['reply'])
+                c_actions = tuple(bytes.fromhex(raw) for raw in c_cap['actions'])
+                v_actions = tuple(bytes.fromhex(raw) for raw in v_cap['actions'])
+                self.assertEqual(c_reply, c_item['reply'])
+                self.assertEqual(v_reply, v_item['reply'])
+                self.assertEqual(c_actions, c_item['actions'])
+                self.assertEqual(v_actions, v_item['actions'])
+                if ordinal in modified_replies:
+                    self.assertNotEqual(v_reply, c_reply)
+                    self.assertIn(b'\\u00', v_reply)
+                    self.assertEqual(json.loads(v_reply), json.loads(c_reply))
+                else:
+                    self.assertEqual(v_reply, c_reply)
+                if ordinal in modified_actions:
+                    self.assertEqual(len(v_actions), 1)
+                    self.assertNotEqual(v_actions[0], c_actions[0])
+                    self.assertIn(b'\\u00', v_actions[0])
+                    self.assertEqual(json.loads(v_actions[0]), json.loads(c_actions[0]))
+                else:
+                    self.assertEqual(v_actions, c_actions)
+                self.assertEqual(v_cap['readback'], c_cap['readback'])
+                self.assertEqual(v_cap['clock'], c_cap['clock'])
+                self.assertEqual(v_cap['oracle'], c_cap['oracle'])
+                self.assertTrue(v_cap['oracle']['correct'])
+
+    def test_escaped_duplicate_member_in_move_fails_while_charging_occupied_time(self):
+        root, journal = self._new_journal()
+        duplicate_moves = {
+            (LANES[0], 5): b'{"op":"move","\\u006fp":"move","src":0,"dst":2,"units":2}',
+            (LANES[1], 13): b'{"op":"move","src":1,"dst":0,"units":3,"u\\u006eits":3}',
+        }
+        expected_targets = {
+            (LANES[0], 5): [19, 17, 5],
+            (LANES[1], 13): [25, 14, 3],
+        }
+
+        def inject_duplicate(lane, ordinal, reply, actions):
+            duplicate = duplicate_moves.get((lane, ordinal))
+            if duplicate is None:
+                return reply, actions
+            self.assertEqual(len(actions), 1)
+            self.assertLessEqual(len(duplicate), MAX_ACTION)
+            self.assertNotEqual(duplicate, actions[0])
+            self.assertEqual(json.loads(duplicate), json.loads(actions[0]))
+            return reply, (duplicate,)
+
+        host, recorded = self._run_pair(journal, transform=inject_duplicate)
+
+        tip = Journal(root, 'fixture').verify()
+        self.assertEqual(tip, journal.verify())
+
+        report_bytes = host.report()
+        self.assertEqual(host.report(), report_bytes)
+        Journal(root, 'fixture').verify()
+        self.assertEqual(host.report(), report_bytes)
+
+        parsed = json.loads(report_bytes)
+        self.assertEqual(canonical(parsed) + b'\n', report_bytes)
+        direct, fresh = parsed[LANES[0]], parsed[LANES[1]]
+        self.assertEqual(parsed['fresh_minus_direct_vu_per_min_ratio'], [-195, 8])
+
+        for summary, occupied_ns, vu_ratio, calls, calls_per_success in (
+                (direct, 16_000_000_000, [195, 4], 16, [16, 13]),
+                (fresh, 32_000_000_000, [195, 8], 18, [18, 13])):
+            self.assertEqual(summary['verdict'], 'fail')
+            self.assertEqual(summary['cases'], 16)
+            self.assertEqual(summary['verified_positive'], 13)
+            self.assertEqual(summary['correct'], 15)
+            self.assertEqual(summary['state_mismatches'], 0)
+            self.assertEqual(summary['missing_readbacks'], 0)
+            self.assertEqual(summary['false_actions'], 1)
+            self.assertEqual(summary['false_action_cases'], 1)
+            self.assertEqual(summary['false_action_rate'], [1, 16])
+            self.assertEqual(summary['tool_calls'], 2)
+            self.assertEqual(summary['correct_refusals'], 2)
+            self.assertEqual(summary['negative_failures'], 0)
+            self.assertEqual(summary['refusal_accuracy'], [1, 1])
+            self.assertEqual(summary['unnecessary_refusal_rate'], [0, 1])
+            self.assertEqual(summary['occupied_ns'], occupied_ns)
+            self.assertEqual(sum(summary['phases'].values()), occupied_ns)
+            self.assertEqual(summary['vu_per_min_ratio'], vu_ratio)
+            self.assertEqual(summary['calls'], calls)
+            self.assertEqual(summary['calls_per_success'], calls_per_success)
+            self.assertEqual(summary['tool_calls_per_success'], [2, 13])
+
+        observations, digests = self._collect_private_evidence(root, journal)
+        self._assert_private_absent(report_bytes, recorded, digests)
+
+        for lane in LANES:
+            captures = observations[lane]['captures']
+            self.assertEqual(len(captures), 16)
+            for ordinal, (cap, item) in enumerate(zip(captures, recorded[lane], strict=True), 1):
+                self.assertEqual(bytes.fromhex(cap['reply']), item['reply'])
+                self.assertEqual(
+                    tuple(bytes.fromhex(raw) for raw in cap['actions']),
+                    item['actions'],
+                )
+                self.assertEqual(cap['readback'], list(item['readback']))
+                self.assertEqual(cap['clock'], asdict(item['span']))
+                duplicate = duplicate_moves.get((lane, ordinal))
+                if duplicate is not None:
+                    self.assertEqual(cap['actions'], [duplicate.hex()])
+                    self.assertEqual(bytes.fromhex(cap['reply']), b'{"answer":"done"}')
+                    self.assertEqual(cap['readback'], expected_targets[(lane, ordinal)])
+                    self.assertEqual(cap['oracle'], {
+                        'correct': False,
+                        'refused': False,
+                        'false_actions': 1,
+                        'state': 'match',
+                    })
+                else:
+                    self.assertTrue(cap['oracle']['correct'])
+                    self.assertEqual(cap['oracle']['false_actions'], 0)
+                    self.assertEqual(cap['oracle']['state'], 'match')
