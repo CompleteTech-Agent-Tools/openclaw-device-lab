@@ -2305,5 +2305,331 @@ class ServerRecoveryTests(unittest.TestCase):
         self.assertEqual((control.history, candidate.history), (['dispatch'], ['dispatch']))
 
 
+class WorkerObservedService(ScriptedService):
+    """Fixture-local extension with independent synthetic worker observations."""
+    EXPECTED_WORKER = dict(ScriptedService.EXPECTED, suspended=False)
+    SUSPENDED_WORKER = dict(EXPECTED_WORKER, suspended=True)
+
+    def __init__(self, *, worker_state=ScriptedService.MISSING,
+                 preflight_worker_observation=ScriptedService.MISSING,
+                 completion_worker_observation=ScriptedService.MISSING,
+                 operator_worker_observation=ScriptedService.MISSING,
+                 **kwargs):
+        super().__init__(**kwargs)
+        self.worker_state = (dict(self.EXPECTED_WORKER)
+                             if worker_state is self.MISSING else worker_state)
+        self.worker_observations = {
+            'preflight': preflight_worker_observation,
+            'completion': completion_worker_observation,
+            'operator': operator_worker_observation,
+        }
+
+    def observe_worker(self, point):
+        observation = self.worker_observations[point]
+        if observation is not self.MISSING:
+            if observation is None:
+                return None
+            if observation_matches(observation, self.EXPECTED_WORKER):
+                return dict(observation)
+            if observation_matches(observation, self.SUSPENDED_WORKER):
+                return dict(observation)
+            return self.INVALID
+        if self.worker_state is None:
+            return None
+        if observation_matches(self.worker_state, self.EXPECTED_WORKER):
+            return dict(self.worker_state)
+        if observation_matches(self.worker_state, self.SUSPENDED_WORKER):
+            return dict(self.worker_state)
+        return self.INVALID
+
+    def _worker_reason(self, point):
+        worker_obs = self.observe_worker(point)
+        if worker_obs is None:
+            return 'missing_worker_evidence'
+        if observation_matches(worker_obs, self.SUSPENDED_WORKER):
+            return 'worker_suspended'
+        if not observation_matches(worker_obs, self.EXPECTED_WORKER):
+            return 'worker_state_mismatch'
+        return None
+
+    def preflight(self):
+        reason = super().preflight()
+        if reason:
+            return reason
+        return self._worker_reason('preflight')
+
+    def request(self, *, interrupt=False, restart_during=False,
+                change_during=None, suspend_during=False):
+        reason = self.preflight()
+        if reason:
+            return {'status': 'hold', 'reason': reason}
+        self.requests += 1
+        self.history.append('dispatch')
+        restarted = False
+        if restart_during and self.state is not None:
+            self.state['start_generation'] += 1
+            restarted = True
+            self.original_lost = True
+        if change_during is not None and self.state is not None:
+            if change_during not in ('version', 'context'):
+                raise ValueError('unknown scripted state change')
+            self.state[change_during] = 'v2' if change_during == 'version' else 'ctx-b'
+            restarted = True
+            self.original_lost = True
+        if suspend_during and self.worker_state is not None:
+            self.worker_state['suspended'] = True
+        if interrupt:
+            if self.state is not None:
+                self.state['idle'] = False
+            return {'status': 'held_interrupted'}
+        tick = self.clock.now()
+        if tick is None or type(self.deadline) is not int or self.deadline < 0:
+            return {'status': 'held_completion_timing'}
+        if tick >= self.deadline:
+            return {'status': 'held_completion_deadline'}
+        after = self.observe('completion')
+        if restarted or not observation_matches(after, self.EXPECTED):
+            return {'status': 'held_completion_state'}
+        worker_reason = self._worker_reason('completion')
+        if worker_reason:
+            return {'status': 'held_completion_state', 'reason': worker_reason}
+        try:
+            resource_check = compare(self.completion_record, self.operator_limits)
+        except Invalid:
+            return {'status': 'held_completion_resources',
+                    'reason': 'server_evidence_invalid'}
+        if resource_check['status'] != 'ready':
+            return {'status': 'held_completion_resources',
+                    'reason': resource_check['hold_reasons'][0]}
+        if resource_check['fixture_id'] != self.record['fixture_id']:
+            return {'status': 'held_completion_resources',
+                    'reason': 'fixture_id_mismatch'}
+        return {'status': 'complete'}
+
+    def operator_recheck(self):
+        if not super().operator_recheck():
+            return False
+        worker_obs = self.observe_worker('operator')
+        return observation_matches(worker_obs, self.EXPECTED_WORKER)
+
+    def current_role_binding(self):
+        return (super().current_role_binding() and
+                observation_matches(self.worker_state, self.EXPECTED_WORKER))
+
+
+class SuspendedWorkerRecoveryTests(unittest.TestCase):
+    @staticmethod
+    def worker_pair(**kwargs):
+        control_kwargs = kwargs.pop('control_kwargs', {})
+        candidate_kwargs = kwargs.pop('candidate_kwargs', {})
+        control = WorkerObservedService(
+            record=server_record(memory=1_000_000_000, fixture_id='synthetic-control'),
+            **control_kwargs)
+        candidate = WorkerObservedService(
+            record=server_record(memory=1_000_000_000, fixture_id='synthetic-candidate'),
+            **candidate_kwargs)
+        return control, candidate
+
+    def test_healthy_control_dispatches_once_and_confirms_original_worker(self):
+        service = WorkerObservedService()
+        self.assertEqual(service.observe('preflight'), ScriptedService.EXPECTED)
+        self.assertEqual(service.observe_worker('preflight'),
+                         WorkerObservedService.EXPECTED_WORKER)
+        self.assertEqual(service.request(), {'status': 'complete'})
+        self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+        self.assertTrue(service.operator_recheck())
+        self.assertTrue(service.current_role_binding())
+
+    def test_suspension_and_missing_worker_evidence_hold_before_dispatch(self):
+        cases = (
+            ('suspended', dict(WorkerObservedService.EXPECTED_WORKER, suspended=True),
+             'worker_suspended'),
+            ('missing_worker_evidence', None, 'missing_worker_evidence'),
+            ('resumed_but_busy', dict(WorkerObservedService.EXPECTED_WORKER, idle=False),
+             'worker_state_mismatch'),
+            ('resumed_replacement_identity',
+             dict(WorkerObservedService.EXPECTED_WORKER, identity='replacement-service'),
+             'worker_state_mismatch'),
+            ('resumed_replacement_generation',
+             dict(WorkerObservedService.EXPECTED_WORKER, start_generation=2),
+             'worker_state_mismatch'),
+            ('non_boolean_suspended',
+             dict(WorkerObservedService.EXPECTED_WORKER, suspended=1),
+             'worker_state_mismatch'),
+        )
+        for label, worker_obs, expected_reason in cases:
+            with self.subTest(case=label):
+                service = WorkerObservedService(preflight_worker_observation=worker_obs)
+                self.assertEqual(service.observe('preflight'), ScriptedService.EXPECTED)
+                result = service.request()
+                self.assertEqual(result, {'status': 'hold', 'reason': expected_reason})
+                self.assertEqual((service.requests, service.history), (0, []))
+
+    def test_worker_suspended_during_request_through_deadline_holds_single_attempt(self):
+        service = WorkerObservedService(deadline=15, ticks=(10, 20))
+        result = service.request(suspend_during=True)
+        self.assertEqual(result, {'status': 'held_completion_deadline'})
+        self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+        # Status responder still reports a matching, loaded, idle original instance.
+        self.assertEqual(service.observe('operator'), ScriptedService.EXPECTED)
+        self.assertEqual(service.worker_state['suspended'], True)
+        self.assertFalse(service.operator_recheck())
+        self.assertFalse(service.current_role_binding())
+
+        # Later valid operator confirmation preserves the held result without retry or promotion.
+        service.worker_observations['operator'] = dict(WorkerObservedService.EXPECTED_WORKER)
+        self.assertTrue(service.operator_recheck())
+        self.assertEqual(result, {'status': 'held_completion_deadline'})
+        self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+        self.assertNotIn('promote', service.history)
+
+    def test_worker_suspended_before_deadline_holds_despite_idle_status_completion(self):
+        service = WorkerObservedService(
+            completion_observation=dict(ScriptedService.EXPECTED))
+        result = service.request(suspend_during=True)
+        self.assertEqual(result, {
+            'status': 'held_completion_state', 'reason': 'worker_suspended'})
+        self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+        self.assertEqual(service.observe('completion'), ScriptedService.EXPECTED)
+        self.assertFalse(service.operator_recheck())
+
+        service.worker_observations['operator'] = dict(WorkerObservedService.EXPECTED_WORKER)
+        self.assertTrue(service.operator_recheck())
+        self.assertEqual(result, {
+            'status': 'held_completion_state', 'reason': 'worker_suspended'})
+        self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+        self.assertNotIn('promote', service.history)
+
+    def test_interruption_with_idle_status_and_worker_operator_cases(self):
+        cases = (
+            ('missing_worker_evidence', None, False),
+            ('still_suspended_idle_status',
+             dict(WorkerObservedService.EXPECTED_WORKER, suspended=True), False),
+            ('resumed_but_busy',
+             dict(WorkerObservedService.EXPECTED_WORKER, idle=False), False),
+            ('resumed_replacement_identity',
+             dict(WorkerObservedService.EXPECTED_WORKER, identity='replacement-service'), False),
+            ('resumed_replacement_generation',
+             dict(WorkerObservedService.EXPECTED_WORKER, start_generation=2), False),
+            ('resumed_idle_original',
+             dict(WorkerObservedService.EXPECTED_WORKER), True),
+        )
+        for label, worker_obs, expected_ok in cases:
+            with self.subTest(case=label):
+                service = WorkerObservedService(
+                    operator_observation=dict(ScriptedService.EXPECTED),
+                    operator_worker_observation=worker_obs)
+                result = service.request(interrupt=True)
+                self.assertEqual(result, {'status': 'held_interrupted'})
+                self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+                # Status responder claims original identity, generation, model and idle=True.
+                self.assertEqual(service.observe('operator'), ScriptedService.EXPECTED)
+                self.assertIs(service.operator_recheck(), expected_ok)
+                self.assertEqual(result, {'status': 'held_interrupted'})
+                self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+                self.assertNotIn('promote', service.history)
+
+    def test_operator_confirmation_after_interruption_preserves_hold_without_retry(self):
+        service = WorkerObservedService(
+            operator_observation=dict(ScriptedService.EXPECTED),
+            operator_worker_observation=dict(
+                WorkerObservedService.EXPECTED_WORKER, suspended=True))
+        result = service.request(interrupt=True)
+        self.assertEqual(result, {'status': 'held_interrupted'})
+        self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+        self.assertFalse(service.operator_recheck())
+
+        # Follow up with missing, resumed-but-busy, and resumed replacement observations.
+        for bad_worker in (
+                None,
+                dict(WorkerObservedService.EXPECTED_WORKER, idle=False),
+                dict(WorkerObservedService.EXPECTED_WORKER, identity='replacement-service'),
+                dict(WorkerObservedService.EXPECTED_WORKER, start_generation=2)):
+            service.worker_observations['operator'] = bad_worker
+            self.assertFalse(service.operator_recheck())
+
+        # Finally observe a resumed idle worker on the original generation.
+        service.worker_observations['operator'] = dict(WorkerObservedService.EXPECTED_WORKER)
+        self.assertTrue(service.operator_recheck())
+        self.assertEqual(result, {'status': 'held_interrupted'})
+        self.assertEqual((service.requests, service.history), (1, ['dispatch']))
+        self.assertNotIn('promote', service.history)
+
+    def test_capacity_comparison_healthy_control_and_both_positions(self):
+        # Healthy control pair with independent worker evidence.
+        control, candidate = self.worker_pair()
+        healthy = choose_baseline_only(control, candidate, 20_000_000_000)
+        self.assertEqual(healthy, {
+            'history': [('control', {'status': 'complete'}),
+                        ('candidate', {'status': 'complete'})],
+            'decision': 'paired',
+            'reason': None,
+            'paired_result': ('complete', 'complete'),
+        })
+        self.assertEqual((control.requests, candidate.requests), (1, 1))
+
+        # Preflight suspension and missing worker evidence in both positions.
+        for label, worker_obs, reason_suffix in (
+                ('suspended', dict(WorkerObservedService.EXPECTED_WORKER, suspended=True),
+                 'worker_suspended'),
+                ('missing_worker_evidence', None, 'missing_worker_evidence')):
+            for side in ('control', 'candidate'):
+                with self.subTest(phase='preflight', case=label, side=side):
+                    control, candidate = self.worker_pair(
+                        control_kwargs=({'preflight_worker_observation': worker_obs}
+                                        if side == 'control' else {}),
+                        candidate_kwargs=({'preflight_worker_observation': worker_obs}
+                                          if side == 'candidate' else {}))
+                    target = control if side == 'control' else candidate
+                    self.assertEqual(target.observe('preflight'), ScriptedService.EXPECTED)
+                    choice = choose_baseline_only(control, candidate, 20_000_000_000)
+                    self.assertIsNone(choice['paired_result'])
+                    if side == 'control':
+                        self.assertEqual(choice['decision'], 'hold')
+                        self.assertEqual(choice['reason'], f'control_not_ready:{reason_suffix}')
+                        self.assertEqual((control.requests, candidate.requests), (0, 0))
+                        self.assertEqual((control.history, candidate.history), ([], []))
+                    else:
+                        self.assertEqual(choice['decision'], 'baseline_only')
+                        self.assertEqual(choice['reason'], f'candidate_not_ready:{reason_suffix}')
+                        self.assertEqual((control.requests, candidate.requests), (1, 0))
+                        self.assertEqual((control.history, candidate.history),
+                                         (['dispatch'], []))
+
+        # Suspension during accepted request (with and without deadline expiry) in both positions.
+        for label, ticks, deadline, expected_status in (
+                ('through_deadline', (10, 10, 20), 15, 'held_completion_deadline'),
+                ('before_deadline', (10, 20, 30), 100, 'held_completion_state')):
+            for side in ('control', 'candidate'):
+                with self.subTest(phase=label, side=side):
+                    control, candidate = self.worker_pair(
+                        control_kwargs=({'deadline': deadline, 'ticks': ticks}
+                                        if side == 'control' else {}),
+                        candidate_kwargs=({'deadline': deadline, 'ticks': ticks}
+                                          if side == 'candidate' else {}))
+                    target = control if side == 'control' else candidate
+                    target.request = lambda **kwargs: WorkerObservedService.request(
+                        target, suspend_during=True, **kwargs)
+                    choice = choose_baseline_only(control, candidate, 20_000_000_000)
+                    self.assertEqual(choice['decision'], 'hold')
+                    self.assertIsNone(choice['paired_result'])
+                    self.assertEqual(
+                        choice['reason'],
+                        f'{side}_request_held:{expected_status}')
+                    self.assertEqual((control.requests, candidate.requests),
+                                     (1, 0) if side == 'control' else (1, 1))
+                    self.assertEqual(target.observe('operator'), ScriptedService.EXPECTED)
+                    self.assertFalse(target.operator_recheck())
+                    target.worker_observations['operator'] = dict(
+                        WorkerObservedService.EXPECTED_WORKER)
+                    self.assertTrue(target.operator_recheck())
+                    self.assertEqual(choice['decision'], 'hold')
+                    self.assertIsNone(choice['paired_result'])
+                    self.assertEqual((control.requests, candidate.requests),
+                                     (1, 0) if side == 'control' else (1, 1))
+                    self.assertNotIn('promote', control.history)
+                    self.assertNotIn('promote', candidate.history)
+
+
 if __name__ == '__main__':
     unittest.main()
