@@ -1209,7 +1209,8 @@ os._exit(73)'''
         with journal(db, create=True) as log:
             log.migrate(data, pin)
             imported_head = log.head
-            self.assertEqual(log.index()['entries'][2]['kind'], 'turn')
+            imported_entries = log.index()['entries']
+            self.assertEqual(imported_entries[2]['kind'], 'turn')
         with journal(db, head=imported_head) as log:
             log.compare(data, pin)
             self.assertEqual(projection.read_bytes(), projection_bytes)
@@ -1219,6 +1220,10 @@ os._exit(73)'''
             # envelope. Keep this on-disk format in the regression fixture.
             log.apply('decision', 2, review_decision)
             decided_head = log.head
+        with journal(db, head=decided_head) as log:
+            self.assertEqual(log.index()['entries'], imported_entries)
+            log.compare(data, pin)
+            self.assertEqual(projection.read_bytes(), projection_bytes)
 
         # Bind a new decision to the legacy writer's cached reservation kind,
         # even though an earlier verdict would make the legacy inference differ.
@@ -1293,8 +1298,97 @@ os._exit(73)'''
             ancestry_head = log.head
         with journal(db, head=ancestry_head) as log:
             self.assertEqual(log.records[review_id]['verdict'], correction_decision)
+            self.assertEqual(log.index()['entries'][:len(imported_entries)], imported_entries)
             self.assertEqual(log.index()['entries'][4]['kind'], 'correction')
             log.compare(data, pin)
+            self.assertEqual(projection.read_bytes(), projection_bytes)
+
+    def test_legacy_correction_with_existing_decision_preserves_kind_and_ancestry(self):
+        data, review_decision, writer_decision = self.legacy_history()
+        # Decision already exists before the legacy writer reservation (00:00:05Z).
+        data['records'][1]['verdict'] = review_decision | {'time': '2001-01-01T00:00:04Z'}
+        projection = self.root / 'legacy-existing-decision-projection'
+        pin = save(projection, data)
+        projection_bytes = projection.read_bytes()
+        db = self.root / 'legacy-existing-decision-events'
+
+        with journal(db, create=True) as log:
+            log.migrate(data, pin)
+            imported_head = log.head
+            imported_entries = log.index()['entries']
+            self.assertEqual(imported_entries[2]['kind'], 'correction')
+            self.assertNotIn('kind', log.records[number(3)])
+        with journal(db, head=imported_head) as log:
+            self.assertEqual(log.index()['entries'], imported_entries)
+            log.compare(data, pin)
+            self.assertEqual(projection.read_bytes(), projection_bytes)
+
+        # A decision on the correction's review must bind to the root plan (Z90),
+        # not the correction's immediate plan (Z92).
+        with self.assertRaisesRegex(Hold, 'decision binding mismatch|review not bound'):
+            with journal(db, head=imported_head, write=True) as log:
+                log.append('decision', dict(id=number(4), value=writer_decision))
+        with journal(db, head=imported_head) as log:
+            self.assertEqual(log.head, imported_head)
+            self.assertNotIn('verdict', log.records[number(4)])
+            self.assertEqual(log.index()['entries'], imported_entries)
+            log.compare(data, pin)
+            self.assertEqual(projection.read_bytes(), projection_bytes)
+
+        root_decision = writer_decision | {'appliesTo': 'Z90'}
+        with journal(db, head=imported_head, write=True) as log:
+            log.append('decision', dict(id=number(4), value=root_decision))
+            decided_head = log.head
+        with closing(sqlite3.connect(db)) as connection:
+            raw = connection.execute(
+                "SELECT body FROM events WHERE op='decision' AND ref=4").fetchone()[0]
+            self.assertEqual(decode(raw.encode()),
+                             {'format': 'bound-decision-v1', 'decision': root_decision,
+                              'boundPlan': 'Z90'})
+        with journal(db, head=decided_head) as log:
+            self.assertEqual(log.index()['entries'], imported_entries)
+            self.assertEqual(log.records[number(4)]['verdict'], root_decision)
+            log.compare(data, pin)
+            self.assertEqual(projection.read_bytes(), projection_bytes)
+
+    def test_legacy_reservation_kind_unchanged_after_nonnegative_verdict(self):
+        for verdict in ('ACCEPT', 'HOLD', 'REJECT'):
+            with self.subTest(verdict=verdict):
+                data, review_decision, writer_decision = self.legacy_history()
+                slug = verdict.lower()
+                projection = self.root / f'control-{slug}-projection'
+                pin = save(projection, data)
+                projection_bytes = projection.read_bytes()
+                db = self.root / f'control-{slug}-events'
+
+                with journal(db, create=True) as log:
+                    log.migrate(data, pin)
+                    imported_head = log.head
+                    imported_entries = log.index()['entries']
+                    self.assertEqual(imported_entries[2]['kind'], 'turn')
+                with journal(db, head=imported_head) as log:
+                    log.compare(data, pin)
+                    self.assertEqual(projection.read_bytes(), projection_bytes)
+
+                control_decision = review_decision | {'verdict': verdict}
+                with journal(db, head=imported_head, write=True) as log:
+                    log.append('decision', dict(id=number(2), value=control_decision))
+                    decided_head = log.head
+                with journal(db, head=decided_head) as log:
+                    self.assertEqual(log.index()['entries'], imported_entries)
+                    self.assertEqual(log.records[number(2)]['verdict'], control_decision)
+                    log.compare(data, pin)
+                    self.assertEqual(projection.read_bytes(), projection_bytes)
+
+                # The existing child row remains a turn, so its own review binds to Z92.
+                with journal(db, head=decided_head, write=True) as log:
+                    log.append('decision', dict(id=number(4), value=writer_decision))
+                    reviewed_head = log.head
+                with journal(db, head=reviewed_head) as log:
+                    self.assertEqual(log.index()['entries'], imported_entries)
+                    self.assertEqual(log.records[number(4)]['verdict'], writer_decision)
+                    log.compare(data, pin)
+                    self.assertEqual(projection.read_bytes(), projection_bytes)
 
     def test_duplicate_or_switched_outcome_and_invalid_parent(self):
         for tag in ('first', 'switched'):
