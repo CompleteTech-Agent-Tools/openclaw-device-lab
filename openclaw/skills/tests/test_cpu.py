@@ -1354,5 +1354,102 @@ class MutableIsolationTests(unittest.TestCase):
             wire.validate_baseline(altered, task)
 
 
+class WorkloadCardinalityTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.docs, cls.queries = nn.generate()
+        cls.answers, cls.nonzero = nn.oracle(cls.docs, cls.queries)
+        cls.baseline = bench.experiment('scan', BytesIO(), bench.initial_state())
+        cls.raw = wire.seal(cls.baseline)
+
+    def assert_denied_experiment(self, plan, source, gen_fn, oracle_fn=None, expect_oracle_called=True):
+        state = bench.initial_state()
+        oracle_target = oracle_fn if oracle_fn is not None else nn.oracle
+        with patch.object(wire, 'generate', side_effect=gen_fn), \
+             patch.object(wire, 'oracle', side_effect=oracle_target) as oracle_mock, \
+             patch.object(bench, 'binding', side_effect=AssertionError('binding reached')) as binding_mock, \
+             patch.object(bench, 'Control', side_effect=AssertionError('control constructed')) as control_mock, \
+             patch.object(nn.Scan, '__init__', side_effect=AssertionError('scan constructed')) as scan_mock, \
+             patch.object(nn.Cached, '__init__', side_effect=AssertionError('cached constructed')) as cached_mock, \
+             patch.object(nn.Index, '__init__', side_effect=AssertionError('index constructed')) as index_mock:
+            with self.assertRaisesRegex(core.Invalid, '^generator_error$'):
+                bench.experiment(plan, source, state)
+        if not expect_oracle_called:
+            oracle_mock.assert_not_called()
+        binding_mock.assert_not_called()
+        control_mock.assert_not_called()
+        scan_mock.assert_not_called()
+        cached_mock.assert_not_called()
+        index_mock.assert_not_called()
+        self.assertEqual(state['action'], 'none')
+        self.assertEqual(state['restoration'], {'status': 'not_activated',
+                                                'entry_sha256': None,
+                                                'readback_sha256': None})
+        self.assertEqual(state['cleanup'], 'released_no_persistence')
+        self.assertFalse(tracemalloc.is_tracing())
+
+    def test_inconsistent_generated_counts_refused_before_oracle_binding_and_engine(self):
+        extra_query = ('regular', 'w0 q_extra')
+        cases = (
+            ('missing_doc', (self.docs[:-1], self.queries)),
+            ('extra_doc', (self.docs + (self.docs[0],), self.queries)),
+            ('missing_query', (self.docs, self.queries[:-1])),
+            ('extra_query', (self.docs, self.queries + (extra_query,))),
+        )
+        for name, generated in cases:
+            with self.subTest(case=name, target='prepare'):
+                with patch.object(wire, 'generate', return_value=generated), \
+                     patch.object(wire, 'oracle', side_effect=AssertionError('oracle called')) as oracle_mock:
+                    with self.assertRaisesRegex(core.Invalid, '^generator_error$'):
+                        wire.prepare()
+                oracle_mock.assert_not_called()
+            for plan in ('scan', 'cached', 'index'):
+                with self.subTest(case=name, plan=plan):
+                    source = BytesIO() if plan == 'scan' else BytesIO(self.raw)
+                    self.assert_denied_experiment(
+                        plan, source, lambda g=generated: g, expect_oracle_called=False)
+
+    def test_inconsistent_oracle_counts_and_zip_prefix_traps_refused(self):
+        extra_query = ('regular', 'w0 q_extra')
+        cases = (
+            ('short_answers', (self.docs, self.queries), (self.answers[:-1], self.nonzero)),
+            ('long_answers', (self.docs, self.queries), (self.answers + [self.answers[0]], self.nonzero)),
+            # Zipping queries and answers discards the trailing item so the prefix looks nominal.
+            ('surplus_query_nominal_answers',
+             (self.docs, self.queries + (extra_query,)),
+             (self.answers, self.nonzero)),
+            ('nominal_queries_surplus_answers',
+             (self.docs, self.queries),
+             (self.answers + [self.answers[0]], self.nonzero)),
+        )
+        for name, generated, oracle_result in cases:
+            with self.subTest(case=name, target='prepare'):
+                with patch.object(wire, 'generate', return_value=generated), \
+                     patch.object(wire, 'oracle', return_value=oracle_result):
+                    with self.assertRaisesRegex(core.Invalid, '^generator_error$'):
+                        wire.prepare()
+            for plan in ('scan', 'cached', 'index'):
+                with self.subTest(case=name, plan=plan):
+                    source = BytesIO() if plan == 'scan' else BytesIO(self.raw)
+                    self.assert_denied_experiment(
+                        plan, source, lambda g=generated: g, lambda *_args, o=oracle_result: o)
+
+    def test_normal_generator_ordered_commitments_and_baseline_validation(self):
+        task = wire.prepare()
+        expected_cases = [
+            {'kind': kind, 'positive': kind != 'negative',
+             'input_sha256': core.digest(text), 'expected_sha256': core.digest(answer)}
+            for (kind, text), answer in zip(self.queries, self.answers, strict=True)
+        ]
+        self.assertEqual(len(task.docs), nn.DOCUMENTS)
+        self.assertEqual(len(task.queries), nn.CASES)
+        self.assertEqual(task.context['documents'], nn.DOCUMENTS)
+        self.assertEqual(task.context['case_count'], nn.CASES)
+        self.assertEqual(task.context['cases'], expected_cases)
+        self.assertEqual(task.context['workload_sha256'],
+                         core.digest([[list(d) for d in self.docs], [list(q) for q in self.queries]]))
+        self.assertEqual(wire.validate_baseline(self.baseline, task), self.baseline['grading'])
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

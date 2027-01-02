@@ -63,11 +63,13 @@ def prepare():
     model = deepcopy(MODEL)
     limits = deepcopy(LIMITS)
     docs, queries = generate()
+    require(len(docs) == DOCUMENTS and len(queries) == CASES, 'generator_error')
     answers, nonzero = oracle(docs, queries)
+    require(len(answers) == CASES, 'generator_error')
     cases = [{'kind': kind, 'positive': kind != 'negative', 'input_sha256': digest(text),
-              'expected_sha256': digest(a)} for (kind, text), a in zip(queries, answers)]
+              'expected_sha256': digest(a)} for (kind, text), a in zip(queries, answers, strict=True)]
     require(len(cases) == CASES and len({r['input_sha256'] for r in cases}) == CASES and
-            all(bool(a['ids']) == r['positive'] for a, r in zip(answers, cases)), 'generator_error')
+            all(bool(a['ids']) == r['positive'] for a, r in zip(answers, cases, strict=True)), 'generator_error')
     scripts = Path(__file__).resolve().parent
     build = digest({n: sha256((scripts / n).read_bytes()).hexdigest()
                     for n in ('bench.py', 'protocol.py', 'retrieval.py', 'core.py')})
@@ -86,7 +88,7 @@ def prepare():
                'build_sha256': build, 'implementations': impl,
                'environment': env, 'environment_sha256': digest(env),
                'model': model, 'model_sha256': digest(model), 'rubric_sha256': digest(RUBRIC),
-               'seed': SEED, 'documents': DOCUMENTS, 'case_count': CASES, 'cases': cases,
+               'seed': SEED, 'documents': len(docs), 'case_count': len(cases), 'cases': cases,
                'workload_sha256': digest([[list(d) for d in docs], [list(q) for q in queries]]),
                'limits': limits, 'units': {'time': 'ns', 'memory': 'byte', 'work': 'verified_positive'}}
     return Task(docs, queries, context, nonzero)
