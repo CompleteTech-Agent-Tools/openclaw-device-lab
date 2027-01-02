@@ -46,6 +46,80 @@ class SearchTests(unittest.TestCase):
     def run_search(self, fn=runner, **kwargs):
         return search({'x': 1}, {'x': [1, 2]}, fn, clock=Ticks(), **kwargs)
 
+    def test_surrogate_plan_keys_and_values_are_rejected_before_callbacks(self):
+        calls = []
+
+        def untouched(*args):
+            calls.append(args)
+            return runner(*args)
+
+        cases = (
+            ({'x': 1, '\ud800': 0}, {'x': [1, 2], '\ud800': [0]}, 'invalid_config'),
+            ({'x': '\ud800'}, {'x': ['\ud800', 'ok']}, 'invalid_config'),
+            ({'x': 1}, {'x': [1, '\ud800']}, 'invalid_space'),
+        )
+        for base, space, _ in cases:
+            with self.subTest(base=base, space=space):
+                with self.assertRaises(ValueError):
+                    search(base, space, untouched, clock=Ticks())
+        self.assertEqual(calls, [])
+
+    def test_surrogate_runner_output_is_quarantined_and_report_replay_rejects_mutation(self):
+        for where in ('effective', 'details'):
+            with self.subTest(where=where):
+                def malformed(config, split, seed, timeout):
+                    result = runner(config, split, seed, timeout)
+                    if split == 'baseline':
+                        return result
+                    if where == 'effective':
+                        result['effective'] = {'x': '\ud800'}
+                    else:
+                        result['details'] = {'nested': [{'bad': '\ud800'}]}
+                    return result
+
+                report = self.run_search(malformed)
+                self.assertEqual(report['stop'], 'quarantine')
+                self.assertTrue(verify_report(report))
+
+        valid = self.run_search()
+        mutated = copy.deepcopy(valid)
+        after = next(event for event in mutated['events'] if event['kind'] == 'after')
+        after['result']['details']['nested'] = {'bad': '\ud800'}
+        self.assertFalse(verify_report(mutated))
+
+    def test_effective_surrogate_pair_cannot_match_supplementary_scalar(self):
+        scalar = '\U0001f642'
+
+        def confused(config, split, seed, timeout):
+            result = runner(config, split, seed, timeout)
+            if config['x'] == 2:
+                result['effective'] = {'x': 2, 'label': '\ud83d\ude42'}
+            return result
+
+        report = search({'x': 1, 'label': scalar}, {'x': [1, 2], 'label': [scalar]},
+                        confused, clock=Ticks())
+        self.assertEqual(report['trials'][0]['reason'], 'quarantine')
+        self.assertTrue(verify_report(report))
+
+    def test_supplementary_unicode_round_trips_for_classic_and_coverage(self):
+        scalar = '\U0001f642'
+        base = {'x': 1, 'label': scalar}
+        space = {'x': [1, 2], 'label': [scalar]}
+
+        def measured(config, split, seed, timeout):
+            return dict(elapsed_ns=80 if config['x'] == 2 else 100, correct=1, total=1,
+                        peak_bytes=1, effective=config,
+                        case_digest=hashlib.sha256(f'{split}:{seed}'.encode()).hexdigest(),
+                        restored=True, details={'label': scalar})
+
+        for strategy in ('classic', 'coverage'):
+            with self.subTest(strategy=strategy):
+                report = search(base, space, measured, strategy=strategy,
+                                clock=Ticks(), max_trials=1)
+                replayed = json.loads(json.dumps(report, ensure_ascii=True))
+                self.assertEqual(replayed['incumbent']['label'], scalar)
+                self.assertTrue(verify_report(replayed))
+
     def test_tune_summary_uses_only_complete_matching_pairs(self):
         # The search emits an alternating arm order and promotes x=2 after
         # confirmation. Durations are deterministic test inputs, not claims

@@ -1286,5 +1286,73 @@ class ScriptedEvidenceStreamTests(MainWatchdogTests):
                     self.assert_watchdog_restored(calls, old)
 
 
+class MutableIsolationTests(unittest.TestCase):
+    def test_prepared_tasks_own_nested_settings_and_commitments(self):
+        first, second = wire.prepare(), wire.prepare()
+        original = copy.deepcopy(second.context)
+        first.context['model']['rank'] = 'changed'
+        first.context['limits']['max_latency_ns'] = 1
+        first.context['model']['label'] = 'changed too'
+        self.assertEqual(second.context, original)
+        self.assertEqual(wire.digest(second.context), wire.digest(original))
+        self.assertEqual(wire.binding(second.context, 'scan', None)['contract_sha256'],
+                         wire.digest(original))
+        self.assertEqual(second.context['limits'], wire.LIMITS)
+        self.assertEqual(wire.expected_control(second.context),
+                         wire.expected_control(original))
+        self.assertEqual(wire.MODEL['rank'], 'descending positive overlap then ascending document id')
+        self.assertEqual(wire.LIMITS['max_latency_ns'], 750_000_000)
+
+    def test_returned_records_cannot_change_sealed_or_future_experiments(self):
+        class ControlledClock:
+            def __init__(self):
+                self.value = 10_000
+
+            def __call__(self):
+                self.value += 100
+                return self.value
+
+        clock = ControlledClock()
+        clock_info = SimpleNamespace(resolution=1e-9, implementation='synthetic-clock')
+        with patch.object(bench, 'clock', clock), \
+             patch.object(wire.time, 'get_clock_info', return_value=clock_info), \
+             patch.object(bench.tracemalloc, 'get_traced_memory', return_value=(0, 1024)):
+            scan = bench.experiment('scan', BytesIO(), bench.initial_state())
+            sealed = wire.seal(scan)
+            before_settings = (copy.deepcopy(wire.MODEL), copy.deepcopy(wire.LIMITS),
+                               copy.deepcopy(wire.EVIDENCE), copy.deepcopy(wire.BASE_DECISION))
+            scan['context']['limits']['max_latency_ns'] = 1
+            scan['after']['result']['signal']['documents_examined'] = -5
+            scan['decision']['choice'] = 'changed'
+            scan['evidence']['method'] = 'changed'
+            self.assertEqual(wire.seal(wire.open_wire(sealed)), sealed)
+
+            task = wire.prepare()
+            baseline = wire.open_wire(sealed)
+            self.assertEqual(wire.validate_baseline(baseline, task), baseline['grading'])
+            candidate = bench.experiment('cached', BytesIO(sealed), bench.initial_state())
+            self.assertEqual(candidate['kind'], 'comparison')
+            self.assertEqual(candidate['decision'], core.decision(baseline['grading'], candidate['grading']))
+            self.assertEqual(candidate['before']['binding']['baseline_sha256'], sha256(sealed).hexdigest())
+            comparison_seal = wire.seal(candidate)
+            candidate['context']['model']['rank'] = 'mutated comparison context'
+            candidate['decision']['reason'] = 'mutated comparison decision'
+            candidate['evidence']['allocation'] = 'mutated comparison evidence'
+            self.assertEqual(wire.seal(wire.open_wire(comparison_seal)), comparison_seal)
+            self.assertEqual((wire.MODEL, wire.LIMITS, wire.EVIDENCE, wire.BASE_DECISION), before_settings)
+            self.assertEqual(candidate['context']['limits'], wire.LIMITS)
+            fresh = bench.experiment('scan', BytesIO(), bench.initial_state())
+            self.assertEqual(fresh['decision'], wire.BASE_DECISION)
+            self.assertEqual(fresh['evidence'], wire.EVIDENCE)
+
+    def test_resealed_baseline_with_different_contract_still_fails(self):
+        task = wire.prepare()
+        record = bench.experiment('scan', BytesIO(), bench.initial_state())
+        altered = copy.deepcopy(record)
+        altered['context']['limits']['max_latency_ns'] -= 1
+        with self.assertRaises(core.Invalid):
+            wire.validate_baseline(altered, task)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
