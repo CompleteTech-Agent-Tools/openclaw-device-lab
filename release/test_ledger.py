@@ -1375,6 +1375,130 @@ os._exit(73)'''
         index = run('index', '--out', out, '--head', end['head'])
         self.assertEqual(len(load(out, index['pending_sha256'])['entries']), 4)
 
+    def test_cli_index_tracks_lifecycle_without_leaking_or_advancing(self):
+        def run(*args):
+            return subprocess.run([sys.executable, '-BEs', 'ledger.py', '--db', self.db, *args],
+                                  cwd=HERE, capture_output=True, timeout=10)
+
+        def commit(label, op, payload, head):
+            path = self.root / f'input-{label}'
+            pin = save(path, payload)
+            proc = run(op, '--input', path, '--pin', pin, '--head', head)
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode(errors='replace'))
+            self.assertEqual(proc.stderr, b'')
+            return decode(proc.stdout)
+
+        stop_digest = h('cli-stop-evidence')
+        interruption = dict(utc=WHEN, evidence_sha256=stop_digest)
+        failed = outcome('cli-failed')
+        failed['native'].update(terminalStop='fixture failure', response_sha256=None)
+
+        private_tokens = (
+            b'sample-first', b'sample-no-event', b'sample-open',
+            b'sample-cli-reconciled', b'sample-cli-zero', b'sample-cli-failed',
+            b'privateReference', b'sessionId', b'session_key', b'runId',
+            b'cli-reconciled', b'cli-zero', b'cli-failed',
+            b'cli-stop-evidence', stop_digest.encode(),
+            b'evidence_sha256', b'prompt_sha256', b'source_sha256',
+            b'history_sha256', b'response_sha256', b'client_sha256',
+            b'operatorChecks', b'fixture refusal', b'fixture failure',
+            b'OC-', b'model', b'synthetic', b'utc',
+            b'first', b'no-event', b'open',
+        )
+        index_only_tokens = private_tokens + (b'sha256', b'session', b'private')
+
+        def assert_sanitized(data, tokens, label):
+            for token in tokens:
+                self.assertNotIn(token, data, msg=f'{label} leaked {token!r}')
+
+        exports = []
+
+        def assert_exports_unchanged():
+            for path, content in exports:
+                self.assertEqual(path.read_bytes(), content, msg=f'export changed: {path.name}')
+
+        def assert_stale_hold(label, stale_head):
+            out = self.root / f'stale-{label}'
+            proc = run('index', '--out', out, '--head', stale_head)
+            self.assertNotEqual(proc.returncode, 0, msg=label)
+            self.assertEqual(proc.stdout, b'', msg=label)
+            self.assertIn(b'HOLD:', proc.stderr, msg=label)
+            self.assertIn(b'stale', proc.stderr, msg=label)
+            assert_sanitized(proc.stderr, private_tokens, f'stale stderr {label}')
+            self.assertFalse(out.exists(), msg=f'stale index created export: {out.name}')
+
+        def check_index(label, head, events, allocations, expected_entries):
+            out = self.root / f'index-{label}'
+            self.assertFalse(out.exists())
+            proc = run('index', '--out', out, '--head', head)
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode(errors='replace'))
+            self.assertEqual(proc.stderr, b'')
+            assert_sanitized(proc.stdout, private_tokens, f'index stdout {label}')
+            reply = decode(proc.stdout)
+            self.assertEqual(set(reply), {'pending_sha256', 'head', 'events', 'allocations'})
+            self.assertEqual(reply['head'], head)
+            self.assertEqual(reply['events'], events)
+            self.assertEqual(reply['allocations'], allocations)
+            self.assertTrue(out.is_file())
+            self.assertEqual(out.lstat().st_mode & 0o777, 0o600)
+            raw = out.read_bytes()
+            self.assertEqual(reply['pending_sha256'], sha(raw))
+            assert_sanitized(raw, index_only_tokens, f'index file {label}')
+            expected = dict(publication='PENDING INDEPENDENT REVIEW', entries=[dict(e) for e in expected_entries])
+            self.assertEqual(load(out, reply['pending_sha256']), expected)
+            with journal(self.db, head=head) as log:
+                self.assertEqual((log.head, log.seq, len(log.records)), (head, events, allocations))
+            exports.append((out, raw))
+            assert_exports_unchanged()
+
+        entries = [
+            dict(position=1, kind='turn', state='completed', prompt='recorded'),
+            dict(position=2, kind='turn', state='abandoned', prompt='no-gateway-event'),
+            dict(position=3, kind='turn', state='reserved', prompt='unknown'),
+        ]
+        head, events, allocations = self.head, 7, 3
+        check_index('initial', head, events, allocations, entries)
+
+        transitions = (
+            ('reserve-4', 'reserve', request('cli-reconciled'), number(4), 8, 4,
+             lambda: entries.append(dict(position=4, kind='turn', state='reserved', prompt='unknown'))),
+            ('interrupt-4', 'interrupt', dict(id=number(4), value=interruption), number(4), 9, 4,
+             lambda: entries[3].update(state='interrupted', prompt='unknown')),
+            ('reconcile-4', 'outcome', dict(id=number(4), value=outcome('cli-reconciled')), number(4), 10, 4,
+             lambda: entries[3].update(state='completed', prompt='recorded')),
+            ('reserve-5', 'reserve', request('cli-zero'), number(5), 11, 5,
+             lambda: entries.append(dict(position=5, kind='turn', state='reserved', prompt='unknown'))),
+            ('zero-5', 'outcome', dict(id=number(5), value=outcome('cli-zero', empty=True)), number(5), 12, 5,
+             lambda: entries[4].update(state='abandoned', prompt='no-gateway-event')),
+            ('reserve-6', 'reserve', request('cli-failed'), number(6), 13, 6,
+             lambda: entries.append(dict(position=6, kind='turn', state='reserved', prompt='unknown'))),
+            ('failed-6', 'outcome', dict(id=number(6), value=failed), number(6), 14, 6,
+             lambda: entries[5].update(state='failed', prompt='recorded')),
+        )
+
+        for label, op, payload, expected_id, expected_events, expected_allocs, apply_entry in transitions:
+            with self.subTest(transition=label):
+                prev_head = head
+                reply = commit(label, op, payload, prev_head)
+                self.assertEqual(reply['allocation'], expected_id)
+                self.assertEqual(reply['events'], expected_events)
+                self.assertEqual(reply['allocations'], expected_allocs)
+                self.assertNotEqual(reply['head'], prev_head)
+                head, events, allocations = reply['head'], expected_events, expected_allocs
+                apply_entry()
+                assert_stale_hold(label, prev_head)
+                check_index(label, head, events, allocations, entries)
+
+        verify_proc = run('verify', '--input', self.root / 'projection', '--pin', self.pin,
+                          '--head', head)
+        self.assertEqual(verify_proc.returncode, 0, verify_proc.stderr.decode(errors='replace'))
+        self.assertEqual(verify_proc.stderr, b'')
+        self.assertEqual(decode(verify_proc.stdout),
+                         dict(head=head, events=events, allocations=allocations))
+        with closing(sqlite3.connect(self.db)) as connection:
+            self.assertEqual(connection.execute('SELECT COUNT(*) FROM events').fetchone()[0], events)
+        assert_exports_unchanged()
+
     def test_four_digit_transition_preserves_replay_and_pending_order(self):
         target_id, review_id, imported_id, expected_next_id = (
             number(n) for n in (999, 1000, 998, 1001))
