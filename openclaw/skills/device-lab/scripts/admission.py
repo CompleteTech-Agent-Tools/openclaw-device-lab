@@ -13,11 +13,14 @@ def _validate_index(index, requested):
             'invalid_device_index')
 
 
+def _valid_elapsed_ns(value):
+    return type(value) is int and 0 < value <= 2**63 - 1
+
+
 def _probe_result(name, raw):
     """Validate the complete worker envelope before recording any evidence."""
     require(type(raw) is dict, 'probe_response')
-    require(type(raw.get('elapsed_ns')) is int and 0 < raw['elapsed_ns'] <= 2**63 - 1,
-            'probe_response')
+    require(_valid_elapsed_ns(raw.get('elapsed_ns')), 'probe_response')
     require(set(raw) <= {'started', 'restored', 'elapsed_ns', 'probe', 'error'} and
             ('probe' in raw) != ('error' in raw), 'probe_response')
     if raw.get('error') == 'unsupported_visibility':
@@ -97,7 +100,7 @@ def validate_route(header, records, events, *, legacy=False):
                 canonical(before[1]) == canonical(dict(backend=name, device_index=index))
                 and after[0] == 'probe_end' and after[1]['backend'] == name
                 and canonical(after[1]['observation']) == canonical(route['probes'][name])
-                and type(after[1]['elapsed_ns']) is int and after[1]['elapsed_ns'] > 0
+                and _valid_elapsed_ns(after[1]['elapsed_ns'])
                 and after[1]['started'] is (not refused), 'probe_mismatch')
     for event in events:
         if event['kind'] != 'after' or event['status'] != 'ok':

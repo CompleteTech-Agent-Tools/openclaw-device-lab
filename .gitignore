@@ -94,6 +94,7 @@
 !/openclaw/skills/tests/test_hardware.py
 !/openclaw/skills/tests/test_routing.py
 !/openclaw/skills/tests/test_admission.py
+!/openclaw/skills/tests/test_probe_duration.py
 !/openclaw/skills/device-lab/scripts/host_authority.py
 !/openclaw/skills/device-lab/scripts/host_bridge.py
 !/openclaw/skills/device-lab/scripts/host_controls.py
