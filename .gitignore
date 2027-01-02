@@ -16,6 +16,7 @@
 !/release/test_routes.py
 !/release/test_control.py
 !/release/test_common.py
+!/release/test_local_origin.py
 !/release/hooks/
 /release/hooks/*
 !/release/hooks/pre-commit

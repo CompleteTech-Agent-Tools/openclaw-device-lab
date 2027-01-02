@@ -1,5 +1,6 @@
 """Reproduce the original blank-candidate prerequisite audit, not a delivery check."""
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -32,6 +33,23 @@ class ExactParser(argparse.ArgumentParser):
                 self.error('duplicate option')
             seen.add(option)
         return super().parse_args(tokens, namespace)
+
+
+_GITDIR_CONFLICTS = frozenset({
+    'not', 'no', 'non', 'never', 'false', 'unabsent', 'nonabsent',
+    'present', 'exists', 'existing', 'found', 'located', 'detected',
+    'initialized', 'configured', 'enabled', 'active', 'real', 'valid',
+})
+
+
+def _local_gitdir_absent(value):
+    if not (text(value) and '\\' not in value and
+            not any(c.isspace() or c in '?#;,' for c in value)):
+        return False
+    parts = value.split('/')
+    if 'absent' not in parts or any(not part for part in parts[1:]):
+        return False
+    return not any(token in _GITDIR_CONFLICTS for token in re.findall(r'[a-z0-9]+', value.lower()))
 
 
 def identity(dest, ready, intent, turn, accepted):
@@ -73,8 +91,9 @@ def identity(dest, ready, intent, turn, accepted):
             'https://github.com/' + current['full_name'] + '.git')
     require(local['ownerMatches'] is True and type(local['existingEntries']) is int and
             local['existingEntries'] == 0 and
-            text(local.get('gitdir')) and text(local.get('remoteResolution')) and
-            'absent' in local['gitdir'] and 'No local origin' in local['remoteResolution'])
+            _local_gitdir_absent(local.get('gitdir')) and
+            type(local.get('remoteResolution')) is str and
+            local['remoteResolution'] == 'No local origin')
     seen, started = utc(ready['observed']), utc(intent['recorded'])
     require(accepted <= utc(dest['start']) <= utc(dest['end']) <= seen <= started <= now()
             and (started - seen).total_seconds() <= 120, 'invalid first-write recheck')
