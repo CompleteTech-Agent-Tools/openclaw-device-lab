@@ -92,7 +92,7 @@ def bootstrap(routes, data, intent, reserved_kinds):
     tasks = ordered(graph, graph[turn['plan']])
     require(set(tasks) == accepted.keys() and set(tasks) & routes.conditions.keys() ==
             {routes.roles['identity']}, 'wrong bootstrap closure')
-    previous, latest, reviewers = None, {}, set()
+    previous, latest, decision_instants, reviewers = None, {}, {}, set()
     for row in data['records']:
         require(row['plan'] in graph and row['base_revision'] is None)
         if previous:
@@ -105,11 +105,12 @@ def bootstrap(routes, data, intent, reserved_kinds):
             require(complete(row) and utc(row['native']['end']) <= decided,
                     'invalid review decision time')
             plan = v['appliesTo']
+            instants = decision_instants.setdefault(plan, set())
+            require(decided not in instants, 'ambiguous review decisions')
+            instants.add(decided)
             prior = latest.get(plan)
             if prior is None or utc(prior['time']) < decided:
                 latest[plan] = v
-            else:
-                require(utc(prior['time']) != decided, 'ambiguous review decisions')
             reviewers.add((row['actor'], row['model'], row['effort']))
         else:
             require(all(row[k] == turn[k] for k in ('actor', 'model', 'effort')))

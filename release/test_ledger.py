@@ -477,6 +477,100 @@ class LedgerTests(unittest.TestCase):
                     log.compare(self.data, self.pin)
                     self.assertEqual(log.imported, self.data)
 
+    def test_immediate_lock_refuses_competing_writer_without_consuming_allocation(self):
+        checkpoint = self.head
+        pinned = sqlite3.connect(self.db, timeout=0, isolation_level=None)
+        self.addCleanup(pinned.close)
+        pinned.execute('PRAGMA busy_timeout=0')
+
+        with journal(self.db, head=checkpoint, write=True) as blocker:
+            pinned.execute('BEGIN')
+            self.assertEqual(pinned.execute('SELECT COUNT(*) FROM events').fetchone()[0], 7)
+            allocated = blocker.append('reserve', request('lock-owner'))
+            self.assertEqual(allocated, number(4))
+
+            # A competing ledger writer cannot enter or consume the next slot.
+            real_connect = sqlite3.connect
+
+            def short_connect(*args, **kwargs):
+                kwargs['timeout'] = 0
+                return real_connect(*args, **kwargs)
+
+            with patch('ledger.sqlite3.connect', side_effect=short_connect):
+                with self.assertRaisesRegex(sqlite3.OperationalError, 'locked'):
+                    with journal(self.db, head=checkpoint, write=True) as contender:
+                        contender.append('reserve', request('lock-contender'))
+            self.assertEqual(blocker.db.execute('SELECT COUNT(*) FROM events').fetchone()[0], 8)
+
+            # The pinned reader still sees the old committed checkpoint.
+            self.assertEqual(pinned.execute('SELECT COUNT(*) FROM events').fetchone()[0], 7)
+            pinned.rollback()
+
+        committed_head = blocker.head
+        with self.assertRaises(Hold), journal(self.db, head=checkpoint, write=True):
+            pass
+        with journal(self.db, head=committed_head) as log:
+            self.assertEqual(log.records[allocated]['privateReference'], 'sample-lock-owner')
+            self.assertEqual(log.seq, 8)
+            self.assertEqual(log.index()['entries'][-1]['position'], 4)
+
+    def test_rollback_journal_busy_commit_rolls_back_and_retry_allocates_once(self):
+        db = self.root / 'busy-commit'
+        with journal(db, create=True) as log:
+            log.migrate(self.data, self.pin)
+            checkpoint = log.head
+            original_index = log.index()
+
+        reader = sqlite3.connect(db, timeout=0, isolation_level=None)
+        self.addCleanup(reader.close)
+        reader.execute('PRAGMA busy_timeout=0')
+        reader.execute('PRAGMA journal_mode=DELETE')
+        self.assertEqual(reader.execute('PRAGMA journal_mode').fetchone()[0], 'delete')
+        reader.execute('BEGIN')
+        self.assertEqual(reader.execute('SELECT COUNT(*) FROM events').fetchone()[0], 7)
+
+        real_connect = sqlite3.connect
+        writer_connections = []
+
+        def remember_writer(*args, **kwargs):
+            connection = real_connect(*args, **kwargs)
+            writer_connections.append(connection)
+            return connection
+
+        with patch('ledger.sqlite3.connect', side_effect=remember_writer):
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'locked'):
+                with journal(db, head=checkpoint, write=True) as log:
+                    log.db.execute('PRAGMA busy_timeout=0')
+                    self.assertEqual(log.append('reserve', request('busy-append')), number(4))
+                    pending_head = log.head
+                    with self.assertRaises(Hold):
+                        with journal(db, head=pending_head):
+                            pass
+        self.assertEqual(len(writer_connections), 2)  # writer plus rejected pending-head reader
+        for connection in writer_connections:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connection.execute('SELECT 1')
+        reader.rollback()
+        reader.close()
+
+        with journal(db, head=checkpoint) as log:
+            self.assertEqual(log.head, checkpoint)
+            self.assertEqual(log.seq, 7)
+            self.assertEqual(log.index(), original_index)
+            self.assertEqual(list(log.records), [number(1), number(2), number(3)])
+
+        with journal(db, head=checkpoint, write=True) as log:
+            allocated = log.append('reserve', request('busy-retry'))
+            committed_head = log.head
+        self.assertEqual(allocated, number(4))
+        with self.assertRaises(Hold), journal(db, head=checkpoint, write=True):
+            pass
+        with journal(db, head=committed_head) as log:
+            self.assertEqual(log.records[allocated]['privateReference'], 'sample-busy-retry')
+            self.assertEqual(log.seq, 8)
+            self.assertEqual(log.index()['entries'][-1],
+                             dict(position=4, kind='turn', state='reserved', prompt='unknown'))
+
     def test_process_death_after_reservation_does_not_recycle(self):
         script = '''import os, sys
 from ledger import journal
@@ -1115,7 +1209,8 @@ os._exit(73)'''
         with journal(db, create=True) as log:
             log.migrate(data, pin)
             imported_head = log.head
-            self.assertEqual(log.index()['entries'][2]['kind'], 'turn')
+            imported_entries = log.index()['entries']
+            self.assertEqual(imported_entries[2]['kind'], 'turn')
         with journal(db, head=imported_head) as log:
             log.compare(data, pin)
             self.assertEqual(projection.read_bytes(), projection_bytes)
@@ -1125,6 +1220,10 @@ os._exit(73)'''
             # envelope. Keep this on-disk format in the regression fixture.
             log.apply('decision', 2, review_decision)
             decided_head = log.head
+        with journal(db, head=decided_head) as log:
+            self.assertEqual(log.index()['entries'], imported_entries)
+            log.compare(data, pin)
+            self.assertEqual(projection.read_bytes(), projection_bytes)
 
         # Bind a new decision to the legacy writer's cached reservation kind,
         # even though an earlier verdict would make the legacy inference differ.
@@ -1199,8 +1298,97 @@ os._exit(73)'''
             ancestry_head = log.head
         with journal(db, head=ancestry_head) as log:
             self.assertEqual(log.records[review_id]['verdict'], correction_decision)
+            self.assertEqual(log.index()['entries'][:len(imported_entries)], imported_entries)
             self.assertEqual(log.index()['entries'][4]['kind'], 'correction')
             log.compare(data, pin)
+            self.assertEqual(projection.read_bytes(), projection_bytes)
+
+    def test_legacy_correction_with_existing_decision_preserves_kind_and_ancestry(self):
+        data, review_decision, writer_decision = self.legacy_history()
+        # Decision already exists before the legacy writer reservation (00:00:05Z).
+        data['records'][1]['verdict'] = review_decision | {'time': '2001-01-01T00:00:04Z'}
+        projection = self.root / 'legacy-existing-decision-projection'
+        pin = save(projection, data)
+        projection_bytes = projection.read_bytes()
+        db = self.root / 'legacy-existing-decision-events'
+
+        with journal(db, create=True) as log:
+            log.migrate(data, pin)
+            imported_head = log.head
+            imported_entries = log.index()['entries']
+            self.assertEqual(imported_entries[2]['kind'], 'correction')
+            self.assertNotIn('kind', log.records[number(3)])
+        with journal(db, head=imported_head) as log:
+            self.assertEqual(log.index()['entries'], imported_entries)
+            log.compare(data, pin)
+            self.assertEqual(projection.read_bytes(), projection_bytes)
+
+        # A decision on the correction's review must bind to the root plan (Z90),
+        # not the correction's immediate plan (Z92).
+        with self.assertRaisesRegex(Hold, 'decision binding mismatch|review not bound'):
+            with journal(db, head=imported_head, write=True) as log:
+                log.append('decision', dict(id=number(4), value=writer_decision))
+        with journal(db, head=imported_head) as log:
+            self.assertEqual(log.head, imported_head)
+            self.assertNotIn('verdict', log.records[number(4)])
+            self.assertEqual(log.index()['entries'], imported_entries)
+            log.compare(data, pin)
+            self.assertEqual(projection.read_bytes(), projection_bytes)
+
+        root_decision = writer_decision | {'appliesTo': 'Z90'}
+        with journal(db, head=imported_head, write=True) as log:
+            log.append('decision', dict(id=number(4), value=root_decision))
+            decided_head = log.head
+        with closing(sqlite3.connect(db)) as connection:
+            raw = connection.execute(
+                "SELECT body FROM events WHERE op='decision' AND ref=4").fetchone()[0]
+            self.assertEqual(decode(raw.encode()),
+                             {'format': 'bound-decision-v1', 'decision': root_decision,
+                              'boundPlan': 'Z90'})
+        with journal(db, head=decided_head) as log:
+            self.assertEqual(log.index()['entries'], imported_entries)
+            self.assertEqual(log.records[number(4)]['verdict'], root_decision)
+            log.compare(data, pin)
+            self.assertEqual(projection.read_bytes(), projection_bytes)
+
+    def test_legacy_reservation_kind_unchanged_after_nonnegative_verdict(self):
+        for verdict in ('ACCEPT', 'HOLD', 'REJECT'):
+            with self.subTest(verdict=verdict):
+                data, review_decision, writer_decision = self.legacy_history()
+                slug = verdict.lower()
+                projection = self.root / f'control-{slug}-projection'
+                pin = save(projection, data)
+                projection_bytes = projection.read_bytes()
+                db = self.root / f'control-{slug}-events'
+
+                with journal(db, create=True) as log:
+                    log.migrate(data, pin)
+                    imported_head = log.head
+                    imported_entries = log.index()['entries']
+                    self.assertEqual(imported_entries[2]['kind'], 'turn')
+                with journal(db, head=imported_head) as log:
+                    log.compare(data, pin)
+                    self.assertEqual(projection.read_bytes(), projection_bytes)
+
+                control_decision = review_decision | {'verdict': verdict}
+                with journal(db, head=imported_head, write=True) as log:
+                    log.append('decision', dict(id=number(2), value=control_decision))
+                    decided_head = log.head
+                with journal(db, head=decided_head) as log:
+                    self.assertEqual(log.index()['entries'], imported_entries)
+                    self.assertEqual(log.records[number(2)]['verdict'], control_decision)
+                    log.compare(data, pin)
+                    self.assertEqual(projection.read_bytes(), projection_bytes)
+
+                # The existing child row remains a turn, so its own review binds to Z92.
+                with journal(db, head=decided_head, write=True) as log:
+                    log.append('decision', dict(id=number(4), value=writer_decision))
+                    reviewed_head = log.head
+                with journal(db, head=reviewed_head) as log:
+                    self.assertEqual(log.index()['entries'], imported_entries)
+                    self.assertEqual(log.records[number(4)]['verdict'], writer_decision)
+                    log.compare(data, pin)
+                    self.assertEqual(projection.read_bytes(), projection_bytes)
 
     def test_duplicate_or_switched_outcome_and_invalid_parent(self):
         for tag in ('first', 'switched'):
