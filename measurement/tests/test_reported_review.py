@@ -1,8 +1,10 @@
 """Reported evidence can be reviewed without becoming local frontier evidence."""
 import json
 import unittest
+from unittest.mock import patch
 
-from measurement import Journal, Invalid
+from measurement import Interrupted, Journal, Invalid
+from measurement import journal as journal_module
 from measurement.tests.support import Synthetic, decision, grade, h
 
 
@@ -172,6 +174,88 @@ class ReportedReviewTests(Synthetic):
         self.assertEqual(json.loads(reopened.project(review)), view)
         self.assertEqual(json.loads(reopened.project(all_report_approvals)), corrected_view)
         self.assertEqual(view['history'][1]['corrections'], 1)
+
+    def test_interrupted_reported_after_recovers_exact_suffix_and_review(self):
+        # Each prepared after record is exercised with no log bytes, a proper
+        # prefix, and the complete line left behind before the final tip write.
+        for origin, has_result in (('source_verified', False),
+                                   ('estimated', True),
+                                   ('measured_elsewhere', True)):
+            for suffix in ('empty', 'partial', 'complete'):
+                with self.subTest(origin=origin, suffix=suffix):
+                    flow = self.new('live')
+                    flow.begin()
+                    flow.send('decision', decision('report', flow.last))
+                    payload = {
+                        'outcome': 'reported', 'origin': origin,
+                        'reason': None,
+                        'basis': flow.j.put_raw(('synthetic:recovery-basis:' + origin).encode()),
+                        'result': ({
+                            'observed': None if origin == 'estimated' else
+                                        {'profile': 'synthetic-private',
+                                         'parameters': {'threads': 2}},
+                            'readback': (flow.j.put_raw(b'synthetic:recovery-readback')
+                                         if origin == 'measured_elsewhere' else None),
+                            'resources': {'engine_ns': None, 'occupied_ns': 1_000_000_000,
+                                          'operator_ns': None, 'peak_bytes': None,
+                                          'energy_uj': None, 'energy_domain': None,
+                                          'temperature_mc': None, 'tokens': None},
+                        } if has_result else None),
+                    }
+                    event = flow.event('after', payload)
+                    # Record encoding adds the chain fields, so let the journal
+                    # prepare it and preserve only the requested byte count.
+                    keep = {'empty': 0, 'partial': 19, 'complete': None}[suffix]
+
+                    def interrupted_append(root, blob):
+                        prefix = blob if keep is None else blob[:keep]
+                        if prefix:
+                            with (root / 'events.jsonl').open('ab') as stream:
+                                stream.write(prefix)
+                                stream.flush()
+                        raise OSError('synthetic interrupted reported append')
+
+                    with patch.object(journal_module, '_append_bytes', interrupted_append):
+                        with self.assertRaises(OSError):
+                            flow.j.append(event)
+
+                    cold = Journal(flow.base, 'live')
+                    for read in (cold.verify, cold.records, cold.project):
+                        with self.assertRaises(Interrupted):
+                            read()
+                    original_receipt = json.loads(
+                        (flow.path / 'tip.json').read_bytes())['body']['pending']['digest']
+                    tip = cold.recover()
+                    self.assertEqual(tip, original_receipt)
+                    self.assertEqual(cold.append(event), tip)
+                    recovered_head = cold.verify()
+                    conflict = {**event, 'data': {**payload, 'reason': 'synthetic-conflict'}}
+                    with self.assertRaises(Invalid):
+                        cold.append(conflict)
+                    self.assertEqual(cold.verify(), recovered_head)
+
+                    flow.last = tip
+                    flow.n += 1
+                    flow.close('stop')
+                    review = flow.review()
+                    reopened = Journal(flow.base, 'live')
+                    self.assertEqual(reopened.verify(), flow.last)
+                    view = json.loads(reopened.project(review))
+                    row = view['history'][0]
+                    self.assertEqual(row['origin'], origin)
+                    self.assertEqual(row['outcome'], 'reported')
+                    self.assertEqual(row['decision'], 'report')
+                    self.assertFalse(row['action_recorded'])
+                    self.assertIsNone(row['restoration'])
+                    self.assertIsNone(row['authority'])
+                    self.assertFalse(row['eligible'])
+                    self.assertEqual(view['confirmed_frontier'], [])
+                    self.assertEqual(row['occupied_ns'], 1_000_000_000 if has_result else None)
+                    self.assertIsNone(row['peak_bytes'])
+                    self.assertIsNone(row['vu_per_min_ratio'])
+                    self.assertEqual(row['next_decision'], 'stop')
+                    self.assertNotIn(b'synthetic-private', reopened.project(review))
+                    self.assertNotIn(b'recovery-readback', reopened.project(review))
 
 
 if __name__ == '__main__':
