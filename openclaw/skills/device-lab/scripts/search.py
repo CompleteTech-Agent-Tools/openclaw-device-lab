@@ -14,14 +14,22 @@ _SUPPORTED_COHORT_POLICIES = {'run/1', COHORT_POLICY}
 
 def _wire(value):
     def check(v):
-        if v is None or type(v) in (str, bool, int):
+        if v is None or type(v) in (bool, int):
+            return
+        if type(v) is str:
+            # JSON's ensure_ascii encoding makes a supplementary scalar and
+            # an explicit UTF-16 surrogate pair look identical. Reject the
+            # latter before using this representation for equality or replay.
+            if any(0xD800 <= ord(char) <= 0xDFFF for char in v):
+                raise ValueError('surrogate_code_point')
             return
         if type(v) is list:
             for item in v:
                 check(item)
             return
         if type(v) is dict and all(type(k) is str for k in v):
-            for item in v.values():
+            for key, item in v.items():
+                check(key)
                 check(item)
             return
         raise ValueError('non_json_value')
