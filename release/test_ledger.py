@@ -1,5 +1,7 @@
 """Only fabricated metadata, always in a disposable owner-only directory."""
+import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1344,6 +1346,151 @@ os._exit(73)'''
             db.close()
         with self.assertRaises(Hold), journal(self.db, head=self.head):
             pass
+
+    def test_damaged_event_chain_and_rollback_rejected_by_read_and_write_paths(self):
+        query = 'SELECT seq,op,ref,body,previous,hash FROM events ORDER BY seq'
+        original = load(self.root / 'projection', self.pin)
+        source_db = self.root / 'chain-source'
+
+        with journal(source_db, create=True) as log:
+            log.migrate(original, self.pin)
+            first_later = log.append('reserve', request('later-one'))
+            log.append('outcome', dict(id=first_later, value=outcome('later-one')))
+            prefix_head, prefix_seq, prefix_allocs = log.head, log.seq, len(log.records)
+            second_later = log.append('reserve', request('later-two'))
+            log.append('outcome', dict(id=second_later, value=outcome('later-two')))
+            later_head, later_seq, later_allocs = log.head, log.seq, len(log.records)
+
+        self.assertEqual((prefix_seq, prefix_allocs), (9, 4))
+        self.assertEqual((later_seq, later_allocs), (11, 5))
+
+        def snapshot(path):
+            with closing(sqlite3.connect(path)) as connection:
+                return connection.execute(query).fetchall()
+
+        def make_copy(directory, name):
+            copy = directory / name
+            with os.fdopen(os.open(copy, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600), 'wb') as out:
+                with open(source_db, 'rb') as src:
+                    shutil.copyfileobj(src, out)
+            return copy
+
+        def run_cli(db_path, *args):
+            return subprocess.run([sys.executable, '-BEs', 'ledger.py', '--db', str(db_path), *args],
+                                  cwd=HERE, capture_output=True, text=True, timeout=10)
+
+        reserve_req = self.root / 'damage-reserve-input'
+        reserve_pin = save(reserve_req, request('after-damage-reserve'))
+        outcome_req = self.root / 'damage-outcome-input'
+        outcome_pin = save(outcome_req, dict(id=number(3), value=outcome('after-damage-outcome')))
+        interrupt_req = self.root / 'damage-interrupt-input'
+        interrupt_pin = save(interrupt_req, dict(
+            id=number(3), value=dict(utc=WHEN, evidence_sha256=h('after-damage-stop'))))
+        projection_path = self.root / 'projection'
+
+        # Intact control: full sealed ledger reopens at its own head and verifies the original import.
+        full_control_dir = tempfile.TemporaryDirectory(dir=self.root, prefix='control-full-')
+        full_control_path = Path(full_control_dir.name)
+        try:
+            full_copy = make_copy(full_control_path, 'events')
+            with journal(full_copy, head=later_head) as log:
+                log.compare(original, self.pin)
+                self.assertEqual(log.imported, original)
+                self.assertEqual((log.seq, len(log.records)), (later_seq, later_allocs))
+        finally:
+            full_control_dir.cleanup()
+        self.assertFalse(full_control_path.exists())
+
+        def damage_missing_middle(connection):
+            connection.execute('DROP TRIGGER permanent')
+            connection.execute('DELETE FROM events WHERE seq = 8')
+
+        def damage_sequence_gap(connection):
+            connection.execute('DROP TRIGGER immutable')
+            for seq in range(later_seq, 8, -1):
+                connection.execute('UPDATE events SET seq = ? WHERE seq = ?', (seq + 1, seq))
+
+        def damage_incorrect_previous(connection):
+            connection.execute('DROP TRIGGER immutable')
+            connection.execute('UPDATE events SET previous = ? WHERE seq = 9', (h('wrong-previous'),))
+
+        def damage_noncanonical_body(connection):
+            (raw,) = connection.execute('SELECT body FROM events WHERE seq = 9').fetchone()
+            decoded = decode(raw.encode())
+            noncanonical = json.dumps(dict(reversed(list(decoded.items()))), separators=(', ', ': '))
+            self.assertNotEqual(noncanonical, raw)
+            self.assertEqual(decode(noncanonical.encode()), decoded)
+            connection.execute('DROP TRIGGER immutable')
+            connection.execute('UPDATE events SET body = ? WHERE seq = 9', (noncanonical,))
+
+        def damage_duplicate_key(connection):
+            (raw,) = connection.execute('SELECT body FROM events WHERE seq = 9').fetchone()
+            self.assertTrue(raw.endswith(',"tools":0}'))
+            duplicate = raw[:-1] + ',"tools":0}'
+            self.assertNotEqual(duplicate, raw)
+            self.assertEqual(json.loads(duplicate), decode(raw.encode()))
+            connection.execute('DROP TRIGGER immutable')
+            connection.execute('UPDATE events SET body = ? WHERE seq = 9', (duplicate,))
+
+        def damage_rollback_prefix(connection):
+            connection.execute('DROP TRIGGER permanent')
+            connection.execute('DELETE FROM events WHERE seq > ?', (prefix_seq,))
+
+        cases = (
+            ('missing-middle-event', damage_missing_middle, False),
+            ('sequence-gap', damage_sequence_gap, False),
+            ('incorrect-previous', damage_incorrect_previous, False),
+            ('noncanonical-body', damage_noncanonical_body, False),
+            ('duplicate-json-key', damage_duplicate_key, False),
+            ('rollback-to-prefix', damage_rollback_prefix, True),
+        )
+
+        for label, mutate, valid_prefix_control in cases:
+            with self.subTest(case=label):
+                case_dir = tempfile.TemporaryDirectory(dir=self.root, prefix=f'damage-{label}-')
+                case_path = Path(case_dir.name)
+                try:
+                    copy = make_copy(case_path, 'events')
+                    with closing(sqlite3.connect(copy)) as connection, connection:
+                        mutate(connection)
+                    before = snapshot(copy)
+                    index_out = case_path / 'pending-index.json'
+
+                    if valid_prefix_control:
+                        # Intact control: the earlier prefix reopens at its own head.
+                        with journal(copy, head=prefix_head) as log:
+                            log.compare(original, self.pin)
+                            self.assertEqual(log.imported, original)
+                            self.assertEqual((log.seq, len(log.records)), (prefix_seq, prefix_allocs))
+
+                    for write in (False, True):
+                        with self.assertRaises(Hold, msg=f'{label} write={write}'):
+                            with journal(copy, head=later_head, write=write):
+                                self.fail(f'damaged ledger admitted for write={write}')
+
+                    cli_cases = (
+                        ('verify', ('verify', '--input', str(projection_path), '--pin', self.pin,
+                                    '--head', later_head)),
+                        ('index', ('index', '--out', str(index_out), '--head', later_head)),
+                        ('reserve', ('reserve', '--input', str(reserve_req), '--pin', reserve_pin,
+                                     '--head', later_head)),
+                        ('outcome', ('outcome', '--input', str(outcome_req), '--pin', outcome_pin,
+                                     '--head', later_head)),
+                        ('interrupt', ('interrupt', '--input', str(interrupt_req), '--pin', interrupt_pin,
+                                       '--head', later_head)),
+                    )
+                    for op, args in cli_cases:
+                        proc = run_cli(copy, *args)
+                        self.assertNotEqual(proc.returncode, 0, msg=f'{label} {op}')
+                        self.assertEqual(proc.stdout, '', msg=f'{label} {op}')
+                        self.assertTrue(proc.stderr.startswith('HOLD:'), msg=f'{label} {op}: {proc.stderr}')
+                        self.assertNotIn('allocation', proc.stdout, msg=f'{label} {op}')
+                        self.assertFalse(index_out.exists(), msg=f'{label} {op} wrote index file')
+
+                    self.assertEqual(snapshot(copy), before, msg=f'{label} modified event rows')
+                finally:
+                    case_dir.cleanup()
+                self.assertFalse(case_path.exists(), msg=f'{label} left scratch directory behind')
 
     def test_strict_json_pins_and_storage(self):
         for raw in (b'{"a":1,"a":2}', b'NaN', b'1e900'):
