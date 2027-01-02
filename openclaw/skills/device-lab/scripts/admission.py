@@ -55,16 +55,18 @@ def prepare(base, space, mode, index, *, run, emit, deadline, build, state):
             raw = run(dict(kind='probe', backend=name, device_index=index, build=build,
                            controls=state), min(15, remaining / 1_000_000_000))
             evidence, started = _probe_result(name, raw)
-            probes[name] = evidence
-            emit('probe_end', dict(backend=name, observation=evidence,
+            # Validated observations contain only scalars. Each callback may retain its copy.
+            probes[name] = evidence.copy()
+            emit('probe_end', dict(backend=name, observation=probes[name].copy(),
                                   elapsed_ns=raw['elapsed_ns'], started=started))
     initial, filtered, decision = routing.choose(base, space, mode,
                                                  probes if run is not None else None)
     # Only engine alternatives are filtered. Preserve the original set for replay.
+    options = space['engine'].copy() if 'engine' in space else None
     return initial, filtered, dict(selection=decision, probes=probes, device_index=index,
                                    initial_engine=base.get('engine'),
-                                   engine_options=space.get('engine'),
-                                   runtime_engine_options=space.get('engine') or [])
+                                   engine_options=options,
+                                   runtime_engine_options=list(options or []))
 
 
 def validate_route(header, records, events, *, legacy=False):

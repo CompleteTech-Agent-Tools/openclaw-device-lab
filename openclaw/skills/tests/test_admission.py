@@ -327,6 +327,82 @@ class AdmissionTests(unittest.TestCase):
         header = {'route': route, 'plan': {'base': initial, 'space': filtered}}
         admission.validate_route(header, emitted, [])
 
+    def test_prepare_snapshots_reused_probe_buffer(self):
+        engines = ['dense', 'cuda-64', 'rocm-64']
+        reply = self.good_probe('cuda')
+        expected = {'cuda': self.good_probe('cuda')['probe'],
+                    'rocm': dict(self.good_probe('rocm')['probe'], device_key='b' * 64)}
+        records, retained = [], []
+
+        def run(request, timeout):
+            reply['probe'].update(expected[request['backend']])
+            return reply
+
+        def emit(kind, data):
+            records.append((kind, copy.deepcopy(data)))
+            retained.append((kind, data))
+
+        initial, filtered, route = admission.prepare(
+            {'engine': 'dense'}, {'engine': engines}, 'auto', 1, run=run, emit=emit,
+            deadline=10**30, build='b', state={})
+        reply['probe'].clear()
+        self.assertEqual(retained, records)
+        self.assertEqual([data['observation'] for kind, data in records if kind == 'probe_end'],
+                         [expected['cuda'], expected['rocm']])
+        retained[1][1]['observation']['device_key'] = 'c' * 64
+        self.assertEqual(route['probes'], expected)
+        self.assertEqual(filtered['engine'], engines)
+        self.assertEqual(route['selection']['permitted_backends'], ['cpu', 'cuda', 'rocm'])
+        header = {'route': route, 'plan': {'base': initial, 'space': filtered}}
+        arms = [self.linear_arm(name, probe['device_key']) for name, probe in expected.items()]
+        admission.validate_route(header, records, arms)
+        with self.assertRaisesRegex(ValueError, '^device_mismatch$'):
+            admission.validate_route(header, records, [self.linear_arm('cuda', 'c' * 64)])
+
+    def test_prepare_isolates_emitter_changes_after_refusal_and_success(self):
+        refused = {'started': False, 'error': 'unsupported_visibility', 'elapsed_ns': 7}
+        success = self.good_probe('rocm')
+        records = []
+
+        def run(request, timeout):
+            return refused if request['backend'] == 'cuda' else success
+
+        def emit(kind, data):
+            records.append((kind, copy.deepcopy(data)))
+            if kind == 'probe_end':
+                if data['started']:
+                    data['observation'].update(free_bytes=0, device_key='b' * 64)
+                else:
+                    data['observation']['error'] = 'probe_failed'
+
+        initial, filtered, route = admission.prepare(
+            {'engine': 'dense'}, {'engine': ['dense', 'cuda-64', 'rocm-64']},
+            'auto', 1, run=run, emit=emit, deadline=10**30, build='b', state={})
+        self.assertEqual(success, self.good_probe('rocm'))
+        self.assertEqual(records[1], ('probe_end', {
+            'backend': 'cuda', 'started': False, 'elapsed_ns': 7,
+            'observation': {'error': 'unsupported_visibility'}}))
+        self.assertEqual(records[3], ('probe_end', {
+            'backend': 'rocm', 'started': True, 'elapsed_ns': 5,
+            'observation': self.good_probe('rocm')['probe']}))
+        self.assertEqual(route['selection']['reasons'],
+                         {'cuda': 'unsupported_visibility', 'rocm': 'eligible'})
+        self.assertEqual(filtered['engine'], ['dense', 'rocm-64'])
+        header = {'route': route, 'plan': {'base': initial, 'space': filtered}}
+        admission.validate_route(header, records, [self.linear_arm('rocm', 'a' * 64)])
+        with self.assertRaisesRegex(ValueError, '^unauthorized_backend$'):
+            admission.validate_route(header, records, [self.linear_arm('cuda', 'a' * 64)])
+
+    def test_prepare_preserves_original_engine_options_after_caller_mutation(self):
+        engines = ['dense', 'cuda-64', 'rocm-64']
+        header, records = self.prepared_route('auto-cuda', engines,
+                                              {'cuda': self.good_probe('cuda')})
+        engines.clear()
+        self.assertEqual(header['plan']['space']['engine'], ['dense', 'cuda-64'])
+        for field in ('engine_options', 'runtime_engine_options'):
+            self.assertEqual(header['route'][field], ['dense', 'cuda-64', 'rocm-64'])
+        admission.validate_route(header, records, [self.linear_arm('cuda', 'a' * 64)])
+
     def test_prepare_planning_does_not_consume_worker_budget(self):
         now = [123]
         emitted = []
