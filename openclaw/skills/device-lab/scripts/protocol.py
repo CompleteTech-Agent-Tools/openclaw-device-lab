@@ -1,4 +1,5 @@
 """Closed wire protocol for one stateless, exploratory local CPU experiment."""
+from copy import deepcopy
 from datetime import datetime
 from hashlib import sha256
 import math
@@ -56,6 +57,11 @@ class Task(NamedTuple):
 
 
 def prepare():
+    # MODEL and LIMITS are module-level protocol definitions. A prepared task
+    # is handed to measurement and validation code, so its mutable context must
+    # not expose either shared definition (or another task's nested values).
+    model = deepcopy(MODEL)
+    limits = deepcopy(LIMITS)
     docs, queries = generate()
     answers, nonzero = oracle(docs, queries)
     cases = [{'kind': kind, 'positive': kind != 'negative', 'input_sha256': digest(text),
@@ -79,10 +85,10 @@ def prepare():
                'controller': 'user_selected_cli_plan', 'device_group': 'none',
                'build_sha256': build, 'implementations': impl,
                'environment': env, 'environment_sha256': digest(env),
-               'model': MODEL, 'model_sha256': digest(MODEL), 'rubric_sha256': digest(RUBRIC),
+               'model': model, 'model_sha256': digest(model), 'rubric_sha256': digest(RUBRIC),
                'seed': SEED, 'documents': DOCUMENTS, 'case_count': CASES, 'cases': cases,
                'workload_sha256': digest([[list(d) for d in docs], [list(q) for q in queries]]),
-               'limits': LIMITS, 'units': {'time': 'ns', 'memory': 'byte', 'work': 'verified_positive'}}
+               'limits': limits, 'units': {'time': 'ns', 'memory': 'byte', 'work': 'verified_positive'}}
     return Task(docs, queries, context, nonzero)
 
 
